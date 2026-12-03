@@ -20,7 +20,7 @@ impl Backing {
     ) -> Self {
         Self {
             packet_bytes: conn.egress.recovery.packet_journals.resident(),
-            control_bytes: conn.control.bytes(),
+            control_bytes: conn.control.storage.bytes(),
             stream_bytes: conn.streams.transmit.deliveries.resident(),
         }
     }

@@ -149,7 +149,7 @@ fn crypto_range_bound() {
                             } else {
                                 None
                             };
-                            let mut turn = app.turn_wall().expect("native CRYPTO turn");
+                            let mut turn = app.turn(()).expect("native CRYPTO turn");
                             let rejected = if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "CRYPTO range deadline");
                                 let errors = &endpoint.handler().errors;
@@ -177,12 +177,12 @@ fn crypto_range_bound() {
                                 let _ = turn.finish().expect("finish CRYPTO observation");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native CRYPTO wait");
                         }
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native session retirement")
                 .expect("native CRYPTO application");
@@ -368,7 +368,7 @@ fn crypto_reassembly() {
                                 acknowledged
                             }
                         };
-                        let mut turn = app.turn_wall().expect("native CRYPTO turn");
+                        let mut turn = app.turn(()).expect("native CRYPTO turn");
                         let rejected = if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "CRYPTO reassembly deadline");
                             let errors = &endpoint.handler().errors;
@@ -399,11 +399,11 @@ fn crypto_reassembly() {
                             let _ = turn.finish().expect("finish CRYPTO observation");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10)).expect("native CRYPTO wait");
+                        turn.wait((), Duration::from_millis(10)).expect("native CRYPTO wait");
                     }
                 }
                 stop.fire().expect("shutdown");
-                app.run_for(TIMEOUT).map(|_| ())
+                app.run(TIMEOUT).map(|_| ())
             }).expect("native session retirement").expect("native CRYPTO application");
         }, &mut teardown)
             .as_ref().map_err(|error| error.cause()).expect("native driver retirement");

@@ -15,38 +15,34 @@ fn close_closes_peer() {
         .datagram(Some(65_535))
         .try_build()
         .expect("lifecycle parameters");
-    gso::run(
+    gso::Pair::try_run(
         Options::try_from(params.clone()).expect("server options"),
         Options::try_from(params).expect("client options"),
         Duration::from_secs(2),
         |app, server, client, bound| {
             loop {
                 let mut turn = app.turn(bound).expect("confirmation turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    let (_, _, client_view) = endpoints.client.inspect(client).expect("client");
-                    let (_, _, server_view) = endpoints.server.inspect(server).expect("server");
-                    assert!(client_view.is_ready());
-                    assert!(server_view.is_ready());
-                    if client_view.is_confirmed()
-                        && client_view.unacked(Epoch::Initial) == 0
-                        && client_view.unacked(Epoch::Handshake) == 0
-                        && server_view.unacked(Epoch::Handshake) == 0
+                if let Some((mut peers, step)) = turn.step() {
+                    let (_, _, cli_view) = peers.client.inspect(client).expect("client");
+                    let (_, _, srv_view) = peers.server.inspect(server).expect("server");
+                    assert!(cli_view.is_ready());
+                    assert!(srv_view.is_ready());
+                    if cli_view.is_confirmed()
+                        && cli_view.unacked(Epoch::Initial) == 0
+                        && cli_view.unacked(Epoch::Handshake) == 0
+                        && srv_view.unacked(Epoch::Handshake) == 0
                     {
-                        endpoints
-                            .client
-                            .with_conn(step.now(), client, |connection| {
-                                let mut connection = connection.expect("client close");
-                                connection.close(Code::from_u8(7), b"goodbye".to_vec());
-                                let view = connection.view();
-                                assert_eq!(view.state(), State::Closing);
-                                assert!(!view.is_closed());
-                            });
+                        peers.client.with_conn(step.now(), client, |conn| {
+                            let mut conn = conn.expect("client close");
+                            conn.close(Code::from_u8(7), b"goodbye".to_vec());
+                            let view = conn.view();
+                            assert_eq!(view.state(), State::Closing);
+                            assert!(!view.is_closed());
+                        });
                         assert_eq!(
-                            endpoints
-                                .client
-                                .with_conn(step.now(), client, |connection| {
-                                    connection.map(|connection| connection.view().state())
-                                }),
+                            peers.client.with_conn(step.now(), client, |conn| {
+                                conn.map(|conn| conn.view().state())
+                            }),
                             Err(Access::Closed),
                         );
                         let _ = turn.finish().expect("finish local close");
@@ -56,19 +52,17 @@ fn close_closes_peer() {
                 turn.wait(bound, Duration::from_millis(10))
                     .expect("confirmation wait");
             }
-            let published = loop {
+            let publish = loop {
                 let mut turn = app.turn(bound).expect("peer close turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    match endpoints
-                        .server
-                        .with_conn(step.now(), server, |connection| {
-                            connection.map(|connection| connection.view().state())
-                        }) {
+                if let Some((mut peers, step)) = turn.step() {
+                    match peers.server.with_conn(step.now(), server, |conn| {
+                        conn.map(|conn| conn.view().state())
+                    }) {
                         Ok(state) => assert_eq!(state, State::Established),
                         Err(Access::Closed | Access::InvalidHandle) => {
-                            let published = endpoints.server.handler().accepted.len();
+                            let publish = peers.server.handler().accepted.len();
                             let _ = turn.finish().expect("finish peer close");
-                            break published;
+                            break publish;
                         }
                     }
                 }
@@ -77,19 +71,15 @@ fn close_closes_peer() {
             };
             loop {
                 let mut turn = app.turn(bound).expect("terminal retirement turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    let left = endpoints
-                        .client
-                        .with_conn(step.now(), client, |connection| {
-                            connection.map(|connection| connection.view().state())
-                        });
-                    let right = endpoints
-                        .server
-                        .with_conn(step.now(), server, |connection| {
-                            connection.map(|connection| connection.view().state())
-                        });
+                if let Some((mut peers, step)) = turn.step() {
+                    let left = peers.client.with_conn(step.now(), client, |conn| {
+                        conn.map(|conn| conn.view().state())
+                    });
+                    let right = peers.server.with_conn(step.now(), server, |conn| {
+                        conn.map(|conn| conn.view().state())
+                    });
                     if right != Err(Access::InvalidHandle) {
-                        assert_eq!(endpoints.server.handler().accepted.len(), published);
+                        assert_eq!(peers.server.handler().accepted.len(), publish);
                     }
                     assert!(matches!(left, Err(Access::Closed | Access::InvalidHandle)));
                     assert!(matches!(right, Err(Access::Closed | Access::InvalidHandle)));
@@ -101,6 +91,12 @@ fn close_closes_peer() {
                 turn.wait(bound, Duration::from_millis(10))
                     .expect("terminal retirement wait");
             }
+        },
+        |native| {
+            native
+                .expect("native lifecycle")
+                .expect("endpoint setup")
+                .expect("session retirement")
         },
     )
     .expect("native lifecycle");
@@ -114,7 +110,7 @@ fn activity_and_idle() {
             .datagram(Some(65_535))
             .try_build()
             .expect("idle parameters");
-        gso::run(
+        gso::Pair::try_run(
             Options::try_from(params.clone()).expect("server idle options"),
             Options::try_from(params).expect("client idle options"),
             Duration::from_secs(2),
@@ -122,15 +118,12 @@ fn activity_and_idle() {
                 if idle == 100 {
                     loop {
                         let mut turn = app.turn(bound).expect("activity send turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            endpoints
-                                .client
-                                .with_conn(step.now(), client, |connection| {
-                                    connection
-                                        .expect("ready client")
-                                        .try_datagram(b"keepalive".to_vec())
-                                        .expect("keepalive admission");
-                                });
+                        if let Some((mut peers, step)) = turn.step() {
+                            peers.client.with_conn(step.now(), client, |conn| {
+                                conn.expect("ready client")
+                                    .try_datagram(b"keepalive".to_vec())
+                                    .expect("keepalive admission");
+                            });
                             let _ = turn.finish().expect("finish activity send");
                             break;
                         }
@@ -139,17 +132,15 @@ fn activity_and_idle() {
                     }
                     loop {
                         let mut turn = app.turn(bound).expect("activity receive turn");
-                        if let Some((endpoints, _)) = turn.step() {
-                            if let Some((owner, bytes)) =
-                                endpoints.server.handler().datagrams.first()
-                            {
+                        if let Some((peers, _)) = turn.step() {
+                            if let Some((owner, bytes)) = peers.server.handler().datagrams.first() {
                                 assert_eq!(*owner, server);
                                 assert_eq!(bytes, b"keepalive");
-                                assert_eq!(endpoints.server.handler().datagrams.len(), 1);
+                                assert_eq!(peers.server.handler().datagrams.len(), 1);
                                 let (_, _, left) =
-                                    endpoints.client.inspect(client).expect("active client");
+                                    peers.client.inspect(client).expect("active client");
                                 let (_, _, right) =
-                                    endpoints.server.inspect(server).expect("active server");
+                                    peers.server.inspect(server).expect("active server");
                                 assert!(left.is_ready());
                                 assert!(right.is_ready());
                                 let _ = turn.finish().expect("finish activity receive");
@@ -162,17 +153,13 @@ fn activity_and_idle() {
                 }
                 loop {
                     let mut turn = app.turn(bound).expect("idle expiry turn");
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let left = endpoints
-                            .client
-                            .with_conn(step.now(), client, |connection| {
-                                connection.map(|connection| connection.view().state())
-                            });
-                        let right = endpoints
-                            .server
-                            .with_conn(step.now(), server, |connection| {
-                                connection.map(|connection| connection.view().state())
-                            });
+                    if let Some((mut peers, step)) = turn.step() {
+                        let left = peers.client.with_conn(step.now(), client, |conn| {
+                            conn.map(|conn| conn.view().state())
+                        });
+                        let right = peers.server.with_conn(step.now(), server, |conn| {
+                            conn.map(|conn| conn.view().state())
+                        });
                         if left == Err(Access::InvalidHandle) && right == Err(Access::InvalidHandle)
                         {
                             let _ = turn.finish().expect("finish idle retirement");
@@ -188,6 +175,12 @@ fn activity_and_idle() {
                     turn.wait(bound, Duration::from_millis(10))
                         .expect("idle expiry wait");
                 }
+            },
+            |native| {
+                native
+                    .expect("native lifecycle")
+                    .expect("endpoint setup")
+                    .expect("session retirement")
             },
         )
         .expect("native activity and idle retirement");

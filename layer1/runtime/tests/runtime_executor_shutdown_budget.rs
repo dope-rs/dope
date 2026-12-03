@@ -1,5 +1,6 @@
 use dope_core::driver::route::KeyTag;
-use dope_core::executor::session::Completion;
+use dope_core::executor::{Build as _, session::Session};
+use dope_test::reclaim::Events;
 pub mod common;
 
 use std::{thread, time};
@@ -12,44 +13,40 @@ use crate::common::{
 #[test]
 fn starts_after_call() {
     for manual in [false, true] {
-        let mut finish = Completion::new();
-        let mut reports = Vec::new();
-        {
-            let generation = Configured::quic::<2, 8>().generation();
-            let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            dope_core::executor::enter(
-                generation,
-                &mut teardown,
-                (),
-                dope_test::scope::Run::new(|_, mut sess| {
-                    let timeout = time::Duration::from_millis(50);
-                    let app = dispatch::Builder::new(Quiesce::default()).probe::<KeyTag<0>>();
-                    let result = if manual {
-                        let start = sess
-                            .driver()
-                            .driver_ref()
-                            .clock()
-                            .now()
-                            .try_add(time::Duration::from_millis(1))
-                            .expect("manual start deadline");
-                        sess.with_at_for(&mut finish, app, start, timeout, |_| elapse(timeout))
-                    } else {
-                        sess.with_quiesce(&mut finish, app, timeout, |_| elapse(timeout))
-                    };
-                    assert!(
-                        result.is_ok(),
-                        "callback time must not consume the quiescence budget; manual={manual}"
-                    );
-                }),
-                |event| reports.push(event),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("executor completion");
-        };
+        let mut reports = Events::default();
+        ().try_run(
+            Configured::quic::<2, 8>().config(),
+            (),
+            (),
+            &mut reports,
+            |_, _, sess| {
+                let timeout = time::Duration::from_millis(50);
+                let app = dispatch::Builder::new(Quiesce::default()).probe::<KeyTag<0>>();
+                let result = if manual {
+                    let start = sess
+                        .driver()
+                        .driver_ref()
+                        .clock()
+                        .now()
+                        .try_add(time::Duration::from_millis(1))
+                        .expect("manual start deadline");
+                    Session::run_at(sess, app, start, timeout, |_| elapse(timeout))
+                } else {
+                    Session::run_for(sess, app, timeout, |_| elapse(timeout))
+                };
+                assert!(
+                    result.is_ok(),
+                    "callback time must not consume the quiescence budget; manual={manual}"
+                );
+            },
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("executor completion");
         assert!(
-            reports.is_empty(),
-            "unexpected reclaimed operations: {reports:?}"
+            reports.0.is_empty(),
+            "unexpected reclaimed operations: {:?}",
+            reports.0
         );
     }
 }

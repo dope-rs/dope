@@ -106,7 +106,7 @@ fn peer_ack_recycles_retirements() {
                                 }
                             }
                         };
-                        let mut turn = app.turn_wall().expect("native handshake turn");
+                        let mut turn = app.turn(()).expect("native handshake turn");
                         if let Some((_endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "handshake deadline");
                         }
@@ -114,7 +114,7 @@ fn peer_ack_recycles_retirements() {
                             let _ = turn.finish().expect("finish handshake turn");
                             break finished;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("native handshake wait");
                     };
                     assert_eq!(
@@ -143,7 +143,7 @@ fn peer_ack_recycles_retirements() {
                                 }
                             }
                         }
-                        let mut turn = app.turn_wall().expect("native establishment turn");
+                        let mut turn = app.turn(()).expect("native establishment turn");
                         let handle = if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "establishment deadline");
                             assert!(endpoint.handler().errors.is_empty());
@@ -157,7 +157,7 @@ fn peer_ack_recycles_retirements() {
                             let _ = turn.finish().expect("finish establishment turn");
                             break handle;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("native establishment wait");
                     };
 
@@ -202,7 +202,7 @@ fn peer_ack_recycles_retirements() {
                                 );
                             }
                         }
-                        let mut turn = app.turn_wall().expect("native setup settlement");
+                        let mut turn = app.turn(()).expect("native setup settlement");
                         let settled = if let Some((mut endpoint, step)) = turn.step() {
                             let now = step.now();
                             assert!(!timeout.is_due(now), "setup ACK deadline");
@@ -221,7 +221,7 @@ fn peer_ack_recycles_retirements() {
                             let _ = turn.finish().expect("finish setup settlement");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("native setup wait");
                     }
 
@@ -319,7 +319,7 @@ fn peer_ack_recycles_retirements() {
                                     wire.len(),
                                 );
                             }
-                            let mut turn = app.turn_wall().expect("native retirement settlement");
+                            let mut turn = app.turn(()).expect("native retirement settlement");
                             let settled = if let Some((mut endpoint, step)) = turn.step() {
                                 let now = step.now();
                                 assert!(!timeout.is_due(now), "retirement deadline");
@@ -338,12 +338,12 @@ fn peer_ack_recycles_retirements() {
                                 let _ = turn.finish().expect("finish retirement settlement");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native retirement wait");
                         }
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native session retirement")
                 .expect("native retirement application");

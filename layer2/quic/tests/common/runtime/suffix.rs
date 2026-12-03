@@ -1,3 +1,4 @@
+use dope::core::io::event::Dispatch;
 use std::{cell::Cell, marker::PhantomData, net::SocketAddr, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope::core::{
@@ -89,10 +90,10 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let received = match event.select() {
             Selected::RecvData(member) => {
@@ -127,7 +128,7 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
                 }
                 return ControlFlow::Continue(());
             }
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
         if let Some(packet) = received {
             this.sender.packet(packet);

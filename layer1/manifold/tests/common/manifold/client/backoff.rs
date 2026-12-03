@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{cell::Cell, net::SocketAddr, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
@@ -214,10 +215,10 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
 
     fn dispatch<'event>(
         app: Pin<&mut Self>,
-        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         raw::App::dispatch(app.project().inner, event, turn, &mut *driver)
     }
 

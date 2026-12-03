@@ -1,4 +1,4 @@
-use std::{os::fd, pin};
+use std::{convert::Infallible, os::fd, pin};
 
 use dope_sys::engine::{self, register, shutdown};
 use o3::base::cell::brand;
@@ -14,7 +14,7 @@ use crate::{
         life::{self, native::create},
         result, storage,
     },
-    executor,
+    executor, io,
 };
 
 /// The unstarted generation: one driver with the single source it retains.
@@ -45,9 +45,9 @@ impl<Q> Generation<Q> {
         input: I,
         body: F,
         report: &'env mut Report,
-    ) -> Result<R, Error<std::convert::Infallible, R, Q>>
+    ) -> Result<R, Error<Infallible, R, Q>>
     where
-        S: storage::Build<Error = std::convert::Infallible> + 'env,
+        S: storage::Build<Error = Infallible> + 'env,
         Q: 'env,
         I: 'env,
         F: 'env
@@ -56,7 +56,7 @@ impl<Q> Generation<Q> {
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Q, Report>,
             ) -> R,
-        Report: crate::io::Report,
+        Report: io::Report,
     {
         self.run_native(plan, input, body, report, |_, cause, _, _| match cause {})
     }
@@ -78,10 +78,10 @@ impl<Q> Generation<Q> {
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Q, Report>,
             ) -> R,
-        Report: crate::io::Report,
+        Report: io::Report,
     {
         self.run_native(plan, input, body, report, |source, cause, input, body| {
-            Q::failed(source);
+            executor::failed(source);
             Rejected {
                 cause,
                 operation: (input, body),
@@ -107,7 +107,7 @@ impl<Q> Generation<Q> {
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Q, Report>,
             ) -> R,
-        Report: crate::io::Report,
+        Report: io::Report,
         Reject: 'env + FnOnce(&Q, S::Error, I, F) -> E,
     {
         use dope_sys::memory::Context as _;
@@ -122,11 +122,11 @@ impl<Q> Generation<Q> {
         };
         #[cfg(target_os = "linux")]
         let result = {
-            let input_root = (root, &mut runtime.shared, &mut runtime.backend);
+            let parts = (root, &mut runtime.shared, &mut runtime.backend);
             let result = brand::Identity::scope_pinned(
-                pin::pin!(input_root),
-                |token, regions, input_root| {
-                    let (root, shared, backend) = input_root.get_mut();
+                pin::pin!(parts),
+                |token, regions, parts| {
+                    let (root, shared, backend) = parts.get_mut();
                     // SAFETY: this generation exclusively owns the inactive mapping and backend.
                     let shared = unsafe { shared.enter(accounts) };
                     let mut core = root.enter(shared, token, regions, &mut **backend);
@@ -175,7 +175,7 @@ where
             storage::Loan<'life, 'p, 'd, S>,
             &mut life::Core<'env, 'd, Q, Report>,
         ) -> R,
-    Report: crate::io::Report,
+    Report: io::Report,
     Reject: 'env + FnOnce(&Q, S::Error, I, F) -> E,
 {
     type Output = Result<R, E>;

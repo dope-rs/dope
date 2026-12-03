@@ -7,7 +7,7 @@ use dope_core::{
         socket::{self, Socket as _, addr},
     },
 };
-use dope_runtime::process::lifecycle::Control;
+use dope_runtime::process::control::Control;
 use fd::AsFd as _;
 use o3::base::marker::ThreadBound;
 
@@ -62,7 +62,7 @@ pub struct Socket<'a> {
     _thread: ThreadBound,
 }
 
-impl Socket<'static> {
+impl<'a> Socket<'a> {
     pub fn bind(address: net::SocketAddr) -> Result<Self, peer::Error> {
         Ok(Self::new(peer::bind(address, socket::Kind::Dgram)?, None))
     }
@@ -71,9 +71,7 @@ impl Socket<'static> {
     pub fn try_adopt(socket: fd::OwnedFd) -> Result<Self, peer::Error> {
         Ok(Self::new(peer::adopt(socket, socket::Kind::Dgram)?, None))
     }
-}
 
-impl<'a> Socket<'a> {
     fn new(socket: fd::OwnedFd, control: Option<Control<'a>>) -> Self {
         Self {
             socket,

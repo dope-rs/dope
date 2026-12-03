@@ -4,10 +4,10 @@ use crate::stream::outbound;
 
 use crate::conn::stream::event::queue;
 use crate::conn::{self, life::options};
-use crate::stream::send;
+use crate::stream;
 use std::{mem, num};
 
-pub(super) enum Denied {
+pub(in crate::conn::stream) enum Denied {
     Blocked,
     TooLarge,
 }
@@ -20,7 +20,7 @@ struct Limit {
 
 /// Connection-wide ownership accounting and edge-triggered retry wakeup.
 pub(in crate::conn::stream::state::transmit) struct Budget {
-    pub(super) used: outbound::Charge,
+    pub(super) used: stream::Charge,
     limit: Limit,
     wake: bounded::raw::U32<0, 1>,
 }
@@ -32,7 +32,7 @@ impl Budget {
         parts: options::Parts,
     ) -> Self {
         Self {
-            used: outbound::Charge {
+            used: stream::Charge {
                 wire_bytes: 0,
                 resident_bytes: 0,
                 segments: 0,
@@ -46,13 +46,13 @@ impl Budget {
         }
     }
 
-    fn fits_limit(&self, charge: outbound::Charge) -> bool {
+    fn fits_limit(&self, charge: stream::Charge) -> bool {
         charge.wire_bytes <= self.limit.wire.get()
             && charge.resident_bytes <= self.limit.resident.get()
             && charge.segments <= self.limit.parts.get()
     }
 
-    pub(super) fn admit(&mut self, charge: outbound::Charge) -> Result<(), Denied> {
+    pub(super) fn admit(&mut self, charge: stream::Charge) -> Result<(), Denied> {
         match self.check(charge) {
             Err(Denied::Blocked) => {
                 self.block();
@@ -66,7 +66,7 @@ impl Budget {
         self.wake = bounded::raw::U32::exact::<1>();
     }
 
-    pub(super) fn check(&self, charge: outbound::Charge) -> Result<(), Denied> {
+    pub(super) fn check(&self, charge: stream::Charge) -> Result<(), Denied> {
         if !self.fits_limit(charge) {
             return Err(Denied::TooLarge);
         }
@@ -80,35 +80,24 @@ impl Budget {
     }
 
     /// The queue retains this exact budget unchanged between admission and publication.
-    pub(super) fn commit(&mut self, charge: outbound::Charge, buffers: &mut outbound::BufferCache) {
+    pub(super) fn commit(&mut self, charge: stream::Charge, buffers: &mut outbound::BufferCache) {
         self.used.wire_bytes += charge.wire_bytes;
         self.used.resident_bytes += charge.resident_bytes;
         self.used.segments += charge.segments;
         self.trim(buffers);
     }
 
-    /// Returns an uncommitted internal copy to the evictable cache. The same
-    /// resident ceiling applies even when an allocator rounds capacity up.
-    pub(super) fn recycle<'d>(
-        &mut self,
-        buffers: &mut outbound::BufferCache,
-        buffer: send::Buffer<'d>,
-    ) {
-        buffer.recycle_into(buffers);
-        self.trim(buffers);
-    }
-
     /// The returned prefix retains the same queue whose admission charged these bytes.
     pub(in crate::conn::stream::state::transmit) fn release<const TRACKED: usize>(
         &mut self,
-        released: outbound::Charge,
+        released: stream::Charge,
         events: &mut queue::Pending,
         effects: &mut conn::Effects<TRACKED>,
     ) {
         self.used.wire_bytes -= released.wire_bytes;
         self.used.resident_bytes -= released.resident_bytes;
         self.used.segments -= released.segments;
-        if self.wake.get() != 0 && released != outbound::Charge::default() {
+        if self.wake.get() != 0 && released != stream::Charge::default() {
             self.wake = bounded::raw::U32::exact::<0>();
             events.set_writable();
             effects.insert(conn::Effects::NOTIFY);

@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{mem, path::Path};
 
 use dope_core::{
@@ -213,13 +214,13 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Synced<'_, 'd> {
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> std::ops::ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> std::ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             dope_core::io::event::Selected::Sync(member) => member,
-            other => return std::ops::ControlFlow::Break(other.into_dispatch()),
+            other => return std::ops::ControlFlow::Break(other.dispatch()),
         };
         assert!(this.target.matches(member.get().token()));
         assert!(this.result.replace(Some(member.get().outcome())).is_none());
@@ -249,13 +250,13 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Read<'_, 'd> {
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> std::ops::ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> std::ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             dope_core::io::event::Selected::Read(member) => member,
-            other => return std::ops::ControlFlow::Break(other.into_dispatch()),
+            other => return std::ops::ControlFlow::Break(other.dispatch()),
         };
         assert!(this.target.matches(member.get().token()));
         assert!(this.result.replace(Some(member.get().outcome())).is_none());
@@ -284,13 +285,13 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Opened<'_, 'd> {
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> std::ops::ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> std::ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             dope_core::io::event::Selected::Open(member) => member,
-            other => return std::ops::ControlFlow::Break(other.into_dispatch()),
+            other => return std::ops::ControlFlow::Break(other.dispatch()),
         };
         assert!(this.target.matches(member.get().token()));
         let (done, _) = member.take();

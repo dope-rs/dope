@@ -1,37 +1,38 @@
 use std::mem;
 
 use dope_sys::{
-    engine, engine::admit, io::reactor::Full, kernel, memory::buffer, table::permit::Queue as _,
+    engine, engine::admit, io::reactor::Full, kernel, memory::buffer::raw::Release,
+    table::permit::Queue as _,
 };
-use schedule::state::scope;
 
 use crate::{
     Backend, Engine,
     driver::{
-        life, receive, result,
-        retained::{flight, flight::cancel},
+        Local, receive, result,
+        retained::{
+            flight,
+            flight::{cancel, raw},
+        },
         route::{indices, kind},
-        schedule,
     },
-    io::{self, fd::handles, socket::install::slot},
+    io::{fd::handles, socket::install::slot},
 };
 
 pub(crate) mod create;
 pub(in crate::driver) mod drain;
 pub(crate) mod host;
 pub(crate) mod request;
-mod resolver;
 
 /// Exclusive native authority borrowed from one driver-local scope.
 ///
 /// Its parts can only enter native code through the same `Local` root.
 #[repr(transparent)]
 pub(crate) struct Access<'a, 'd> {
-    local: &'a mut life::Local<'d>,
+    local: &'a mut Local<'d>,
 }
 
 impl<'a, 'd> Access<'a, 'd> {
-    pub(in crate::driver) fn new(local: &'a mut life::Local<'d>) -> Self {
+    pub(in crate::driver) fn new(local: &'a mut Local<'d>) -> Self {
         Self { local }
     }
 
@@ -80,7 +81,7 @@ impl<'a, 'd> Access<'a, 'd> {
 
     fn cancel<const FAMILY: u8>(
         self,
-        echo: flight::raw::Echo,
+        echo: raw::Echo,
         pending: bool,
         slot: Option<handles::PhysicalSlot>,
     ) -> Result<admit::Cancelled, cancel::Error> {
@@ -106,7 +107,7 @@ impl<'a, 'd> Access<'a, 'd> {
             };
             // SAFETY: Local pairs this backend with its branded receive owners.
             // pop_returned transfers the unique slot after its last projection.
-            unsafe { buffer::raw::Release::release(&mut *self.local.backend, token) };
+            unsafe { Release::release(&mut *self.local.backend, token) };
             count += 1;
         }
         if count != 0
@@ -145,33 +146,5 @@ const _: () = {
 impl AsMut<Engine> for Access<'_, '_> {
     fn as_mut(&mut self) -> &mut Engine {
         &mut self.local.backend
-    }
-}
-
-impl<'d> scope::Reactor<'_, 'd> {
-    fn share<const N: usize, const I: usize>(&self, cursor: usize) -> usize {
-        const {
-            assert!(N != 0);
-            assert!(I < N);
-            assert!(N <= usize::MAX - I);
-        }
-        let total = self.quota.remaining();
-        let base = total / N;
-        let extra = total % N;
-        let span = (I + N - (cursor % N)) % N;
-        base + if span < extra { 1 } else { 0 }
-    }
-
-    /// Returns native buffers and notifies current receive waiters.
-    pub(crate) fn reclaim(&self, ctx: &mut life::Lifecycle<'d, impl io::Report>) {
-        Access::new(&mut ctx.local).reclaim(schedule::LIMIT);
-
-        let keep = self.share::<{ scope::REACTORS }, 1>(self.cursor());
-
-        let limit = self.quota.remaining().saturating_sub(keep);
-        {
-            let mut budget = self.budget::<drain::Lane>(limit);
-            drain::Drain::reclaim(ctx, &mut budget);
-        }
     }
 }

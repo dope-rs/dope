@@ -1,3 +1,4 @@
+use dope::core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::time::Duration;
@@ -5,18 +6,18 @@ use std::time::Duration;
 use crate::common::refresh::{BOTH, FIRST, NEXT, server::Stub};
 
 #[test]
-fn pending_datagram_stops_without_refresh() {
+fn stops_pending_datagram() {
     use std::cell::Cell;
 
-    use dope::{
-        core::{driver::life::creation, executor::session::Completion},
-        manifold::{
-            network::datagram::RejectCause,
-            service::discover::{self, PollAt as _, RefreshAt as _},
-        },
+    use dope::manifold::{
+        network::datagram::RejectCause,
+        service::discover::{self, PollAt as _, RefreshAt as _},
     };
-    use dope_dns::{Target, config, lookup::error};
-    use dope_test::reclaim::Events;
+    use dope_dns::{
+        Target, config,
+        lookup::{error, refresh::Transport},
+    };
+    use dope_test::{harness::scenario, reclaim::Events};
 
     use crate::common::{fixture, refresh};
 
@@ -32,31 +33,29 @@ fn pending_datagram_stops_without_refresh() {
         { refresh::ADDRESSES },
     >(config, &mut received)
     .expect("DNS resources");
-    let mut finish = Completion::new();
     let mut reports = Events::default();
-    creation::try_run(
+    ().run(
         layout,
         storage,
         plan,
+        &mut reports,
         |plan, storage, core| {
             let target = Target::parse("pending.example:443").expect("DNS target");
             let owner = plan
                 .bind(storage.pinned().get_ref(), core.driver())
                 .expect("DNS install");
-            let (result, ()) = core.with_provider(&mut finish, owner, |core, head| {
+            let (result, ()) = Session::lend(core, owner, |core, head| {
                 let resolver = head.root_client();
-                let mut session = match core.admit(head, None) {
+                let mut session = match Session::admit(core, head, None) {
                     Ok(session) => session,
-                    Err(completed) => return (completed, ()),
+                    Err(done) => return (done, ()),
                 };
                 let now = session.driver().driver_ref().clock().now();
-                let mut query = match resolver.discovery::<dope_dns::lookup::refresh::Transport>(
-                    session.driver().state_token(),
-                    target,
-                ) {
-                    Ok(query) => query,
-                    Err(error) => return (session.reject(error), ()),
-                };
+                let mut query =
+                    match resolver.discovery::<Transport>(session.driver().state_token(), target) {
+                        Ok(query) => query,
+                        Err(error) => return (session.reject(error), ()),
+                    };
                 query.refresh_at(now, discover::Reason::Startup);
                 assert!(matches!(
                     query.poll_at(session.driver().state_token(), now),
@@ -68,19 +67,16 @@ fn pending_datagram_stops_without_refresh() {
                     run: &run,
                     next: &next,
                 };
-                let completed =
-                    session.with_quiesce(app, dope_test::harness::scenario::TIMEOUT, |_| {
-                        Ok::<(), refresh::Advance>(())
-                    });
-                (completed, ())
+                let done = session
+                    .with_quiesce(app, scenario::TIMEOUT, |_| Ok::<(), refresh::Advance>(()));
+                (done, ())
             });
             result
                 .expect("pending DNS shutdown")
                 .expect("DNS application");
         },
-        &mut reports,
         |result| {
-            result.as_ref().map_err(creation::Error::cause).expect("DNS scope");
+            result.expect("DNS scope");
         },
     );
     for report in reports.0 {
@@ -98,7 +94,7 @@ fn pending_datagram_stops_without_refresh() {
 }
 
 #[test]
-fn datagram_and_stream_publish() {
+fn publishes_both() {
     for truncate in [false, true] {
         let mut values = Stub::new(truncate, false, 0, &[30], None)
             .run(60_000, 60_000, 1, None)
@@ -111,7 +107,7 @@ fn datagram_and_stream_publish() {
 }
 
 #[test]
-fn retains_cookie_after_stream() {
+fn retains_stream_cookie() {
     let run = Stub::new(false, true, 0, &[30], None)
         .missing_cookie()
         .run(200, 200, 3, None)
@@ -156,7 +152,7 @@ fn zero_ttl_keeps() {
 }
 
 #[test]
-fn ttl_minimum_and_elapsed_time() {
+fn expires_at_minimum() {
     for (rotate, ttls, aliases, delay, millis) in [
         (true, &[0x8000_0000][..], None, None, 0),
         (true, &[30, 1], None, None, 1000),

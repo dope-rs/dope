@@ -8,7 +8,7 @@ use dope_quic::{
         output::transmit,
         stream,
     },
-    errors::Connect,
+    errors::{Connect, SendFailure},
     proto::param,
     wire::{
         packet::{self, QUIC_V1},
@@ -83,55 +83,56 @@ impl Default for Config {
     }
 }
 
-pub(crate) fn try_connections<'d>(
-    server: options::Options,
-    client: options::Options,
-    cid: cid::Id,
-) -> Result<
-    (
-        conn::Machine<'d, 0, Vec<u8>, 0>,
-        conn::Machine<'d, 0, Vec<u8>, 0>,
-        conn::Workspace,
-    ),
-    Setup,
-> {
-    let (signing, key) = raw(0x39).map_err(Setup::Identity)?;
-    let config = signing.server().map_err(Setup::Tls)?;
-    let peer = config::raw::Identity::client(key).map_err(Setup::Tls)?;
-    let mut server = accept::Authority::<0>::new(config, server)
-        .map_err(Setup::Authority)?
-        .accept::<Vec<u8>>(accept::Ids::initial(cid, cid, cid))
-        .map_err(Setup::Accept)?;
-    let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
-    let mut client = clients::Authority::try_new(peer, name)
-        .map_err(|cause| Setup::Authority(cause.into()))?
-        .connect::<0, Vec<u8>>(cid, cid, client)
-        .map_err(Setup::Connect)?;
-    let mut work = conn::Workspace::try_new().map_err(Setup::Workspace)?;
-    let now = Instant::now();
-    for _ in 0..6 {
-        let (packets, result) = client.send(now);
-        result.map_err(Setup::ClientOutput)?;
-        for mut packet in packets {
-            server
-                .recv(&mut work, packet.as_mut(), now)
-                .map_err(Setup::ServerInput)?;
+pub struct Connections<'d>(
+    pub conn::Machine<'d, 0, Vec<u8>, 0>,
+    pub conn::Machine<'d, 0, Vec<u8>, 0>,
+    pub conn::Workspace,
+);
+
+impl<'d> Connections<'d> {
+    pub fn try_new(
+        server: options::Options,
+        client: options::Options,
+        cid: cid::Id,
+    ) -> Result<Self, Setup> {
+        let (signing, key) = raw(0x39).map_err(Setup::Identity)?;
+        let config = signing.server().map_err(Setup::Tls)?;
+        let peer = config::raw::Identity::client(key).map_err(Setup::Tls)?;
+        let mut server = accept::Authority::<0>::new(config, server)
+            .map_err(Setup::Authority)?
+            .accept::<Vec<u8>>(accept::Ids::initial(cid, cid, cid))
+            .map_err(Setup::Accept)?;
+        let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
+        let mut client = clients::Authority::try_new(peer, name)
+            .map_err(|cause| Setup::Authority(cause.into()))?
+            .connect::<0, Vec<u8>>(cid, cid, client)
+            .map_err(Setup::Connect)?;
+        let mut work = conn::Workspace::try_new().map_err(Setup::Workspace)?;
+        let now = Instant::now();
+        for _ in 0..6 {
+            let (packets, result) = client.send(now);
+            result.map_err(Setup::ClientOutput)?;
+            for mut packet in packets {
+                server
+                    .recv(&mut work, packet.as_mut(), now)
+                    .map_err(Setup::ServerInput)?;
+            }
+            let (packets, result) = server.send(now);
+            result.map_err(Setup::ServerOutput)?;
+            for mut packet in packets {
+                client
+                    .recv(&mut work, packet.as_mut(), now)
+                    .map_err(Setup::ClientInput)?;
+            }
         }
-        let (packets, result) = server.send(now);
-        result.map_err(Setup::ServerOutput)?;
-        for mut packet in packets {
-            client
-                .recv(&mut work, packet.as_mut(), now)
-                .map_err(Setup::ClientInput)?;
+        if !client.view().is_ready() || !server.view().is_ready() {
+            return Err(Setup::Handshake {
+                client: client.view().state(),
+                server: server.view().state(),
+            });
         }
+        Ok(Self(server, client, work))
     }
-    if !client.view().is_ready() || !server.view().is_ready() {
-        return Err(Setup::Handshake {
-            client: client.view().state(),
-            server: server.view().state(),
-        });
-    }
-    Ok((server, client, work))
 }
 
 #[derive(Debug)]
@@ -146,6 +147,7 @@ pub enum Setup {
     Authority(Connect),
     Accept(Connect),
     Connect(Connect),
+    ClientDatagram(SendFailure<Vec<u8>>),
     ClientOutput(transmit::Error),
     ServerInput(conn::Error),
     ServerOutput(transmit::Error),

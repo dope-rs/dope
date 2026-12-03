@@ -3,16 +3,22 @@ use std::{cell, mem, num};
 use o3::{
     alloc,
     alloc::{Error, array},
-    depot::{
-        self,
-        index::bitmap,
-    },
+    depot::{self, index::bitmap},
 };
 use state::{Phase, Side};
 
 use crate::{
     dope_sys::Budget as _,
-    driver::{schedule::ready, settings},
+    driver::{
+        route::{self, indices},
+        schedule::ready,
+        settings,
+    },
+    executor::{
+        self,
+        drive::turn::{modes, routes, scope},
+    },
+    io,
 };
 
 mod state;
@@ -256,7 +262,8 @@ impl Store {
         let position =
             unsafe { num::NonZero::<u32>::new_unchecked((start / ENTRIES_PER_WORD) as u32 + 1) };
         // SAFETY: the bound above and retained store borrow admit this exact row.
-        let first = bitmap::raw::Row::from_source(unsafe { depot::raw::Proof::new((self, position)) });
+        let first =
+            bitmap::raw::Row::from_source(unsafe { depot::raw::Proof::new((self, position)) });
         // SAFETY: the row retains this exact packed position inside the extent.
         let word = unsafe { self.base().get_unchecked(first.index()) };
         let current = word.get();
@@ -295,92 +302,75 @@ const _: () = {
     assert!(mem::size_of::<Store>() == 4 * mem::size_of::<usize>());
 };
 
-impl<'app, 'd: 'app, D, Report: crate::io::Report>
-    crate::executor::drive::turn::scope::Core<
-        '_,
-        'd,
-        crate::executor::drive::turn::modes::App<'_, 'app, 'd, D>,
-        Report,
-    >
-where
-    D: crate::executor::raw::App<'d>,
+pub(crate) fn activate<'app, 'd: 'app, D, Report: io::Report>(
+    core: &mut scope::Core<'_, 'd, modes::App<'_, 'app, 'd, D>, Report>,
+    mut root: Option<(&ready::Slot<'d, routes::Wake>, &mut ready::Readiness)>,
+) where
+    D: executor::raw::App<'d>,
 {
-    pub(crate) fn activate(
-        &mut self,
-        mut root: Option<(
-            &ready::Slot<'d, crate::executor::drive::turn::routes::Wake>,
-            &mut ready::Readiness,
-        )>,
-    ) {
-        use crate::{
-            driver::route::{self, indices},
-            executor::drive::turn::scope::Core,
-        };
-
-        let Core { driver, turn, mode } = self;
-        let reference = driver.driver_ref();
-        let access = ready::Access::new(&reference);
-        let arena = reference.ready().arena();
-        let set = &arena.ready;
-        let work = turn.turn();
-        let mut budget = turn.ready_budget();
-        for _ in 0..2 {
-            let Some(side) = set.start() else { break };
-            if let Some(take) = budget.take()
-                && let Some(mut index) = set.store.next(side)
-            {
-                take.commit();
-                set.store.state().draining(side);
-                loop {
-                    let header = arena.entries.slots.header();
-                    let target = if index.get() < header.descriptors.count().get() {
-                        // SAFETY: this index is inside the admitted native descriptor prefix.
-                        let slot = unsafe { indices::SlotIndex::encode(index.raw()) };
-                        arena.descriptors.target_at(slot)
-                    } else {
-                        Some(
-                            arena
-                                .entries
-                                .slots
-                                .resident(ready::key::Local(index.0))
-                                .payload()
-                                .dispatch(),
-                        )
-                    };
-                    if let Some(target) = target {
-                        let target = route::Erased::new(target, access.driver);
-                        if D::WAKE_ROUTES.has_route(target.route()) {
-                            // SAFETY: this target belongs to this exact installed pinned root.
-                            unsafe {
-                                D::activate(
-                                    mode.token.pin_mut(mode.stored).project().app,
-                                    target,
-                                    work.reborrow(),
-                                    &mut **driver,
-                                )
-                            };
-                        }
+    let scope::Core { driver, turn, mode } = core;
+    let reference = driver.driver_ref();
+    let access = ready::Access::new(&reference);
+    let arena = reference.ready().arena();
+    let set = &arena.ready;
+    let work = turn.turn();
+    let mut budget = turn.ready_budget();
+    for _ in 0..2 {
+        let Some(side) = set.start() else { break };
+        if let Some(take) = budget.take()
+            && let Some(mut index) = set.store.next(side)
+        {
+            take.commit();
+            set.store.state().draining(side);
+            loop {
+                let header = arena.entries.slots.header();
+                let target = if index.get() < header.descriptors.count().get() {
+                    // SAFETY: this index is inside the admitted native descriptor prefix.
+                    let slot = unsafe { indices::SlotIndex::encode(index.raw()) };
+                    arena.descriptors.target_at(slot)
+                } else {
+                    Some(
+                        arena
+                            .entries
+                            .slots
+                            .resident(ready::key::Local(index.0))
+                            .payload()
+                            .dispatch(),
+                    )
+                };
+                if let Some(target) = target {
+                    let target = route::Erased::new(target, access.driver);
+                    if D::WAKE_ROUTES.has_route(target.route()) {
+                        // SAFETY: this target belongs to this exact installed pinned root.
+                        unsafe {
+                            D::activate(
+                                mode.token.pin_mut(mode.stored).project().app,
+                                target,
+                                work.reborrow(),
+                                &mut **driver,
+                            )
+                        };
                     }
-                    let Some(take) = budget.take() else { break };
-                    let Some(next) = set.store.next(side) else {
-                        break;
-                    };
-                    take.commit();
-                    index = next;
                 }
-            } else {
-                set.pause(side);
-                break;
+                let Some(take) = budget.take() else { break };
+                let Some(next) = set.store.next(side) else {
+                    break;
+                };
+                take.commit();
+                index = next;
             }
+        } else {
             set.pause(side);
-            if let Some((slot, observed)) = root.as_mut()
-                && let ready::Readiness::Ready = slot.take()
-            {
-                **observed = ready::Readiness::Ready;
-            }
-            if budget.remaining() == 0 {
-                break;
-            }
+            break;
+        }
+        set.pause(side);
+        if let Some((slot, observed)) = root.as_mut()
+            && let ready::Readiness::Ready = slot.take()
+        {
+            **observed = ready::Readiness::Ready;
+        }
+        if budget.remaining() == 0 {
+            break;
         }
     }
 }

@@ -1,3 +1,4 @@
+use dope::core::io::event::Dispatch;
 use std::{cell::Cell, rc::Rc, task::Poll};
 
 use dope::core::executor::task::{Fiber, context};
@@ -82,10 +83,10 @@ unsafe impl<'d> executor::raw::App<'d> for WakeProbe<'_, 'd> {
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
     fn dispatch<'event>(
         _: Pin<&mut Self>,
-        _: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        _: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         ControlFlow::Continue(())
     }
     fn progress<const STOP: bool>(

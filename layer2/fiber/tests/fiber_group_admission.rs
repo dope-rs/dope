@@ -1,11 +1,17 @@
+use dope::manifold::timing::Throughput;
+use dope::core::executor::Build as _;
 use std::{cell::Cell, mem::MaybeUninit, pin::pin, time::Instant};
 
 use dope::core::driver::{
-    life::creation,
+    settings::Config,
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::{self, clock::Sample},
 };
-use dope::core::executor::task::{Context, Ready, context::wake::RootWaker, group::Group};
+use dope::core::executor::task::{
+    Ready,
+    context::{Context, wake::RootWaker},
+    group::Group,
+};
 use o3::{depot::array::Len, mem::slot};
 
 pub mod common;
@@ -13,13 +19,12 @@ pub mod common;
 #[test]
 fn transfers_one_credit() {
     {
-        let config = dope::core::driver::settings::Config::for_profile::<
-            dope::manifold::timing::Throughput,
-        >();
-        creation::try_run(
+        let config = Config::for_profile::<Throughput>();
+        ().run(
             config,
             (),
             (),
+            &mut (),
             |(), _, core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
@@ -65,12 +70,8 @@ fn transfers_one_credit() {
                 }
                 assert!(!group.is_ready());
             },
-            &mut (),
             |result| {
-                result
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("driver lifecycle");
+                result.expect("driver lifecycle");
             },
         );
     }
@@ -83,11 +84,12 @@ fn seed_failure_drops() {
     use crate::common::schedule::tasks::fixtures::{OwnedOnce, Tight};
 
     {
-        let config = dope::core::driver::settings::Config::for_profile::<Tight>();
-        creation::try_run(
+        let config = Config::for_profile::<Tight>();
+        ().run(
             config,
             (),
             (),
+            &mut (),
             |(), _, core| {
                 let driver = core.driver();
                 let core = driver.driver_ref();
@@ -142,12 +144,8 @@ fn seed_failure_drops() {
                 drop(group);
                 assert_eq!((polls.get(), drops.get()), (0, 5));
             },
-            &mut (),
             |result| {
-                result
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("driver lifecycle");
+                result.expect("driver lifecycle");
             },
         );
     }
@@ -160,13 +158,12 @@ fn seed_partial_drop() {
     use crate::common::schedule::tasks::fixtures::CaptureReady;
 
     {
-        let config = dope::core::driver::settings::Config::for_profile::<
-            dope::manifold::timing::Throughput,
-        >();
-        creation::try_run(
+        let config = Config::for_profile::<Throughput>();
+        ().run(
             config,
             (),
             (),
+            &mut (),
             |(), _, core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
@@ -251,12 +248,8 @@ fn seed_partial_drop() {
                 stale.wake();
                 assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
             },
-            &mut (),
             |result| {
-                result
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("driver lifecycle");
+                result.expect("driver lifecycle");
             },
         );
     }

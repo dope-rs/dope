@@ -1,3 +1,4 @@
+use dope::core::io::event::Dispatch;
 use std::{ops, ops::ControlFlow, pin};
 
 use dope::{
@@ -141,10 +142,10 @@ where
     /// Retains successful completions until their waiter wake has application credit.
     fn dispatch<'event>(
         mut owner: pin::Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let kind = done.as_ref();
         if matches!(kind, Kind::Accept(_) | Kind::Tuning(_))
             && turn.app().remaining() == 0

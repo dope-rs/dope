@@ -6,7 +6,7 @@ use crate::{
     stream,
     wire::{packet::long::retry, stream::Initiator},
 };
-use conn::output::transmit;
+use conn::output::{recovery::epochs, transmit};
 use transmit::builder;
 
 impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
@@ -20,7 +20,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         let mut authenticated = false;
         let result = 'retry: {
             let input = self;
-            if !matches!(input.peer.local, Initiator::Client) || input.control.is_retry() {
+            if !matches!(input.peer.local, Initiator::Client) || input.control.probe.is_retry() {
                 break 'retry Ok(());
             }
             if !input.handshake.keys.long.can_retry() || input.path.origin.peer_first_scid.is_some()
@@ -77,7 +77,13 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                 Ok(secret) => secret,
                 Err(error) => break 'retry Err(error.into()),
             };
-            input.retry_epoch();
+            epochs::drain(&mut input.egress, &input.handshake, conn::Epoch::Initial);
+            input.handshake.crypto.retry();
+            let space = conn::Epoch::Initial.bind_mut(&mut input.egress.recovery.spaces);
+            space.largest_acked = None;
+            space.time_of_last_ack_eliciting = None;
+            input.receive.packet_numbers.discard(conn::Epoch::Initial);
+            input.receive.crypto.discard(conn::Epoch::Initial);
             let keys = match qkdf::Pair::try_client(secret) {
                 Ok(keys) => keys,
                 Err(error) => break 'retry Err(error.into()),
@@ -87,15 +93,15 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
             if let Err(error) = input.path.peer.set_id(peer) {
                 break 'retry Err(error);
             };
-            input.control.record_retry();
+            input.control.probe.record_retry();
             input.egress.lifecycle.sent_initial = false;
             input.mark(conn::Effects::SCHEDULER);
             match input
                 .egress
-                .try_update_timer(&input.handshake.keys, input.peer.local, now)
+                .try_update(&input.handshake.keys, input.peer.local, now)
             {
                 Ok(()) => Ok(()),
-                Err(error) => input.reject_packet(error.into()),
+                Err(error) => Err(input.fail_timing(error).into()),
             }
         };
         (result, authenticated)

@@ -1,25 +1,22 @@
 use crate::conn::output::delivery;
-use crate::conn::stream::resident::slot::store::recv::map;
-use crate::conn::stream::state::transmit::queue;
+use crate::conn::wire::path;
+use crate::conn::wire::path::probe::Completion;
 use crate::conn::{self, machine::storage::capacity};
-use crate::wire::{stream, varint};
-use o3::base::num::bounded;
+use crate::wire::stream;
 use o3::depot::array::Index;
 use o3::depot::capacity::{Count, Reason};
-
-mod blocked;
 
 pub(in crate::conn) mod encode;
 pub(in crate::conn) mod journal;
 pub(in crate::conn) mod kind;
 pub(in crate::conn) mod owner;
-mod probe;
-pub(in crate::conn::output) use probe::ControlKey;
+pub(in crate::conn) mod probe;
 pub(in crate::conn) mod revision;
 
 pub(in crate::conn::output::control) enum Tag {}
 
-use crate::conn::output::control::journal::storage;
+use crate::conn::output::control::journal::storage::Set;
+use crate::conn::output::control::probe::storage;
 
 const HANDSHAKE_DONE: u16 = 1 << 0;
 const NEW_CONNECTION_ID: u16 = 1 << 1;
@@ -52,76 +49,150 @@ pub(in crate::conn) struct Admission {
 
 /// Pending controls and their generation-checked delivery state.
 pub(in crate::conn) struct Pending {
-    storage: storage::Set,
-    handshake_done: Option<owner::Key<kind::Handshake>>,
-    probe: probe::State,
+    pub(in crate::conn) storage: Set,
+    pub(in crate::conn) probe: probe::State,
 }
 
 impl Pending {
     pub(in crate::conn) fn new(limit: capacity::Capacity<capacity::Control>) -> Self {
         Self {
-            storage: storage::Set::new(limit),
-            handshake_done: None,
+            storage: Set::new(limit),
             probe: probe::State::new(),
         }
     }
 
-    pub(in crate::conn) fn available(&self) -> Count {
-        self.storage.available()
+    pub(in crate::conn) fn can_probe(&self) -> bool {
+        self.probe.has_work() && self.storage.available().raw() != 0
     }
 
-    pub(in crate::conn) fn done_slots(&self) -> Count {
-        Count::new(u32::from(self.storage.entry(self.handshake_done).is_none()))
+    pub(in crate::conn) fn validate(&mut self, token: [u8; 8]) -> Completion {
+        let Some((index, probe)) = self
+            .probe
+            .challenges
+            .ready()
+            .iter()
+            .enumerate()
+            .find(|(_, probe)| probe.data == token && !matches!(probe.sent, probe::Sent::Pending))
+        else {
+            return Completion::Unmatched;
+        };
+        let mut control = probe.control;
+        let path = probe.path;
+        let expanded = matches!(probe.sent, probe::Sent::Expanded);
+        // SAFETY: the same ready prefix and selected record remain unchanged.
+        unsafe { storage::raw::remove::<_, _, true>(&mut self.probe.challenges, index) };
+        self.storage.remove(&mut control);
+        Completion::Accepted { path, expanded }
     }
 
-    pub(in crate::conn) fn try_done(&mut self) -> Result<(), Admission> {
-        if let Some(owner) = self.handshake_done
-            && self.storage.entry(Some(owner)).is_some()
-        {
-            return Ok(());
+    pub(in crate::conn) fn reconcile(&mut self, work: usize) -> Result<(), Admission> {
+        let mut work = work.min(self.storage.available().get());
+        while work != 0 {
+            let split = &mut self.probe.response_controls;
+            let index = split.ready.get();
+            if index == split.values.len() {
+                break;
+            }
+            // SAFETY: index is this owner's first initialized pending value.
+            let pending = unsafe { split.values.get_unchecked_mut(index) };
+            let record = delivery::Control::PathResponse(pending.key);
+            pending.control = Some(self.storage.try_insert(record)?);
+            split.ready = Count::new(split.ready.raw() + 1);
+            work -= 1;
         }
-        let owner = self.storage.try_insert(delivery::Control::HandshakeDone)?;
-        self.handshake_done = Some(owner);
+        while work != 0 {
+            let split = &mut self.probe.retirements;
+            let index = split.ready.get();
+            if index == split.values.len() {
+                break;
+            }
+            let pending = unsafe { split.values.get_unchecked_mut(index) };
+            let record = delivery::Control::RetireConnectionId(pending.0);
+            pending.1 = Some(self.storage.try_insert(record)?);
+            split.ready = Count::new(split.ready.raw() + 1);
+            work -= 1;
+        }
+        while work != 0 {
+            let split = &mut self.probe.challenges;
+            let index = split.ready.get();
+            if index == split.values.len() {
+                break;
+            }
+            let pending = unsafe { split.values.get_unchecked_mut(index) };
+            let record = match pending.path {
+                Some(_) => delivery::Control::PathValidation(pending.key),
+                None => delivery::Control::PathChallenge(pending.key),
+            };
+            pending.control = Some(self.storage.try_insert(record)?);
+            split.ready = Count::new(split.ready.raw() + 1);
+            work -= 1;
+        }
         Ok(())
     }
 
-    pub(in crate::conn) fn remove<Kind>(&mut self, owner: &mut Option<owner::Key<Kind>>) {
-        self.storage.remove(owner);
+    pub(in crate::conn) fn cancel<const TRACKED: usize>(
+        &mut self,
+        data: [u8; 8],
+        effects: &mut conn::Effects<TRACKED>,
+    ) {
+        let owner = &mut self.probe.challenges;
+        let Some((index, item)) = owner.iter().enumerate().find(|(_, item)| item.data == data)
+        else {
+            return;
+        };
+        if item.path.is_some() {
+            return;
+        }
+        let mut control = item.control;
+        // SAFETY: this unchanged owner supplied the initialized index.
+        unsafe { storage::raw::remove::<_, _, false>(owner, index) };
+        self.storage.remove(&mut control);
+        effects.insert(conn::Effects::SCHEDULER);
     }
 
-    pub(in crate::conn) fn clear<Kind>(&mut self, signal: &mut owner::Signal<Kind>) {
-        let mut owner = signal.owner();
-        self.remove(&mut owner);
-        signal.clear();
-    }
-
-    pub(in crate::conn) fn can_probe(&self) -> bool {
-        self.has_probe_work() && self.available().raw() != 0
-    }
-
-    pub(in crate::conn) fn bytes(&self) -> usize {
-        self.storage.bytes()
-    }
-
-    pub(in crate::conn) fn is_queued<K>(&self, owner: Option<owner::Key<K>>) -> bool {
-        self.storage
-            .entry(owner)
-            .is_some_and(|entry| matches!(entry.status, storage::Status::Queued))
-    }
-
-    pub(in crate::conn) fn has_blocked<K>(&self, credit: &queue::Credit<K>) -> bool {
-        match credit.blocked {
-            None => self.available().raw() != 0,
-            Some(owner) => self.is_queued(Some(owner)),
+    pub(in crate::conn) fn abandon(&mut self, path: path::Key) {
+        let owner = &mut self.probe.challenges;
+        let mut end = owner.len();
+        while end != 0 {
+            // SAFETY: removal only moves entries at or after the selected index.
+            let prefix = unsafe { owner.get_unchecked(..end) };
+            let Some(index) = prefix.iter().rposition(|item| item.path == Some(path)) else {
+                break;
+            };
+            let mut control = unsafe { prefix.get_unchecked(index) }.control;
+            unsafe { storage::raw::remove::<_, _, false>(owner, index) };
+            self.storage.remove(&mut control);
+            end = index;
         }
     }
 
-    pub(in crate::conn) fn is_empty(&self) -> bool {
-        self.storage.bits == 0
+    pub(in crate::conn) fn has_output(&self) -> bool {
+        self.probe
+            .challenges
+            .iter()
+            .any(|item| item.control.is_none() || self.storage.is_queued(item.control))
+            || self.probe.response_controls.iter().any(|response| {
+                response.path.is_some()
+                    && (response.control.is_none() || self.storage.is_queued(response.control))
+            })
     }
 
-    pub(in crate::conn) fn has_sendable(&self) -> bool {
-        self.storage.ready_bits & (PREFIX | SUFFIX) != 0
+    pub(in crate::conn) fn paths(&self) -> impl Iterator<Item = path::Key> + '_ {
+        self.probe
+            .response_controls
+            .iter()
+            .filter_map(|response| {
+                self.storage
+                    .is_queued(response.control)
+                    .then_some(response.path)
+                    .flatten()
+            })
+            .chain(self.probe.challenges.iter().filter_map(|item| {
+                self.storage
+                    .is_queued(item.control)
+                    .then_some(item.path)
+                    .flatten()
+            }))
     }
 }
 
@@ -142,7 +213,6 @@ enum Lane {
 }
 
 impl Lane {
-    #[inline]
     const fn index(self) -> Index<LANE_COUNT> {
         match self {
             Self::Done => Index::at::<0>(),
@@ -167,7 +237,6 @@ impl Lane {
         self.index().get_mut(values)
     }
 
-    #[inline]
     const fn bit(self) -> u16 {
         1 << self.index().index()
     }
@@ -213,56 +282,3 @@ fn kind(record: delivery::Control) -> Option<Lane> {
 
 const _: () = assert!(std::mem::size_of::<Option<owner::Key<kind::MaxData>>>() == 8);
 const _: () = assert!(std::mem::size_of::<owner::Signal<kind::ResetStream>>() == 8);
-
-impl Pending {
-    pub(in crate::conn) fn set_stream(
-        &mut self,
-        owner: &mut Option<owner::Key<kind::StreamLimit>>,
-        id: stream::Id,
-        handle: map::Handle,
-        limit: varint::VarInt,
-    ) -> Result<(), journal::Error> {
-        self.storage
-            .revise(owner, delivery::Control::MaxStreamData(id, handle, limit))
-    }
-
-    pub(in crate::conn) fn set_streams(
-        &mut self,
-        owner: &mut Option<owner::Key<kind::MaxStreams>>,
-        dir: stream::Direction,
-        limit: bounded::U64<0, { conn::MAX_STREAM_COUNT }>,
-    ) -> Result<(), journal::Error> {
-        self.storage
-            .revise(owner, delivery::Control::MaxStreams(dir, limit))
-    }
-
-    pub(in crate::conn) fn try_data(
-        &mut self,
-        owner: &mut Option<owner::Key<kind::MaxData>>,
-        limit: varint::VarInt,
-    ) -> Result<(), Admission> {
-        self.storage
-            .try_queue(owner, delivery::Control::MaxData(limit))
-    }
-
-    pub(in crate::conn) fn try_stream(
-        &mut self,
-        owner: &mut Option<owner::Key<kind::StreamLimit>>,
-        id: stream::Id,
-        handle: map::Handle,
-        limit: varint::VarInt,
-    ) -> Result<(), Admission> {
-        self.storage
-            .try_queue(owner, delivery::Control::MaxStreamData(id, handle, limit))
-    }
-
-    pub(in crate::conn) fn try_streams(
-        &mut self,
-        owner: &mut Option<owner::Key<kind::MaxStreams>>,
-        dir: stream::Direction,
-        limit: bounded::U64<0, { conn::MAX_STREAM_COUNT }>,
-    ) -> Result<(), Admission> {
-        self.storage
-            .try_queue(owner, delivery::Control::MaxStreams(dir, limit))
-    }
-}

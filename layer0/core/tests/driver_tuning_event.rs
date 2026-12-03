@@ -1,73 +1,54 @@
-use crate::common::rt::finish;
+use std::{cell::Cell, io::Write as _, os::unix::net::UnixStream, time::Duration};
 
 use dope_core::{
-    driver::{life::creation, route::KeyTag},
+    driver::route::{FrameworkTag, KeyTag, Tag, kind},
+    executor::{Build as _, session::Session},
     io::{
         fd::handles::Descriptor,
         socket::{install::Install, option::Tuning},
     },
 };
+use dope_test::reclaim::Reports;
 
-use crate::common::driver::support::Targets as _;
+use common::{
+    driver::{
+        support::Targets as _,
+        tuning::{Bind, Notified},
+    },
+    rt,
+};
 
 pub mod common;
 
-use std::{io::Write as _, os::unix::net::UnixStream, time::Duration};
-
-use dope_core::driver::{
-    life::domain,
-    route::{FrameworkTag, Tag, kind},
-};
-use dope_test::reclaim::Reports;
-
-use crate::common::rt::Runtime;
-
 #[test]
 fn keeps_unrelated_event() {
-    use common::driver::tuning::{BindAfterShutdown, Notified};
-    use dope_core::executor::{self, session};
-    use dope_test::scope::Run;
-    use std::cell::Cell;
-
     let (source, mut notify) = UnixStream::pair().expect("shutdown wake pair");
     source.set_nonblocking(true).expect("nonblocking source");
     notify.set_nonblocking(true).expect("nonblocking sender");
-    let config = Runtime::quic::<2, 8>().config();
-    let mut creation = creation::Attempt::new();
-    let driver = creation
-        .try_driver(config)
-        .map_err(|error| error.kind())
-        .expect("driver creation");
-    let mut teardown = domain::Teardown::default();
+    let config = rt::quic::<2, 8>();
     let observed = Cell::new(0);
-    let generation = domain::Generation::new(driver)
-        .fd(Notified {
-            source,
-            observed: &observed,
-        })
-        .expect("registered shutdown source");
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    notify.write_all(&[1]).expect("shutdown signal");
-    assert!(
-        executor::enter(
-            generation,
-            &mut teardown,
-            (),
-            Run::new(|_, mut session| {
-                let mut completion = session::Completion::new();
-                let (socket, _) = session
-                    .with_app(&mut completion, (), |mut app| {
-                        app.drive_for(Duration::from_secs(1), BindAfterShutdown(&observed))
-                            .expect("shutdown observation")
-                    })
-                    .expect("observer retirement")
-                    .expect("bind after queued shutdown");
-                assert_eq!(observed.get(), 1);
-                Descriptor::close(Descriptor::from(socket), session.scope().lifecycle());
-            }),
-            &mut reports
-        )
-        .is_ok()
+    Notified {
+        source,
+        observed: &observed,
+    }
+    .run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            notify.write_all(&[1]).expect("shutdown signal");
+            let (socket, _) = Session::run(core, (), |app| {
+                app.drive_on(Duration::from_secs(1), Bind(&observed))
+                    .expect("shutdown observation")
+            })
+            .expect("observer retirement")
+            .expect("bind after queued shutdown");
+            assert_eq!(observed.get(), 1);
+            Descriptor::close(Descriptor::from(socket), core.split().1);
+        },
+        |native| native.expect("native retirement"),
     );
     assert_eq!(observed.get(), 1);
     assert!(
@@ -87,25 +68,28 @@ fn dropped_tuning_reuses() {
     };
     use dope_core::{
         driver::{retained::flight, route::indices::SlotIndex, settings::FileSlots},
-        executor::session,
         io::{
             self,
-            socket::{install, option, pending},
+            socket::{
+                install::{self, slot::Error},
+                option, pending,
+            },
         },
     };
-    use dope_test::scope::{Driver, Run};
     use o3::mem::slot;
-    use std::{cell::Cell, mem::MaybeUninit};
+    use std::mem::MaybeUninit;
 
     let setting = option::Buffer::try_from(4096_usize).expect("socket buffer size");
     let options = option::Set::new(Some(setting), Some(setting), None, None, None, None, None);
-    let runtime = Runtime::quic::<2, 8>().file_slots(FileSlots::fixed::<0, 1>());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Driver::new(runtime.config()).run(
+    let config = rt::quic::<2, 8>().with_files(FileSlots::fixed::<0, 1>());
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    ().run(
+        config,
         (),
-        Run::new(|_, mut session| {
-            let mut driver = session.driver();
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
             let flights = driver
                 .storage()
                 .try_flights(flight::Need::<KeyTag<1>>::new(
@@ -113,7 +97,7 @@ fn dropped_tuning_reuses() {
                 ))
                 .expect("flight fixture")
                 .slots();
-            let (socket, _) = Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
+            let (socket, _) = Install::bind_udp(driver, common::LOCALHOST, common::DATAGRAM)
                 .expect("first socket owns the sole slot");
             let socket = Descriptor::from(socket);
             let index = socket.index();
@@ -121,41 +105,42 @@ fn dropped_tuning_reuses() {
                 .driver_ref()
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
-            let tuning = Tuning::try_new(&mut driver, &flights, owner, socket, options)
+            let tuning = Tuning::try_new(driver, &flights, owner, socket, options)
                 .map_err(|error| error.into_parts().1)
                 .expect("first tuning submission");
             let expected = usize::from(matches!(&tuning, Tuning::Pending(_)));
             drop(tuning);
             assert!(matches!(
-                Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM),
-                Err(install::Error::Slot(install::slot::Error::Retiring {
-                    available: 0
-                }))
+                Install::bind_udp(driver, common::LOCALHOST, common::DATAGRAM),
+                Err(install::Error::Slot(Error::Retiring { available: 0 }))
             ));
             let retired = Cell::new(0);
-            let mut completion = session::Completion::new();
-            let (socket, _) = session
-                .with_app(
-                    &mut completion,
-                    Dropped {
-                        target,
-                        count: &retired,
-                    },
-                    |mut app| {
-                        app.drive_for(Duration::from_secs(1), Rebind)
-                            .expect("dropped tuning retirement")
-                    },
-                )
-                .expect("dropped tuning owner retirement")
-                .expect("reuse native slot");
+            let terminal = Cell::new(None);
+            let (socket, _) = Session::run(
+                core,
+                Dropped {
+                    done: &terminal,
+                    count: &retired,
+                },
+                |app| {
+                    app.drive_on(Duration::from_secs(1), Rebind)
+                        .expect("dropped tuning retirement")
+                },
+            )
+            .expect("dropped tuning owner retirement")
+            .expect("reuse native slot");
             assert_eq!(
                 retired.get(),
                 expected,
                 "pending tuning settles before slot reuse"
             );
+            if expected != 0 {
+                let done = terminal.take().expect("dropped tuning completion");
+                assert!(target.matches(done.token()));
+            }
             let socket = Descriptor::from(socket);
             assert_eq!(socket.index(), index);
-            let tuning = Tuning::try_new(&mut session.driver(), &flights, owner, socket, options)
+            let tuning = Tuning::try_new(core.driver(), &flights, owner, socket, options)
                 .map_err(|error| error.into_parts().1)
                 .expect("fresh tuning submission");
             let socket = match tuning {
@@ -163,31 +148,36 @@ fn dropped_tuning_reuses() {
                 Tuning::Pending(pending) => {
                     let mut place = MaybeUninit::uninit();
                     let mut pending = [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
-                    let mut done = [None];
+                    let mut done = Ok([None]);
                     let count = Cell::new(0);
-                    let mut completion = session::Completion::new();
-                    session
-                        .with_app(
-                            &mut completion,
-                            Tuned {
-                                pending: &mut pending,
-                                targets: [target],
-                                done: &mut done,
-                                count: &count,
-                            },
-                            |mut app| {
-                                app.drive_for(
-                                    Duration::from_secs(1),
-                                    Seen {
-                                        count: &count,
-                                        expected: 1,
-                                        first: None,
-                                    },
-                                )
-                                .expect("fresh tuning completion");
-                            },
-                        )
-                        .expect("fresh tuning owner retirement");
+                    Session::run(
+                        core,
+                        Tuned {
+                            pending: &mut pending,
+                            targets: [target],
+                            done: &mut done,
+                            count: &count,
+                        },
+                        |app| {
+                            app.drive_on(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: 1,
+                                    first: None,
+                                },
+                            )
+                            .expect("fresh tuning completion");
+                        },
+                    )
+                    .expect("fresh tuning owner retirement");
+                    let done = done
+                        .as_mut()
+                        .map_err(|event| {
+                            let token = event.token();
+                            (token.route(), token.slot(), token.epoch(), event.outcome())
+                        })
+                        .expect("matching tuning completion");
                     let done = done[0].take().expect("typed tuning completion");
                     let pending = pending[0].take().expect("original tuning owner");
                     let (socket, outcome) = pending::Tuning::complete(pending, &done)
@@ -197,10 +187,9 @@ fn dropped_tuning_reuses() {
                     socket.into_inner()
                 }
             };
-            Descriptor::close(socket, session.scope().lifecycle());
-        }),
-        &mut reports,
-        finish,
+            Descriptor::close(socket, core.split().1);
+        },
+        |native| native.expect("native retirement"),
     );
     for event in reports.events().expect("valid reclamation") {
         assert!(matches!(event, io::Reclaimed::Shutdown));

@@ -8,8 +8,9 @@ use dope_core::{
     platform::thread,
 };
 use dope_runtime::process::{
+    STACK,
     failure::bus,
-    lifecycle::{Control, Main, Outcome},
+    control::{Control, Main, Outcome},
 };
 
 use crate::harness::peer::{Error, FINISH_TIMEOUT, Finish, Spawn};
@@ -57,10 +58,10 @@ pub(super) fn io<T>(
     control: Option<Control<'_>>,
     entry: poll::Entry<'_>,
     timeout: Option<time::Duration>,
-    nonblocking: bool,
+    nowait: bool,
     mut run: impl FnMut() -> Result<T, Errno>,
 ) -> Result<T, Error> {
-    if nonblocking {
+    if nowait {
         check(control)?;
         return run().map_err(Error::Syscall);
     }
@@ -126,7 +127,7 @@ impl<T: Send> Script<'_, T> {
         let (main, owner) = Main::try_pair().map_err(Spawn::Control)?;
         thread::raw::scope(
             move || owner.run(|source| worker(source.control())),
-            dope_runtime::process::STACK,
+            STACK,
             |join| {
                 let mut storage = mem::raw::Storage::new(());
                 run(Script {

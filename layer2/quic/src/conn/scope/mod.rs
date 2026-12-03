@@ -1,3 +1,5 @@
+use crate::conn::output::transmit;
+use crate::errors::detail;
 use o3::base::cell::region::Identity;
 
 use std::{mem, time};
@@ -9,7 +11,7 @@ use crate::security::crypto;
 use crate::stream::{release, send};
 use crate::wire::{
     packet::cid,
-    stream::{Direction, Id},
+    stream::{Direction, Id, Initiator},
     varint,
 };
 use crate::{conn, errors, stream};
@@ -18,8 +20,9 @@ use conn::life::{self, status};
 use conn::stream::recv::{credit, hold::Held};
 use conn::stream::resident::slot::store::recv::map;
 use conn::stream::resident::{Attach, Bind, Fault, Release};
-use conn::stream::state::{receive::credits, resident::bindings, streams};
+use conn::stream::state::{receive::credits, resident::bindings, streams, transmit::queue};
 use conn::stream::{Access as StreamAccess, Error, SendOutcome, Streams, abandon, id, resident};
+use queue::plan::Target;
 use send::admit;
 
 #[repr(C)]
@@ -42,8 +45,8 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         self.brand
     }
 
-    pub fn view(&self) -> status::View<'_, 'd, DOMAIN, B, status::RawTime, TRACKED> {
-        status::View::new(self.machine, status::RawTime::new())
+    pub fn view(&self) -> status::View<'_, 'd, DOMAIN, B, TRACKED> {
+        status::View::new(self.machine)
     }
 
     pub fn try_loss(&mut self, now: time::Instant) -> Result<(), conn::Timing> {
@@ -64,19 +67,23 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         self.set_ready(false);
     }
 
-    fn sync_deadline_at(&mut self, deadline: Option<time::Instant>) -> conn::Mutation {
-        let mutation = self.machine.set_deadline(deadline);
-        if mutation != conn::Mutation::Unchanged {
-            self.machine.mark(conn::Effects::DEADLINE_EXACT);
+    pub fn set_deadline<'clock>(&mut self, due: Option<clock::Deadline<'clock>>) -> conn::Mutation {
+        let due = match due {
+            Some(due) if !self.machine.is_closing() => Some(due.into_raw()),
+            _ => None,
+        };
+        let peer = &mut self.machine.peer;
+        if peer.application_deadline == due && !peer.application_timeout {
+            return conn::Mutation::Unchanged;
         }
-        mutation
-    }
-
-    pub fn sync_deadline<'clock>(
-        &mut self,
-        deadline: Option<clock::Deadline<'clock>>,
-    ) -> conn::Mutation {
-        self.sync_deadline_at(deadline.map(clock::Deadline::into_raw))
+        peer.application_deadline = due;
+        peer.application_timeout = false;
+        peer.reconcile.insert(conn::Effects::DEADLINE_EXACT);
+        if due.is_some() {
+            conn::Mutation::Replaced
+        } else {
+            conn::Mutation::Cleared
+        }
     }
 
     pub fn try_datagram(&mut self, data: Vec<u8>) -> Result<(), errors::SendFailure<Vec<u8>>> {
@@ -88,15 +95,15 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         if state != conn::State::Established {
             return Err(conn::wire::path::probe::Error::State { state, data });
         }
-        self.machine.control.try_probe(data, None)?;
+        self.machine.control.probe.try_probe(data, None)?;
         self.machine.mark(conn::Effects::TRANSMIT);
         Ok(())
     }
 
     pub fn cancel_probe(&mut self, data: [u8; 8]) {
-        if self.machine.control.cancel_probe(data) {
-            self.machine.mark(conn::Effects::SCHEDULER);
-        }
+        self.machine
+            .control
+            .cancel(data, &mut self.machine.peer.reconcile);
     }
 
     pub fn recv_datagram(&mut self) -> Option<B> {
@@ -143,16 +150,29 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
             .copied()
     }
 
-    fn track_streams(&mut self) {
-        self.machine.mark(conn::Effects::STREAMS);
+    fn can_send_streams(&self) -> bool {
+        let machine = &*self.machine;
+        match machine.egress.lifecycle.state {
+            conn::State::Established => true,
+            conn::State::Handshaking => {
+                matches!(machine.peer.local, Initiator::Client)
+                    && machine.handshake.keys.long.early().is_some()
+                    && machine.peer.transport_params.is_some()
+            }
+            conn::State::Closing | conn::State::Draining | conn::State::Closed => false,
+        }
     }
 
     pub fn open_handle(&mut self, dir: Direction) -> Result<resident::Handle<'conn>, Error> {
-        let result = self.machine.open_stream(dir).map(resident::Handle::new);
-        if result.is_ok() {
-            self.track_streams();
-        }
-        result
+        let ready = self.can_send_streams();
+        let local = self.machine.streams.open_local(
+            dir,
+            self.machine.peer.transport_params.as_ref(),
+            ready,
+        )?;
+        let handle = resident::Handle::new(local);
+        self.machine.mark(conn::Effects::STREAMS);
+        Ok(handle)
     }
 
     pub fn open_bidi(&mut self) -> Result<id::Bidi<'conn>, Error> {
@@ -168,11 +188,15 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
     }
 
     pub fn send(&mut self, stream: id::Send<'conn>, data: &[u8]) -> Result<(), Error> {
-        let result = self.machine.send_stream(stream.id(), data);
-        if result.is_ok() {
-            self.track_streams();
-        }
-        result
+        let ready = self.can_send_streams();
+        self.machine.streams.send_bytes(
+            stream.id(),
+            data,
+            self.machine.peer.transport_params.as_ref(),
+            ready,
+        )?;
+        self.machine.mark(conn::Effects::STREAMS);
+        Ok(())
     }
 
     pub fn try_send<W: send::raw::Batch<'d>>(
@@ -180,7 +204,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         stream: id::Send<'conn>,
         owner: W,
     ) -> SendOutcome<W> {
-        match self.machine.try_admit_stream::<_, _>(stream.id(), owner) {
+        match self.try_admit(stream, owner) {
             admit::Outcome::Admitted(admitted) => {
                 admitted.commit();
                 SendOutcome::Accepted
@@ -199,15 +223,26 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         stream: id::Send<'conn>,
         owner: W,
     ) -> admit::Outcome<'_, 'd, W, Error, TRACKED> {
-        self.machine.try_admit_stream::<_, _>(stream.id(), owner)
+        let ready = self.can_send_streams();
+        let conn::Machine { streams, peer, .. } = &mut *self.machine;
+        streams.prepare(
+            stream.id(),
+            owner,
+            peer.transport_params.as_ref(),
+            ready,
+            &mut peer.reconcile,
+        )
     }
 
     pub fn finish(&mut self, stream: id::Send<'conn>) -> Result<(), Error> {
-        let result = self.machine.finish_stream(stream.id());
-        if result.is_ok() {
-            self.track_streams();
-        }
-        result
+        let ready = self.can_send_streams();
+        self.machine.streams.send_fin(
+            stream.id(),
+            self.machine.peer.transport_params.as_ref(),
+            ready,
+        )?;
+        self.machine.mark(conn::Effects::STREAMS);
+        Ok(())
     }
 
     pub fn reset(
@@ -224,11 +259,47 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         code: crate::errors::Code,
         sink: &mut E,
     ) -> Result<(), Error> {
-        let result = self.machine.reset_stream(stream.id(), code, sink);
-        if result.is_ok() {
-            self.track_streams();
+        self.reset_stream(stream.id(), code, sink)
+    }
+
+    fn reset_stream<T: Target, E: release::Sink>(
+        &mut self,
+        target: T,
+        code: crate::errors::Code,
+        sink: &mut E,
+    ) -> Result<(), T::Error> {
+        let id = target.id();
+        let ready = self.can_send_streams();
+        let machine = &mut *self.machine;
+        machine.streams.validate(id, StreamAccess::Send, ready)?;
+        if !machine.streams.is_send_done(id) {
+            let stream = streams::Relative::new(id, machine.streams.local());
+            let credit = queue::Entry::limit(machine.peer.transport_params.as_ref(), stream);
+            let Streams { state, events } = &mut machine.streams;
+            let transmit = &mut state.transmit;
+            if let Some(entry) = target.bind(
+                &mut transmit.map.core,
+                &mut state.resident,
+                credit,
+                queue::Preparation::new(stream),
+            )? {
+                queue::Occupied {
+                    entry,
+                    data: &mut transmit.map.data,
+                }
+                .reset(
+                    &mut transmit.deliveries,
+                    &mut machine.control,
+                    code,
+                    events,
+                    &mut machine.peer.reconcile,
+                    sink,
+                    (),
+                );
+            }
         }
-        result
+        self.machine.mark(conn::Effects::STREAMS);
+        Ok(())
     }
 
     pub fn abandon_with<E: release::Sink>(
@@ -237,11 +308,54 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         code: crate::errors::Code,
         sink: &mut E,
     ) -> Result<(), abandon::Error> {
-        let result = self.machine.abandon_stream(stream.id(), code, sink);
-        if result.is_ok() {
-            self.track_streams();
+        let id = stream.id();
+        if !self.can_send_streams() {
+            return Err(abandon::Error::Stream(Error::NotEstablished));
         }
-        result
+        let conn::Machine {
+            streams,
+            control,
+            peer,
+            ..
+        } = &mut *self.machine;
+        let impact = streams
+            .state
+            .plan_stop(id)
+            .map_err(|error| abandon::Error::Plan(error.into()))?;
+        if impact.active {
+            detail::Plan::try_capacity(
+                detail::Slot::Send,
+                impact.stream_slots,
+                streams.state.transmit.map.vacancy(),
+            )
+            .map_err(abandon::Error::Plan)?;
+            detail::Plan::try_capacity(
+                detail::Slot::Resident,
+                usize::from(impact.key.is_none()),
+                streams.state.resident.available(),
+            )
+            .map_err(abandon::Error::Plan)?;
+            let mut events = streams
+                .events
+                .try_reserve(impact.event_slots)
+                .map_err(abandon::Error::Events)?;
+            streams
+                .state
+                .try_stop(
+                    impact.key,
+                    id,
+                    code,
+                    peer.transport_params.as_ref(),
+                    control,
+                    &mut events,
+                    &mut peer.reconcile,
+                    sink,
+                    (),
+                )
+                .map_err(abandon::Error::Stream)?;
+        }
+        self.machine.mark(conn::Effects::STREAMS);
+        Ok(())
     }
 
     pub fn try_write<W: send::raw::Batch<'d>>(
@@ -249,7 +363,15 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         handle: resident::Handle<'conn>,
         owner: W,
     ) -> admit::Outcome<'_, 'd, W, resident::Error, TRACKED> {
-        self.machine.try_admit_stream::<_, _>(handle.local(), owner)
+        let ready = self.can_send_streams();
+        let conn::Machine { streams, peer, .. } = &mut *self.machine;
+        streams.prepare(
+            handle.local(),
+            owner,
+            peer.transport_params.as_ref(),
+            ready,
+            &mut peer.reconcile,
+        )
     }
 
     pub fn try_reset<E: release::Sink>(
@@ -258,11 +380,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         code: crate::errors::Code,
         proof: &mut E,
     ) -> Result<(), resident::Error> {
-        let result = self.machine.reset_stream(handle.local(), code, proof);
-        if result.is_ok() {
-            self.track_streams();
-        }
-        result
+        self.reset_stream(handle.local(), code, proof)
     }
 
     pub fn resolve_send(&self, id: Id) -> Result<id::Send<'conn>, Error> {
@@ -389,11 +507,14 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
     }
 
     pub fn try_prepare(&mut self, handle: resident::Handle<'conn>) -> Result<(), resident::Error> {
-        let result = self.machine.try_prepare_stream(handle.local());
-        if result.is_ok() {
-            self.track_streams();
-        }
-        result
+        let ready = self.can_send_streams();
+        self.machine.streams.try_prepare(
+            handle.local(),
+            self.machine.peer.transport_params.as_ref(),
+            ready,
+        )?;
+        self.machine.mark(conn::Effects::STREAMS);
+        Ok(())
     }
 
     pub fn resident_origin(&self) -> resident::Origin {
@@ -610,7 +731,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         id: id::Receive<'conn>,
         code: errors::Code,
     ) -> Result<(), conn::stream::Error> {
-        let available = self.machine.can_send_streams();
+        let available = self.can_send_streams();
         let value =
             self.machine
                 .streams
@@ -633,7 +754,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
             .resident
             .try_id(handle.local())
             .map_err(resident::Error::Stale)?;
-        let available = self.machine.can_send_streams();
+        let available = self.can_send_streams();
         let value = self
             .machine
             .streams
@@ -696,15 +817,13 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         let (_, pto) = self.machine.try_pto()?;
         let ready = self.machine.egress.lifecycle.handshake_confirmed;
         if let Err(error) = self.machine.handshake.keys.update(ready, now, pto) {
-            if let conn::Error::Timing(timing) = error {
-                self.machine.fail_timing(timing);
-            } else if matches!(
+            if matches!(
                 error,
-                conn::Error::Crypto(crypto::Error::KeyDimensions { .. })
+                conn::Error::Timing(_)
+                    | conn::Error::Crypto(crypto::Error::KeyDimensions { .. })
                     | conn::Error::AeadLimitReached
-            ) && self.machine.close(&error)
-            {
-                self.machine.mark(conn::Effects::LIFECYCLE);
+            ) {
+                self.machine.reject(&error);
             }
             return Err(error);
         }
@@ -739,7 +858,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Access<'_, 'd, DOMAIN, B, 0> {
         now: time::Instant,
     ) -> (
         Vec<crate::wire::packet::long::retry::Suffix>,
-        Result<(), conn::output::transmit::Error>,
+        Result<(), transmit::Error>,
     ) {
         self.machine.send(now)
     }
@@ -753,7 +872,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Access<'_, 'd, DOMAIN, B, 0> {
         maximum: usize,
     ) -> (
         impl ExactSizeIterator<Item = &'a mut [u8]> + use<'a, 'd, DOMAIN, B>,
-        Result<(), conn::output::transmit::Error>,
+        Result<(), transmit::Error>,
     ) {
         self.machine.send_into(bytes, ranges, now, packets, maximum)
     }

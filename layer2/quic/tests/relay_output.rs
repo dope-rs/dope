@@ -323,7 +323,7 @@ fn frames_each_segment_and_keeps_pooled_payload() {
                         .expect("relay output wait");
                 }
                 stop.fire().expect("shutdown");
-                app.run_for(TIMEOUT).map(|_| ())
+                app.run(TIMEOUT).map(|_| ())
             })
             .expect("session retirement")
             .expect("native application");

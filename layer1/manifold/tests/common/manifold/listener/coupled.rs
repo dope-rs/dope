@@ -147,7 +147,6 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Scoped<true>;
-    const DRAIN_NOTIFY: bool = true;
     const NOTIFY: bool = true;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
@@ -158,16 +157,13 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
         Ok((DynamicState::default(), self.gated))
     }
 
-    fn is_gated(conn: &Self::Conn) -> bool {
-        conn.1
-    }
-
     fn is_blocked(
         self: Pin<&Self>,
         state: &Self::Conn,
         _: conn::Ref<'_, 'w, 'd, ID, Identity>,
+        pending: egress::Pending,
     ) -> bool {
-        state.0.phase == 1
+        state.1 && (state.0.phase == 1 || matches!(pending, egress::Pending::Present))
     }
 
     fn close(self: Pin<&mut Self>, state: &mut Self::Conn, _: conn::Id<'d, ID>) {
@@ -191,6 +187,18 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
         mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) {
+        conn = if state.1 && DRAIN {
+            match conn.try_drain() {
+                Ok(_) => {
+                    state.1 = false;
+                    self.get_mut().drained(&mut state.0);
+                    return;
+                }
+                Err(conn) => conn,
+            }
+        } else {
+            conn
+        };
         let this = self.get_mut();
         let state = &mut state.0;
         state.prefix_completions += 1;
@@ -203,21 +211,6 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
                 conn.close_after();
             }
         }
-    }
-
-    fn drains(_: &Self::Conn) -> bool {
-        DRAIN
-    }
-
-    fn send_drained(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        _: conn::Drained<'_, 'w, 'd, ID, Identity>,
-    ) -> handler::PostDrain {
-        assert!(state.1);
-        state.1 = false;
-        self.get_mut().drained(&mut state.0);
-        handler::PostDrain::Idle
     }
 
     fn retention(&self) -> Budget {

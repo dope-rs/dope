@@ -1,3 +1,7 @@
+use dope_core::{
+    driver::schedule::clock::Deadline,
+    executor::{Build as _, session},
+};
 pub mod common;
 
 use crate::common::manifold::client::assert_reclaimed;
@@ -72,40 +76,44 @@ fn due_backoff_survives_exhausted_maintenance() {
         .resolve::<Balanced>()
         .expect("client layout");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    let result = dope_test::run_with(runtime, (), (), &mut reports, |(), _, session| {
-        let mut target = Session::<_, codec::errors::Truncated>::new(codec::Pending::<1>);
-        target.audit = audit.clone();
-        let events = target.events.clone();
-        let conn = target.gate.clone();
-        let addr = server.local_addr().expect("retry endpoint address");
-        let snapshot = Snapshot::from_one(
-            Revision::new(1),
-            Endpoint::new(
-                addr,
-                Address {
+    let result = ().run(
+        runtime,
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let mut target = Session::<_, codec::errors::Truncated>::new(codec::Pending::<1>);
+            target.audit = audit.clone();
+            let events = target.events.clone();
+            let conn = target.gate.clone();
+            let addr = server.local_addr().expect("retry endpoint address");
+            let snapshot = Snapshot::from_one(
+                Revision::new(1),
+                Endpoint::new(
                     addr,
-                    chosen: chosen.clone(),
-                },
-            ),
-        );
-        let hash = dope_runtime::random::HashState::new(session.driver(), Domain::DEFAULT);
+                    Address {
+                        addr,
+                        chosen: chosen.clone(),
+                    },
+                ),
+            );
+            let hash = dope_runtime::random::HashState::new(session.driver(), Domain::DEFAULT);
 
-        let pool = plan
-            .bind(Identity, hash)
-            .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 1>(
-                ingress::Plan::none(),
-                dope_manifold::service::bindings::failures::Root,
-                target,
-                snapshot,
-                session.driver(),
-            )
-            .expect("native preparation");
-        let now = session.driver().driver_ref().clock().now();
-        let due = now.clamp_add(backoff);
-        let host = Exhausted::new(pool, due, &injected, &events);
-        session
-            .with_at_for(host, now.into(), Duration::from_secs(2), |app| {
-                app.drive_at_for(now.into(), GUARD, Until(|| conn.hits() == 2))
+            let pool = plan
+                .bind(Identity, hash)
+                .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 1>(
+                    ingress::Plan::none(),
+                    dope_manifold::service::bindings::failures::Root,
+                    target,
+                    snapshot,
+                    session.driver(),
+                )
+                .expect("native preparation");
+            let now = session.driver().driver_ref().clock().now();
+            let due = now.clamp_add(backoff);
+            let host = Exhausted::new(pool, due, &injected, &events);
+            session::Session::run_at(session, host, now.into(), Duration::from_secs(2), |app| {
+                app.drive_on((Deadline::from(now), GUARD), Until(|| conn.hits() == 2))
                     .expect("initial connections");
                 let [first, retained] = [(); 2].map(|()| {
                     server
@@ -114,21 +122,22 @@ fn due_backoff_survives_exhausted_maintenance() {
                         .expect("initial peer")
                 });
                 drop(first);
-                app.drive_at_for(
-                    now.into(),
-                    GUARD,
+                app.drive_on(
+                    (Deadline::from(now), GUARD),
                     Until(|| Events::snapshot(&events).closed.len() == 1),
                 )
                 .expect("one retired epoch");
                 let initial = chosen.values().expect("initial attempts").len();
-                app.drive_at_for(due, GUARD, Root(&polls))
+                app.drive_on((due, GUARD), Root(&polls))
                     .expect("fixed point after due backoff");
                 assert_eq!(initial, 2);
                 assert_eq!(chosen.values().expect("prepared attempts").len(), 3);
                 retained
             })
             .expect("exhausted-maintenance client")
-    });
+        },
+        |native| native.expect("native lifecycle"),
+    );
     drop(result);
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
     audit.checked((0, 0));
@@ -160,8 +169,12 @@ fn stale_epoch_is_ignored() {
             scenario_runtime,
             [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
         );
-        let output =
-            dope_test::run_with(scenario_runtime, (), (), &mut reports, |(), _, session| {
+        let output = ().run(
+            scenario_runtime,
+            (),
+            (),
+            &mut reports,
+            |(), _, session| {
                 let scenario_host =
                     Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                         scenario_plan,
@@ -170,8 +183,11 @@ fn stale_epoch_is_ignored() {
                         session.driver(),
                     )
                     .expect("native preparation");
-                session
-                    .with_quiesce(scenario_host, std::time::Duration::from_secs(2), |case| {
+                session::Session::run_for(
+                    session,
+                    scenario_host,
+                    std::time::Duration::from_secs(2),
+                    |case| {
                         assert_eq!(
                             dope_test::fibers::TEST
                                 .try_wait(case, &conn, 2)
@@ -222,9 +238,12 @@ fn stale_epoch_is_ignored() {
                             .expect("next peer");
                         assert!(latency < BACKOFF / 2);
                         (probe, next)
-                    })
-                    .expect("application lifecycle")
-            });
+                    },
+                )
+                .expect("application lifecycle")
+            },
+            |native| native.expect("native lifecycle"),
+        );
         crate::common::manifold::client::assert_reclaimed(&reports);
         output
     };
@@ -251,65 +270,73 @@ fn next_endpoint_connects() {
     let config = (plan.configured()).expect("configure executor");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    dope_test::run_with(config, (), (), &mut reclaim1, |(), _, runtime| {
-        let target = Session::new(codec::Outbound);
-        let events = target.events.clone();
-        let errors = target.errors.clone();
-        let audit = target.audit.clone();
-        let gate = target.gate.clone();
-        let backoff = dope_runtime::random::HashState::new(runtime.driver(), Domain::DEFAULT);
-        let set = Snapshot::from_vec(
-            Revision::new(1),
-            array::Vec::from_fn(Len::exact::<2>(), |slot| {
-                let addr = if slot.index() == 0 { bad } else { good };
-                Endpoint::new(addr, addr)
-            }),
-        );
-        {
-            let host = plan
-                .bind(Identity, backoff)
-                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
-                    ingress::Plan::none(),
-                    dope_manifold::service::bindings::failures::Root,
-                    target,
-                    set,
-                    runtime.driver(),
-                )
-                .expect("create connector");
+    ().run(
+        config,
+        (),
+        (),
+        &mut reclaim1,
+        |(), _, runtime| {
+            let target = Session::new(codec::Outbound);
+            let events = target.events.clone();
+            let errors = target.errors.clone();
+            let audit = target.audit.clone();
+            let gate = target.gate.clone();
+            let backoff = dope_runtime::random::HashState::new(runtime.driver(), Domain::DEFAULT);
+            let set = Snapshot::from_vec(
+                Revision::new(1),
+                array::Vec::from_fn(Len::exact::<2>(), |slot| {
+                    let addr = if slot.index() == 0 { bad } else { good };
+                    Endpoint::new(addr, addr)
+                }),
+            );
+            {
+                let host = plan
+                    .bind(Identity, backoff)
+                    .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
+                        ingress::Plan::none(),
+                        dope_manifold::service::bindings::failures::Root,
+                        target,
+                        set,
+                        runtime.driver(),
+                    )
+                    .expect("create connector");
 
-            let result = runtime.with_quiesce(host, Duration::from_secs(2), |app| {
-                assert_eq!(
-                    fibers::TEST.try_wait(app, &gate, 1).expect("driver wait"),
-                    fibers::Wait::Reached
-                );
-                drop(
-                    server
-                        .accept_for(GUARD)
-                        .expect("accept good peer")
-                        .expect("connected good peer"),
-                );
-            });
-            assert!(result.is_ok(), "application teardown");
-        }
-        audit.checked((0, 0));
-        let observed = Events::snapshot(&events);
-        assert_eq!(gate.hits() as usize, observed.conn.len());
-        assert!(observed.replies.is_some(), "reply count overflowed");
-        assert!(
-            observed.is_ordered(),
-            "{:?}",
-            (&observed.conn, &observed.closed, &observed.quarantined)
-        );
-        assert!(
-            observed
-                .peers
-                .iter()
-                .copied()
-                .map(|peer| peer.into_std().expect("TCP peer address"))
-                .eq([good])
-        );
-        assert!(errors.values().expect("codec observations").is_empty());
-    });
+                let result =
+                    session::Session::run_for(runtime, host, Duration::from_secs(2), |app| {
+                        assert_eq!(
+                            fibers::TEST.try_wait(app, &gate, 1).expect("driver wait"),
+                            fibers::Wait::Reached
+                        );
+                        drop(
+                            server
+                                .accept_for(GUARD)
+                                .expect("accept good peer")
+                                .expect("connected good peer"),
+                        );
+                    });
+                assert!(result.is_ok(), "application teardown");
+            }
+            audit.checked((0, 0));
+            let observed = Events::snapshot(&events);
+            assert_eq!(gate.hits() as usize, observed.conn.len());
+            assert!(observed.replies.is_some(), "reply count overflowed");
+            assert!(
+                observed.is_ordered(),
+                "{:?}",
+                (&observed.conn, &observed.closed, &observed.quarantined)
+            );
+            assert!(
+                observed
+                    .peers
+                    .iter()
+                    .copied()
+                    .map(|peer| peer.into_std().expect("TCP peer address"))
+                    .eq([good])
+            );
+            assert!(errors.values().expect("codec observations").is_empty());
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert_reclaimed(&reclaim1);
 }
 
@@ -331,70 +358,83 @@ fn recovery_keeps_turn() {
     let config = plan.configured().expect("round robin resources");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    dope_test::run_with(config, (), (), &mut reclaim1, |(), _, runtime| {
-        use dope_manifold::client::session::ingress::Plan;
+    ().run(
+        config,
+        (),
+        (),
+        &mut reclaim1,
+        |(), _, runtime| {
+            use dope_manifold::client::session::ingress::Plan;
 
-        let target = Session::new(codec::Outbound);
-        let events = target.events.clone();
-        let errors = target.errors.clone();
-        let audit = target.audit.clone();
-        let opened = target.gate.clone();
-        let set = Snapshot::from_vec(
-            Revision::new(1),
-            addrs
-                .map(|addr| {
-                    Endpoint::new(
-                        addr,
-                        Address {
+            let target = Session::new(codec::Outbound);
+            let events = target.events.clone();
+            let errors = target.errors.clone();
+            let audit = target.audit.clone();
+            let opened = target.gate.clone();
+            let set = Snapshot::from_vec(
+                Revision::new(1),
+                addrs
+                    .map(|addr| {
+                        Endpoint::new(
                             addr,
-                            chosen: chosen.clone(),
-                        },
+                            Address {
+                                addr,
+                                chosen: chosen.clone(),
+                            },
+                        )
+                    })
+                    .into(),
+            );
+            let hash = dope_runtime::random::HashState::new(runtime.driver(), Domain::DEFAULT);
+            {
+                let host = plan
+                    .bind(Identity, hash)
+                    .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 2>(
+                        Plan::none(),
+                        dope_manifold::service::bindings::failures::Root,
+                        target,
+                        set,
+                        runtime.driver(),
                     )
-                })
-                .into(),
-        );
-        let hash = dope_runtime::random::HashState::new(runtime.driver(), Domain::DEFAULT);
-        {
-            let host = plan
-                .bind(Identity, hash)
-                .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 2>(
-                    Plan::none(),
-                    dope_manifold::service::bindings::failures::Root,
-                    target,
-                    set,
-                    runtime.driver(),
-                )
-                .expect("install round robin connector");
+                    .expect("install round robin connector");
 
-            let now = runtime.driver().driver_ref().clock().now();
-            let result = runtime.with_at_for(host, now.into(), Duration::from_secs(2), |app| {
-                app.drive_at(now.into(), Until(|| opened.hits() == 2))
-                    .expect("both endpoints recover");
-                assert_eq!(*chosen.values().expect("chosen endpoints"), addrs);
-                app.drive_at(
-                    now.clamp_add(Duration::from_millis(100)),
-                    Until(|| opened.hits() == 4),
-                )
-                .expect("both endpoints rotate without backoff");
-                assert_eq!(Events::snapshot(&events).closed.len(), 2);
-            });
-            assert!(result.is_ok(), "round robin application teardown");
-        }
-        audit.checked((0, 0));
-        assert_eq!(
-            *chosen.values().expect("chosen endpoints"),
-            [addrs[0], addrs[1], addrs[0], addrs[1]]
-        );
-        assert!(errors.values().expect("codec observations").is_empty());
-        let observed = Events::snapshot(&events);
-        assert_eq!(opened.hits() as usize, observed.conn.len());
-        assert!(observed.replies.is_some(), "reply count overflowed");
-        assert!(
-            observed.is_ordered(),
-            "{:?}",
-            (&observed.conn, &observed.closed, &observed.quarantined)
-        );
-    });
+                let now = runtime.driver().driver_ref().clock().now();
+                let result = session::Session::run_at(
+                    runtime,
+                    host,
+                    now.into(),
+                    Duration::from_secs(2),
+                    |app| {
+                        app.drive_on(Deadline::from(now), Until(|| opened.hits() == 2))
+                            .expect("both endpoints recover");
+                        assert_eq!(*chosen.values().expect("chosen endpoints"), addrs);
+                        app.drive_on(
+                            now.clamp_add(Duration::from_millis(100)),
+                            Until(|| opened.hits() == 4),
+                        )
+                        .expect("both endpoints rotate without backoff");
+                        assert_eq!(Events::snapshot(&events).closed.len(), 2);
+                    },
+                );
+                assert!(result.is_ok(), "round robin application teardown");
+            }
+            audit.checked((0, 0));
+            assert_eq!(
+                *chosen.values().expect("chosen endpoints"),
+                [addrs[0], addrs[1], addrs[0], addrs[1]]
+            );
+            assert!(errors.values().expect("codec observations").is_empty());
+            let observed = Events::snapshot(&events);
+            assert_eq!(opened.hits() as usize, observed.conn.len());
+            assert!(observed.replies.is_some(), "reply count overflowed");
+            assert!(
+                observed.is_ordered(),
+                "{:?}",
+                (&observed.conn, &observed.closed, &observed.quarantined)
+            );
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert_reclaimed(&reclaim1);
 
     for server in servers {

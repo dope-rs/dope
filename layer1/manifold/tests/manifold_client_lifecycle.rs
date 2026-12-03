@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session};
 pub mod common;
 
 use std::{
@@ -75,8 +76,12 @@ fn age_timeout_is_typed() {
             scenario_runtime,
             [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
         );
-        let output =
-            dope_test::run_with(scenario_runtime, (), (), &mut reports, |(), _, session| {
+        let output = ().run(
+            scenario_runtime,
+            (),
+            (),
+            &mut reports,
+            |(), _, session| {
                 let scenario_host =
                     Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile>>(
                         scenario_plan,
@@ -85,17 +90,23 @@ fn age_timeout_is_typed() {
                         session.driver(),
                     )
                     .expect("native preparation");
-                session
-                    .with_quiesce(scenario_host, std::time::Duration::from_secs(2), |case| {
+                session::Session::run_for(
+                    session,
+                    scenario_host,
+                    std::time::Duration::from_secs(2),
+                    |case| {
                         assert_eq!(
                             dope_test::fibers::TEST
                                 .try_wait(case, &ready, 2)
                                 .expect("progress wait"),
                             fibers::Wait::Reached
                         )
-                    })
-                    .expect("application lifecycle")
-            });
+                    },
+                )
+                .expect("application lifecycle")
+            },
+            |native| native.expect("native lifecycle"),
+        );
         crate::common::manifold::client::assert_reclaimed(&reports);
         output
     };
@@ -142,8 +153,12 @@ fn drains_over_turn_limit() {
             scenario_runtime,
             [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
         );
-        let output =
-            dope_test::run_with(scenario_runtime, (), (), &mut reports, |(), _, session| {
+        let output = ().run(
+            scenario_runtime,
+            (),
+            (),
+            &mut reports,
+            |(), _, session| {
                 let scenario_host =
                     Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                         scenario_plan,
@@ -152,8 +167,11 @@ fn drains_over_turn_limit() {
                         session.driver(),
                     )
                     .expect("native preparation");
-                session
-                    .with_quiesce(scenario_host, std::time::Duration::from_secs(2), |case| {
+                session::Session::run_for(
+                    session,
+                    scenario_host,
+                    std::time::Duration::from_secs(2),
+                    |case| {
                         for (index, slot) in held.iter_mut().enumerate() {
                             assert_eq!(
                                 dope_test::fibers::TEST
@@ -168,9 +186,12 @@ fn drains_over_turn_limit() {
                                     .expect("connected peer"),
                             );
                         }
-                    })
-                    .expect("application lifecycle")
-            });
+                    },
+                )
+                .expect("application lifecycle")
+            },
+            |native| native.expect("native lifecycle"),
+        );
         crate::common::manifold::client::assert_reclaimed(&reports);
         output
     };
@@ -210,36 +231,43 @@ fn shutdown_does_not_poll_ready_discovery() {
     let config = plan.configured().expect("client resources");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     let pending = Rc::new(Cell::new(None));
-    dope_test::run_with(config, (), (), &mut reports, |(), _, runtime| {
-        let setup = Session::new(codec::Outbound);
-        let hash = dope_runtime::random::HashState::new(runtime.driver(), Domain::DEFAULT);
-        let plan = plan.bind(Identity, hash);
-        let lookup = Source {
-            pending: pending.clone(),
-            failures: Gate::new(),
-        };
-        let watch = Watch(Rc::new(Trace::new()));
-        let at = runtime.driver().driver_ref().clock().now();
-        let pool = plan
-            .prepare_discovery::<_, _, _, Replace, _, Bundle<Tcp, Identity, Balanced>, 1>(
-                ingress::Plan::none(),
-                dope_manifold::service::bindings::failures::Root,
-                setup,
-                runtime.driver(),
-            )
-            .expect("install discovery connector");
-        let pool = pool.discover(lookup, watch, at);
-        let now = runtime.driver().driver_ref().clock().now();
-        let snapshot = Snapshot::<Endpoint<u32, net::SocketAddr>, 1>::empty(Revision::new(1));
-        runtime
-            .with_at_for(
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, runtime| {
+            let setup = Session::new(codec::Outbound);
+            let hash = dope_runtime::random::HashState::new(runtime.driver(), Domain::DEFAULT);
+            let plan = plan.bind(Identity, hash);
+            let lookup = Source {
+                pending: pending.clone(),
+                failures: Gate::new(),
+            };
+            let watch = Watch(Rc::new(Trace::new()));
+            let at = runtime.driver().driver_ref().clock().now();
+            let pool = plan
+                .prepare_discovery::<_, _, _, Replace, _, Bundle<Tcp, Identity, Balanced>, 1>(
+                    ingress::Plan::none(),
+                    dope_manifold::service::bindings::failures::Root,
+                    setup,
+                    runtime.driver(),
+                )
+                .expect("install discovery connector");
+            let pool = pool.discover(lookup, watch, at);
+            let now = runtime.driver().driver_ref().clock().now();
+            let snapshot = Snapshot::<Endpoint<u32, net::SocketAddr>, 1>::empty(Revision::new(1));
+            session::Session::run_at(
+                runtime,
                 Limited { inner: pool },
                 now.into(),
                 Duration::from_secs(2),
                 |_| pending.set(Some(snapshot)),
             )
             .expect("shutdown completes with ready discovery");
-    });
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert!(pending.take().is_some(), "shutdown preserves source work");
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
 }
@@ -279,8 +307,12 @@ fn idle_timeout_controls_redial() {
                 scenario_runtime,
                 [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
             );
-            let output =
-                dope_test::run_with(scenario_runtime, (), (), &mut reports, |(), _, session| {
+            let output = ().run(
+                scenario_runtime,
+                (),
+                (),
+                &mut reports,
+                |(), _, session| {
                     let scenario_host =
                         Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                             scenario_plan,
@@ -289,12 +321,16 @@ fn idle_timeout_controls_redial() {
                             session.driver(),
                         )
                         .expect("native preparation");
-                    session
-                        .with_quiesce(scenario_host, std::time::Duration::from_secs(2), |case| {
-                            dope_test::fibers::TEST.try_wait(case, &gate, 2)
-                        })
-                        .expect("application lifecycle")
-                });
+                    session::Session::run_for(
+                        session,
+                        scenario_host,
+                        std::time::Duration::from_secs(2),
+                        |case| dope_test::fibers::TEST.try_wait(case, &gate, 2),
+                    )
+                    .expect("application lifecycle")
+                },
+                |native| native.expect("native lifecycle"),
+            );
             crate::common::manifold::client::assert_reclaimed(&reports);
             output
         }

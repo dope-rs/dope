@@ -5,13 +5,13 @@ use dope_quic::{
     conn::Epoch,
     wire::frame::{self, decode::Cursor},
 };
-use dope_test::harness::peer as native;
+use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
 fn wraps_and_retires() {
     let options = Config::default().try_build().expect("transport options");
-    relay::run(
+    relay::Events::try_run(
         options,
         Duration::from_secs(10),
         |app, peer, socket, remote, handle, buffer, bound| {
@@ -52,10 +52,10 @@ fn wraps_and_retires() {
                         number
                     }
                 };
-                let acknowledgement = loop {
-                    let mut acknowledgement = None;
+                let ack = loop {
+                    let mut ack = None;
                     match socket.recv_from(buffer) {
-                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
                         result => {
                             let (len, from) = result.expect("ACK ciphertext");
                             assert_eq!(from, remote);
@@ -75,14 +75,14 @@ fn wraps_and_retires() {
                                             let largest = cursor.varint().expect("ACK largest");
                                             cursor.skip().expect("ACK delay");
                                             let count = cursor.varint().expect("ACK count");
-                                            let first_range = cursor.varint().expect("ACK first");
+                                            let range = cursor.varint().expect("ACK first");
                                             let encoded = cursor.rest();
                                             let ranges = cursor
-                                                .ranges(count, largest, first_range)
+                                                .ranges(count, largest, range)
                                                 .expect("ACK ranges");
-                                            let first_range = first_range.get();
+                                            let range = range.get();
                                             if ranges.largest() == target
-                                                && (input != 516 || first_range == 512)
+                                                && (input != 516 || range == 512)
                                             {
                                                 if input == 514 {
                                                     assert_eq!(
@@ -91,7 +91,7 @@ fn wraps_and_retires() {
                                                         &[0, 0, 0, 0x41, 0xfc],
                                                     );
                                                 }
-                                                acknowledgement = Some((first_range, count.get()));
+                                                ack = Some((range, count.get()));
                                             }
                                             if tag == frame::TYPE_ACK_ECN {
                                                 for _ in 0..3 {
@@ -137,25 +137,30 @@ fn wraps_and_retires() {
                         );
                         assert!(endpoint.inspect(handle).expect("server").2.is_ready());
                     }
-                    if let Some(acknowledgement) = acknowledgement {
+                    if let Some(ack) = ack {
                         let _ = turn.finish().expect("finish ACK observation");
-                        break acknowledgement;
+                        break ack;
                     }
                     turn.wait(bound, Duration::from_millis(10))
                         .expect("ACK wait");
                 };
                 match input {
-                    514 => assert_eq!(acknowledgement, (0, 2)),
-                    516 => assert_eq!(acknowledgement, (512, 0)),
+                    514 => assert_eq!(ack, (0, 2)),
+                    516 => assert_eq!(ack, (512, 0)),
                     517 => {
-                        assert_eq!(acknowledgement.1, 0);
-                        assert!(acknowledgement.0 < target - first);
+                        assert_eq!(ack.1, 0);
+                        assert!(ack.0 < target - first);
                     }
                     _ => {}
                 }
             }
         },
-        |result| result.expect("native driver creation and retirement"),
+        |result| {
+            result
+                .expect("native driver creation and retirement")
+                .expect("endpoint setup")
+                .expect("session retirement")
+        },
     )
     .expect("native ACK window owner");
 }

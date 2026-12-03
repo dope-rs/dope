@@ -6,7 +6,7 @@ use dope::core::driver::{
     settings::demands::slots::Slots,
 };
 use dope_fiber::{
-    abi::{Task, poll_fn},
+    abi::{PollFn, Task},
     context::Context,
     task::time::sleep::Sleep,
 };
@@ -41,7 +41,7 @@ fn sleep_admission() {
                 )
                 .expect("ready slot");
             let mut sleep = Sleep::new(core.timer(), Duration::ZERO).expect("timer slot");
-            let mut fiber = pin!(Task::new(poll_fn(|context| {
+            let mut fiber = pin!(Task::new(PollFn::new(|context| {
                 let ready = sleep.poll_sleep(&mut *context);
                 assert_eq!(sleep.poll_sleep(context), Poll::Pending);
                 ready
@@ -104,7 +104,7 @@ fn until_preserves_origin() {
                     .try_add(Duration::from_millis(millis))
                     .expect("turn time");
                 let turn = schedule.begin_at(Sample::new(now.into_raw()));
-                let mut fiber = pin!(Task::new(poll_fn(|context| {
+                let mut fiber = pin!(Task::new(PollFn::new(|context| {
                     Poll::Ready((
                         until.poll_sleep(&mut *context),
                         relative.poll_sleep(context),

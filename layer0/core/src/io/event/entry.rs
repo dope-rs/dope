@@ -1,6 +1,10 @@
 use std::mem;
 
-use crate::driver::{route, route::kind};
+use crate::{
+    Errno,
+    driver::{route, route::kind},
+    io::{Event, event::Kind, transfer::Len},
+};
 
 #[repr(C)]
 pub struct Entry<'d, C: kind::Class, T, S: route::Selection = route::Route> {
@@ -46,5 +50,11 @@ impl<'d, C: kind::Class, T: Copy, S: route::Selection> Entry<'d, C, T, S> {
 
     pub const fn into_parts(self) -> (route::Erased<'d, C, S>, T) {
         (self.target, self.value)
+    }
+}
+
+impl<'d, S: route::Selection> From<Entry<'d, kind::Send, Result<Len, Errno>, S>> for Event<'d> {
+    fn from(done: Entry<'d, kind::Send, Result<Len, Errno>, S>) -> Self {
+        Self(Kind::Send(done.erase_route()))
     }
 }

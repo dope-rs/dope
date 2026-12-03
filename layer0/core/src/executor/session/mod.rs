@@ -81,6 +81,21 @@ impl<'i, 'env: 'd, 'd: 'i, Q: executor::Startup, H, Report: crate::io::Report>
 where
     H: lending::raw::Head<'d>,
 {
+    pub fn admit<E, R, C>(
+        core: &'i mut life::Core<'env, 'd, Q, Report>,
+        head: H,
+        start: Option<clock::Deadline<'d>>,
+    ) -> StdResult<Session<'i, 'env, 'd, Q, Report, H>, Completed<'i, H::Retired, E, R, C, Q::Error>>
+    {
+        match drive::clock::sample(core.driver_ref().clock(), start) {
+            Ok(start) => Ok(Session { core, head, start }),
+            Err(error) => Err(Completed {
+                state: State::Clock(error),
+                source: marker::PhantomData,
+            }),
+        }
+    }
+
     pub fn driver(&mut self) -> &mut driver::Local<'d> {
         self.core.driver()
     }
@@ -100,13 +115,7 @@ where
     where
         A: executor::raw::App<'d>,
     {
-        self.core.execute::<drive::clock::Wall, _, _, _, _, _>(
-            self.head,
-            app,
-            self.start,
-            drive::clock::wall(),
-            run,
-        )
+        self.execute::<drive::clock::Wall, _, _, _, _>(app, drive::clock::wall(), run)
     }
 
     pub fn drive_until<A, W, E, T>(
@@ -126,13 +135,9 @@ where
         W: executor::root::Root<'d>,
         W::Output: Into<T>,
     {
-        self.core.execute::<drive::clock::Wall, _, _, _, _, _>(
-            self.head,
-            app,
-            self.start,
-            drive::clock::wall(),
-            |app| app.drive_until(wait).map(|exit| exit.map_break(Into::into)),
-        )
+        self.execute::<drive::clock::Wall, _, _, _, _>(app, drive::clock::wall(), |app| {
+            app.drive_until(wait).map(|exit| exit.map_break(Into::into))
+        })
     }
 
     pub fn with_quiesce<A, E, R>(
@@ -144,117 +149,116 @@ where
     where
         A: executor::raw::App<'d>,
     {
-        self.core
-            .execute::<drive::clock::Bound<drive::clock::Span>, _, _, _, _, _>(
-                self.head, app, self.start, timeout, run,
-            )
-    }
-}
-
-impl<'env: 'd, 'd, Q: executor::Startup, Report: crate::io::Report>
-    life::Core<'env, 'd, Q, Report>
-{
-    pub fn with_app<D, R>(
-        &mut self,
-        app: D,
-        run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
-    ) -> Result<R, Q::Error>
-    where
-        D: executor::raw::App<'d>,
-    {
-        let sample = self.sample(None).map_err(Error::Drive)?;
-        self.execute::<drive::clock::Wall, _, _, _, _, _>(
-            (),
-            app,
-            sample,
-            drive::clock::wall(),
-            run,
-        )
-        .finish_root()
+        self.execute::<drive::clock::Bound<drive::clock::Span>, _, _, _, _>(app, timeout, run)
     }
 
-    pub fn with_quiesce<D, R>(
-        &mut self,
-        app: D,
+    pub fn with_at_for<A, E, R>(
+        self,
+        app: A,
         timeout: time::Duration,
-        run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
-    ) -> Result<R, Q::Error>
+        run: impl for<'run> FnOnce(&mut App<'run, 'env, 'd, H::Joined<A>, Report, Q>) -> R,
+    ) -> Completed<
+        'i,
+        H::Retired,
+        E,
+        R,
+        H::Time<drive::clock::Bound<drive::clock::Span, clock::Deadline<'d>>>,
+        Q::Error,
+    >
     where
-        D: executor::raw::App<'d>,
+        A: executor::raw::App<'d>,
     {
-        let sample = self.sample(None).map_err(Error::Drive)?;
-        self.execute::<drive::clock::Bound<drive::clock::Span>, _, _, _, _, _>(
-            (),
+        let clock = self.core.driver_ref().clock();
+        self.execute::<drive::clock::Bound<drive::clock::Span, clock::Deadline<'d>>, _, _, _, _>(
             app,
-            sample,
-            timeout,
-            run,
-        )
-        .finish_root()
-    }
-
-    pub fn with_at_for<D, R>(
-        &mut self,
-        app: D,
-        start: clock::Deadline<'d>,
-        timeout: time::Duration,
-        run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
-    ) -> Result<R, Q::Error>
-    where
-        D: executor::raw::App<'d>,
-    {
-        let sample = self.sample(Some(start)).map_err(Error::Drive)?;
-        let clock = self.driver_ref().clock();
-        self.execute::<drive::clock::Bound<drive::clock::Span, clock::Deadline<'d>>, _, _, _, _, _>(
-            (),
-            app,
-            sample,
             (clock, timeout),
             run,
         )
-        .finish_root()
     }
 
-    pub fn drive<R>(&mut self, root: R) -> StdResult<R::Output, drive::Error>
+    fn execute<C, T, E, R, B>(
+        self,
+        app: T,
+        timeout: impl Into<C>,
+        run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, H::Joined<T>, Report, Q>) -> R,
+    ) -> Completed<'i, H::Retired, E, R, H::Time<C>, Q::Error, B>
     where
-        R: executor::boot::Root<'d>,
+        T: executor::raw::App<'d>,
+        C: drive::clock::Time,
+        Q: executor::Startup,
     {
-        let observer = self.source;
-        let state = drive::turn::scope::Boot::try_new(self).map_err(drive::Error::from);
-        drive::block::run_boot(state, root, observer)
-    }
-
-    pub fn admit<'i, H, E, R, C>(
-        &'i mut self,
-        head: H,
-        start: Option<clock::Deadline<'d>>,
-    ) -> StdResult<Session<'i, 'env, 'd, Q, Report, H>, Completed<'i, H::Retired, E, R, C, Q::Error>>
-    where
-        H: lending::raw::Head<'d>,
-    {
-        match self.sample(start) {
-            Ok(start) => Ok(Session {
-                core: self,
-                head,
-                start,
-            }),
-            Err(error) => Err(Completed {
-                state: State::Clock(error),
-                source: marker::PhantomData,
-            }),
-        }
-    }
-
-    pub fn reject<'i, H, E, R, C>(
-        &'i mut self,
-        _head: H,
-        error: E,
-    ) -> Completed<'i, H::Retired, E, R, C, Q::Error>
-    where
-        H: lending::raw::Head<'d>,
-    {
+        let Self { core, head, start } = self;
+        let backing = std::pin::pin!(executor::raw::Backing::new(&core.token, head.join(app),));
+        let mut app = core.install(start, backing.as_ref());
+        let admission = {
+            let result = 'admit: {
+                let stored = app.core.token.pin_mut(app.stored).project();
+                if let Err(error) = executor::raw::App::admit(
+                    stored.app.as_ref(),
+                    &mut driver::settings::claim::Needs::new(),
+                ) {
+                    break 'admit Err(error.into());
+                }
+                if <H::Joined<T> as executor::raw::App<'d>>::PARK {
+                    let Some(count) = executor::raw::Plan::prepare::<H::Joined<T>>(
+                        stored.park,
+                        stored.app.as_ref(),
+                    ) else {
+                        break 'admit Err(executor::InstallError::CoordinatorCountOverflow);
+                    };
+                    if let Err(error) = count.admit() {
+                        break 'admit Err(error);
+                    }
+                }
+                match Q::installed(app.core.source) {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(executor::InstallError::Startup(error)),
+                }
+            };
+            if result.is_err() {
+                executor::failed(app.core.source);
+            }
+            result
+        };
+        let state = match admission {
+            Err(cause) => {
+                let now = app.core.driver_ref().clock().now().into_raw();
+                life::Core::shutdown(&mut app, clock::Sample::new(now));
+                let (head, disarm) = life::Core::finish::<H, T>(app, true);
+                State::Install {
+                    head,
+                    cause,
+                    disarm,
+                }
+            }
+            Ok(()) => {
+                let output = run(&mut app);
+                let source = timeout.into();
+                life::Core::shutdown(&mut app, source.start());
+                match run::quiesce(&mut app, source) {
+                    Ok(()) => {
+                        let (head, disarm) = life::Core::finish::<H, T>(app, false);
+                        State::Ran {
+                            head,
+                            output,
+                            source: H::retain(source),
+                            disarm,
+                        }
+                    }
+                    Err(cause) => {
+                        let (head, disarm) = life::Core::finish::<H, T>(app, true);
+                        State::Failed {
+                            head,
+                            output,
+                            cause,
+                            disarm,
+                        }
+                    }
+                }
+            }
+        };
         Completed {
-            state: State::Rejected(error),
+            state,
             source: marker::PhantomData,
         }
     }
@@ -319,18 +323,169 @@ impl<'i, R, X> Completed<'i, (), std::convert::Infallible, R, (), X, std::conver
     }
 }
 
-impl<'env: 'd, 'd, Q, Report: crate::io::Report> life::Core<'env, 'd, Q, Report> {
-    fn sample(&self, start: Option<clock::Deadline<'d>>) -> StdResult<clock::Sample, drive::Error> {
-        let now = start.map_or_else(time::Instant::now, clock::Deadline::into_raw);
-        self.check_time(now)?;
-        Ok(clock::Sample::new(now))
+impl<'i, 'env: 'd, 'd: 'i, Q: executor::Startup, Report: crate::io::Report>
+    Session<'i, 'env, 'd, Q, Report>
+{
+    pub fn run<D, R>(
+        core: &'i mut life::Core<'env, 'd, Q, Report>,
+        app: D,
+        run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
+    ) -> Result<R, Q::Error>
+    where
+        D: executor::raw::App<'d>,
+    {
+        let sample = drive::clock::sample(core.driver_ref().clock(), None).map_err(Error::Drive)?;
+        Self {
+            core,
+            head: (),
+            start: sample,
+        }
+        .execute::<drive::clock::Wall, _, _, _, _>(app, drive::clock::wall(), run)
+        .finish_root()
     }
 
-    fn check_time(&self, now: time::Instant) -> StdResult<(), drive::Error> {
-        let current = self.driver_ref().clock().now().into_raw();
-        if now < current {
-            return Err(drive::Error::regression(now, current));
+    pub fn run_for<D, R>(
+        core: &'i mut life::Core<'env, 'd, Q, Report>,
+        app: D,
+        timeout: time::Duration,
+        run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
+    ) -> Result<R, Q::Error>
+    where
+        D: executor::raw::App<'d>,
+    {
+        let sample = drive::clock::sample(core.driver_ref().clock(), None).map_err(Error::Drive)?;
+        Self {
+            core,
+            head: (),
+            start: sample,
         }
-        Ok(())
+        .execute::<drive::clock::Bound<drive::clock::Span>, _, _, _, _>(app, timeout, run)
+        .finish_root()
+    }
+
+    pub fn run_at<D, R>(
+        core: &'i mut life::Core<'env, 'd, Q, Report>,
+        app: D,
+        start: clock::Deadline<'d>,
+        timeout: time::Duration,
+        run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
+    ) -> Result<R, Q::Error>
+    where
+        D: executor::raw::App<'d>,
+    {
+        let sample =
+            drive::clock::sample(core.driver_ref().clock(), Some(start)).map_err(Error::Drive)?;
+        let clock = core.driver_ref().clock();
+        Self {
+            core,
+            head: (),
+            start: sample,
+        }
+        .execute::<drive::clock::Bound<drive::clock::Span, clock::Deadline<'d>>, _, _, _, _>(
+            app,
+            (clock, timeout),
+            run,
+        )
+        .finish_root()
+    }
+
+    pub fn lend<O, E, R, D, C>(
+        core: &'i mut life::Core<'env, 'd, Q, Report>,
+        owner: O,
+        body: impl for<'loan> FnOnce(
+            &'loan mut life::Core<'env, 'd, Q, Report>,
+            lending::raw::Borrowed<'loan, O>,
+        ) -> (Completed<'loan, O::ParkPlan, E, R, C, Q::Error>, D),
+    ) -> (lending::Result<E, R, Q::Error>, D)
+    where
+        O: lending::Root<'d> + lending::raw::Resume<'d>,
+        C: drive::clock::Time,
+        Q: executor::Startup,
+    {
+        let mut owner = std::pin::pin!(owner);
+        let head = lending::raw::Owner::new(owner.as_mut());
+        let (Completed { state, .. }, data) = body(core, head);
+        let result = match state {
+            State::Rejected(error) => Err(lending::Error::Build(error)),
+            State::Clock(error) => Err(lending::Error::Run(Error::Drive(error))),
+            State::Ran {
+                head: park,
+                output,
+                source,
+                disarm,
+            } => {
+                let head = lending::raw::Owner::new(owner.as_mut());
+                let backing =
+                    std::pin::pin!(executor::raw::Backing::prepared(&core.token, head, park));
+                // SAFETY: child retirement left this exact head stopped; the body loan has ended.
+                let mut app = unsafe { core.resume(backing.as_ref()) };
+                match run::quiesce(&mut app, source) {
+                    Ok(()) => {
+                        let ((), cleanup) = life::Core::finish::<(), _>(app, false);
+                        run::reported(output, disarm.or(cleanup)).map_err(lending::Error::Run)
+                    }
+                    Err(cause) => {
+                        let ((), cleanup) = life::Core::finish::<(), _>(app, true);
+                        Err(lending::Error::Run(Error::Quiesce {
+                            output,
+                            drive: cause,
+                            disarm: disarm.or(cleanup),
+                        }))
+                    }
+                }
+            }
+            State::Failed {
+                head: park,
+                output,
+                cause,
+                disarm,
+            } => {
+                let head = lending::raw::Owner::new(owner.as_mut());
+                let backing =
+                    std::pin::pin!(executor::raw::Backing::prepared(&core.token, head, park));
+                // SAFETY: child retirement left this exact head stopped; the body loan has ended.
+                let app = unsafe { core.resume(backing.as_ref()) };
+                let ((), cleanup) = life::Core::finish::<(), _>(app, true);
+                Err(lending::Error::Run(Error::Quiesce {
+                    output,
+                    drive: cause,
+                    disarm: disarm.or(cleanup),
+                }))
+            }
+            State::Install {
+                head: park,
+                cause,
+                disarm,
+            } => {
+                let head = lending::raw::Owner::new(owner.as_mut());
+                let backing =
+                    std::pin::pin!(executor::raw::Backing::prepared(&core.token, head, park));
+                // SAFETY: failed child admission retired native work before the body loan ended.
+                let app = unsafe { core.resume(backing.as_ref()) };
+                let ((), cleanup) = life::Core::finish::<(), _>(app, true);
+                Err(lending::Error::Run(Error::Install {
+                    cause,
+                    disarm: disarm.or(cleanup),
+                }))
+            }
+        };
+        (result, data)
+    }
+}
+
+impl<'i, H, E, R, C, X> Completed<'i, H, E, R, C, X> {
+    pub fn reject<'env: 'd, 'd: 'i, Q, Report, T>(
+        _core: &'i mut life::Core<'env, 'd, Q, Report>,
+        _head: T,
+        error: E,
+    ) -> Self
+    where
+        T: lending::raw::Head<'d, Retired = H>,
+        Q: executor::Startup<Error = X>,
+    {
+        Self {
+            state: State::Rejected(error),
+            source: marker::PhantomData,
+        }
     }
 }

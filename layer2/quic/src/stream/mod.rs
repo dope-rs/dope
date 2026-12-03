@@ -27,6 +27,38 @@ pub mod release;
 pub(crate) mod retain;
 pub mod send;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Charge {
+    pub wire_bytes: usize,
+    pub resident_bytes: usize,
+    pub segments: usize,
+}
+
+impl Charge {
+    pub(crate) fn for_buffer(buffer: &send::Buffer<'_>) -> Self {
+        if buffer.is_empty() {
+            return Self::default();
+        }
+        Self {
+            wire_bytes: buffer.len(),
+            resident_bytes: buffer.resident(),
+            segments: buffer.segments(),
+        }
+    }
+
+    /// Allocation-free lower bound for the borrowed-send convenience path.
+    pub(crate) fn for_copy(bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            return Self::default();
+        }
+        Self {
+            wire_bytes: bytes.len(),
+            resident_bytes: usize::from(bytes.len() > INLINE_SEND_CAPACITY) * bytes.len(),
+            segments: 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Capacity {
     Allocation {
@@ -177,7 +209,9 @@ pub(crate) fn try_copied_range(
 }
 
 fn try_owned_range(mut bytes: Vec<u8>, range: ops::Range<usize>) -> Result<Vec<u8>, Capacity> {
-    buffer::raw::Store::project(buffer::raw::Input::try_select(&mut bytes, range).map_err(Capacity::Range)?);
+    buffer::raw::Store::project(
+        buffer::raw::Input::try_select(&mut bytes, range).map_err(Capacity::Range)?,
+    );
     Ok(bytes)
 }
 
@@ -370,7 +404,9 @@ impl<'d, const ADAPTIVE: bool> Retain<'d> for RecvBuffer<'d, ADAPTIVE> {
     fn try_retain(&mut self) -> Result<storage::Shared<resident::State<'d>>, alloc::Exhausted> {
         match &mut self.storage {
             RecvStorage::Owned(bytes) => bytes.try_retain(),
-            RecvStorage::Compact(bytes) => Ok(storage::Shared::<resident::State<'_>>::from(mem::take(bytes))),
+            RecvStorage::Compact(bytes) => Ok(storage::Shared::<resident::State<'_>>::from(
+                mem::take(bytes),
+            )),
             RecvStorage::Retained(bytes) => Ok(mem::take(bytes)),
         }
     }
@@ -382,8 +418,12 @@ impl<'d, const ADAPTIVE: bool> Retain<'d> for RecvBuffer<'d, ADAPTIVE> {
 unsafe impl<'d, const ADAPTIVE: bool> data::raw::StableOwner<'d> for RecvBuffer<'d, ADAPTIVE> {}
 
 const _: () = {
-    assert!(mem::size_of::<storage::Shared<resident::State<'static>>>() == 4 * mem::size_of::<usize>());
-    assert!(mem::align_of::<storage::Shared<resident::State<'static>>>() == mem::align_of::<usize>());
+    assert!(
+        mem::size_of::<storage::Shared<resident::State<'static>>>() == 4 * mem::size_of::<usize>()
+    );
+    assert!(
+        mem::align_of::<storage::Shared<resident::State<'static>>>() == mem::align_of::<usize>()
+    );
     assert!(mem::size_of::<RecvBuffer<'static>>() == 4 * mem::size_of::<usize>());
 };
 const _: () = {

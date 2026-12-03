@@ -1,5 +1,6 @@
 //! Connection-owned stream send queue.
 
+use crate::stream::Charge;
 use o3::depot::index::Initialized;
 
 use crate::{
@@ -16,19 +17,24 @@ use crate::{
             },
         },
     },
-    stream::outbound::{self, chunk},
-    wire::varint,
+    proto::param,
+    stream::{
+        outbound::{self, chunk},
+        send,
+    },
+    wire::{stream::Direction, varint},
 };
 pub(in crate::conn) use credit::Credit;
 pub(in crate::conn) use entry::Entry;
 pub(in crate::conn) use error::Error;
-use o3::depot;
 use o3::depot::queue::pool;
+use o3::{alloc::VecExt as _, buffer::storage::inline, depot};
 use resident::slot::{self, plane, store};
-use std::mem;
+use send::admit;
+use std::{mem, num::NonZero};
 use store::Pool;
 
-mod budget;
+pub(in crate::conn::stream) mod budget;
 mod credit;
 mod entry;
 mod error;
@@ -59,8 +65,8 @@ const BIDI: u8 = 1 << 2;
 const UNI: u8 = 1 << 3;
 pub(super) const ADVISORY: u8 = 1 << 4;
 
-pub(super) fn stream_wait(direction: crate::wire::stream::Direction) -> u8 {
-    *direction.bind(&[BIDI, UNI])
+pub(super) fn mask(dir: Direction) -> u8 {
+    *dir.bind(&[BIDI, UNI])
 }
 
 pub(in crate::conn) struct StopImpact {
@@ -71,7 +77,7 @@ pub(in crate::conn) struct StopImpact {
 }
 
 impl StopImpact {
-    pub(super) const NONE: Self = Self {
+    pub(in crate::conn::stream) const NONE: Self = Self {
         key: None,
         active: false,
         event_slots: 0,
@@ -107,102 +113,15 @@ impl Handle {
 }
 
 pub(in crate::conn) struct Map<'d> {
-    pub(super) core: Core,
-    pub(super) data: Data<'d>,
+    pub(in crate::conn) core: Core,
+    pub(in crate::conn) data: Data<'d>,
 }
 
 type Core = Pool<Side, queue::Entry, (), plane::RoundRobin<Side>>;
 type Slot<'a, P = ()> = store::Occupied<'a, Side, queue::Entry, (), plane::RoundRobin<Side>, P>;
 
-impl Core {
-    pub(super) fn try_prepared(
-        &mut self,
-        id: Id,
-        key: Option<resident::Key>,
-        credit: varint::VarInt,
-        mode: Preparation,
-        table: &mut Table,
-    ) -> Result<Option<(resident::Key, Slot<'_>)>, stream::Error> {
-        let side = match key {
-            Some(key) => match table
-                .side::<true>()
-                .try_exact(resident::Local::new(id.0.id(), key))
-            {
-                Ok(side) => side,
-                Err(_) => return Ok(None),
-            },
-            None => table.side::<true>().claim(id.0.id()),
-        };
-        match side {
-            sides::Entry::Occupied(resident) => {
-                let key = resident.key();
-                let entry = self
-                    .bind_at(resident.slot())
-                    .ok_or(stream::Error::Capacity)?;
-                Ok(Some((key, entry)))
-            }
-            sides::Entry::Vacant(vacant) if matches!(mode, Preparation::Create) => {
-                self.try_insert(vacant, id, credit).map(Some)
-            }
-            sides::Entry::Vacant(vacant) => {
-                vacant.release();
-                Ok(None)
-            }
-            sides::Entry::Unavailable if matches!(mode, Preparation::Live) => Ok(None),
-            sides::Entry::Unavailable => Err(stream::Error::Capacity),
-        }
-    }
-
-    pub(super) fn try_live(
-        &mut self,
-        local: resident::Local,
-        credit: varint::VarInt,
-        mode: Preparation,
-        table: &mut Table,
-    ) -> Result<Option<Slot<'_>>, resident::Error> {
-        match table
-            .side::<true>()
-            .try_exact(local)
-            .map_err(resident::Error::Stale)?
-        {
-            sides::Entry::Occupied(resident) => {
-                let entry = self
-                    .bind_at(resident.slot())
-                    .ok_or(resident::Error::Stream(stream::Error::Capacity))?;
-                Ok(Some(entry))
-            }
-            sides::Entry::Vacant(vacant) if matches!(mode, Preparation::Create) => {
-                let (_, entry) = self
-                    .try_insert(vacant, Id::new(local.id()), credit)
-                    .map_err(resident::Error::Stream)?;
-                Ok(Some(entry))
-            }
-            sides::Entry::Vacant(vacant) => {
-                vacant.release();
-                Ok(None)
-            }
-            sides::Entry::Unavailable => Err(resident::Error::Stream(stream::Error::Capacity)),
-        }
-    }
-
-    fn try_insert(
-        &mut self,
-        vacant: sides::Vacant<'_, true>,
-        id: Id,
-        credit: varint::VarInt,
-    ) -> Result<(resident::Key, Slot<'_>), stream::Error> {
-        let Some(entry) = self.vacant(id.0).insert(credit) else {
-            vacant.release();
-            return Err(stream::Error::Capacity);
-        };
-        let key = vacant.key();
-        vacant.bind(entry.handle());
-        Ok((key, entry))
-    }
-}
-
 #[repr(C)]
-pub(super) struct Data<'d> {
+pub(in crate::conn) struct Data<'d> {
     lanes: pool::Lanes<chunk::Node<'d>>,
     pub(in crate::conn::stream::state::transmit) pending: usize,
     buffers: outbound::BufferCache,
@@ -214,8 +133,8 @@ pub(super) struct Data<'d> {
 }
 
 impl<'d> Data<'d> {
-    fn reconcile(&mut self, work: Work) -> bool {
-        match work {
+    fn reconcile<P>(&mut self, work: Work, slot: &mut Slot<'_, P>) {
+        let active = match work {
             Work::Ready => {
                 self.dirty = true;
                 true
@@ -228,7 +147,8 @@ impl<'d> Data<'d> {
                 self.waiting |= reason;
                 false
             }
-        }
+        };
+        slot.set_active(active);
     }
 }
 
@@ -245,6 +165,90 @@ impl Preparation {
             Self::Create
         }
     }
+}
+
+pub(in crate::conn::stream) fn prepare<'a>(
+    core: &'a mut Core,
+    id: Id,
+    key: Option<resident::Key>,
+    credit: varint::VarInt,
+    mode: Preparation,
+    table: &mut Table,
+) -> Result<Option<(resident::Key, Slot<'a>)>, stream::Error> {
+    let side = match key {
+        Some(key) => match table
+            .side::<true>()
+            .try_exact(resident::Local::new(id.0.id(), key))
+        {
+            Ok(side) => side,
+            Err(_) => return Ok(None),
+        },
+        None => table.side::<true>().claim(id.0.id()),
+    };
+    match side {
+        sides::Entry::Occupied(resident) => {
+            let key = resident.key();
+            let entry = core
+                .bind_at(resident.slot())
+                .ok_or(stream::Error::Capacity)?;
+            Ok(Some((key, entry)))
+        }
+        sides::Entry::Vacant(vacant) if matches!(mode, Preparation::Create) => {
+            insert(core, vacant, id, credit).map(Some)
+        }
+        sides::Entry::Vacant(vacant) => {
+            vacant.release();
+            Ok(None)
+        }
+        sides::Entry::Unavailable if matches!(mode, Preparation::Live) => Ok(None),
+        sides::Entry::Unavailable => Err(stream::Error::Capacity),
+    }
+}
+
+pub(super) fn live<'a>(
+    core: &'a mut Core,
+    local: resident::Local,
+    credit: varint::VarInt,
+    mode: Preparation,
+    table: &mut Table,
+) -> Result<Option<Slot<'a>>, resident::Error> {
+    match table
+        .side::<true>()
+        .try_exact(local)
+        .map_err(resident::Error::Stale)?
+    {
+        sides::Entry::Occupied(resident) => {
+            let entry = core
+                .bind_at(resident.slot())
+                .ok_or(resident::Error::Stream(stream::Error::Capacity))?;
+            Ok(Some(entry))
+        }
+        sides::Entry::Vacant(vacant) if matches!(mode, Preparation::Create) => {
+            let (_, entry) = insert(core, vacant, Id::new(local.id()), credit)
+                .map_err(resident::Error::Stream)?;
+            Ok(Some(entry))
+        }
+        sides::Entry::Vacant(vacant) => {
+            vacant.release();
+            Ok(None)
+        }
+        sides::Entry::Unavailable => Err(resident::Error::Stream(stream::Error::Capacity)),
+    }
+}
+
+fn insert<'a>(
+    core: &'a mut Core,
+    vacant: sides::Vacant<'_, true>,
+    id: Id,
+    credit: varint::VarInt,
+) -> Result<(resident::Key, Slot<'a>), stream::Error> {
+    let Some(entry) = core.vacant(id.0).insert(credit) else {
+        vacant.release();
+        return Err(stream::Error::Capacity);
+    };
+    let key = vacant.key();
+    vacant.bind(entry.handle());
+    Ok((key, entry))
 }
 
 impl<'d> Map<'d> {
@@ -272,6 +276,114 @@ impl<'d> Map<'d> {
                 readmit: 0,
             },
         })
+    }
+
+    pub(in crate::conn::stream::state::transmit) fn copy(
+        &mut self,
+        id: stream::Id,
+        bytes: &[u8],
+        params: Option<&param::Set>,
+        relative: streams::Relative,
+        registry: &mut Table,
+    ) -> Result<(), stream::Error> {
+        use o3::depot::capacity::Shortage;
+
+        let Self { core, data } = self;
+        let mut charge;
+        let entry = match registry.find::<true>(id) {
+            Some((_, slot)) => {
+                let entry = match core.bind_at(slot) {
+                    Some(entry) => entry,
+                    None => {
+                        if relative.is_local() {
+                            return Err(stream::Error::Discarded(admit::Cause::Retired));
+                        }
+                        data.budget.admit(Charge::for_copy(bytes))?;
+                        return Err(stream::Error::Capacity);
+                    }
+                };
+                entry.get().open().map_err(stream::Error::Discarded)?;
+                charge = Charge::for_copy(bytes);
+                data.budget.admit(charge)?;
+                entry
+            }
+            None => {
+                if relative.is_local() {
+                    return Err(stream::Error::Discarded(admit::Cause::Retired));
+                }
+                charge = Charge::for_copy(bytes);
+                data.budget.admit(charge)?;
+                let credit = Entry::limit(params, relative);
+                let Some((_, entry)) = prepare(
+                    core,
+                    Id::new(id),
+                    None,
+                    credit,
+                    Preparation::Create,
+                    registry,
+                )?
+                else {
+                    return Err(stream::Error::Discarded(admit::Cause::Retired));
+                };
+                entry
+            }
+        };
+        let mut occupied = Occupied { entry, data };
+        let (_, entry, mut chunks, pending, budget, buffers) = occupied.split();
+        let Some(append) = entry.pending.try_extend(bytes.len() as u64) else {
+            return Err(stream::Error::ValueOutOfRange);
+        };
+        let Some(next) = pending.checked_add(bytes.len()) else {
+            return Err(stream::Error::ValueOutOfRange);
+        };
+        let Some(vacant) = chunks.vacant() else {
+            return Err(stream::Error::Chunks(Shortage {
+                requested: NonZero::<usize>::MIN,
+                available: 0,
+            }));
+        };
+        match inline::Bytes::from_slice(bytes) {
+            Ok(buffer) => vacant.append(send::Buffer::Inline(buffer)),
+            Err(_) => {
+                let fitting = buffers
+                    .slots
+                    .iter_mut()
+                    .filter(|slot| {
+                        slot.as_ref()
+                            .is_some_and(|buffer| buffer.capacity() >= bytes.len())
+                    })
+                    .min_by_key(|slot| slot.as_ref().map(Vec::capacity));
+                let mut buffer = match fitting.and_then(Option::take) {
+                    Some(buffer) => buffer,
+                    None => match Vec::try_new(bytes.len()) {
+                        Ok(buffer) => buffer,
+                        Err(error) => {
+                            return Err(stream::Error::Allocation {
+                                error,
+                                requested: bytes.len(),
+                            });
+                        }
+                    },
+                };
+                charge.resident_bytes = buffer.capacity();
+                // SAFETY: the selected cached capacity or fresh exact allocation
+                // covers bytes.len(). This exclusive owner is disjoint from the
+                // input; replacing u8 needs no destruction. Copy initializes the
+                // prefix before its length and final slot are published.
+                unsafe {
+                    buffer
+                        .as_mut_ptr()
+                        .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                    buffer.set_len(bytes.len());
+                }
+                vacant.append(send::Buffer::Copied(send::Copied(buffer)));
+            }
+        }
+        budget.commit(charge, buffers);
+        entry.append(append, send::Boundary::More);
+        *pending = next;
+        occupied.refresh(true);
+        Ok(())
     }
 
     pub(in crate::conn) fn find(&self, id: stream::Id, registry: &Table) -> Option<&queue::Entry> {
@@ -322,24 +434,12 @@ impl<'d> Map<'d> {
         self.core.available()
     }
 
-    pub(in crate::conn) fn wire_bytes(&self) -> usize {
-        self.data.budget.used.wire_bytes
-    }
-
-    pub(in crate::conn) fn resident(&self) -> usize {
-        self.data.budget.used.resident_bytes + self.data.buffers.resident()
-    }
-
-    pub(in crate::conn) fn active_bytes(&self) -> usize {
-        self.data.budget.used.resident_bytes
+    pub(in crate::conn) fn charge(&self) -> &Charge {
+        &self.data.budget.used
     }
 
     pub(in crate::conn) fn cached(&self) -> usize {
         self.data.buffers.resident()
-    }
-
-    pub(in crate::conn) fn segments(&self) -> usize {
-        self.data.budget.used.segments
     }
 
     pub(in crate::conn::stream::state::transmit) fn wake(&mut self, reason: u8) {
@@ -349,15 +449,15 @@ impl<'d> Map<'d> {
     pub(in crate::conn::stream::state::transmit) fn has_work(
         &self,
         control: &control::Pending,
-        can_control: bool,
+        permit: bool,
     ) -> bool {
         self.data.readmit != 0
             || self.data.recheck
             || (self.core.length() != 0
                 && (self.data.dirty
                     || (self.data.waiting & CONTROL != 0
-                        && can_control
-                        && control.available().raw() != 0)))
+                        && permit
+                        && control.storage.available().raw() != 0)))
     }
 
     pub(in crate::conn::stream::state::transmit) fn retain(
@@ -365,39 +465,36 @@ impl<'d> Map<'d> {
         window: &[Handle],
         peer: &peer::Peer,
         control: &control::Pending,
-        can_control: bool,
+        permit: bool,
     ) {
         for handle in window {
             let Some(mut entry) = self.core.occupied(handle.0) else {
                 continue;
             };
-            let active = self
-                .data
-                .reconcile(entry.get().work(peer, control, can_control));
-            entry.set_active(active);
+            self.data
+                .reconcile(entry.get().work(peer, control, permit), &mut entry);
         }
     }
 
     pub(in crate::conn::stream::state::transmit) fn snapshot(
         &mut self,
         out: &mut Vec<Handle>,
-        remaining: &mut u32,
+        left: &mut u32,
         control: &mut control::Pending,
         peer: &peer::Peer,
         mut quota: usize,
-        can_control: bool,
+        permit: bool,
         admit: &stream::Local,
     ) -> Result<(), control::Admission> {
         let local = admit.next[0].initiator();
         let allowed = admit.all_allowed();
         out.clear();
-        if self.data.waiting & CONTROL != 0 && can_control && control.available().raw() != 0 {
+        if self.data.waiting & CONTROL != 0 && permit && control.storage.available().raw() != 0 {
             self.data.dirty = true;
             self.data.waiting &= !CONTROL;
         }
         if self.data.readmit == 0 && mem::take(&mut self.data.recheck) {
             self.data.readmit = self.core.slot_count();
-            // Visited blockers republish reasons; unvisited slots see the latest limits.
             self.data.waiting = 0;
         }
         let recheck = self
@@ -410,26 +507,24 @@ impl<'d> Map<'d> {
                 continue;
             };
             if allowed || admit.allows(streams::Relative::new(entry.id(), local)) {
-                let active = self
-                    .data
-                    .reconcile(entry.get().work(peer, control, can_control));
-                entry.set_active(active);
+                self.data
+                    .reconcile(entry.get().work(peer, control, permit), &mut entry);
             } else {
-                self.data.waiting |= stream_wait(entry.id().direction());
+                self.data.waiting |= mask(entry.id().direction());
                 entry.set_active(false);
             }
         }
-        if *remaining == 0 {
+        if *left == 0 {
             if !mem::take(&mut self.data.dirty) {
                 return Ok(());
             }
-            *remaining = self.core.restart();
+            *left = self.core.restart();
         }
-        quota = quota.min(control.available().get());
-        let work = (*remaining as usize).min(conn::STREAM_SCHEDULE_WORK_LIMIT);
+        quota = quota.min(control.storage.available().get());
+        let work = (*left as usize).min(conn::STREAM_SCHEDULE_WORK_LIMIT);
         for _ in 0..work {
             let Some(mut active) = self.core.active() else {
-                *remaining = 0;
+                *left = 0;
                 break;
             };
             let id = active.id();
@@ -441,8 +536,8 @@ impl<'d> Map<'d> {
                         true
                     }
                     Some(_) => {
-                        if can_control {
-                            if control.available().raw() == 0 {
+                        if permit {
+                            if control.storage.available().raw() == 0 {
                                 self.data.waiting |= CONTROL;
                             } else {
                                 self.data.dirty = true;
@@ -456,16 +551,16 @@ impl<'d> Map<'d> {
                     }
                 }
             } else {
-                self.data.waiting |= stream_wait(id.direction());
+                self.data.waiting |= mask(id.direction());
                 true
             };
             let wrapped = active.advance();
             if remove {
                 active.deactivate();
             }
-            *remaining -= 1;
+            *left -= 1;
             if wrapped {
-                *remaining = 0;
+                *left = 0;
                 break;
             }
         }

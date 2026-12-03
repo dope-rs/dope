@@ -1,3 +1,5 @@
+use dope::core::executor::Build as _;
+use dope::core::{executor::session::Session, io::event::Dispatch};
 use std::{
     cell::{Cell, RefCell},
     convert::Infallible,
@@ -15,7 +17,8 @@ use crate::common::{fiber::Peer, native, state};
 use dope::core::{
     driver::{
         self,
-        life::{self, finish},
+        life::{self, creation::Cause, finish},
+        result::{SubmitCause, SubmitError},
         retained::flight,
         route::indices::SlotIndex,
         route::{self, Epoch, KeyTag, kind},
@@ -35,13 +38,13 @@ use dope::manifold::{
         receive::{self, limits},
     },
     network::{
-        connection::egress::exec,
+        connection::egress::{Pending, exec},
         listener::{
             self,
             config::Config,
             conn::{
                 self,
-                write::{body, Deferred},
+                write::{Deferred, body},
             },
             handler::{self, failures},
             topology::Layout,
@@ -112,6 +115,8 @@ pub enum Error {
     Retain(hold::Error),
     Cursor(scope::Error),
     Body(body::Failure),
+    Submit(SubmitError),
+    Admit(body::Error),
     Drive(fibers::Run),
     Target(usize),
     Response(usize),
@@ -225,7 +230,11 @@ impl<'d> Seen<'d> {
 
 impl Progress for Seen<'_> {
     fn hits(&self) -> u32 {
-        let count = self.links.iter().filter(|link| link.id.get().is_some()).count();
+        let count = self
+            .links
+            .iter()
+            .filter(|link| link.id.get().is_some())
+            .count();
         (count as u32).saturating_add(self.errors.borrow().len() as u32)
     }
 }
@@ -270,11 +279,13 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
         link.target.set(Some(conn.wake_target()));
         receive::Outcome::Continue
     }
-    fn is_blocked(self: Pin<&Self>, _: &bool, _: conn::Ref<'_, 'w, 'd, Route, Wire>) -> bool {
+    fn is_blocked(
+        self: Pin<&Self>,
+        _: &bool,
+        _: conn::Ref<'_, 'w, 'd, Route, Wire>,
+        _: Pending,
+    ) -> bool {
         self.seen.scoped.blocked.get()
-    }
-    fn can_receive(self: Pin<&Self>, _: &bool, _: conn::Ref<'_, 'w, 'd, Route, Wire>) -> bool {
-        true
     }
     fn activate(
         self: Pin<&mut Self>,
@@ -299,17 +310,24 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
                             admitted += 1;
                         }
                         Err(error) => {
-                            assert_eq!(error.cause(), driver::result::SubmitCause::Full);
+                            if error.cause() != SubmitCause::Full {
+                                this.seen.errors.borrow_mut().push(Error::Submit(error));
+                            }
                             break;
                         }
                     }
                 }
-                assert!(admitted < 513);
+                if admitted >= 513 {
+                    this.seen.errors.borrow_mut().push(Error::Send);
+                }
                 this.seen.pressure.admitted.set(admitted);
             }
-            assert_eq!(conn.negotiated_protocol(), Poll::Ready(None));
+            if conn.negotiated_protocol() != Poll::Ready(None) {
+                this.seen.errors.borrow_mut().push(Error::Receive);
+            }
             conn.shutdown();
-            *used = this.seen.case != Case::Close || this.seen.links[index].output.started.hits() != 0;
+            *used =
+                this.seen.case != Case::Close || this.seen.links[index].output.started.hits() != 0;
             this.seen.links[index].output.started.hit();
             return;
         }
@@ -327,7 +345,8 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
             }
         };
         let mut space = MaybeUninit::uninit();
-        let value = slot::raw::Vacant::new(&mut space).insert((body, if index == 0 { 17 } else { 23 }));
+        let value =
+            slot::raw::Vacant::new(&mut space).insert((body, if index == 0 { 17 } else { 23 }));
         match conn.admit(value, driver) {
             Ok(()) => {
                 *used = true;
@@ -339,13 +358,17 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
             Err(rejected) => {
                 let (value, error) = rejected.into_parts();
                 let (body, tag) = value.into_inner();
-                assert_eq!(tag, if index == 0 { 17 } else { 23 });
-                assert_eq!(body.as_inner().as_ref().as_ptr(), this.seen.links[index].output.address.get());
+                if tag != if index == 0 { 17 } else { 23 } {
+                    this.seen.errors.borrow_mut().push(Error::Tag);
+                }
+                if body.as_inner().as_ref().as_ptr() != this.seen.links[index].output.address.get()
+                {
+                    this.seen.errors.borrow_mut().push(Error::Response(index));
+                }
                 this.bodies[index] = Some(body.into_inner());
-                assert!(matches!(
-                    error,
-                    body::Error::Deferred(Deferred::Capacity)
-                ));
+                if !matches!(error, body::Error::Deferred(Deferred::Capacity)) {
+                    this.seen.errors.borrow_mut().push(Error::Admit(error));
+                }
                 this.seen.delayed.deferred.hit();
             }
         }
@@ -358,17 +381,25 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
         status: handler::Disposition,
     ) {
         let index = id.index().into_usize();
-        assert_eq!(tag, if index == 0 { 17 } else { 23 });
-        assert_eq!(body.as_ref().as_ptr(), self.seen.links[index].output.address.get());
-        assert_eq!(self.seen.links[index].output.returned.hits(), 0);
+        if tag != if index == 0 { 17 } else { 23 } {
+            self.seen.errors.borrow_mut().push(Error::Tag);
+        }
+        if body.as_ref().as_ptr() != self.seen.links[index].output.address.get()
+            || self.seen.links[index].output.returned.hits() != 0
+        {
+            self.seen.errors.borrow_mut().push(Error::Response(index));
+        }
         if self.seen.case == Case::Partial && index == 0 {
-            assert_eq!(body.len(), PARTIAL_BYTES);
-            assert!(body.as_ref().iter().all(|byte| *byte == b'x'));
-            assert_eq!(body.resident(), PARTIAL_BYTES);
-            assert_eq!(self.budget.resident(), PARTIAL_BYTES);
-            assert!(matches!(status, handler::Disposition::Closed));
-        } else {
-            assert!(matches!(status, handler::Disposition::Sent));
+            if body.len() != PARTIAL_BYTES
+                || !body.as_ref().iter().all(|byte| *byte == b'x')
+                || body.resident() != PARTIAL_BYTES
+                || self.budget.resident() != PARTIAL_BYTES
+                || !matches!(status, handler::Disposition::Closed)
+            {
+                self.seen.errors.borrow_mut().push(Error::Response(index));
+            }
+        } else if !matches!(status, handler::Disposition::Sent) {
+            self.seen.errors.borrow_mut().push(Error::Response(index));
         }
         self.seen.links[index].output.returned.hit();
     }
@@ -391,27 +422,35 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
     {
         let seen = self.seen;
         let index = conn.id().index().into_usize();
-        assert_eq!(conn.negotiated_protocol(), Poll::Ready(None));
+        if conn.negotiated_protocol() != Poll::Ready(None) {
+            seen.errors.borrow_mut().push(Error::Receive);
+        }
         while let Some(head) = input.head() {
             let bytes = head.input();
             let bytes = bytes.as_ref();
             let staged = seen.case == Case::Scoped && bytes == FIRST;
-            if staged || seen.case == Case::Scoped
-                && bytes == b"second tail" && bytes.as_ptr() == seen.scoped.native.get()
+            if staged
+                || seen.case == Case::Scoped
+                    && bytes == b"second tail"
+                    && bytes.as_ptr() == seen.scoped.native.get()
             {
-                if staged {
-                    assert_ne!(bytes.as_ptr(), seen.scoped.native.get());
+                if staged && bytes.as_ptr() == seen.scoped.native.get() {
+                    seen.errors.borrow_mut().push(Error::Staging);
                 }
                 let mut saved = MaybeUninit::<Body<'d>>::uninit();
                 if let Err(error) = hold::raw::Retain::try_retain(
-                    buffer::View::new(head.input()), head.budget(), &mut saved,
+                    buffer::View::new(head.input()),
+                    head.budget(),
+                    &mut saved,
                 ) {
                     seen.errors.borrow_mut().push(Error::Retain(error));
                     return Err(head.defer());
                 }
                 // SAFETY: successful retention initialized this exact output once.
                 let saved = unsafe { saved.assume_init() };
-                assert_eq!(saved.as_ref().as_ptr(), bytes.as_ptr());
+                if saved.as_ref().as_ptr() != bytes.as_ptr() {
+                    seen.errors.borrow_mut().push(Error::Staging);
+                }
                 if staged {
                     *seen.scoped.retained.borrow_mut() = saved.try_owned().map(Some);
                     seen.scoped.staged.hit();
@@ -427,13 +466,17 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
                         seen.links[index].input.ready.hit();
                         return Err(head.defer());
                     }
-                    assert_eq!(bytes.as_ptr(), seen.scoped.sibling.get());
+                    if bytes.as_ptr() != seen.scoped.sibling.get() {
+                        seen.errors.borrow_mut().push(Error::Staging);
+                    }
                     seen.scoped.replayed.hit();
                 } else {
                     if seen.case == Case::Scoped {
-                        assert!(bytes == AFTER || bytes == b"second tail" || bytes == b"B");
-                    } else {
-                        assert!(bytes.iter().all(|byte| *byte == b'A' + index as u8));
+                        if bytes != AFTER && bytes != b"second tail" && bytes != b"B" {
+                            seen.errors.borrow_mut().push(Error::Receive);
+                        }
+                    } else if !bytes.iter().all(|byte| *byte == b'A' + index as u8) {
+                        seen.errors.borrow_mut().push(Error::Receive);
                     }
                     let count = &seen.links[index].input.bytes;
                     count.set(count.get() + bytes.len());
@@ -470,12 +513,22 @@ impl<'a, 'w, 'd: 'w> failures::Policy<'w, 'd, App<'a, 'd>, Route> for App<'a, 'd
         conn: Ctx<'_, 'w, 'd>,
         error: terminal::Error<'w, Wire>,
     ) {
-        assert!(app.seen.case == Case::Failed && conn.id().index().into_usize() == 0);
-        assert_eq!(conn.negotiated_protocol(), Poll::Ready(None));
-        assert!(matches!(
-            error.into_parts(),
-            (dope_tls::Error::Tls(rustls::Error::DecryptError), None)
-        ));
+        if app.seen.case != Case::Failed || conn.id().index().into_usize() != 0 {
+            app.seen.errors.borrow_mut().push(Error::Receive);
+        }
+        if conn.negotiated_protocol() != Poll::Ready(None) {
+            app.seen.errors.borrow_mut().push(Error::Receive);
+        }
+        match error.into_parts() {
+            (dope_tls::Error::Tls(rustls::Error::DecryptError), None) => {}
+            (cause, closing) => {
+                let mut errors = app.seen.errors.borrow_mut();
+                errors.push(Error::Tls(cause));
+                if let Some(cause) = closing {
+                    errors.push(Error::Tls(cause));
+                }
+            }
+        }
         app.seen.failures.hit();
     }
 }
@@ -507,9 +560,9 @@ impl<'w, 'd: 'w> Observed<'_, '_, 'w, 'd> {
         if let Some(done) = this.pending.take() {
             let mut space = MaybeUninit::uninit();
             let done = done.dispatch(slot::raw::Vacant::new(&mut space));
-            assert!(
-                executor::raw::App::dispatch(this.listener, done, turn, &mut *driver).is_continue()
-            );
+            if executor::raw::App::dispatch(this.listener, done, turn, &mut *driver).is_break() {
+                this.seen.errors.borrow_mut().push(Error::Send);
+            }
             this.seen.links[0].output.applied.hit();
         }
     }
@@ -580,10 +633,10 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let mut sent = None;
         match done.as_ref() {
@@ -597,17 +650,13 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
                     drop(done.into_event());
                     return ControlFlow::Continue(());
                 }
-                let index = this
-                    .seen
-                    .links
-                    .iter()
-                    .position(|link| {
-                        link.id.get().is_some_and(|id| {
-                            id.target()
-                                .operation::<kind::Send>()
-                                .matches(item.token().erase_route())
-                        })
-                    });
+                let index = this.seen.links.iter().position(|link| {
+                    link.id.get().is_some_and(|id| {
+                        id.target()
+                            .operation::<kind::Send>()
+                            .matches(item.token().erase_route())
+                    })
+                });
                 let Some(index) = index else {
                     this.seen.errors.borrow_mut().push(Error::Send);
                     return executor::raw::App::dispatch(this.listener, done, turn, &mut *driver);
@@ -617,8 +666,19 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
                     count.set(count.get() + bytes.into_raw());
                 }
                 this.seen.links[index].output.count.ready.hit();
-                if index == 0 && this.seen.delayed.at.get() == Some(this.seen.links[index].output.count.ready.hits()) {
-                    assert!(this.pending.is_none());
+                if index == 0
+                    && this.seen.delayed.at.get()
+                        == Some(this.seen.links[index].output.count.ready.hits())
+                {
+                    if this.pending.is_some() {
+                        this.seen.errors.borrow_mut().push(Error::Send);
+                        return executor::raw::App::dispatch(
+                            this.listener,
+                            done,
+                            turn,
+                            &mut *driver,
+                        );
+                    }
                     *this.pending = Some(done.retain().0);
                     this.seen.delayed.at.set(None);
                     this.seen.delayed.held.hit();
@@ -628,17 +688,13 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
             }
             event::Kind::RecvData(item) => {
                 let bytes = item.value();
-                let index = this
-                    .seen
-                    .links
-                    .iter()
-                    .position(|link| {
-                        link.id.get().is_some_and(|id| {
-                            id.target()
-                                .operation::<kind::Recv>()
-                                .matches(item.token().erase_route())
-                        })
-                    });
+                let index = this.seen.links.iter().position(|link| {
+                    link.id.get().is_some_and(|id| {
+                        id.target()
+                            .operation::<kind::Recv>()
+                            .matches(item.token().erase_route())
+                    })
+                });
                 let Some(index) = index else {
                     this.seen.errors.borrow_mut().push(Error::Receive);
                     return executor::raw::App::dispatch(this.listener, done, turn, &mut *driver);
@@ -661,7 +717,12 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
 }
 
 impl Case {
-    pub fn run(self) -> Result<(), Error> {
+    pub fn run(
+        self,
+        finish: impl for<'error> FnOnce(
+            Result<Result<(), Error>, Cause<'error, &'error Infallible>>,
+        ) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let case = self;
         let key = state::signing_key().map_err(Error::Tls)?;
         let pubkey = key.public_key();
@@ -674,15 +735,9 @@ impl Case {
             stream: Default::default(),
             transport: Default::default(),
             egress: if case == Case::Partial {
-                egress::Config::shared(egress::Credit::fixed::<
-                    1,
-                    { PARTIAL_BYTES as u32 },
-                >())
+                egress::Config::shared(egress::Credit::fixed::<1, { PARTIAL_BYTES as u32 }>())
             } else {
-                egress::Config::shared(egress::Credit::fixed::<
-                    4,
-                    { PARTIAL_BYTES as u32 },
-                >())
+                egress::Config::shared(egress::Credit::fixed::<4, { PARTIAL_BYTES as u32 }>())
             },
         }
         .try_prepare()
@@ -691,7 +746,7 @@ impl Case {
         let config = Needs::from_tree(&layout)
             .and_then(|needs| needs.resolve::<timing::Throughput>())
             .map_err(Error::Claim)?;
-        dope_test::run_with(
+        ().run(
             config
                 .with_queues(state::QUEUES)
                 .with_receive(settings::Receive::fixed::<8, 4096>())
@@ -742,11 +797,14 @@ impl Case {
                 } else {
                     None
                 };
-                let owner = Owner::<Wire, Route>::try_new(net.connections()).map_err(Error::Resource)?;
+                let owner =
+                    Owner::<Wire, Route>::try_new(net.connections()).map_err(Error::Resource)?;
                 let mut wire = endpoint::Config::from(Arc::new(key.server().map_err(Error::Tls)?))
                     .with_send(
-                        NonZero::<usize>::MIN
-                            .saturating_add(usize::from(matches!(case, Case::Updates | Case::Failed))),
+                        NonZero::<usize>::MIN.saturating_add(usize::from(matches!(
+                            case,
+                            Case::Updates | Case::Failed
+                        ))),
                     );
                 if case == Case::Scoped {
                     wire = wire
@@ -782,7 +840,8 @@ impl Case {
                         ControlFlow::Continue(vacant) => vacant,
                     };
                     let socket = peer::Peer::at(listener.local_addr())
-                        .try_read(GUARD).map_err(Error::Peer)?;
+                        .try_read(GUARD)
+                        .map_err(Error::Peer)?;
                     socket.write_wait(Some(GUARD)).map_err(Error::Peer)?;
                     socket.set_nodelay(true).map_err(Error::Peer)?;
                     guard = vacant.insert(socket);
@@ -798,7 +857,8 @@ impl Case {
                     let tls = Peer::client(pubkey).map_err(Error::Native)?;
                     guard = vacant.insert(Peer { socket, tls });
                 };
-                let result = session.with_quiesce(
+                let result = Session::run_for(
+                    session,
                     Observed {
                         listener,
                         seen: &seen,
@@ -814,40 +874,47 @@ impl Case {
                         if !seen.errors.borrow().is_empty() {
                             return Ok(());
                         }
-                        assert_eq!(accepted, fibers::Wait::Reached);
+                        if accepted != fibers::Wait::Reached {
+                            return Err(Error::Drive(fibers::Run::Deadline));
+                        }
                         for (index, peer) in peers.iter_mut().enumerate() {
                             let mut received = 0;
                             for _ in 0..64 {
-                                native::write(&mut peer.tls, peer.socket)
-                                    .map_err(Error::Native)?;
+                                native::write(&mut peer.tls, peer.socket).map_err(Error::Native)?;
                                 if !peer.tls.is_handshaking() {
                                     break;
                                 }
                                 if seen.links[index].output.count.bytes.get() == received {
                                     let want = seen.links[index].output.count.ready.hits() + 1;
-                                    assert_eq!(
-                                        TEST.try_wait(running, &seen.links[index].output.count.ready, want)
-                                            .map_err(Error::Drive)?,
-                                        fibers::Wait::Reached
-                                    );
+                                    if TEST
+                                        .try_wait(
+                                            running,
+                                            &seen.links[index].output.count.ready,
+                                            want,
+                                        )
+                                        .map_err(Error::Drive)?
+                                        != fibers::Wait::Reached
+                                    {
+                                        return Err(Error::Drive(fibers::Run::Deadline));
+                                    }
                                 }
                                 let ready = seen.links[index].output.count.bytes.get() - received;
-                                assert_ne!(ready, 0);
+                                if ready == 0 {
+                                    return Err(Error::Send);
+                                }
                                 let mut input = vec![0; ready];
-                                peer.socket
-                                    .read_exact(&mut input)
-                                    .map_err(Error::Peer)?;
-                                native::input(&mut peer.tls, &input)
-                                    .map_err(Error::Native)?;
+                                peer.socket.read_exact(&mut input).map_err(Error::Peer)?;
+                                native::input(&mut peer.tls, &input).map_err(Error::Native)?;
                                 received += ready;
                             }
-                            assert!(!peer.tls.is_handshaking());
+                            if peer.tls.is_handshaking() {
+                                return Err(Error::Native(native::Error::Handshake));
+                            }
                             native::write(&mut peer.tls, peer.socket).map_err(Error::Native)?;
                             if index == 0 && case == Case::Updates {
                                 for _ in 0..UPDATES {
                                     peer.tls.refresh_traffic_keys().map_err(Error::Protocol)?;
-                                    peer.try_send(b"A")
-                                        .map_err(Error::Native)?;
+                                    peer.try_send(b"A").map_err(Error::Native)?;
                                 }
                             } else {
                                 let ready: &[u8] = if index == 0 && case == Case::Scoped {
@@ -871,38 +938,53 @@ impl Case {
                                     break;
                                 }
                                 let want = seen.links[index].input.ready.hits() + 1;
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.links[index].input.ready, want)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
+                                if TEST
+                                    .try_wait(running, &seen.links[index].input.ready, want)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
                             }
-                            assert_eq!(seen.links[index].input.bytes.get(), expected);
+                            if seen.links[index].input.bytes.get() != expected {
+                                return Err(Error::Receive);
+                            }
                         }
                         match case {
                             Case::Updates => {
-                                assert_eq!(seen.delayed.held.hits(), 1);
-                                assert_eq!(seen.links[0].output.applied.hits(), 0);
+                                if seen.delayed.held.hits() != 1
+                                    || seen.links[0].output.applied.hits() != 0
+                                {
+                                    return Err(Error::Send);
+                                }
                                 let before = seen.links[0].output.count.bytes.get();
                                 seen.delayed.release.set(true);
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.links[0].output.applied, 1)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
+                                if TEST
+                                    .try_wait(running, &seen.links[0].output.applied, 1)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
                                 for _ in 0..2 {
                                     if seen.links[0].output.count.bytes.get() - before == 54 {
                                         break;
                                     }
                                     let want = seen.links[0].output.count.ready.hits() + 1;
-                                    assert_eq!(
-                                        TEST.try_wait(running, &seen.links[0].output.count.ready, want)
-                                            .map_err(Error::Drive)?,
-                                        fibers::Wait::Reached
-                                    );
+                                    if TEST
+                                        .try_wait(running, &seen.links[0].output.count.ready, want)
+                                        .map_err(Error::Drive)?
+                                        != fibers::Wait::Reached
+                                    {
+                                        return Err(Error::Drive(fibers::Run::Deadline));
+                                    }
                                 }
-                                assert_eq!(seen.links[0].output.count.bytes.get() - before, 54);
-                                assert_eq!(seen.links[0].input.bytes.get(), UPDATES);
+                                if seen.links[0].output.count.bytes.get() - before != 54 {
+                                    return Err(Error::Send);
+                                }
+                                if seen.links[0].input.bytes.get() != UPDATES {
+                                    return Err(Error::Receive);
+                                }
                                 seen.arm(0)?;
                                 seen.arm(1)?;
                             }
@@ -910,225 +992,302 @@ impl Case {
                                 let mut bad = peers[0].seal(b"bad").map_err(Error::Native)?;
                                 *bad.last_mut().ok_or(Error::Tag)? ^= 1;
                                 peers[0].socket.write_all(&bad).map_err(Error::Peer)?;
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.failures, 1)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
+                                if TEST
+                                    .try_wait(running, &seen.failures, 1)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
                                 seen.arm(1)?;
                             }
                             Case::Partial | Case::Released | Case::Close => {
                                 let after = if case == Case::Partial { 2 } else { 1 };
-                                seen.delayed.at.set(Some(seen.links[0].output.count.ready.hits() + after));
+                                seen.delayed
+                                    .at
+                                    .set(Some(seen.links[0].output.count.ready.hits() + after));
                                 seen.arm(0)?;
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.delayed.held, 1)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
-                                assert_eq!(seen.links[0].output.returned.hits(), 0);
+                                if TEST
+                                    .try_wait(running, &seen.delayed.held, 1)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
+                                if seen.links[0].output.returned.hits() != 0 {
+                                    return Err(Error::Response(0));
+                                }
                                 if case == Case::Partial {
-                                    assert_eq!(budget.resident(), PARTIAL_BYTES);
+                                    if budget.resident() != PARTIAL_BYTES {
+                                        return Err(Error::Staging);
+                                    }
                                     seen.arm(1)?;
-                                    assert_eq!(
-                                        TEST.try_wait(running, &seen.delayed.deferred, 1)
-                                            .map_err(Error::Drive)?,
-                                        fibers::Wait::Reached
-                                    );
-                                    assert_eq!(seen.links[1].output.returned.hits(), 0);
+                                    if TEST
+                                        .try_wait(running, &seen.delayed.deferred, 1)
+                                        .map_err(Error::Drive)?
+                                        != fibers::Wait::Reached
+                                    {
+                                        return Err(Error::Drive(fibers::Run::Deadline));
+                                    }
+                                    if seen.links[1].output.returned.hits() != 0 {
+                                        return Err(Error::Response(1));
+                                    }
                                     return Ok(());
                                 }
                                 let second = seen.links[1].output.count.ready.hits();
                                 seen.arm(1)?;
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.links[1].output.started, 1)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
-                                assert_eq!(seen.links[1].output.count.ready.hits(), second);
+                                if TEST
+                                    .try_wait(running, &seen.links[1].output.started, 1)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
+                                if seen.links[1].output.count.ready.hits() != second {
+                                    return Err(Error::Send);
+                                }
                                 if case == Case::Close {
                                     seen.arm(1)?;
-                                    assert_eq!(
-                                        TEST.try_wait(running, &seen.links[1].output.started, 2)
-                                            .map_err(Error::Drive)?,
-                                        fibers::Wait::Reached
-                                    );
-                                    assert_eq!(seen.links[1].output.count.ready.hits(), second);
+                                    if TEST
+                                        .try_wait(running, &seen.links[1].output.started, 2)
+                                        .map_err(Error::Drive)?
+                                        != fibers::Wait::Reached
+                                    {
+                                        return Err(Error::Drive(fibers::Run::Deadline));
+                                    }
+                                    if seen.links[1].output.count.ready.hits() != second {
+                                        return Err(Error::Send);
+                                    }
                                 }
                                 seen.delayed.release.set(true);
                             }
                             Case::Full => {
                                 seen.arm(0)?;
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.links[0].closed, 1)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
+                                if TEST
+                                    .try_wait(running, &seen.links[0].closed, 1)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
                                 seen.arm(1)?;
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.links[1].output.started, 1)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.pressure.drained, seen.pressure.admitted.get())
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
+                                if TEST
+                                    .try_wait(running, &seen.links[1].output.started, 1)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
+                                if TEST
+                                    .try_wait(
+                                        running,
+                                        &seen.pressure.drained,
+                                        seen.pressure.admitted.get(),
+                                    )
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
                             }
                             Case::Scoped => {
                                 let mut first = peers[0].seal(FIRST).map_err(Error::Native)?;
                                 let last = first.pop().ok_or(Error::Suffix)?;
                                 let prior = seen.links[0].native.bytes.get();
-                                peers[0]
-                                    .socket
-                                    .write_all(&first)
-                                    .map_err(Error::Peer)?;
+                                peers[0].socket.write_all(&first).map_err(Error::Peer)?;
                                 for _ in 0..first.len() {
                                     if seen.links[0].native.bytes.get() - prior == first.len() {
                                         break;
                                     }
                                     let want = seen.links[0].native.ready.hits() + 1;
-                                    assert_eq!(
-                                        TEST.try_wait(running, &seen.links[0].native.ready, want)
-                                            .map_err(Error::Drive)?,
-                                        fibers::Wait::Reached
-                                    );
+                                    if TEST
+                                        .try_wait(running, &seen.links[0].native.ready, want)
+                                        .map_err(Error::Drive)?
+                                        != fibers::Wait::Reached
+                                    {
+                                        return Err(Error::Drive(fibers::Run::Deadline));
+                                    }
                                 }
-                                assert_eq!(seen.links[0].native.bytes.get() - prior, first.len());
-                                assert_eq!(seen.scoped.staged.hits(), 0);
+                                if seen.links[0].native.bytes.get() - prior != first.len() {
+                                    return Err(Error::Receive);
+                                }
+                                if seen.scoped.staged.hits() != 0 {
+                                    return Err(Error::Staging);
+                                }
                                 let mut suffix = vec![last];
                                 suffix.extend_from_slice(
                                     &peers[0].seal(SIBLING).map_err(Error::Native)?,
                                 );
-                                assert!(suffix.len() < FIRST.len());
-                                peers[0]
-                                    .socket
-                                    .write_all(&suffix)
-                                    .map_err(Error::Peer)?;
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.scoped.staged, 1)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
-                                assert_eq!(seen.scoped.replayed.hits(), 0);
+                                if suffix.len() >= FIRST.len() {
+                                    return Err(Error::Suffix);
+                                }
+                                peers[0].socket.write_all(&suffix).map_err(Error::Peer)?;
+                                if TEST
+                                    .try_wait(running, &seen.scoped.staged, 1)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
+                                if seen.scoped.replayed.hits() != 0 {
+                                    return Err(Error::Staging);
+                                }
                                 {
                                     let retained = seen.scoped.retained.borrow();
                                     match retained.as_ref() {
-                                        Ok(Some(owner)) => assert_eq!(owner.as_ref(), FIRST),
-                                        Ok(None) => return Err(Error::Staging),
+                                        Ok(Some(owner)) if owner.as_ref() == FIRST => {}
+                                        Ok(_) => return Err(Error::Staging),
                                         Err(_) => return Ok(()),
                                     }
                                 }
                                 if let Some(previous) = seen.scoped.previous.borrow_mut().take() {
-                                    assert_eq!(previous.as_ref(), b"second tail");
+                                    if previous.as_ref() != b"second tail" {
+                                        return Err(Error::Staging);
+                                    }
                                     drop(previous);
                                 }
                                 if seen.scoped.sibling.get().is_null() {
                                     let before = seen.links[0].input.ready.hits();
                                     drop(
-                                        seen.scoped.retained.borrow_mut().as_mut().ok()
+                                        seen.scoped
+                                            .retained
+                                            .borrow_mut()
+                                            .as_mut()
+                                            .ok()
                                             .and_then(Option::take)
                                             .ok_or(Error::Staging)?,
                                     );
-                                    assert_eq!(
-                                        TEST.try_wait(running, &seen.links[0].input.ready, before + 1)
-                                            .map_err(Error::Drive)?,
-                                        fibers::Wait::Reached
-                                    );
+                                    if TEST
+                                        .try_wait(running, &seen.links[0].input.ready, before + 1)
+                                        .map_err(Error::Drive)?
+                                        != fibers::Wait::Reached
+                                    {
+                                        return Err(Error::Drive(fibers::Run::Deadline));
+                                    }
                                 }
-                                assert!(seen.scoped.blocked.get());
+                                if !seen.scoped.blocked.get() {
+                                    return Err(Error::Staging);
+                                }
                                 seen.scoped.blocked.set(false);
                                 seen.links[0].target.get().ok_or(Error::Target(0))?.wake();
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.scoped.replayed, 1)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
+                                if TEST
+                                    .try_wait(running, &seen.scoped.replayed, 1)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
                                 let native = seen.links[0].native.ready.hits();
                                 let input = seen.links[0].input.ready.hits();
-                                let retained = seen.scoped.retained.borrow_mut().as_mut().ok()
+                                let retained = seen
+                                    .scoped
+                                    .retained
+                                    .borrow_mut()
+                                    .as_mut()
+                                    .ok()
                                     .and_then(Option::take);
-                                peers[0]
-                                    .try_send(AFTER)
-                                    .map_err(Error::Native)?;
+                                peers[0].try_send(AFTER).map_err(Error::Native)?;
                                 if let Some(retained) = retained {
-                                    assert_eq!(
-                                        TEST.try_wait(
-                                            running,
-                                            &seen.links[0].native.ready,
-                                            native + 1
-                                        )
-                                        .map_err(Error::Drive)?,
-                                        fibers::Wait::Reached
-                                    );
-                                    assert_eq!(seen.links[0].input.bytes.get(), b"second tail".len());
-                                    assert_eq!(retained.as_ref(), FIRST);
+                                    if TEST
+                                        .try_wait(running, &seen.links[0].native.ready, native + 1)
+                                        .map_err(Error::Drive)?
+                                        != fibers::Wait::Reached
+                                    {
+                                        return Err(Error::Drive(fibers::Run::Deadline));
+                                    }
+                                    if seen.links[0].input.bytes.get() != b"second tail".len() {
+                                        return Err(Error::Receive);
+                                    }
+                                    if retained.as_ref() != FIRST {
+                                        return Err(Error::Staging);
+                                    }
                                     drop(retained);
                                 }
-                                assert_eq!(
-                                    TEST.try_wait(running, &seen.links[0].input.ready, input + 1)
-                                        .map_err(Error::Drive)?,
-                                    fibers::Wait::Reached
-                                );
-                                assert_eq!(
-                                    seen.links[0].input.bytes.get(),
-                                    b"second tail".len() + AFTER.len()
-                                );
-                                assert_eq!(seen.scoped.replayed.hits(), 1);
+                                if TEST
+                                    .try_wait(running, &seen.links[0].input.ready, input + 1)
+                                    .map_err(Error::Drive)?
+                                    != fibers::Wait::Reached
+                                {
+                                    return Err(Error::Drive(fibers::Run::Deadline));
+                                }
+                                if seen.links[0].input.bytes.get()
+                                    != b"second tail".len() + AFTER.len()
+                                {
+                                    return Err(Error::Receive);
+                                }
+                                if seen.scoped.replayed.hits() != 1 {
+                                    return Err(Error::Staging);
+                                }
                                 seen.arm(0)?;
                                 seen.arm(1)?;
                             }
                         }
                         for index in 0..2 {
-                            assert_eq!(
-                                TEST.try_wait(running, &seen.links[index].closed, 1)
-                                    .map_err(Error::Drive)?,
-                                fibers::Wait::Reached
-                            );
+                            if TEST
+                                .try_wait(running, &seen.links[index].closed, 1)
+                                .map_err(Error::Drive)?
+                                != fibers::Wait::Reached
+                            {
+                                return Err(Error::Drive(fibers::Run::Deadline));
+                            }
                         }
                         Ok(())
                     },
                 );
                 let retained = seen.scoped.retained.replace(Ok(None));
-                assert!(retained.is_ok(), "independent staging owner: {retained:?}");
+                if retained.is_err() {
+                    seen.errors.borrow_mut().push(Error::Staging);
+                }
                 drop(retained);
                 let errors = seen.errors.take();
                 if !errors.is_empty() {
-                    return Err(Error::Session { result: Box::new(result), events: errors });
+                    return Err(Error::Session {
+                        result: Box::new(result),
+                        events: errors,
+                    });
                 }
                 let output = match result {
                     Ok(output) if case != Case::Partial => output,
                     Err(session::Error::Quiesce {
-                        output, drive: drive::Error::QuiescenceTimeout, disarm: None,
+                        output,
+                        drive: drive::Error::QuiescenceTimeout,
+                        disarm: None,
                     }) if case == Case::Partial => output,
-                    other => return Err(Error::Session {
-                        result: Box::new(other), events: Vec::new(),
-                    }),
+                    other => {
+                        return Err(Error::Session {
+                            result: Box::new(other),
+                            events: Vec::new(),
+                        });
+                    }
                 };
                 output?;
                 if case == Case::Partial {
-                    assert_eq!(seen.links[0].output.returned.hits(), 1);
-                    assert_eq!(seen.links[1].output.returned.hits(), 0);
+                    if seen.links[0].output.returned.hits() != 1 {
+                        return Err(Error::Response(0));
+                    }
+                    if seen.links[1].output.returned.hits() != 0 {
+                        return Err(Error::Response(1));
+                    }
                 } else {
                     for (index, peer) in peers.iter_mut().enumerate() {
                         if index == 0 && case == Case::Failed {
-                            assert!(matches!(
-                                peer.try_recv(),
+                            match peer.try_recv() {
                                 Err(native::Error::Tls(rustls::Error::AlertReceived(
-                                    rustls::AlertDescription::BadRecordMac
-                                )))
-                            ));
+                                    rustls::AlertDescription::BadRecordMac,
+                                ))) => {}
+                                Err(cause) => return Err(Error::Native(cause)),
+                                Ok(_) => return Err(Error::Receive),
+                            }
                             continue;
                         }
-                        let expected: &[u8] = if index == 1 && matches!(case, Case::Close | Case::Full)
-                        {
-                            &[]
-                        } else if index == 0 {
-                            b"first reply"
-                        } else {
-                            b"second reply"
-                        };
+                        let expected: &[u8] =
+                            if index == 1 && matches!(case, Case::Close | Case::Full) {
+                                &[]
+                            } else if index == 0 {
+                                b"first reply"
+                            } else {
+                                b"second reply"
+                            };
                         let mut bytes = Vec::new();
                         loop {
                             match peer.try_recv() {
@@ -1137,13 +1296,20 @@ impl Case {
                                 Err(cause) => return Err(Error::Native(cause)),
                             }
                         }
-                        assert_eq!(bytes, expected);
-                        assert_eq!(peer.socket.read(&mut [0; 1]).map_err(Error::Peer)?, 0);
+                        if bytes != expected {
+                            return Err(Error::Response(index));
+                        }
+                        if peer.socket.read(&mut [0; 1]).map_err(Error::Peer)? != 0 {
+                            return Err(Error::Receive);
+                        }
                     }
                 }
-                assert_eq!(budget.resident(), 0);
+                if budget.resident() != 0 {
+                    return Err(Error::Staging);
+                }
                 Ok(())
             },
+            finish,
         )
     }
 }

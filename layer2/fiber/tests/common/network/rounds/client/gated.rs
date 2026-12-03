@@ -243,7 +243,7 @@ impl Probe {
         );
         let mut write = pin!(Task::new(io.write_all(b"ping")));
         assert!(
-            app.drive_for(GUARD, write.as_mut())
+            app.drive_on(GUARD, write.as_mut())
                 .expect("resumed write")
                 .is_ok()
         );

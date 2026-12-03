@@ -1,4 +1,6 @@
+use crate::wire::varint;
 use o3::base::cell::region;
+use state::transmit::queue;
 
 pub use state::transmit::queue::plan::{Admission, Discard};
 
@@ -14,7 +16,7 @@ use std::{mem, ops};
 
 pub use build::Build;
 use control::owner;
-use event::queue::{Pending, Popped};
+use event::queue::{Pending, Permit, Popped, Push};
 use o3::alloc::VecExt as _;
 use o3::{alloc, base::num::bounded, depot::capacity::Shortage};
 use resident::slot;
@@ -30,11 +32,16 @@ use crate::{
     conn::{
         life::options,
         machine::storage::capacity,
-        output::{control, control::kind},
+        output::{control, control::journal, control::kind, delivery},
         stream::state::{receive::credits, streams::closed},
     },
+    errors,
+    proto::param,
     stream,
-    stream::send::{Overflow, admit},
+    stream::{
+        release,
+        send::{Overflow, admit},
+    },
     wire::stream::{Direction, Id, Initiator},
 };
 
@@ -55,6 +62,15 @@ pub enum Error {
     InvalidDirection,
     InvalidStream,
     ValueOutOfRange,
+}
+
+impl From<queue::budget::Denied> for Error {
+    fn from(error: queue::budget::Denied) -> Self {
+        match error {
+            queue::budget::Denied::Blocked => Self::Capacity,
+            queue::budget::Denied::TooLarge => Self::ValueOutOfRange,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -160,7 +176,9 @@ impl Count {
         self.0.into_usize()
     }
 
-    pub(in crate::conn) const fn bounded(self) -> bounded::raw::U32<0, { conn::MAX_STREAMS as u32 }> {
+    pub(in crate::conn) const fn bounded(
+        self,
+    ) -> bounded::raw::U32<0, { conn::MAX_STREAMS as u32 }> {
         self.0
     }
 }
@@ -441,6 +459,262 @@ impl<'d, B: stream::Recv> State<'d, B> {
 
     pub(in crate::conn) fn is_send_done(&self, id: Id) -> bool {
         closed::Half::try_send(id, self.local()).is_some_and(|half| self.closed.contains(half))
+    }
+
+    pub(in crate::conn) fn close_recv(&mut self, id: Id, ctrl: &mut control::Pending) {
+        let stream = streams::Relative::new(id, self.local());
+        let dir = stream.direction();
+        let local = stream.is_local()
+            && matches!(dir, Direction::Bidi)
+            && stream.number() < *dir.bind(&self.local_initiated.opened)
+            && self.transmit.map.find(id, &self.resident).is_none();
+        let count = if local {
+            let Some(count) = self.local_initiated.active[0].checked_sub(1) else {
+                return;
+            };
+            Some(count)
+        } else {
+            None
+        };
+        let Some(half) = closed::Half::try_receive(id, self.local()) else {
+            return;
+        };
+        if self.closed.insert(half) != closed::Insertion::Inserted {
+            return;
+        }
+        if !stream.is_local() && (matches!(dir, Direction::Uni) || self.is_send_done(id)) {
+            self.release_peer(dir, ctrl);
+        } else if let Some(count) = count {
+            self.local_initiated.active[0] = count;
+        }
+    }
+
+    pub(in crate::conn::stream) fn retire_send(
+        &mut self,
+        events: &mut Pending,
+        id: Id,
+        ctrl: &mut control::Pending,
+    ) {
+        let local = self.local();
+        let stream = streams::Relative::new(id, local);
+        let dir = stream.direction();
+        if stream.is_local() {
+            if matches!(dir, Direction::Uni)
+                || closed::Half::try_receive(id, local)
+                    .is_some_and(|half| self.closed.contains(half))
+            {
+                let active = dir.bind_mut(&mut self.local_initiated.active);
+                let Some(count) = active.checked_sub(1) else {
+                    return;
+                };
+                *active = count;
+                return;
+            }
+        } else if matches!(dir, Direction::Bidi) {
+            let closed = self.is_recv_done(id);
+            let half = closed::Half::peer_send(id);
+            if self.closed.insert(half) == closed::Insertion::Inserted && closed {
+                self.release_peer(Direction::Bidi, ctrl);
+            }
+            if closed {
+                return;
+            }
+        }
+        let Self {
+            resident: table,
+            receive: recv,
+            ..
+        } = self;
+        let mut slots = recv.map.parts();
+        let map::Slot::Occupied(slot) = slots.entry(map::Id::new(id), table) else {
+            return;
+        };
+        if !slot.state().is_eof() || slot.state().is_reset() {
+            return;
+        }
+        match slot.try_reclaim() {
+            Ok(mut reclaim) => {
+                reclaim.cancel_read(events, table);
+                reclaim.remove(table, ctrl);
+            }
+            Err(slot) => {
+                slot.retain(ctrl);
+                return;
+            }
+        }
+        self.close_recv(id, ctrl);
+    }
+
+    pub(in crate::conn) fn finish_receive<const CONNECTION: bool>(
+        &mut self,
+        free: u64,
+        retired: Option<Id>,
+        ctrl: &mut control::Pending,
+    ) {
+        if CONNECTION && free != 0 {
+            self.receive.connection_window.release(free);
+        }
+        if let Some(id) = retired {
+            self.close_recv(id, ctrl);
+        }
+    }
+
+    pub(in crate::conn) fn try_credit(
+        &mut self,
+        id: Id,
+        limit: varint::VarInt,
+        params: Option<&param::Set>,
+        ctrl: &mut control::Pending,
+    ) -> Result<(), Error> {
+        if self.is_send_done(id) {
+            return Ok(());
+        }
+        let stream = streams::Relative::new(id, self.local());
+        let mode = queue::Preparation::new(stream);
+        let credit = queue::Entry::limit(params, stream);
+        let State {
+            resident: registry,
+            transmit,
+            ..
+        } = self;
+        let Some((_, entry)) = queue::prepare(
+            &mut transmit.map.core,
+            queue::Id::new(id),
+            None,
+            credit,
+            mode,
+            registry,
+        )?
+        else {
+            return Ok(());
+        };
+        let mut occupied = queue::Occupied {
+            entry,
+            data: &mut transmit.map.data,
+        };
+        let credit = occupied.credit_mut();
+        if limit > credit.limit() {
+            credit.replace(limit, ctrl);
+            occupied.refresh(true);
+        }
+        Ok(())
+    }
+
+    pub(in crate::conn) fn plan_stop(&self, id: Id) -> Result<queue::StopImpact, conn::Error> {
+        self.try_peer(id, Access::Send)?;
+        if self.is_send_done(id) {
+            return Ok(queue::StopImpact::NONE);
+        }
+        let create = !streams::Relative::new(id, self.local()).is_local();
+        let key = self.resident.key(id);
+        if let Some(key) = key
+            && self.transmit.map.find_key(key, &self.resident).is_some()
+        {
+            return Ok(queue::StopImpact {
+                key: Some(key),
+                active: true,
+                event_slots: usize::from(!self.resident.has_event::<true>(key)),
+                stream_slots: 0,
+            });
+        }
+        Ok(if create {
+            queue::StopImpact {
+                key,
+                active: true,
+                event_slots: 1,
+                stream_slots: 1,
+            }
+        } else {
+            queue::StopImpact::NONE
+        })
+    }
+
+    pub(in crate::conn) fn plan_credit(&self, id: Id) -> Result<usize, conn::Error> {
+        self.try_peer(id, Access::Send)?;
+        if self.is_send_done(id) {
+            return Ok(0);
+        }
+        let create = !streams::Relative::new(id, self.local()).is_local();
+        let active = self.transmit.map.find(id, &self.resident).is_some();
+        Ok(usize::from(create && !active))
+    }
+
+    /// ACK processing may retire the sender after STOP admission.
+    pub(in crate::conn) fn try_stop<I: Copy, E: release::Sink<I>, const TRACKED: usize>(
+        &mut self,
+        key: Option<resident::Key>,
+        id: Id,
+        error: errors::Code,
+        params: Option<&param::Set>,
+        ctrl: &mut control::Pending,
+        events: &mut Permit<'_>,
+        effects: &mut conn::Effects<TRACKED>,
+        proof: &mut E,
+        identity: I,
+    ) -> Result<(), Error> {
+        if self.is_send_done(id) {
+            return Ok(());
+        }
+        let stream = streams::Relative::new(id, self.local());
+        let credit = queue::Entry::limit(params, stream);
+        let State {
+            resident: registry,
+            transmit,
+            ..
+        } = &mut *self;
+        let (log, map) = (&mut transmit.deliveries, &mut transmit.map);
+        let mode = queue::Preparation::new(stream);
+        let Some((token, entry)) = queue::prepare(
+            &mut map.core,
+            queue::Id::new(id),
+            key,
+            credit,
+            mode,
+            registry,
+        )?
+        else {
+            return Ok(());
+        };
+        {
+            let mut occupied = queue::Occupied {
+                entry,
+                data: &mut map.data,
+            };
+            occupied.stop_reset(log, ctrl, error, events.events(), effects, proof, identity);
+            if let Some((hold, event)) = registry.event::<true>().hold(token, id)
+                && matches!(events.push_stopped(hold, token, id, error), Push::Rollback)
+            {
+                event.release();
+            }
+        }
+        self.open_peer(id);
+        Ok(())
+    }
+
+    fn release_peer(&mut self, dir: Direction, ctrl: &mut control::Pending) {
+        let closed = *dir.bind(&self.peer_initiated.closed) + 1;
+        let gate = (dir.bind(&self.peer_initiated.initial_max).bounded().get() / 2).max(1);
+        if closed < gate {
+            *dir.bind_mut(&mut self.peer_initiated.closed) = closed;
+            return;
+        }
+        let current = *dir.bind(&self.peer_initiated.max);
+        let next = current.get() + u64::from(closed);
+        let next = bounded::U64::clamp(next);
+        *dir.bind_mut(&mut self.peer_initiated.closed) = 0;
+        if next > current {
+            *dir.bind_mut(&mut self.peer_initiated.max) = next;
+            let owner = dir.bind_mut(&mut self.peer_initiated.max_streams);
+            match ctrl
+                .storage
+                .revise(owner, delivery::Control::MaxStreams(dir, next))
+            {
+                Ok(()) => self.receive.map.clear_stream(dir),
+                Err(journal::Error::Vacant | journal::Error::Revision(_)) => {
+                    self.receive.map.mark_streams(dir);
+                }
+            }
+        }
     }
 }
 

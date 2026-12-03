@@ -10,7 +10,10 @@ use common::{
         },
     },
 };
-use dope::{core::driver::route::Id, runtime::shutdown};
+use dope::{
+    core::{driver::route::Id, executor::session},
+    runtime::shutdown,
+};
 use dope_quic::{
     conn::{self, life::options::Options, wire::Handshake},
     errors,
@@ -133,7 +136,7 @@ fn authenticate(kind: Kind, corrupt: bool) {
                     )
                 };
                 let remote = endpoint.local_addr();
-                core.with_quiesce(endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                 assert_eq!(
                     socket.send_to(&initial, remote).expect("Initial send"),
                     initial.len(),
@@ -153,7 +156,7 @@ fn authenticate(kind: Kind, corrupt: bool) {
                             }
                         }
                     };
-                    let mut turn = app.turn_wall().expect("native handshake turn");
+                    let mut turn = app.turn(()).expect("native handshake turn");
                     if let Some((endpoint, step)) = turn.step() {
                         assert!(!timeout.is_due(step.now()), "handshake deadline");
                         assert!(endpoint.handler().errors.is_empty());
@@ -163,14 +166,14 @@ fn authenticate(kind: Kind, corrupt: bool) {
                         let _ = turn.finish().expect("finish handshake turn");
                         break finish;
                     }
-                    turn.wait_wall(Duration::from_millis(10)).expect("native handshake wait");
+                    turn.wait((), Duration::from_millis(10)).expect("native handshake wait");
                 };
                 assert_eq!(
                     socket.send_to(&finish, remote).expect("certificate flight send"),
                     finish.len(),
                 );
                 loop {
-                    let mut turn = app.turn_wall().expect("native authentication turn");
+                    let mut turn = app.turn(()).expect("native authentication turn");
                     let observed = if let Some((endpoint, step)) = turn.step() {
                         assert!(!timeout.is_due(step.now()), "authentication deadline");
                         let auth = endpoint.handler();
@@ -211,11 +214,11 @@ fn authenticate(kind: Kind, corrupt: bool) {
                         let _ = turn.finish().expect("finish authentication turn");
                         break;
                     }
-                    turn.wait_wall(Duration::from_millis(10))
+                    turn.wait((), Duration::from_millis(10))
                         .expect("native authentication wait");
                 }
                 stop.fire().expect("shutdown");
-                app.run_for(TIMEOUT).map(|_| ())
+                app.run(TIMEOUT).map(|_| ())
             })
             .expect("native certificate retirement")
             .expect("native certificate application");
@@ -288,7 +291,7 @@ fn schedules_initial_close() {
                     )
                 };
                 let remote = endpoint.local_addr();
-                core.with_quiesce(endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     assert_eq!(
                         socket.send_to(&initial, remote).expect("ALPN Initial send"),
                         initial.len(),
@@ -310,7 +313,7 @@ fn schedules_initial_close() {
                                 Some(len)
                             }
                         };
-                        let mut turn = app.turn_wall().expect("native ALPN turn");
+                        let mut turn = app.turn(()).expect("native ALPN turn");
                         if let Some((_endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "ALPN close deadline");
                         }
@@ -318,7 +321,7 @@ fn schedules_initial_close() {
                             let _ = turn.finish().expect("finish Initial close turn");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("native ALPN wait");
                     }
                     let endpoint = app.inspect();
@@ -333,7 +336,7 @@ fn schedules_initial_close() {
                     assert!(auth.certificates.is_empty());
                     assert!(auth.ready.is_none());
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native ALPN retirement")
                 .expect("native ALPN application");

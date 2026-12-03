@@ -10,19 +10,10 @@ use dope_net::link::egress::data;
 use o3::{base::time::Positive, buffer::bytes, mem::slot};
 
 use crate::{app::receive, network::listener::conn};
+use crate::network::{connection::egress::{self, exec}, wire};
 
 pub mod failures;
 pub(in crate::network::listener) mod raw;
-pub(in crate::network::listener) mod send;
-
-/// Listener work requested after consuming a non-escalating egress-drain proof.
-/// `Activate` hands scheduling back to the exact generation-branded listener.
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub enum PostDrain {
-    #[default]
-    Idle,
-    Activate,
-}
 
 /// Listener-owned bounds for one admitted connection generation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,14 +23,11 @@ pub struct Lifetime {
 
 /// Application-owned timing for one independent listener deadline root.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(transparent)]
-pub struct Timing(Root);
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum Root {
+pub enum Timing {
     #[default]
     Disabled,
     Timeout(time::Duration),
+    /// Installs one exact application-managed root per connection.
     Managed,
 }
 
@@ -76,38 +64,24 @@ impl Lifetime {
 }
 
 impl Timing {
-    pub const fn disabled() -> Self {
-        Self(Root::Disabled)
-    }
-
-    pub const fn timeout(delay: time::Duration) -> Self {
-        Self(Root::Timeout(delay))
-    }
-
-    /// Installs one exact application-managed root per connection.
-    pub const fn managed() -> Self {
-        Self(Root::Managed)
-    }
-
     pub(super) fn combine(self, other: Self) -> Self {
-        let root = match (self.0, other.0) {
-            (Root::Timeout(left), Root::Timeout(right)) => Root::Timeout(left.min(right)),
-            (Root::Timeout(delay), _) | (_, Root::Timeout(delay)) => Root::Timeout(delay),
-            (Root::Managed, _) | (_, Root::Managed) => Root::Managed,
-            (Root::Disabled, Root::Disabled) => Root::Disabled,
-        };
-        Self(root)
+        match (self, other) {
+            (Self::Timeout(left), Self::Timeout(right)) => Self::Timeout(left.min(right)),
+            (Self::Timeout(delay), _) | (_, Self::Timeout(delay)) => Self::Timeout(delay),
+            (Self::Managed, _) | (_, Self::Managed) => Self::Managed,
+            (Self::Disabled, Self::Disabled) => Self::Disabled,
+        }
     }
 
     pub(super) const fn delay(self) -> Option<time::Duration> {
-        match self.0 {
-            Root::Timeout(delay) => Some(delay),
-            Root::Disabled | Root::Managed => None,
+        match self {
+            Self::Timeout(delay) => Some(delay),
+            Self::Disabled | Self::Managed => None,
         }
     }
 
     pub(super) const fn is_managed(self) -> bool {
-        !matches!(self.0, Root::Disabled)
+        !matches!(self, Self::Disabled)
     }
 }
 
@@ -144,18 +118,17 @@ pub enum Drain {
 pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type Conn;
     type Build;
-    type Wire: crate::network::wire::Spec + 'd;
+    type Wire: wire::Spec + 'd;
     type WireFailure: failures::Policy<'w, 'd, Self, ID>;
     /// The single egress representation owned by this application for the
     /// complete generative driver lifetime.
     type Egress: data::raw::Payload<'d> + 'd;
     type EgressTag: Copy + 'd;
-    type EgressMode: crate::network::connection::egress::exec::Mode;
+    type EgressMode: exec::Mode;
     type Input: receive::Mode<Self::Wire>;
     const RETENTION: <Self::Input as receive::Mode<Self::Wire>>::Limit =
         <Self::Input as receive::Mode<Self::Wire>>::NONE;
     const NOTIFY: bool = false;
-    const DRAIN_NOTIFY: bool = false;
 
     fn retention(&self) -> <Self::Input as receive::Mode<Self::Wire>>::Limit {
         Self::RETENTION
@@ -195,27 +168,16 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     ) {
     }
 
-    fn drains(_: &Self::Conn) -> bool {
-        true
-    }
-
-    fn send_drained(
-        self: pin::Pin<&mut Self>,
-        _: &mut Self::Conn,
-        _: conn::Drained<'_, 'w, 'd, ID, Self::Wire>,
-    ) -> PostDrain {
-        PostDrain::Idle
-    }
-
     fn retired(self: pin::Pin<&mut Self>, _: &mut Self::Conn, _: conn::Retired<'_, 'd, ID>) {}
 
     fn released(
         self: pin::Pin<&mut Self>,
         _: conn::Id<'d, ID>,
-        _: slot::Occupied<'_, Self::Egress>,
+        egress: slot::Occupied<'_, Self::Egress>,
         _: Self::EgressTag,
         _: Disposition,
     ) {
+        drop(egress);
     }
 
     /// Closes monotonic application gates synchronously with the listener.
@@ -258,29 +220,15 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
         Drain::Discard
     }
 
-    /// Selects whether this connection uses its input mode's causal gates.
-    fn is_gated(_conn: &Self::Conn) -> bool {
-        true
-    }
-
-    /// Returns whether the application gate for a gated input mode is closed.
-    /// Non-gated input modes never consult this hook.
+    /// Whether the application's causal receive gate is closed.
     fn is_blocked(
         self: pin::Pin<&Self>,
         _: &Self::Conn,
         _: conn::Ref<'_, 'w, 'd, ID, Self::Wire>,
+        pending: egress::Pending,
     ) -> bool {
-        false
-    }
-
-    /// Allows input progress while output is pending when the application can
-    /// consume it without retaining input or producing further output.
-    fn can_receive(
-        self: pin::Pin<&Self>,
-        _: &Self::Conn,
-        _: conn::Ref<'_, 'w, 'd, ID, Self::Wire>,
-    ) -> bool {
-        false
+        <Self::Input as receive::Policy>::EGRESS_COUPLED
+            && matches!(pending, egress::Pending::Present)
     }
 
     /// Activates application work that became ready without socket progress.

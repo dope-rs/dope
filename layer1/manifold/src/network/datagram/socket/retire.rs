@@ -40,7 +40,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: Mode> Socket<'d, ID, B, M> {
         let entry = match sender.flights.complete(done) {
             Ok(Some(entry)) => entry,
             Ok(None) => return ControlFlow::Continue(None),
-            Err(done) => return ControlFlow::Break(done.into_dispatch()),
+            Err(done) => return ControlFlow::Break(done.dispatch()),
         };
         let entry = flight::Retiring::take(entry);
         ControlFlow::Continue(Some(flights::Backing::retire(

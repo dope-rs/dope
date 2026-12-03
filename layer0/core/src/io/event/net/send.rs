@@ -1,5 +1,7 @@
 use std::mem::ManuallyDrop;
 
+use o3::mem::slot;
+
 use crate::{
     Errno,
     driver::{
@@ -7,14 +9,8 @@ use crate::{
         retained::flight::{self, storage},
         route::{self, kind},
     },
-    io::{
-        self,
-        event::{self, entry::Entry},
-        transfer::Len,
-    },
+    io::transfer::Len,
 };
-
-pub type Completion<'d, S = route::Route> = Entry<'d, kind::Send, Result<Len, Errno>, S>;
 
 pub struct Owned<'d> {
     pub(crate) completion: ManuallyDrop<
@@ -26,7 +22,7 @@ pub struct Owned<'d> {
 
 impl<'d> Owned<'d> {
     pub(crate) fn new(
-        completion: storage::Complete<
+        done: storage::Complete<
             'd,
             flight::Target,
             { flight::INDEX_BITS },
@@ -35,9 +31,9 @@ impl<'d> Owned<'d> {
         driver: driver::Invariant<'d>,
         result: Result<Len, Errno>,
     ) -> Self {
-        completion.mark_terminal();
+        done.mark_terminal();
         Self {
-            completion: ManuallyDrop::new(completion),
+            completion: ManuallyDrop::new(done),
             result,
             driver,
         }
@@ -53,10 +49,24 @@ impl<'d> Owned<'d> {
     pub const fn outcome(&self) -> Result<Len, Errno> {
         self.result
     }
+
+    pub(crate) fn consume(
+        owner: slot::Occupied<'_, Self>,
+    ) -> storage::Complete<'d, flight::Target, { flight::INDEX_BITS }, { flight::GENERATION_BITS }>
+    {
+        let mut owner = owner.into_uninit();
+        let pointer = owner.get_mut().as_mut_ptr();
+        // SAFETY: the original final payload owns this initialized field. Its
+        // remaining result and brand have no Drop; only completion moves out.
+        let done = unsafe { (&raw const (*pointer).completion).read() };
+        ManuallyDrop::into_inner(done)
+    }
 }
 
-impl<'d, S: route::Selection> From<Completion<'d, S>> for io::Event<'d> {
-    fn from(done: Completion<'d, S>) -> Self {
-        Self(event::Kind::Send(done.erase_route()))
+impl Drop for Owned<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this final owner retains the bound completion exactly once.
+        // Finish may have detached the backing; finish handles that same state.
+        unsafe { ManuallyDrop::take(&mut self.completion) }.finish();
     }
 }

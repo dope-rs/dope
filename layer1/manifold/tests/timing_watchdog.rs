@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{cell::Cell, thread, time::Duration};
@@ -16,7 +17,7 @@ use crate::common::{
 fn admission_and_lifecycle() {
     let mut reports = Events(Vec::new());
 
-    dope_test::run_with(
+    ().run(
         Runtime::throughput().config(),
         (),
         (),
@@ -29,12 +30,16 @@ fn admission_and_lifecycle() {
                 }
                 Err(error) => panic!("watchdog admission: {error:?}"),
                 Ok(watchdog) => {
-                    let result =
-                        session.with_quiesce(Host { watchdog }, Duration::from_secs(2), |app| {
+                    let result = Session::run_for(
+                        session,
+                        Host { watchdog },
+                        Duration::from_secs(2),
+                        |app| {
                             fibers::TEST
                                 .try_pause(app, Duration::from_millis(500))
                                 .expect("watchdog progress");
-                        });
+                        },
+                    );
                     assert!(result.is_ok(), "application teardown");
                     thread::sleep(Duration::from_millis(250));
 
@@ -42,13 +47,14 @@ fn admission_and_lifecycle() {
                     let last = start.clamp_add(Duration::MAX);
                     let watchdog = watchdog::Watchdog::new(config, &mut session.driver())
                         .expect("fresh watchdog");
-                    let result = session.with_at_for(
+                    let result = Session::run_at(
+                        session,
                         Host { watchdog },
                         start.into(),
                         Duration::from_secs(2),
                         |app| {
                             let polls = Cell::new(0);
-                            app.drive_at_for(last, Duration::from_millis(100), Root(&polls))
+                            app.drive_on((last, Duration::from_millis(100)), Root(&polls))
                         },
                     );
                     let driven = result.expect("application teardown");
@@ -59,6 +65,7 @@ fn admission_and_lifecycle() {
                 }
             }
         },
+        |native| native.expect("native lifecycle"),
     );
     assert!(
         reports.0.is_empty(),

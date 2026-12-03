@@ -1,6 +1,6 @@
 use std::{task, task::Poll};
 
-use dope::core::executor::task::{Fiber, PollCall};
+use dope::core::executor::task::{Fiber, context::PollCall};
 
 use dope_fiber::{
     reply,

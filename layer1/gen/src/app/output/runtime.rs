@@ -229,7 +229,7 @@ fn traversal(app: &Spec) -> TokenStream {
 
         unsafe fn sweep<#app_life, #driver, #turn>(
             mut #root: ::core::pin::Pin<&#app_life mut Self>,
-            #sweep: &mut #core::executor::raw::Sweep<#driver, #turn, #life, impl #core::io::Report>,
+            #sweep: &mut #core::driver::schedule::raw::Sweep<#driver, #turn, #life, impl #core::io::Report>,
         ) where
             #life: #driver + #turn,
         {

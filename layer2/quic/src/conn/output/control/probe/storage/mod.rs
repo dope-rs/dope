@@ -3,7 +3,7 @@ use std::{mem, num::NonZero, ops, ptr, slice};
 
 /// Two inline values followed by one retained allocation at the path limit.
 #[repr(C)]
-pub(super) struct Vec<T, const MAX: usize> {
+pub(in crate::conn::output::control) struct Vec<T, const MAX: usize> {
     storage: Cells<T>,
 }
 
@@ -26,13 +26,13 @@ struct State {
 }
 
 /// An initialized ready prefix followed by pending values.
-pub(super) struct Split<T, const MAX: usize> {
-    pub(super) values: Vec<T, MAX>,
-    pub(super) ready: capacity::Count,
+pub(in crate::conn::output::control) struct Split<T, const MAX: usize> {
+    pub(in crate::conn::output::control) values: Vec<T, MAX>,
+    pub(in crate::conn::output::control) ready: capacity::Count,
 }
 
 impl<T, const MAX: usize> Vec<T, MAX> {
-    pub(super) const fn new() -> Self {
+    pub(in crate::conn::output::control) const fn new() -> Self {
         const { assert!(MAX <= u32::MAX as usize) };
         Self {
             storage: Cells {
@@ -47,7 +47,7 @@ impl<T, const MAX: usize> Vec<T, MAX> {
         }
     }
 
-    pub(super) fn try_grow(
+    pub(in crate::conn::output::control) fn try_grow(
         &self,
         request: usize,
     ) -> Result<
@@ -127,18 +127,18 @@ impl<T, const MAX: usize> Drop for Vec<T, MAX> {
 }
 
 impl<T, const MAX: usize> Split<T, MAX> {
-    pub(super) const fn new() -> Self {
+    pub(in crate::conn::output::control) const fn new() -> Self {
         Self {
             values: Vec::new(),
             ready: capacity::Count::EMPTY,
         }
     }
 
-    pub(super) fn ready(&self) -> &[T] {
+    pub(in crate::conn::output::control) fn ready(&self) -> &[T] {
         unsafe { self.values.get_unchecked(..self.ready.get()) }
     }
 
-    pub(super) fn has_pending(&self) -> bool {
+    pub(in crate::conn::output::control) fn has_pending(&self) -> bool {
         self.ready.get() != self.values.len()
     }
 }
@@ -151,67 +151,7 @@ impl<T, const MAX: usize> ops::Deref for Split<T, MAX> {
     }
 }
 
-pub(super) mod raw {
-    #![allow(unsafe_code)]
-
-    use super::{NonZero, Split, Vec, array, capacity, mem, ptr};
-
-    /// # Safety
-    /// next is this unchanged inline owner's admitted spill with its original length.
-    pub(in crate::conn::output::control::probe) unsafe fn replace<T, const MAX: usize>(
-        values: &mut Vec<T, MAX>,
-        mut next: array::raw::Block<mem::MaybeUninit<T>, NonZero<u32>, capacity::Count>,
-    ) {
-        let source = &values[..];
-        if !source.is_empty() && mem::size_of::<T>() != 0 {
-            unsafe {
-                ptr::copy_nonoverlapping(source.as_ptr(), next.as_mut_ptr().cast(), source.len())
-            };
-        }
-        values.storage.block = mem::ManuallyDrop::new(next);
-    }
-
-    /// # Safety
-    /// This unchanged owner retains one initialized-prefix vacancy below MAX.
-    pub(in crate::conn::output::control::probe) unsafe fn push<T, const MAX: usize>(
-        values: &mut Vec<T, MAX>,
-        value: T,
-    ) {
-        let (len, entries) = values.parts_mut();
-        let index = len.raw();
-        unsafe { entries.get_unchecked_mut(index as usize).write(value) };
-        *len = capacity::Count::new(index + 1);
-    }
-
-    /// # Safety
-    /// index is initialized here; READY additionally retains membership in its ready prefix.
-    pub(in crate::conn::output::control::probe) unsafe fn remove<
-        T: Copy,
-        const MAX: usize,
-        const READY: bool,
-    >(
-        owner: &mut Split<T, MAX>,
-        index: usize,
-    ) {
-        let (len, entries) = owner.values.parts_mut();
-        let last = len.raw() - 1;
-        let entries = entries.as_mut_ptr();
-        let hole = if READY || index < owner.ready.get() {
-            let ready = owner.ready.raw() - 1;
-            owner.ready = capacity::Count::new(ready);
-            if index != ready as usize {
-                unsafe { ptr::copy(entries.add(ready as usize), entries.add(index), 1) };
-            }
-            ready as usize
-        } else {
-            index
-        };
-        if hole != last as usize {
-            unsafe { ptr::copy(entries.add(last as usize), entries.add(hole), 1) };
-        }
-        *len = capacity::Count::new(last);
-    }
-}
+pub(in crate::conn::output::control) mod raw;
 
 const _: () = {
     assert!(mem::size_of::<State>() == mem::size_of::<u64>());

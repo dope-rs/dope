@@ -4,14 +4,14 @@ use o3::base::marker::ThreadBound;
 
 use crate::process::{
     failure::bus::{Event, Fault},
-    runtime::bus,
+    control,
 };
 
 /// Single-use proof that one worker still holds its application gate closed.
 #[must_use]
 #[repr(transparent)]
 pub struct Closed<'run> {
-    tx: bus::Tx<'run>,
+    tx: control::Tx<'run>,
     thread: ThreadBound,
 }
 
@@ -19,12 +19,12 @@ pub struct Closed<'run> {
 #[must_use]
 #[repr(transparent)]
 pub struct Open<'run> {
-    tx: bus::Tx<'run>,
+    tx: control::Tx<'run>,
     thread: ThreadBound,
 }
 
 impl<'run> Closed<'run> {
-    pub(in crate::process) const fn new(tx: bus::Tx<'run>) -> Self {
+    pub(in crate::process) const fn new(tx: control::Tx<'run>) -> Self {
         Self {
             tx,
             thread: ThreadBound::NEW,
@@ -39,7 +39,7 @@ impl<'run> Closed<'run> {
 }
 
 impl<'run> Open<'run> {
-    const fn new(tx: bus::Tx<'run>) -> Self {
+    const fn new(tx: control::Tx<'run>) -> Self {
         Self {
             tx,
             thread: ThreadBound::NEW,
@@ -52,8 +52,8 @@ impl<'run> Open<'run> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Closed<'static>>() == mem::size_of::<bus::Tx<'static>>());
-    assert!(mem::align_of::<Closed<'static>>() == mem::align_of::<bus::Tx<'static>>());
-    assert!(mem::size_of::<Open<'static>>() == mem::size_of::<bus::Tx<'static>>());
-    assert!(mem::align_of::<Open<'static>>() == mem::align_of::<bus::Tx<'static>>());
+    assert!(mem::size_of::<Closed<'static>>() == mem::size_of::<control::Tx<'static>>());
+    assert!(mem::align_of::<Closed<'static>>() == mem::align_of::<control::Tx<'static>>());
+    assert!(mem::size_of::<Open<'static>>() == mem::size_of::<control::Tx<'static>>());
+    assert!(mem::align_of::<Open<'static>>() == mem::align_of::<control::Tx<'static>>());
 };

@@ -103,10 +103,7 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                     session
                         .with_quiesce(&mut finish, Host::new(reader), LIMIT, |mut app| {
                             let result = app
-                                .drive_for(
-                                    LIMIT,
-                                    Once::new(Operation::new(&port, request)),
-                                )
+                                .drive_on(LIMIT, Once::new(Operation::new(&port, request)))
                                 .expect("small read")
                                 .ok()
                                 .expect("admission");
@@ -124,11 +121,10 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                             .ok()
                             .expect("record capacity");
                             for name in [c"first", c"second"] {
-                                let mut operation =
-                                    Task::new(Operation::new(&port, request));
+                                let mut operation = Task::new(Operation::new(&port, request));
                                 if name == c"second" {
                                     assert!(
-                                        app.drive_for(
+                                        app.drive_on(
                                             LIMIT,
                                             Once::new(
                                                 fibers::TEST.poll_once(Pin::new(&mut operation))
@@ -138,7 +134,7 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                                         .is_none()
                                     );
                                     assert!(matches!(
-                                        app.drive_for(
+                                        app.drive_on(
                                             Duration::from_millis(1),
                                             Once::new(abi::Pending::<()>::new())
                                         ),
@@ -148,7 +144,7 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                                         .expect("rename");
                                 }
                                 let result = app
-                                    .drive_for(LIMIT, Once::new(Pin::new(&mut operation)))
+                                    .drive_on(LIMIT, Once::new(Pin::new(&mut operation)))
                                     .expect("watch completes")
                                     .ok()
                                     .expect("admission");
@@ -166,10 +162,7 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                             fs::rename(dir.path(), &moved).expect("move parent");
                             fs::rename(&moved, dir.path()).expect("restore fixture");
                             let result = app
-                                .drive_for(
-                                    LIMIT,
-                                    Once::new(Operation::new(&port, request)),
-                                )
+                                .drive_on(LIMIT, Once::new(Operation::new(&port, request)))
                                 .expect("parent event")
                                 .ok()
                                 .expect("admission");
@@ -187,10 +180,9 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                             let request = read::Watch::try_new(native, output, ())
                                 .ok()
                                 .expect("reuse buffer");
-                            let mut operation =
-                                Task::new(Operation::new(&port, request));
+                            let mut operation = Task::new(Operation::new(&port, request));
                             assert!(
-                                app.drive_for(
+                                app.drive_on(
                                     LIMIT,
                                     Once::new(fibers::TEST.poll_once(Pin::new(&mut operation))),
                                 )
@@ -198,7 +190,7 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                                 .is_none()
                             );
                             assert!(matches!(
-                                app.drive_for(
+                                app.drive_on(
                                     Duration::from_millis(1),
                                     Once::new(abi::Pending::<()>::new())
                                 ),

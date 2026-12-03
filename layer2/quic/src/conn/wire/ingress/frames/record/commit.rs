@@ -1,10 +1,10 @@
+use crate::conn::output::journals::table;
 use std::time::Duration;
 
 use super::crypto as chunks;
 use super::sources;
 use super::sources::Backing as _;
 use super::{self as record, Kind, Status, check};
-use crate::conn::output::journals;
 use crate::conn::output::recovery;
 use crate::conn::stream::resident::slot::store::recv::map;
 use crate::conn::wire::ingress::{events, frames};
@@ -592,12 +592,13 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                             let id = records.frames.get(*first).id();
                             let (indices, rest) =
                                 order.split_while(|index| records.frames.get(*index).id() == id);
-                            let impact = match state.plan_receive(
-                                record::Group {
-                                    id,
-                                    indices,
-                                    frames: records.frames,
-                                },
+                            let impact = match (record::Group {
+                                id,
+                                indices,
+                                frames: records.frames,
+                            })
+                            .plan(
+                                state,
                                 &mut buffers.segments,
                                 &mut buffers.parts,
                             ) {
@@ -744,7 +745,9 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                             }
                         }
                         let non_probing = meta.kind() == frames::PacketKind::ONE_RTT && non_probing;
-                        let intent = non_probing.then(|| path.intent(meta.number())).flatten();
+                        let intent = non_probing
+                            .then(|| path.address.intent(meta.number()))
+                            .flatten();
                         let mut route = None;
                         if let Some(cid) = cid.as_ref() {
                             let admission = if matched && intent.is_none() {
@@ -767,7 +770,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                             }
                         }
                         if let Some(intent) = intent {
-                            path.observe(intent);
+                            path.address.observe(intent);
                         }
                         let Ok(mut events) = queue.try_reserve(evcap) else {
                             break 'apply Ok(frames::Disposition::Drop);
@@ -887,7 +890,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                         if needs_reply {
                             for record in frames {
                                 if let Kind::PathChallenge { data } = &record.kind
-                                    && !ctrl.queue_reply(*data, route)
+                                    && ctrl.probe.try_reply(*data, route).is_err()
                                 {
                                     break 'apply Ok(frames::Disposition::Drop);
                                 }
@@ -1038,7 +1041,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                                         Duration::ZERO
                                     };
                                     pending.project(conn::DeadlineMode::Earlier);
-                                    if let Err(error) = journals::try_ack(
+                                    if let Err(error) = table::try_ack(
                                         egress,
                                         ctrl,
                                         hs,
@@ -1063,9 +1066,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                                     past.confirm();
                                     discard = true;
                                     pending.project(conn::DeadlineMode::Exact);
-                                    if let Err(error) =
-                                        egress.try_update_timer(&hs.keys, local, now)
-                                    {
+                                    if let Err(error) = egress.try_update(&hs.keys, local, now) {
                                         break 'apply Err(error.into());
                                     }
                                 }
@@ -1110,20 +1111,21 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                                     let Some(route) = cid else {
                                         break 'apply Ok(frames::Disposition::Drop);
                                     };
-                                    let issued = match path.local.retire(
+                                    if let Err(error) = path.local.retire(
                                         *seq,
                                         route.routed,
                                         route.bytes,
                                         ctrl,
+                                        &mut egress.derived,
                                     ) {
-                                        Ok(issued) => issued,
-                                        Err(error) => break 'apply Err(error),
-                                    };
-                                    egress.derived.advertise(issued);
+                                        break 'apply Err(error);
+                                    }
                                 }
                                 Kind::PathChallenge { .. } => {}
                                 Kind::MaxData { maximum_data: max } => {
-                                    if state.transmit.peer.data_credit.raise(*max, ctrl) {
+                                    let credit = &mut state.transmit.peer.data_credit;
+                                    if *max > credit.limit() {
+                                        credit.replace(*max, ctrl);
                                         state.transmit.wake_data();
                                     }
                                 }
@@ -1321,7 +1323,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                             egress.recovery.rtt = rtt::RttTracker::default();
                             egress.cc.restart_path();
                             egress.activity.peer_address_validated = true;
-                            if let Err(error) = egress.try_update_timer(&hs.keys, local, now) {
+                            if let Err(error) = egress.try_update(&hs.keys, local, now) {
                                 break 'settle Err(error.into());
                             }
                         }
@@ -1343,24 +1345,20 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         let machine = &mut *input;
         let result = match result {
             Ok(Disposition::Commit) => 'commit: {
-                let idle =
-                    match machine
-                        .egress
-                        .try_idle_deadline(&machine.peer, Some(meta.now), None)
-                    {
-                        Ok(idle) => idle,
-                        Err(error) => break 'commit Err(conn::Error::Timing(error)),
-                    };
+                let idle = match machine.egress.try_idle(&machine.peer, Some(meta.now), None) {
+                    Ok(idle) => idle,
+                    Err(error) => break 'commit Err(conn::Error::Timing(error)),
+                };
                 if epoch == conn::Epoch::Handshake
                     && matches!(local, Initiator::Server)
                     && machine.handshake.keys.long.initial().is_some()
                 {
-                    machine.discard_epoch(conn::Epoch::Initial);
+                    machine.discard(conn::Epoch::Initial);
                     pending.insert(conn::Effects::RECOVERY);
                     if let Err(error) =
                         machine
                             .egress
-                            .try_update_timer(&machine.handshake.keys, local, meta.now)
+                            .try_update(&machine.handshake.keys, local, meta.now)
                     {
                         break 'commit Err(conn::Error::Timing(error));
                     }
@@ -1382,23 +1380,28 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                     .ack_eliciting_sent_since_last_receive = false;
                 Ok(())
             }
-            Ok(Disposition::Drop) => match machine.try_idle() {
-                Ok(()) => {
-                    discarded.apply(&mut machine.receive.packet_numbers);
-                    Ok(())
+            Ok(Disposition::Drop) => 'drop: {
+                if !machine.is_closing() {
+                    let idle = match machine.egress.try_idle(
+                        &machine.peer,
+                        machine.egress.activity.last_activity,
+                        None,
+                    ) {
+                        Ok(idle) => idle,
+                        Err(error) => {
+                            break 'drop Err(conn::Error::Timing(machine.fail_timing(error)));
+                        }
+                    };
+                    machine.egress.recovery.timer.idle = idle;
                 }
-                Err(error) => Err(conn::Error::Timing(error)),
-            },
+                discarded.apply(&mut machine.receive.packet_numbers);
+                Ok(())
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = &result {
             discarded.apply(&mut machine.receive.packet_numbers);
-            if machine.close(error) {
-                pending.insert(conn::Effects::LIFECYCLE);
-            }
-            if matches!(error, conn::Error::Timing(_)) {
-                pending.insert(conn::Effects::LIFECYCLE);
-            }
+            machine.reject(error);
         }
         if machine.path.local.is_dirty() || machine.path.peer.is_dirty() {
             pending.insert(conn::Effects::ROUTING);

@@ -50,7 +50,7 @@ where
     T: Driver<'d, H, ID, B>,
     A: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
 {
-    !state.queues[crate::runtime::mux::APPLICATION_QUEUE].is_empty() || app.has_work(handler)
+    !state.table.queues[crate::runtime::mux::APPLICATION_QUEUE].is_empty() || app.has_work(handler)
 }
 
 pub(in crate::runtime) fn drive<'d, H, B, T, A, const ID: u8>(

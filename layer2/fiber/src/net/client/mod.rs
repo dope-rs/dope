@@ -10,7 +10,7 @@ use dope::manifold::service::bindings::failures;
 use dope::net;
 
 use crate::{
-    core::{driver, executor::task::wake},
+    core::{driver, executor::task::context::wake},
     manifold::{
         app::{creation, env},
         client::{

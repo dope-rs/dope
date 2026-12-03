@@ -4,12 +4,14 @@ use dope_sys::{engine::Buffer, memory::buffer, table::permit::Queue as _};
 #[cfg(target_os = "macos")]
 use o3::buffer::bytes::bounded;
 use o3::buffer::storage::provided;
+#[cfg(target_os = "linux")]
+use o3::{buffer::storage::provided::{native, view}, mem::slot};
 
 #[cfg(target_os = "macos")]
 use crate::io::transfer;
 use crate::{
     Engine, driver,
-    driver::{life, route},
+    driver::route,
 };
 
 struct Provided;
@@ -34,7 +36,7 @@ impl<'d, T> Token<'d, T> {
 
 #[cfg(target_os = "macos")]
 impl<'d> Token<'d> {
-    pub(crate) fn release(self, local: &mut life::Local<'d>) {
+    pub(crate) fn release(self, local: &mut driver::Local<'d>) {
         // SAFETY: Root::enter pairs the sole branded Local with its native loan.
         // Native completion issues from that Local; consuming decode and completion
         // preserve the brand, so this unprojected slot returns to its issuer.
@@ -47,11 +49,11 @@ impl<'d> Token<'d> {
 }
 
 #[cfg(target_os = "linux")]
-impl<'d> Token<'d, provided::native::raw::Pending<'d, driver::Shared>> {
+impl<'d> Token<'d, native::raw::Pending<'d, driver::Shared>> {
     pub(crate) unsafe fn select(
         driver: driver::Reference<'d>,
         bid: u16,
-    ) -> Result<Self, provided::native::raw::Index> {
+    ) -> Result<Self, native::raw::Index> {
         // SAFETY: this original CQ issued the fresh BID for this exact driver.
         let native = unsafe { driver.owners().select(bid) }?;
         Ok(Self {
@@ -60,7 +62,7 @@ impl<'d> Token<'d, provided::native::raw::Pending<'d, driver::Shared>> {
         })
     }
 
-    pub(crate) fn release(self, local: &mut life::Local<'d>) {
+    pub(crate) fn release(self, local: &mut driver::Local<'d>) {
         // SAFETY: the same CQ selection and Local retain the issuing driver.
         unsafe { buffer::raw::Release::release(&mut *local.backend, self.native.into_index()) };
         if let Ok(permit) = crate::Permits::try_acquire() {
@@ -73,8 +75,8 @@ impl<'d> Token<'d, provided::native::raw::Pending<'d, driver::Shared>> {
         self,
         bid: u16,
         len: usize,
-        output: o3::mem::slot::raw::Vacant<'event, provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>,
-    ) -> Result<o3::mem::slot::Occupied<'event, provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>, (Self, provided::view::LengthError)>
+        output: slot::raw::Vacant<'event, provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>,
+    ) -> Result<slot::Occupied<'event, provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>, (Self, view::LengthError)>
     {
         // SAFETY: Envelope preserves the original flags and this selected entry.
         match unsafe { self.native.publish(bid, len, output) } {
@@ -151,5 +153,5 @@ impl<'d, T: buffer::raw::Pending<Extent = transfer::Extent>> buffer::raw::Pendin
 
 /// The fixed vacancy already retains its source arena's invariant lifetime.
 #[cfg(target_os = "macos")]
-pub(crate) type Vacant<'d> =
+type Vacant<'d> =
     provided::raw::Vacant<'d, <Engine as Buffer>::Token, (), &'d driver::Shared>;

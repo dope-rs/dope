@@ -9,12 +9,13 @@ use std::{
 };
 
 use dope_core::{
+    Errno,
     driver::{
         self,
-        route::{self, Identity},
+        route::{self, Identity, kind},
         schedule,
     },
-    io::event::net::send as native,
+    io::{event::Entry, transfer},
 };
 use o3::mem::slot;
 
@@ -56,7 +57,7 @@ where
 {
     pub(in crate::client) fn complete<'machine, 'turn, 'driver>(
         self: pin::Pin<&'machine mut Self>,
-        done: native::Completion<'d, impl route::Selection>,
+        done: Entry<'d, kind::Send, Result<transfer::Len, Errno>, impl route::Selection>,
         turn: schedule::Turn<'turn, 'd>,
         driver: &'driver mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) where

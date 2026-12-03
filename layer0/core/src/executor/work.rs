@@ -8,6 +8,15 @@ pub trait Cycle: Copy + Eq {
     fn next(self) -> Self;
 }
 
+impl Cycle for () {
+    const SLOTS: usize = 1;
+    const FIRST: Self = ();
+
+    fn next(self) -> Self {
+        self
+    }
+}
+
 /// Persistent fair selection over one compile-time cycle.
 /// Generated domains omit this type when fewer than two slots exist.
 #[derive(Clone, Copy)]

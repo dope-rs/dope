@@ -182,7 +182,7 @@ pub(crate) fn dispose<'d, R, Report: io::Report>(
             cause,
         }),
     };
-    root.retire_descriptors();
+    root.retire();
     root.report.report(report);
     result
 }
@@ -235,7 +235,7 @@ pub(crate) fn created<'event, 'd, Report: io::Report>(
         .install(slot.into(), handle)
     {
         driver.descriptors().fail_create(creation);
-        root.retire_descriptors();
+        root.retire();
         root.report.report(io::Reclaimed::Socket {
             echo: fault::Echo::new(key),
             slot: slot.physical(),
@@ -267,7 +267,7 @@ pub(crate) fn reclaim<'d, Report: io::Report>(
 ) -> Result<(), fault::Fault> {
     let (complete::Dequeued::Emit(done) | complete::Dequeued::Reclaim(done)) = entry;
     let Some(Keyed { ud: key, state }) = done.0 else {
-        root.retire_descriptors();
+        root.retire();
         root.shutdown();
         return Ok(());
     };

@@ -1,23 +1,116 @@
 //! Fixed, exclusively owned UDP sockets sharing one bounded send queue.
 
-use std::{net, pin};
+use std::{marker, net, num::NonZero, pin};
 
 use dope_core::{
     driver::{
+        self,
         retained::flight,
-        route::{self, Identity, indices::SlotIndex, kind::Recv, lease},
+        route::{self, Identity, indices::SlotIndex, kind::Recv, lease, table},
+        settings::{self, claim, demands},
     },
-    io::{fd::handles, recv},
+    io::{
+        fd::handles,
+        recv,
+        socket::{self, install::Install},
+    },
 };
-use o3::{buffer::pool, depot::queue::indexed::fifo};
+use o3::{
+    alloc::VecExt as _,
+    base::num::bounded,
+    buffer::pool,
+    depot::{capacity, queue::indexed::fifo},
+};
 
+use crate::app::creation;
 use crate::network::datagram::{
-    RejectCause, Rejected, packet, send,
+    RejectCause, Rejected, packet, plan, send,
     socket::{receive::Receive, sender::Sender},
 };
 
-pub mod plan;
 mod raw;
+
+/// One route with a fixed set of exclusively owned datagram sockets.
+#[must_use = "a datagram group plan must be declared and consumed once"]
+pub struct Plan<ID: Identity> {
+    config: plan::Config,
+    sockets: bounded::raw::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>,
+    route: marker::PhantomData<fn() -> ID>,
+}
+
+impl<ID: Identity> Plan<ID> {
+    /// `sockets` includes the listener at slot zero.
+    pub fn try_new(config: plan::Config, sockets: NonZero<u32>) -> Result<Self, table::Invalid> {
+        let sockets = table::Capacity::try_nonzero(sockets)?;
+        Ok(Self {
+            config,
+            sockets,
+            route: marker::PhantomData,
+        })
+    }
+
+    pub const fn capacity(&self) -> usize {
+        self.sockets.into_usize()
+    }
+
+    pub const fn claim(&self) -> claim::Claim {
+        claim::Claim::new(settings::Routes::singleton::<ID>())
+            .files(demands::Files::only_out(demands::Outbound::new(
+                capacity::Count::new(self.sockets.get()),
+            )))
+            .domains(self.config.domains())
+            .schedule(demands::Schedule::fixed::<1, 1>())
+    }
+
+    /// Binds the listener and distinct ephemeral member sockets before activation.
+    pub fn bind<'d>(
+        self,
+        first: net::SocketAddr,
+        mut members: net::SocketAddr,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<Group<'d, ID>, creation::Error> {
+        members.set_port(0);
+        let slots = table::Capacity::from(self.sockets);
+        let prepared = plan::Plan::<ID, send::Routed>::new(self.config)
+            .prepare_for::<Payload<'d>>(flight::Capacity::table(slots), driver)?;
+        let flights = driver
+            .storage()
+            .try_flights(prepared.flights)
+            .map_err(creation::Error::Allocation)?;
+        let (flights, send) = flights.retained_pair();
+        let ready = fifo::List::try_with(self.sockets.nonzero(), SlotIndex::ZERO)
+            .map_err(creation::Error::Allocation)?;
+        let mut storage = Vec::try_new(self.capacity()).map_err(creation::Error::Allocation)?;
+        let mut owner = lease::Owner::<ID>::try_reserve(driver).map_err(creation::Error::Route)?;
+        for slot in slots {
+            let addr = if slot == SlotIndex::ZERO {
+                first
+            } else {
+                members
+            };
+            let config = socket::Config::for_datagram(
+                (slot == SlotIndex::ZERO && addr.port() != 0).then_some(socket::Reuse::Port),
+            );
+            let (fd, addr) = Install::bind_udp(owner.driver(), addr, config)
+                .map_err(dope_net::BindingError::Bootstrap)
+                .map_err(creation::Error::Binding)?;
+            let target = fd.driver().targets().bind(slot, route::Epoch::INITIAL);
+            let receive = Receive::new(target, &fd, prepared.retention);
+            storage.push(Member { receive, fd, addr });
+        }
+        let claim = owner.into_claim();
+        let floor = claim.next_epoch();
+        Ok(Group {
+            members: storage.into_boxed_slice(),
+            sender: prepared.sender.commit(send, floor),
+            flights,
+            owner: claim.into_owner(),
+            ready,
+            deferred: false,
+            send_first: false,
+        })
+    }
+}
 
 pub enum Payload<'d> {
     Pooled(pool::Cursor),

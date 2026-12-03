@@ -108,8 +108,8 @@ impl State {
     }
 
     pub(in crate::conn) fn retire(&mut self, ctrl: &mut control::Pending) {
-        ctrl.remove(&mut self.max_stream_data);
-        ctrl.clear(&mut self.stop_sending);
+        ctrl.storage.remove(&mut self.max_stream_data);
+        ctrl.storage.clear(&mut self.stop_sending);
         self.control_flags = 0;
     }
 }

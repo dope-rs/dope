@@ -450,7 +450,7 @@ pub(in crate::conn) unsafe fn commit_streams<const N: usize>(
     entries: &mut array::Vec<journal::Entry, N>,
     pending: usize,
     sent: u64,
-    pools: &mut journals::Pools,
+    pools: &mut pools::Pools,
     packet: &mut journals::Packet,
 ) {
     if matches!(
@@ -477,7 +477,7 @@ pub(in crate::conn) unsafe fn commit_streams<const N: usize>(
                     ))
                 };
                 let mut sender: queue::Occupied<'_, '_, journal::Insert> = live.into();
-                let (send, owner) = sender.delivery_group();
+                let (send, owner) = sender.group();
                 let journal::Journal {
                     nodes,
                     groups,

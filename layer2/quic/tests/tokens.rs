@@ -208,7 +208,7 @@ fn native_address_token_admission() {
                         }
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");

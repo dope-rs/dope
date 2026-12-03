@@ -335,7 +335,7 @@ where
         }
     }
 
-    pub(super) fn try_drain(self) -> Result<Drained<'a, 'w, 'd, ID, W>, Self> {
+    pub fn try_drain(self) -> Result<Drained<'a, 'w, 'd, ID, W>, Self> {
         if matches!(self.pending_output(), egress::Pending::Present) {
             return Err(self);
         }

@@ -1,4 +1,4 @@
-use dope_core::executor::task::{Fiber, PollCall, Task};
+use dope_core::executor::task::{Fiber, Task, context::PollCall};
 use std::{cell::Cell, task::Poll};
 
 #[pin_project::pin_project]

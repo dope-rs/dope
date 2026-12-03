@@ -201,7 +201,7 @@ fn error_keeps_terminal() {
                             .expect("terminal wire wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");

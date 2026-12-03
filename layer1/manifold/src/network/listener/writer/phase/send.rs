@@ -2,12 +2,13 @@ use crate::network::wire::receive::reserve::Kind as _;
 use std::pin;
 
 use dope_core::{
+    Errno,
     driver::{
         self,
-        route::{self, Identity},
+        route::{self, Identity, kind},
         schedule,
     },
-    io::event::net::send::Completion,
+    io::{event::Entry, transfer::Len},
 };
 
 use crate::{
@@ -29,7 +30,7 @@ use crate::{
 
 pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, E>(
     listener: pin::Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
-    done: Completion<'d, impl route::Selection>,
+    done: Entry<'d, kind::Send, Result<Len, Errno>, impl route::Selection>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) where
@@ -154,13 +155,8 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                             }
                             SendOutcome::Queued | SendOutcome::WriteShutdown => {
                                 scope.cancel_send();
-                                if A::NOTIFY || A::DRAIN_NOTIFY {
-                                    handler::send::notify(
-                                        app.as_mut(),
-                                        app_state,
-                                        scope,
-                                        driver.context(),
-                                    );
+                                if A::NOTIFY {
+                                    A::send(app.as_mut(), app_state, scope, driver.context());
                                 }
                                 break 'advance;
                             }
@@ -191,8 +187,8 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                     if disposition == handler::Disposition::Closed {
                         break 'complete true;
                     }
-                    if A::NOTIFY || A::DRAIN_NOTIFY {
-                        handler::send::notify(app.as_mut(), app_state, scope, driver.context());
+                    if A::NOTIFY {
+                        A::send(app.as_mut(), app_state, scope, driver.context());
                     }
                     break 'observe None;
                 }

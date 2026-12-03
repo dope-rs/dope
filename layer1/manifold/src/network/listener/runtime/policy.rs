@@ -165,12 +165,12 @@ pub(in crate::network::listener) fn native<
             Ok(Some(state)) => state,
             Ok(None) => {
                 if T::REPORT_STOP {
-                    driver.receive_result(token, flow, T::result(value.value()));
+                    driver.received(token, flow, T::result(value.value()));
                 }
                 return;
             }
             Err(cause) => {
-                driver.receive_result(token, flow, T::result(value.value()));
+                driver.received(token, flow, T::result(value.value()));
                 drop(value);
                 break 'receive Err(cause);
             }
@@ -178,7 +178,7 @@ pub(in crate::network::listener) fn native<
         match recv.storage.park::<true>(paused, follows) {
             ControlFlow::Continue(()) => {}
             ControlFlow::Break(Err(cause)) => {
-                driver.receive_result(token, flow, T::result(value.value()));
+                driver.received(token, flow, T::result(value.value()));
                 drop(value);
                 break 'receive Err(event::Disposition::Parked(event::ParkRecv::Failed(cause)));
             }

@@ -2,19 +2,21 @@ use std::{cell::Cell, marker, mem, num, ptr, time};
 
 use dope_sys::{engine, kernel, memory::Context as _};
 #[cfg(target_os = "macos")]
-use o3::buffer;
-use o3::{
-    base::{cell::region, marker::ThreadBound},
-    buffer::storage::provided,
-};
+use o3::{buffer, buffer::storage::provided::{self, fixed}};
+#[cfg(target_os = "linux")]
+use o3::buffer::storage::provided::native;
+use o3::base::{cell::region, marker::ThreadBound};
 use route::table;
 
 use crate::{
     Backend, Engine,
     driver::{
-        life::{domain::runtime::Runtime, native, native::host::Host},
+        life::{
+            domain::runtime::Runtime,
+            native::{Access, create::Kernel, host::Host},
+        },
         retained::flight,
-        route::queues,
+        route::{lease::Registry, queues},
         schedule::{
             clock,
             clock::{timer, timer::heap},
@@ -23,12 +25,11 @@ use crate::{
             sequence,
         },
     },
-    io::fd::access::Access,
+    io::fd::access,
     random,
 };
 
 pub mod life;
-pub use life::Local;
 pub mod receive;
 pub mod result;
 pub mod retained;
@@ -38,15 +39,35 @@ pub mod settings;
 pub mod storage;
 
 use result::{IoOperation, Opcode, SubmitError};
+use storage::resident::{Alloc, Arena};
 
 #[cfg(target_os = "linux")]
-type ReceiveArena = provided::native::raw::Arena<Shared>;
+type ReceiveArena = native::raw::Arena<Shared>;
 #[cfg(target_os = "macos")]
 type ReceiveArena = provided::raw::Arena<crate::Buffer, Shared, ()>;
 #[cfg(target_os = "linux")]
-type ReceiveRoot<'d> = provided::native::raw::Root<'d, Shared>;
+type ReceiveRoot<'d> = native::raw::Root<'d, Shared>;
 #[cfg(target_os = "macos")]
 type ReceiveRoot<'d> = provided::raw::Root<'d, crate::Buffer, Shared, ()>;
+
+#[cfg(target_os = "linux")]
+type Native<'d> = &'d mut Engine;
+#[cfg(target_os = "macos")]
+type Native<'d> = fixed::Loan<'d, Engine>;
+
+/// Mutable driver-local authority owned by one generative scope.
+pub struct Local<'d> {
+    pub(crate) driver: Reference<'d>,
+    pub(crate) backend: Native<'d>,
+    pub(in crate::driver) retry: bool,
+    pub(crate) flights: &'d flight::Arena,
+    pub(in crate::driver) resident: Alloc<'d>,
+    pub(in crate::driver) routes: Registry,
+    pub(crate) region: (
+        region::Token<region::Identity<'d>>,
+        region::Token<region::Identity<'d, 1>>,
+    ),
+}
 
 /// Keeps every derived capability in the exact driver lifetime that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -81,6 +102,35 @@ impl<'d> Binding<'d> {
 #[repr(transparent)]
 pub struct Driver {
     runtime: Runtime,
+}
+
+impl Driver {
+    pub fn try_new(config: settings::Config) -> Result<Self, result::CreateError> {
+        let plan = settings::Plan::try_new(&config).map_err(result::CreateError::Plan)?;
+        let seed = random::Seed::acquire().map_err(|error| {
+            result::CreateError::kernel(result::IoOperation::Entropy, Kernel::from(error))
+        })?;
+        Self::try_build(plan, seed)
+    }
+
+    pub fn try_seed(
+        config: settings::Config,
+        seed: random::Seed,
+    ) -> Result<Self, result::CreateError> {
+        let plan = settings::Plan::try_new(&config).map_err(result::CreateError::Plan)?;
+        Self::try_build(plan, seed)
+    }
+
+    fn try_build(
+        plan: settings::Plan<'_>,
+        seed: random::Seed,
+    ) -> Result<Self, result::CreateError> {
+        let resident = Arena::try_new(plan.config().domains().get() as usize)?;
+        let (shared, backend) = Shared::try_new(seed, plan)?;
+        Ok(Self {
+            runtime: Runtime::new(backend, resident, shared),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -159,8 +209,8 @@ impl<'d> Reference<'d> {
             || self.shared.context().retire.has_pending()
     }
 
-    pub(crate) const fn descriptors(self) -> Access<'d> {
-        Access::new(self)
+    pub(crate) const fn descriptors(self) -> access::Access<'d> {
+        access::Access::new(self)
     }
 
     #[doc(hidden)]
@@ -203,8 +253,8 @@ impl<'d> Local<'d> {
         storage::Context::new(self)
     }
 
-    pub(crate) fn native(&mut self) -> native::Access<'_, 'd> {
-        native::Access::new(self)
+    pub(crate) fn native(&mut self) -> Access<'_, 'd> {
+        Access::new(self)
     }
 
     pub fn region_token(&mut self) -> &mut region::Token<region::Identity<'d>> {
@@ -260,9 +310,9 @@ impl Shared {
     ) -> Result<(ReceiveArena, Engine), result::CreateError> {
         let config = plan.config();
         #[cfg(target_os = "linux")]
-        let initialize = ReceiveArena::try_allocate(config.receive().count())?;
+        let init = ReceiveArena::try_allocate(config.receive().count())?;
         #[cfg(target_os = "macos")]
-        let initialize = provided::raw::Arena::<crate::Buffer, Self, ()>::try_allocate(
+        let init = provided::raw::Arena::<crate::Buffer, Self, ()>::try_allocate(
             config.receive().count().into(),
         )?;
         let schedule = schedule::State::try_new(plan)?;
@@ -282,7 +332,7 @@ impl Shared {
             sequence: sequence::Owner::new(),
             timer,
         };
-        let shared = initialize.initialize(shared);
+        let shared = init.initialize(shared);
         Ok((shared, backend))
     }
 
@@ -325,7 +375,7 @@ impl buffer::raw::Fixed<crate::Buffer> for Shared {
 // SAFETY: Shared keeps this exact native mapping and admitted receive geometry
 // alive until the driver has ended every native and issued buffer access.
 #[cfg(target_os = "linux")]
-unsafe impl provided::native::raw::Context for Shared {
+unsafe impl native::raw::Context for Shared {
     fn resident(&self) -> num::NonZero<u32> {
         self.buffer.layout().0.buffer_len().into_nonzero()
     }

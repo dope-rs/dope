@@ -21,10 +21,12 @@ use crate::common::rt::Runtime;
 fn joined_arenas() {
     let mut reports = Events(Vec::new());
     let drops = cell::Cell::new(0);
-    let first =
-        provided::raw::Arena::<_, _>::try_allocate(num::NonZero::<u32>::MIN).expect("first arena").initialize(());
-    let second =
-        provided::raw::Arena::<_, _>::try_allocate(num::NonZero::<u32>::MIN).expect("second arena").initialize(());
+    let first = provided::raw::Arena::<_, _>::try_allocate(num::NonZero::<u32>::MIN)
+        .expect("first arena")
+        .initialize(());
+    let second = provided::raw::Arena::<_, _>::try_allocate(num::NonZero::<u32>::MIN)
+        .expect("second arena")
+        .initialize(());
     let mut creation = creation::Attempt::new();
     let driver = creation.try_driver(Runtime::quic::<2, 8>().config());
     let driver = driver
@@ -96,7 +98,7 @@ fn forgotten_account() {
                         account: None,
                     },
                     |mut app| {
-                        app.drive_for(
+                        app.drive_on(
                             time::Duration::from_secs(1),
                             Seen {
                                 count: &count,

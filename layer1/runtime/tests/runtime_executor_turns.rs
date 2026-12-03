@@ -1,6 +1,9 @@
-use dope_core::io::{
-    fd::handles::Descriptor,
-    socket::{self, install::Install},
+use dope_core::{
+    executor::session::Session,
+    io::{
+        fd::handles::Descriptor,
+        socket::{self, install::Install},
+    },
 };
 use dope_test::{
     harness::{observe::Trace, scenario::TIMEOUT},
@@ -44,19 +47,19 @@ fn bounds_ready_cascade() {
             .dispatch();
         let ready = (driver.ready().make_slot(target)).expect("ready slot");
         ready.activate();
-        session
-            .with_quiesce(
-                dispatch::Builder::new(Cascade {
-                    polls: Rc::clone(&polls),
-                    first: Rc::clone(&first),
-                    stop: 4,
-                })
-                .ready::<KeyTag<254>>(ready),
-                TIMEOUT,
-                |app| app.run().map(|_| ()),
-            )
-            .expect("application teardown")
-            .expect("application drive");
+        Session::run_for(
+            session,
+            dispatch::Builder::new(Cascade {
+                polls: Rc::clone(&polls),
+                first: Rc::clone(&first),
+                stop: 4,
+            })
+            .ready::<KeyTag<254>>(ready),
+            TIMEOUT,
+            |app| app.run(()).map(|_| ()),
+        )
+        .expect("application teardown")
+        .expect("application drive");
     });
 
     assert_eq!(first.get(), Some(2));
@@ -78,22 +81,22 @@ fn preserves_root_and_park_admission() {
             .dispatch();
         let ready = driver.ready().make_slot(target).expect("ready slot");
         ready.activate();
-        let result = session
-            .with_quiesce(
-                dispatch::Builder::new(Saturate {
-                    activated: &activated,
-                    parked: &parked,
-                })
-                .ready::<KeyTag<254>>(ready),
-                TIMEOUT,
-                |app| {
-                    matches!(
-                        app.drive_until(Admitted),
-                        Ok(std::ops::ControlFlow::Break(true))
-                    )
-                },
-            )
-            .expect("application teardown");
+        let result = Session::run_for(
+            session,
+            dispatch::Builder::new(Saturate {
+                activated: &activated,
+                parked: &parked,
+            })
+            .ready::<KeyTag<254>>(ready),
+            TIMEOUT,
+            |app| {
+                matches!(
+                    app.drive_until(Admitted),
+                    Ok(std::ops::ControlFlow::Break(true))
+                )
+            },
+        )
+        .expect("application teardown");
         assert!(result);
         assert_eq!(
             activated.get(),
@@ -129,18 +132,18 @@ fn preserves_ready_storm() {
         for slot in &slots {
             slot.activate();
         }
-        session
-            .with_quiesce(
-                dispatch::Builder::new(Storm {
-                    polls: Rc::clone(&polls),
-                    first: Rc::clone(&first),
-                })
-                .ready_set::<KeyTag<254>>(slots),
-                TIMEOUT,
-                |app| app.run().map(|_| ()),
-            )
-            .expect("application teardown")
-            .expect("application drive");
+        Session::run_for(
+            session,
+            dispatch::Builder::new(Storm {
+                polls: Rc::clone(&polls),
+                first: Rc::clone(&first),
+            })
+            .ready_set::<KeyTag<254>>(slots),
+            TIMEOUT,
+            |app| app.run(()).map(|_| ()),
+        )
+        .expect("application teardown")
+        .expect("application drive");
     });
 
     assert_eq!(first.get(), Some(256));
@@ -161,17 +164,17 @@ fn keeps_turn_clock_stable() {
             .dispatch();
         let ready = (driver.ready().make_slot(target)).expect("ready slot");
         ready.activate();
-        session
-            .with_quiesce(
-                dispatch::Builder::new(Clock {
-                    stable: Rc::clone(&stable),
-                })
-                .ready::<KeyTag<254>>(ready),
-                TIMEOUT,
-                |app| app.run().map(|_| ()),
-            )
-            .expect("application teardown")
-            .expect("application drive");
+        Session::run_for(
+            session,
+            dispatch::Builder::new(Clock {
+                stable: Rc::clone(&stable),
+            })
+            .ready::<KeyTag<254>>(ready),
+            TIMEOUT,
+            |app| app.run(()).map(|_| ()),
+        )
+        .expect("application teardown")
+        .expect("application drive");
     });
 
     assert_eq!(stable.get(), Some(true));
@@ -237,7 +240,8 @@ fn retains_deferred_event() {
                     peer.send_to(b"defer", address).is_ok(),
                     "send deferred completion datagram"
                 );
-                let driven = session.with_quiesce(
+                let driven = Session::run_for(
+                    session,
                     Fallback {
                         first: Missing {
                             other_route: &Trace::<_, 0>::new(),
@@ -251,7 +255,7 @@ fn retains_deferred_event() {
                         .probe::<KeyTag<1>>(),
                     },
                     TIMEOUT,
-                    |app| app.run_for(TIMEOUT),
+                    |app| app.run(TIMEOUT),
                 );
 
                 let mut driver = session.driver();

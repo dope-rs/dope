@@ -36,7 +36,7 @@ impl<'d, ID: Identity> Group<'d, ID> {
         let this = self.project();
         let slot = event.get().token().slot();
         let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
-            return ControlFlow::Break(event.into_dispatch());
+            return ControlFlow::Break(event.dispatch());
         };
         let received = pin::Pin::new(&mut member.receive).data(event, &mut *driver);
         if !member.receive.is_live() {
@@ -62,7 +62,7 @@ impl<'d, ID: Identity> Group<'d, ID> {
         let this = self.project();
         let slot = event.get().token().slot();
         let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
-            return ControlFlow::Break(event.into_dispatch());
+            return ControlFlow::Break(event.dispatch());
         };
         let received = pin::Pin::new(&mut member.receive).eof(event, &mut *driver);
         if !member.receive.is_live() {
@@ -88,7 +88,7 @@ impl<'d, ID: Identity> Group<'d, ID> {
         let this = self.project();
         let slot = event.get().token().slot();
         let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
-            return ControlFlow::Break(event.into_dispatch());
+            return ControlFlow::Break(event.dispatch());
         };
         let received = pin::Pin::new(&mut member.receive).cancelled(event, &mut *driver);
         if !member.receive.is_live() {
@@ -119,7 +119,7 @@ impl<'d, ID: Identity> Group<'d, ID> {
         let this = self.project();
         let slot = event.get().token().slot();
         let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
-            return ControlFlow::Break(event.into_dispatch());
+            return ControlFlow::Break(event.dispatch());
         };
         let received = pin::Pin::new(&mut member.receive).exhausted(event, &mut *driver);
         if !member.receive.is_live() {
@@ -150,7 +150,7 @@ impl<'d, ID: Identity> Group<'d, ID> {
         let this = self.project();
         let slot = event.get().token().slot();
         let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
-            return ControlFlow::Break(event.into_dispatch());
+            return ControlFlow::Break(event.dispatch());
         };
         let received = pin::Pin::new(&mut member.receive).starved(event, &mut *driver);
         if !member.receive.is_live() {
@@ -181,7 +181,7 @@ impl<'d, ID: Identity> Group<'d, ID> {
         let this = self.project();
         let slot = event.get().token().slot();
         let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
-            return ControlFlow::Break(event.into_dispatch());
+            return ControlFlow::Break(event.dispatch());
         };
         let received = pin::Pin::new(&mut member.receive).failed(event, &mut *driver);
         if !member.receive.is_live() {
@@ -199,7 +199,7 @@ impl<'d, ID: Identity> Group<'d, ID> {
     ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<send::Outcome>> {
         match self.project().sender.complete(member) {
             Ok(outcome) => ControlFlow::Continue(outcome),
-            Err(member) => ControlFlow::Break(member.into_dispatch()),
+            Err(member) => ControlFlow::Break(member.dispatch()),
         }
     }
 

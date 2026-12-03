@@ -24,6 +24,6 @@ impl<B: crate::stream::Recv> State<B> {
     }
 
     pub(in crate::conn) fn can_ctrl(&self, ctrl: &control::Pending) -> bool {
-        self.has_ctrl(ctrl) && ctrl.available().raw() != 0
+        self.has_ctrl(ctrl) && ctrl.storage.available().raw() != 0
     }
 }

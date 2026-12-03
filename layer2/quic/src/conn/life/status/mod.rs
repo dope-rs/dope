@@ -4,8 +4,6 @@ pub(crate) mod schedule;
 
 use std::{mem, net, time};
 
-use dope::core::driver::schedule::clock;
-
 use crate::conn::Epoch;
 use crate::conn::output::transmit::permit::fit;
 use crate::conn::stream::{Access, resident::slot::store::recv::map, state::transmit::queue};
@@ -14,55 +12,28 @@ use crate::wire::{stream::Initiator, varint};
 use crate::{conn, proto::param, stream};
 use phase::Close;
 
-#[derive(Clone, Copy)]
-pub struct RawTime(());
-
-impl RawTime {
-    pub(crate) fn new() -> Self {
-        Self(())
-    }
-}
-
-pub struct View<
-    'conn,
-    'd,
-    const DOMAIN: u8,
-    B: stream::Recv = Vec<u8>,
-    T = (),
-    const TRACKED: usize = 1,
-> {
+pub struct View<'conn, 'd, const DOMAIN: u8, B: stream::Recv = Vec<u8>, const TRACKED: usize = 1> {
     connection: &'conn conn::Machine<'d, DOMAIN, B, TRACKED>,
-    time: T,
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, T: Copy, const TRACKED: usize> Copy
-    for View<'_, '_, DOMAIN, B, T, TRACKED>
+impl<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Copy
+    for View<'_, '_, DOMAIN, B, TRACKED>
 {
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, T: Copy, const TRACKED: usize> Clone
-    for View<'_, '_, DOMAIN, B, T, TRACKED>
+impl<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Clone
+    for View<'_, '_, DOMAIN, B, TRACKED>
 {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, T, const TRACKED: usize>
-    View<'conn, 'd, DOMAIN, B, T, TRACKED>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
+    View<'conn, 'd, DOMAIN, B, TRACKED>
 {
-    pub(in crate::conn) fn new(
-        connection: &'conn conn::Machine<'d, DOMAIN, B, TRACKED>,
-        time: T,
-    ) -> Self {
-        Self { connection, time }
-    }
-
-    pub(crate) fn untimed(self) -> View<'conn, 'd, DOMAIN, B, (), TRACKED> {
-        View {
-            connection: self.connection,
-            time: (),
-        }
+    pub(in crate::conn) fn new(connection: &'conn conn::Machine<'d, DOMAIN, B, TRACKED>) -> Self {
+        Self { connection }
     }
 
     pub fn is_recv_eof(&self, id: Id) -> Result<bool, conn::stream::Error> {
@@ -138,24 +109,17 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, T, const TRACKED: usize>
             .map_or(0, |entry| entry.buffered_len()))
     }
 
-    pub fn stream_wire_bytes(&self) -> usize {
-        self.connection.streams.transmit.map.wire_bytes()
+    pub fn charge(&self) -> &'conn stream::Charge {
+        self.connection.streams.transmit.map.charge()
     }
 
     pub fn stream_resident(&self) -> usize {
-        self.connection.streams.transmit.map.resident()
-    }
-
-    pub fn stream_active(&self) -> usize {
-        self.connection.streams.transmit.map.active_bytes()
+        let map = &self.connection.streams.transmit.map;
+        map.charge().resident_bytes + map.cached()
     }
 
     pub fn stream_cached(&self) -> usize {
         self.connection.streams.transmit.map.cached()
-    }
-
-    pub fn stream_segments(&self) -> usize {
-        self.connection.streams.transmit.map.segments()
     }
 
     pub fn state(&self) -> conn::State {
@@ -202,10 +166,6 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, T, const TRACKED: usize>
         self.connection.egress.recovery.packet_journals.flight()
     }
 
-    pub fn slow_limit(&self) -> u64 {
-        self.connection.egress.cc.metrics().slow_limit()
-    }
-
     pub fn unacked(&self, space: Epoch) -> usize {
         self.connection.egress.recovery.packet_journals.count(space)
     }
@@ -223,7 +183,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, T, const TRACKED: usize>
     }
 
     pub fn is_reset(&self) -> bool {
-        self.connection.control.is_reset()
+        self.connection.control.probe.is_reset()
     }
 
     pub fn mtu(&self) -> u64 {
@@ -239,7 +199,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, T, const TRACKED: usize>
     }
 
     pub(crate) fn max_overhead(&self) -> usize {
-        self.connection.path.output_max_overhead()
+        self.connection.path.address.overhead()
     }
 
     pub fn is_valid(&self) -> bool {
@@ -251,7 +211,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, T, const TRACKED: usize>
     }
 
     pub(crate) fn has_output(&self) -> bool {
-        self.connection.control.has_probe_output()
+        self.connection.control.has_output()
     }
 
     pub fn local(&self) -> Initiator {
@@ -264,7 +224,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, T, const TRACKED: usize>
 
     pub fn local_cid_entries(
         &self,
-    ) -> impl Iterator<Item = (varint::VarInt, &'conn [u8])> + use<'conn, 'd, DOMAIN, B, T, TRACKED>
+    ) -> impl Iterator<Item = (varint::VarInt, &'conn [u8])> + use<'conn, 'd, DOMAIN, B, TRACKED>
     {
         let connection: &'conn conn::Machine<'d, DOMAIN, B, TRACKED> = self.connection;
         connection.path.local.cids()
@@ -272,7 +232,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, T, const TRACKED: usize>
 
     pub fn local_cids(
         &self,
-    ) -> impl Iterator<Item = &'conn [u8]> + use<'conn, 'd, DOMAIN, B, T, TRACKED> {
+    ) -> impl Iterator<Item = &'conn [u8]> + use<'conn, 'd, DOMAIN, B, TRACKED> {
         self.local_cid_entries().map(|(_, bytes)| bytes)
     }
 
@@ -283,11 +243,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, T, const TRACKED: usize>
     pub fn journal(&self) -> journal::Backing {
         journal::Backing::new(self.connection)
     }
-}
 
-impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
-    View<'conn, 'd, DOMAIN, B, RawTime, TRACKED>
-{
     pub fn next_timer(&self) -> Option<time::Instant> {
         fit::timer_deadline(self.connection)
     }
@@ -306,26 +262,8 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
     }
 
     pub(crate) fn is_retry_due(&self, now: time::Instant) -> bool {
-        self.connection.path.output_is_retry_due(now)
+        self.connection.path.address.is_retry_due(now)
     }
 }
 
-impl<'conn, 'clock, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
-    View<'conn, 'd, DOMAIN, B, clock::Moment<'clock>, TRACKED>
-{
-    pub fn deadline(&self) -> Option<clock::Deadline<'clock>> {
-        schedule::deadline(self.connection, self.time.into_raw(), true)
-            .map(|at| self.time.deadline_at(at))
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<View<'static, 'static, 0>>() == mem::size_of::<usize>());
-    assert!(
-        mem::size_of::<View<'static, 'static, 0, Vec<u8>, RawTime>>() == mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<View<'static, 'static, 0, Vec<u8>, clock::Moment<'static>>>()
-            == mem::size_of::<(&conn::Machine<'static, 0, Vec<u8>>, time::Instant)>()
-    );
-};
+const _: () = assert!(mem::size_of::<View<'static, 'static, 0>>() == mem::size_of::<usize>());

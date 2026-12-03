@@ -59,7 +59,7 @@ fn wait_socket<'d, Report: dope_core::io::Report>(
                 count: &count,
             },
             |mut app| {
-                app.drive_for(
+                app.drive_on(
                     Duration::from_secs(1),
                     Seen {
                         count: &count,
@@ -426,7 +426,8 @@ fn retiring_waits_close() {
                     Creation::try_new(&mut driver, &flights, request, stream)
                         .expect("submit socket creation"),
                 );
-                let done = place::raw::Vacant::new(&mut done).insert(wait_socket(&mut session, owner));
+                let done =
+                    place::raw::Vacant::new(&mut done).insert(wait_socket(&mut session, owner));
                 let (token, outcome) = Completion::consume(done);
                 let made = match outcome {
                     Outcome::Created(made) => Some(made),

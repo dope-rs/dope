@@ -1,21 +1,31 @@
-use std::{marker, net};
+use std::{convert::Infallible, marker, net, time::Duration};
 
 use dope_core::{
     driver::{
         self,
-        route::{Identity, table::conn},
+        life::creation::Cause,
+        route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
         settings::{self, claim::Needs, errors},
+    },
+    executor::{
+        self, Build as _,
+        session::{self, Session},
     },
     io::socket,
 };
-use dope_manifold::network::connection::pool::change;
-use dope_manifold::network::wire::domain;
 use dope_manifold::{
-    app::{env, env::quota, receive},
-    network::listener::{self, config, handler, topology::Layout},
+    app::{creation, env, env::quota, receive},
+    network::{
+        connection::pool::change,
+        listener::{self, config, handler, topology::Layout},
+        wire::domain,
+    },
 };
-use dope_net::tcp;
+use dope_net::{link::egress, tcp};
 use dope_runtime::random;
+use dope_test::reclaim::Reports;
+
+use crate::common::scenario::case::Failure;
 
 const DEFAULT_DIRECT_FLIGHTS: usize = 256;
 
@@ -23,7 +33,7 @@ pub struct Listener<I = receive::Borrowed> {
     per_ip: Option<quota::PerIp>,
     connections: conn::Capacity,
     direct_flights: Option<config::Flights>,
-    egress: dope_net::link::egress::Config,
+    egress: egress::Config,
     stream: tcp::StreamConfig,
     transport: tcp::Config,
     pub(crate) bound: Option<socket::Listener>,
@@ -37,7 +47,7 @@ impl<I> Listener<I> {
             per_ip: None,
             connections: conn::Capacity::fixed::<COUNT>(),
             direct_flights: None,
-            egress: dope_net::link::egress::Config::DEFAULT,
+            egress: egress::Config::DEFAULT,
             stream: Default::default(),
             transport: spec,
             bound: None,
@@ -66,7 +76,7 @@ impl<I> Listener<I> {
         self
     }
 
-    pub const fn egress(mut self, config: dope_net::link::egress::Config) -> Self {
+    pub const fn egress(mut self, config: egress::Config) -> Self {
         self.egress = config;
         self
     }
@@ -122,13 +132,13 @@ impl<I> Listener<I> {
         install
     }
 
-    pub fn build<'watch, 'd, ID: Identity + 'd, A, E, W>(
+    pub fn try_build<'watch, 'd, ID: Identity + 'd, A, E, W>(
         self,
         app: A,
         wire: W,
         watch: &'watch listener::Watch<'d>,
         driver: &mut driver::Local<'d>,
-    ) -> listener::Listener<'watch, 'd, 'd, ID, A, E>
+    ) -> Result<listener::Listener<'watch, 'd, 'd, ID, A, E>, creation::Error>
     where
         E: env::Spec<Transport = tcp::Tcp, Wire = A::Wire>,
         A: handler::Application<'d, 'd, ID, Input = I>,
@@ -137,57 +147,50 @@ impl<I> Listener<I> {
     {
         let install = self.into_install::<ID, E, _>(wire);
         let hash = random::HashState::new(driver, listener::Domain::for_listener(ID::ID.raw()));
-        let prepared = install
-            .prepare::<_, _, _>(hash, driver)
-            .expect("native preparation");
-        prepared
+        install
+            .prepare::<_, _, _>(hash, driver)?
             .build(app, watch, driver)
-            .expect("native preparation")
     }
 
-    pub fn check<E, A, W>(
+    pub fn try_run<E, A, W>(
         self,
-        application: A,
+        app: A,
         wire: W,
         run: impl for<'app, 'env, 'watch, 'd> FnOnce(
-            &mut dope_core::executor::session::App<
+            &mut session::App<
                 'app,
                 'env,
                 'd,
-                listener::Listener<'watch, 'd, 'd, driver::route::KeyTag<0>, A, E>,
-                dope_test::reclaim::Reports<1>,
+                listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>,
+                Reports<1>,
             >,
         ),
-    ) where
+        finish: impl for<'e> FnOnce(Result<Result<(), Failure<()>>, Cause<'e, &'e Infallible>>),
+    ) -> Result<Reports<1>, errors::Claim>
+    where
         E: env::Spec<Transport = tcp::Tcp>,
-        for<'d> A:
-            handler::Application<'d, 'd, driver::route::KeyTag<0>, Input = I, Wire = E::Wire>,
+        for<'d> A: handler::Application<'d, 'd, KeyTag<0>, Input = I, Wire = E::Wire>,
         I: receive::Resources + receive::Mode<E::Wire>,
-        for<'d> domain::Local<W, E::Wire>:
-            change::Prepare<'d, 'd, driver::route::KeyTag<0>, E::Wire>,
-        for<'watch, 'd> listener::Listener<'watch, 'd, 'd, driver::route::KeyTag<0>, A, E>:
-            dope_core::executor::raw::App<'d>,
+        for<'d> domain::Local<W, E::Wire>: change::Prepare<'d, 'd, KeyTag<0>, E::Wire>,
+        for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>: executor::raw::App<'d>,
     {
-        let config = self
-            .settings::<driver::route::KeyTag<0>, E>()
-            .expect("listener layout");
-        let mut reports = dope_test::reclaim::Reports::new(
+        let config = self.settings::<KeyTag<0>, E>()?;
+        let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        ().run(
             config,
-            [<driver::route::FrameworkTag<driver::route::kind::Any>
-                as driver::route::Tag>::ROUTE],
+            (),
+            (),
+            &mut reports,
+            |(), _, session| {
+                let watch = listener::Watch::new();
+                let native = self
+                    .try_build::<KeyTag<0>, _, E, _>(app, wire, &watch, session.driver())
+                    .map_err(Failure::Install)?;
+                Session::run_for(session, native, Duration::from_secs(2), run)
+                    .map_err(Failure::Application)
+            },
+            finish,
         );
-        dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
-            let watch = listener::Watch::new();
-            let native = self.build::<driver::route::KeyTag<0>, _, E, _>(
-                application,
-                wire,
-                &watch,
-                session.driver(),
-            );
-            session
-                .with_quiesce(native, std::time::Duration::from_secs(2), run)
-                .expect("application lifecycle")
-        });
-        crate::common::manifold::client::assert_reclaimed(&reports);
+        Ok(reports)
     }
 }

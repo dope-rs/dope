@@ -1,6 +1,6 @@
 pub mod common;
 
-use common::peer::{self, Config};
+use common::peer::{self, Config, Connections};
 use dope_quic::{conn::Epoch, wire::packet::cid};
 use dope_test::alloc::Tracker;
 use std::time::{Duration, Instant};
@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn due_ack_survives_no_fit_and_bypasses_congestion() -> Result<(), peer::Setup> {
+fn ack_survives_pressure() -> Result<(), peer::Setup> {
     let config = Config::default();
-    let (mut server, mut client, mut work) = peer::try_connections(
+    let Connections(mut server, mut client, mut work) = Connections::try_new(
         config.try_build()?,
         config.try_build()?,
         cid::Id::try_from([0x71; 8]).map_err(peer::Setup::Id)?,

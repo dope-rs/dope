@@ -4,7 +4,7 @@ use o3::base::num::bounded;
 
 use crate::{
     conn,
-    conn::output::control::ControlKey,
+    conn::output::control::probe::ControlKey,
     conn::stream::resident::slot::store::recv::map,
     conn::wire::path::local,
     errors,

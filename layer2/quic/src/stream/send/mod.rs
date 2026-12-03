@@ -2,10 +2,8 @@
 
 use std::convert::Infallible;
 
-use crate::stream::outbound;
 use o3::buffer::{
-    self, hold,
-    segments,
+    self, hold, segments,
     storage::{self, inline},
     write::consume,
 };
@@ -87,12 +85,6 @@ impl<'d> Buffer<'d> {
             Self::Allocated(bytes) => bytes.capacity(),
             Self::Complete(bytes) => buffer::Residency::resident(bytes),
             Self::Retained(bytes) => buffer::Residency::resident(bytes),
-        }
-    }
-
-    pub(crate) fn recycle_into(self, buffers: &mut outbound::BufferCache) {
-        if let Self::Copied(owner) = self {
-            buffers.recycle(owner);
         }
     }
 }

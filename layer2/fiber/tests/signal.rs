@@ -4,10 +4,11 @@ use std::{convert::Infallible, task::Poll};
 use dope::core::{
     executor::{
         self,
-        task::{Ready, batch, poll_fn, race::Race},
+        session::Session,
+        task::{PollFn, Ready, batch, race::Race},
     },
     platform::signal::Source,
-    signal::Signal,
+    signal::{self, Signal},
 };
 use dope_test::reclaim::Events;
 
@@ -32,54 +33,52 @@ fn main() {
                         (),
                         |(), _, scope| {
                             if generation == 0 && phase != 0 {
-                                scope
-                                    .with_app(Empty, |app| {
-                                        terminate();
-                                        if phase == 1 {
-                                            let _request = app.run().expect("ordinary shutdown");
-                                        } else if phase == 3 {
-                                            app.drive(Ready::new(())).expect("completed root");
-                                        }
-                                    })
-                                    .expect("earlier application");
-                            }
-                            scope
-                                .with_app(Empty, |app| {
-                                    app.with_signal(|mut app, mut signal| {
-                                        let root = dope_fiber::fiber!('_ => async move {
-                                            if generation == 0 && phase == 0 {
-                                                assert!(matches!(
-                                                    Race::new(&mut signal, Ready::new(())).await,
-                                                    Either::Right(())
-                                                ));
-                                                terminate();
-                                            }
-                                            let mut pool = batch::Pool::<1>::acquire()
-                                                .await
-                                                .expect("signal group");
-                                            batch::Join::from_array(&mut pool, [&mut signal])
-                                                .await
-                                                .expect("signal completion")
-                                                .next()
-                                                .expect("signal output")
-                                                .expect("termination read");
-                                            let mut yielded = false;
-                                            poll_fn(|context| {
-                                                if yielded {
-                                                    Poll::Ready(())
-                                                } else {
-                                                    yielded = true;
-                                                    context.wake();
-                                                    Poll::Pending
-                                                }
-                                            }).await;
-                                            42
-                                        });
-                                        app.drive(root).expect("cleanup drive")
-                                    })
+                                Session::run(scope, Empty, |app| {
+                                    terminate();
+                                    if phase == 1 {
+                                        let _request = app.run(()).expect("ordinary shutdown");
+                                    } else if phase == 3 {
+                                        app.drive(Ready::new(())).expect("completed root");
+                                    }
                                 })
-                                .map(|value| assert_eq!(value, 42))
-                                .expect("signal application");
+                                .expect("earlier application");
+                            }
+                            Session::run(scope, Empty, |app| {
+                                signal::App::with(app, |mut app, mut signal| {
+                                    let root = dope_fiber::fiber!('_ => async move {
+                                        if generation == 0 && phase == 0 {
+                                            assert!(matches!(
+                                                Race::new(&mut signal, Ready::new(())).await,
+                                                Either::Right(())
+                                            ));
+                                            terminate();
+                                        }
+                                        let mut pool = batch::Pool::<1>::acquire()
+                                            .await
+                                            .expect("signal group");
+                                        batch::Join::from_array(&mut pool, [&mut signal])
+                                            .await
+                                            .expect("signal completion")
+                                            .next()
+                                            .expect("signal output")
+                                            .expect("termination read");
+                                        let mut yielded = false;
+                                        PollFn::new(|context| {
+                                            if yielded {
+                                                Poll::Ready(())
+                                            } else {
+                                                yielded = true;
+                                                context.wake();
+                                                Poll::Pending
+                                            }
+                                        }).await;
+                                        42
+                                    });
+                                    app.drive(root).expect("cleanup drive")
+                                })
+                            })
+                            .map(|value| assert_eq!(value, 42))
+                            .expect("signal application");
                         },
                         &mut reports,
                     );

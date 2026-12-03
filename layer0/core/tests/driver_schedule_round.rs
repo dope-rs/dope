@@ -83,7 +83,7 @@ fn ready_owner_retains_turn_contracts() {
                             count: &count,
                         },
                         |mut app| {
-                            app.drive_for(
+                            app.drive_on(
                                 Duration::from_secs(5),
                                 Seen {
                                     count: &count,

@@ -140,7 +140,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Socket<'d, ID, B, 
     ) -> ops::ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>> {
         match self.project().sender.complete(member) {
             Ok(_) => ops::ControlFlow::Continue(()),
-            Err(member) => ops::ControlFlow::Break(member.into_dispatch()),
+            Err(member) => ops::ControlFlow::Break(member.dispatch()),
         }
     }
 

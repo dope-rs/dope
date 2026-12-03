@@ -1,4 +1,5 @@
 use crate::conn::output::control;
+use crate::conn::output::delivery;
 use crate::conn::stream::event::queue::{self, readable};
 use crate::conn::stream::resident::slot::store::recv;
 use crate::conn::stream::resident::slot::store::recv::map::{
@@ -131,7 +132,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
         if state.is_reset() {
             return;
         }
-        ctrl.remove(&mut state.max_stream_data);
+        ctrl.storage.remove(&mut state.max_stream_data);
         state.clear_credit();
         state.stop_sending.defer(ctrl, code);
         self.activate();
@@ -241,7 +242,10 @@ impl<'map, B: Recv> Occupied<'map, B> {
         let credit = match limit {
             None => false,
             Some(_) if done || !stream.stop_sending.is_empty() => false,
-            Some(limit) => match ctrl.set_stream(&mut stream.max_stream_data, id, handle, limit) {
+            Some(limit) => match ctrl.storage.revise(
+                &mut stream.max_stream_data,
+                delivery::Control::MaxStreamData(id, handle, limit),
+            ) {
                 Ok(()) => false,
                 Err(journal::Error::Vacant | journal::Error::Revision(_)) => {
                     stream.mark_credit();

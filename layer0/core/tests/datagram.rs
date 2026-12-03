@@ -60,7 +60,7 @@ fn keeps_next_datagram() {
                 let (value, usage) = Tracker::usage(|| {
                     if index == receives { cancel.set(true); }
                     else { assert_eq!(peer.send_to(input, address).expect("send datagram"), input.len()); }
-                    app.drive_for(Duration::from_secs(1), Seen { count: &events, expected, first: None }).expect("datagram completion");
+                    app.drive_on(Duration::from_secs(1), Seen { count: &events, expected, first: None }).expect("datagram completion");
                     decoded.take()
                 });
                 assert_eq!(usage, (0, 0));
@@ -126,7 +126,7 @@ fn retires_routed() {
                         observed: &observed,
                     },
                     |mut app| {
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &observed,

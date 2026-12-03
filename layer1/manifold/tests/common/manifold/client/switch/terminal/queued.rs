@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{
     cell::Cell,
     marker::PhantomData,
@@ -76,7 +77,7 @@ where
 
     unsafe fn sweep<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        sweep: &mut executor::raw::Sweep<'driver, 'turn, 'd, impl io::Report>,
+        sweep: &mut schedule::raw::Sweep<'driver, 'turn, 'd, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -154,10 +155,10 @@ where
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let (done, vacant) = done.into_event().take();
         let mut selected = false;

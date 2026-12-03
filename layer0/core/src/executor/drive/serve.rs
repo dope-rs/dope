@@ -1,8 +1,11 @@
 use std::ops::ControlFlow;
 
-use crate::executor::{
-    self,
-    drive::{self, clock},
+use crate::{
+    driver::schedule::ready,
+    executor::{
+        self,
+        drive::{self, clock},
+    },
 };
 
 pub(crate) fn run<'app, 'env: 'd, 'd: 'app, D, C, Q, Report: crate::io::Report>(
@@ -18,8 +21,8 @@ where
     loop {
         let tick = source.tick()?;
         let (mut core, pending) = state.begin(tick);
-        let (events, status) = core.dispatch_native::<Q, Q>(pending, observer)?;
-        core.activate(None);
+        let (events, status) = core.dispatch::<Q, Q>(pending, observer)?;
+        ready::activate(&mut core, None);
         match core.park(events, status)? {
             ControlFlow::Break(()) => return Ok(()),
             ControlFlow::Continue(true) => core.wait_native(source)?,

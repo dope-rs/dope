@@ -11,7 +11,7 @@ use crate::conn::{
 use crate::stream::{
     Recv,
     outbound::{self, chunk},
-    release::{self, batch},
+    release::{self, Batch},
     send::{self, admit},
 };
 use crate::wire::stream::Id;
@@ -23,7 +23,8 @@ pub(in crate::conn) fn acknowledge<
     'd,
     B: Recv,
     J: Copy,
-    E: release::Sink<J>,
+    M: release::Mode,
+    E: release::Sink<J, Mode = M>,
     const TRACKED: usize,
 >(
     state: &mut stream::State<'d, B>,
@@ -93,7 +94,7 @@ pub(in crate::conn) fn acknowledge<
     log::raw::retire_group(group, queues);
     let closed = {
         let (_, entry, mut chunks, _, budget, buffers) = sender.split();
-        let mut released = batch::Batch::<E::Mode>::wire_bytes(bytes);
+        let mut released = Batch::<M>::wire_bytes(bytes);
         {
             let mut lane = chunks.borrow_mut();
             let mut rest = NonZero::new(bytes);
@@ -110,13 +111,8 @@ pub(in crate::conn) fn acknowledge<
                 if left.get() < free {
                     *offset += left.get();
                     if let chunk::Node::Retained(source) = front.get_mut() {
-                        let (resident, segments) = unsafe {
-                            <E::Mode as release::raw::Dispatch>::pop(
-                                source,
-                                offset,
-                                &mut released.proof,
-                            )
-                        };
+                        let (resident, segments) =
+                            unsafe { M::pop(source, offset, &mut released.proof) };
                         released.budget.resident_bytes += resident;
                         released.budget.segments += segments;
                     }

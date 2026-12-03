@@ -1,12 +1,8 @@
 /// Connection-created allocation eligible for send-cache recycling.
 #[doc(hidden)]
-pub struct Copied(Vec<u8>);
+pub struct Copied(pub(crate) Vec<u8>);
 
 impl Copied {
-    pub(in crate::stream) fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-
     pub fn as_slice(&self) -> &[u8] {
         self.0.as_slice()
     }

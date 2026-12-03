@@ -1,6 +1,9 @@
 use core::{pin::Pin, task::Poll};
 
-use crate::executor::task::{Admission, Context, Continue, Fiber, PollCall, Stream};
+use crate::executor::task::{
+    Fiber, Stream,
+    context::{Admission, Context, Continue, PollCall},
+};
 
 /// Polls the original child with the supplied admission.
 /// # Safety

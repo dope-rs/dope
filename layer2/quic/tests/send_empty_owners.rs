@@ -121,7 +121,7 @@ fn empty_owners() {
                                 }
                             }
                         };
-                        let mut turn = app.turn_wall().expect("native handshake turn");
+                        let mut turn = app.turn(()).expect("native handshake turn");
                         if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "handshake deadline");
                             assert!(endpoint.handler().errors.is_empty());
@@ -130,7 +130,7 @@ fn empty_owners() {
                             let _ = turn.finish().expect("finish handshake turn");
                             break finish;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("native handshake wait");
                     };
                     assert!(finish.len() <= initial.len(), "admitted handshake input");
@@ -139,7 +139,7 @@ fn empty_owners() {
                         finish.len()
                     );
                     loop {
-                        let mut turn = app.turn_wall().expect("native admission turn");
+                        let mut turn = app.turn(()).expect("native admission turn");
                         if let Some((mut endpoint, step)) = turn.step() {
                             let now = step.now();
                             assert!(!timeout.is_due(now), "admission deadline");
@@ -179,8 +179,8 @@ fn empty_owners() {
                                         admit::Outcome::Admitted(admitted) => drop(admitted),
                                         _ => panic!("two-node unpublished admission"),
                                     }
-                                    assert_eq!(conn.view().stream_wire_bytes(), 0);
-                                    assert_eq!(conn.view().stream_segments(), 0);
+                                    assert_eq!(conn.view().charge().wire_bytes, 0);
+                                    assert_eq!(conn.view().charge().segments, 0);
                                     let parts = (
                                         send::Buffer::Owned(vec![1; 32]),
                                         Some(send::Buffer::Owned(vec![2; 32])),
@@ -190,17 +190,17 @@ fn empty_owners() {
                                         conn.try_send(next, parts),
                                         SendOutcome::Accepted,
                                     ));
-                                    assert_eq!(conn.view().stream_active(), 64);
+                                    assert_eq!(conn.view().charge().resident_bytes, 64);
                                 });
                                 let _ = turn.finish().expect("finish native admission turn");
                                 break;
                             }
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("native admission wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("admission application");

@@ -365,7 +365,7 @@ fn resumes_buffered_owners() {
                         }
                     }
                     stop.fire().expect("shutdown signal");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 });
                 assert!(received.error.is_none(), "{:?}", received.error);
                 outcome

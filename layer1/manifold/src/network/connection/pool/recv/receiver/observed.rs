@@ -4,7 +4,11 @@ use dope_core::{
 };
 
 use crate::network::{
-    connection::{event, pool::{pending, recv}, slot::{self, types}},
+    connection::{
+        event,
+        pool::{pending, recv},
+        slot::{self, types},
+    },
     wire,
 };
 
@@ -34,7 +38,10 @@ pub(crate) fn observe<
     };
     let end = !control.engine.operations.recv.is_armed();
     if probe && !T::EXHAUSTED {
-        control.engine.settle_probe().map_err(event::Disposition::Stale)?;
+        control
+            .engine
+            .settle_probe()
+            .map_err(event::Disposition::Stale)?;
         arm = control.engine.operations.recv.is_armable(stop);
     } else if probe {
         arm = !stop;
@@ -72,18 +79,27 @@ pub(crate) trait Control<'d, const EOF: bool>: Sized {
         end: bool,
         driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) -> Result<Option<event::ControlRecv>, event::Disposition>
-    where 'd: 'w;
+    where
+        'd: 'w;
 }
 
 impl<'d, const EOF: bool> Control<'d, EOF> for () {
     const REPORT_STOP: bool = false;
 
     fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno> {
-        if EOF { Ok(dope_core::io::transfer::Len::ZERO) } else { Err(dope_core::Errno::CANCELED) }
+        if EOF {
+            Ok(dope_core::io::transfer::Len::ZERO)
+        } else {
+            Err(dope_core::Errno::CANCELED)
+        }
     }
 
     fn queued<R>(value: native::Completion<'d, route::Route, Self>) -> event::Completion<'d, R> {
-        if EOF { event::Completion::Eof(value) } else { event::Completion::Cancelled(value) }
+        if EOF {
+            event::Completion::Eof(value)
+        } else {
+            event::Completion::Cancelled(value)
+        }
     }
 
     fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
@@ -96,9 +112,14 @@ impl<'d, const EOF: bool> Control<'d, EOF> for () {
         end: bool,
         _driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) -> Result<Option<event::ControlRecv>, event::Disposition>
-    where 'd: 'w,
+    where
+        'd: 'w,
     {
-        let next = if EOF { control.recv_eof() } else { control.cancelled(end, arm) };
+        let next = if EOF {
+            control.recv_eof()
+        } else {
+            control.cancelled(end, arm)
+        };
         Ok(Some(finish(rearm, next)))
     }
 }
@@ -106,7 +127,9 @@ impl<'d, const EOF: bool> Control<'d, EOF> for () {
 impl<'d, const EOF: bool> Control<'d, EOF> for dope_core::Errno {
     const FAILED: bool = true;
 
-    fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno> { Err(*self) }
+    fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno> {
+        Err(*self)
+    }
 
     fn queued<R>(value: native::Completion<'d, route::Route, Self>) -> event::Completion<'d, R> {
         event::Completion::Failed(value)
@@ -122,14 +145,17 @@ impl<'d, const EOF: bool> Control<'d, EOF> for dope_core::Errno {
         _end: bool,
         _driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) -> Result<Option<event::ControlRecv>, event::Disposition>
-    where 'd: 'w,
+    where
+        'd: 'w,
     {
         Ok(Some(finish(rearm, control.recv_failed(self))))
     }
 }
 
 impl<'d, const EOF: bool> Control<'d, EOF> for native::Retryable {
-    fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno> { Err((*self).into()) }
+    fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno> {
+        Err((*self).into())
+    }
 
     fn queued<R>(value: native::Completion<'d, route::Route, Self>) -> event::Completion<'d, R> {
         event::Completion::Starved(value)
@@ -145,10 +171,11 @@ impl<'d, const EOF: bool> Control<'d, EOF> for native::Retryable {
         _end: bool,
         driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) -> Result<Option<event::ControlRecv>, event::Disposition>
-    where 'd: 'w,
+    where
+        'd: 'w,
     {
         let next = finish(rearm, slot::Control::NoChunk { needs_rearm: arm });
-        driver.receive_result(token, flow, Err(self.into()));
+        driver.received(token, flow, Err(self.into()));
         Ok(Some(next))
     }
 }
@@ -174,7 +201,8 @@ impl<'d, const EOF: bool> Control<'d, EOF> for driver::receive::Exhausted<'d> {
         end: bool,
         driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) -> Result<Option<event::ControlRecv>, event::Disposition>
-    where 'd: 'w,
+    where
+        'd: 'w,
     {
         exhausted::<FRESH, ID, W>(control, rearm, self, token, flow, arm, end, driver)
     }
@@ -190,13 +218,21 @@ fn finish<'d, ID: Identity>(
         Control::Cancelled => event::ControlRecv::Cancelled,
         Control::Failed(error) => event::ControlRecv::Failed(error),
         Control::NoChunk { needs_rearm } => {
-            if needs_rearm { rearm.queue(); }
+            if needs_rearm {
+                rearm.queue();
+            }
             event::ControlRecv::NoChunk
         }
     }
 }
 
-pub(crate) fn exhausted<'w, 'd: 'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
+pub(crate) fn exhausted<
+    'w,
+    'd: 'w,
+    const FRESH: bool,
+    ID: Identity + 'w,
+    W: wire::Spec + 'w + 'd,
+>(
     control: &mut types::Control<'w, 'd, ID, W>,
     rearm: &mut crate::network::connection::pool::recv::Rearm<'_, 'd, ID>,
     proof: dope_core::driver::receive::Exhausted<'d>,
@@ -206,22 +242,24 @@ pub(crate) fn exhausted<'w, 'd: 'w, const FRESH: bool, ID: Identity + 'w, W: wir
     end: bool,
     driver: &mut dope_core::driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) -> Result<Option<event::ControlRecv>, event::Disposition> {
-    use std::task::Poll;
     use dope_core::driver::receive::{Absent, Registration};
+    use std::task::Poll;
 
     let engine = &mut control.engine;
     if engine.operations.recv.exhaustion().has_waiter() || (!FRESH && !end) {
-        if arm { rearm.queue(); }
+        if arm {
+            rearm.queue();
+        }
         return Ok(None);
     }
     if !arm {
-        driver.receive_result(token, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
+        driver.received(token, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
         return Ok(None);
     }
     let registration = match Registration::try_acquire(engine.ready_handle().target()) {
         Ok(registration) => registration,
         Err(Absent) => {
-            driver.receive_result(token, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
+            driver.received(token, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
             return Ok(None);
         }
     };
@@ -234,7 +272,7 @@ pub(crate) fn exhausted<'w, 'd: 'w, const FRESH: bool, ID: Identity + 'w, W: wir
         }
         Ok(Poll::Pending) => engine.operations.recv.exhaustion().pending(),
         Err((_, stale)) => {
-            driver.receive_result(token, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
+            driver.received(token, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
             return Err(event::Disposition::Stale(stale));
         }
     }

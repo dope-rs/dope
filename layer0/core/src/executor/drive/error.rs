@@ -1,4 +1,4 @@
-use std::{mem, time};
+use std::{convert::Infallible, mem};
 
 use crate::{
     Errno,
@@ -34,9 +34,15 @@ impl Error {
     }
 }
 
-impl Error {
-    pub(crate) const fn regression(ask: time::Instant, current: time::Instant) -> Self {
-        Self::ClockMovedBackwards(Regression::new(ask, current))
+impl From<Regression> for Error {
+    fn from(error: Regression) -> Self {
+        Self::ClockMovedBackwards(error)
+    }
+}
+
+impl From<Infallible> for Error {
+    fn from(error: Infallible) -> Self {
+        match error {}
     }
 }
 

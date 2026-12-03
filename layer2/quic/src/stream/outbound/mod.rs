@@ -1,9 +1,7 @@
 pub(crate) use cache::BufferCache;
-pub(crate) use capacity::Charge;
 pub(crate) use sender::{Range, Written};
 
 mod cache;
-mod capacity;
 pub(crate) mod chunk;
 mod sender;
 

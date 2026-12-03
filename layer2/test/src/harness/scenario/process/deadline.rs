@@ -1,7 +1,7 @@
 use std::time;
 
 use dope_core::{Errno, platform::thread};
-use dope_runtime::process::{failure::bus, lifecycle::WaitError};
+use dope_runtime::process::{failure::bus, control::WaitError};
 
 
 #[derive(Debug)]

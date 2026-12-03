@@ -9,11 +9,11 @@ use dope_quic::{
         varint::VarInt,
     },
 };
-use dope_test::harness::peer as native;
+use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
-fn datagram_queue_retires_with_and_without_ack_loss() {
+fn retires_lossy_datagrams() {
     for loss in [0, 300_000] {
         let params = param::Set::builder()
             .idle_ms(60_000)
@@ -25,15 +25,15 @@ fn datagram_queue_retires_with_and_without_ack_loss() {
             .pending(4096)
             .try_build()
             .expect("datagram options");
-        relay::run(
+        relay::Events::try_run(
             options,
             Duration::from_secs(10),
             |app, peer, socket, remote, handle, buffer, bound| {
                 loop {
                     let mut turn = app.turn(bound).expect("queue turn");
                     if let Some((mut endpoint, step)) = turn.step() {
-                        endpoint.with_conn(step.now(), handle, |connection| {
-                            let mut conn = connection.expect("server access");
+                        endpoint.with_conn(step.now(), handle, |conn| {
+                            let mut conn = conn.expect("server access");
                             assert!(conn.view().is_valid());
                             for index in 0..1000 {
                                 conn.try_datagram(format!("dg-{index:06}").into_bytes())
@@ -48,12 +48,12 @@ fn datagram_queue_retires_with_and_without_ack_loss() {
                 }
                 let mut random = 0xDEAD_BEEF_CAFE_BABEu64;
                 let mut received = 0;
-                let mut discarded = 0;
+                let mut discard = 0;
                 let mut withheld = 0;
                 loop {
                     loop {
                         let (len, from) = match socket.recv_from(buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => break,
+                            Err(peer::Error::Syscall(error)) if error.is_block() => break,
                             result => result.expect("native datagram ciphertext"),
                         };
                         assert_eq!(from, remote);
@@ -67,7 +67,7 @@ fn datagram_queue_retires_with_and_without_ack_loss() {
                             .wrapping_mul(6364136223846793005)
                             .wrapping_add(1442695040888963407);
                         if ((random >> 33) as u32) % 1_000_000 < loss {
-                            discarded += 1;
+                            discard += 1;
                             continue;
                         }
                         let packet = peer.open(wire).expect("Application protection");
@@ -170,15 +170,20 @@ fn datagram_queue_retires_with_and_without_ack_loss() {
                 }
                 if loss == 0 {
                     assert!(received >= 950 && received <= 1000);
-                    assert_eq!(discarded, 0);
+                    assert_eq!(discard, 0);
                     assert_eq!(withheld, 0);
                 } else {
                     assert!(received > 0 && received <= 1000);
-                    assert!(discarded > 0);
+                    assert!(discard > 0);
                     assert!(withheld > 0);
                 }
             },
-            |result| result.expect("native driver creation and retirement"),
+            |result| {
+                result
+                    .expect("native driver creation and retirement")
+                    .expect("endpoint setup")
+                    .expect("session retirement")
+            },
         )
         .expect("native datagram owner");
     }

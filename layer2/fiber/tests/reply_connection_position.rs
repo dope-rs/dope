@@ -1,12 +1,13 @@
+use dope::core::executor::Build as _;
+use dope::core::{driver::settings::Config, executor::session::Session};
 pub mod common;
 
-use std::cell::Cell;
+use std::{array, cell::Cell};
 
 use common::storage::replies::position;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{Id, KeyTag};
-use dope::core::io::socket;
-use dope::core::{driver::life::creation, executor::session::Completion};
+use dope::core::io::socket::option;
 use dope::manifold::app::env::Bundle;
 use dope::manifold::client::attempt::{StreamTarget, queue::mailbox::Domain};
 use dope::manifold::client::{conn::engine, side};
@@ -31,35 +32,35 @@ fn connection_selects_lane() {
             }
         },
         |server| {
-            let connected = Gate::new();
+            let ready = Gate::new();
             let checked = Cell::new(false);
             let errors = Trace::new();
-            let mut finish = Completion::new();
-            let setup = dope::core::driver::settings::Config::for_profile::<Balanced>();
+            let setup = Config::for_profile::<Balanced>();
             let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-            creation::try_run(
+            ().run(
                 setup,
                 (),
                 (),
+                &mut reports,
                 |(), _, session| {
                     let source = Domain::<Tcp, (), (), KeyTag<0>>::try_new(
                         capacity::Count::new(2),
                         &mut session.driver().storage(),
                     )
                     .expect("attempt source");
-                    let attempts = std::array::from_fn::<_, 2, _>(|_| {
-                        source.try_reserve().expect("attempt").start(
-                            (),
-                            StreamTarget::new(&server.addr(), socket::option::Set::EMPTY),
-                        )
+                    let attempts = array::from_fn::<_, 2, _>(|_| {
+                        source
+                            .try_reserve()
+                            .expect("attempt")
+                            .start((), StreamTarget::new(&server.addr(), option::Set::EMPTY))
                     });
-                    let connector =
+                    let client =
                         engine::Machine::<_, _, _, Bundle<Tcp, Identity, Balanced>>::prepare(
                             Identity,
                             (),
                             failures::Root,
                             position::Session {
-                                connected: &connected,
+                                connected: &ready,
                                 checked: &checked,
                                 errors: &errors,
                             },
@@ -71,27 +72,22 @@ fn connection_selects_lane() {
                             session.driver(),
                         )
                         .expect("client machine");
-                    session
-                        .with_quiesce(&mut finish, connector, scenario::TIMEOUT, |app| {
-                            assert_eq!(
-                                fibers::TEST
-                                    .try_wait(app, &connected, 2)
-                                    .expect("connection progress"),
-                                fibers::Wait::Reached,
-                            );
-                            assert!(checked.get(), "second connection checked");
-                        })
-                        .expect("client teardown");
+                    Session::run_for(session, client, scenario::TIMEOUT, |app| {
+                        assert_eq!(
+                            fibers::TEST
+                                .try_wait(app, &ready, 2)
+                                .expect("connection progress"),
+                            fibers::Wait::Reached,
+                        );
+                        assert!(checked.get(), "second connection checked");
+                    })
+                    .expect("client teardown");
                     for attempt in attempts {
                         let _ = attempt.cancel();
                     }
                 },
-                &mut reports,
                 |result| {
-                    result
-                        .as_ref()
-                        .map_err(creation::Error::cause)
-                        .expect("driver lifecycle");
+                    result.expect("driver lifecycle");
                 },
             );
             assert!(errors.values().expect("client observations").is_empty());

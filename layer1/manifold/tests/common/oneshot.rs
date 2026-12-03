@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{marker::PhantomData, pin::Pin};
 
 use dope_core::{
@@ -53,22 +54,22 @@ unsafe impl<'d> raw::App<'d> for OptionFailure<'_, 'd> {
 
     fn dispatch<'event>(
         this: Pin<&mut Self>,
-        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: dope_core::driver::schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> std::ops::ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> std::ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         use dope_core::io::event::Selected;
 
         let this = this.get_mut();
         // SAFETY: this installed owner retains the original pool through finish.
         let mut io = unsafe { oneshot::raw::Io::new(this.pool, &mut *driver) };
         let progress = match event.select() {
-            Selected::Socket(done) => io.socket(done.into_occupied()),
+            Selected::Socket(done) => io.socket(done.into_slot()),
             Selected::Connect(done) => match io.connect(done) {
                 Ok(progress) => progress,
-                Err(done) => return std::ops::ControlFlow::Break(done.into_dispatch()),
+                Err(done) => return std::ops::ControlFlow::Break(done.dispatch()),
             },
-            other => return std::ops::ControlFlow::Break(other.into_dispatch()),
+            other => return std::ops::ControlFlow::Break(other.dispatch()),
         };
         if let oneshot::Progress::Complete { result, .. } = progress {
             assert!(!this.pool.has_io(), "terminal option rejection released its owner");

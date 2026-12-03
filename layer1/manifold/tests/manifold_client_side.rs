@@ -1,3 +1,6 @@
+use dope_core::executor::Build as _;
+use dope_core::{driver::life::creation, executor::session};
+use o3::alloc;
 pub mod common;
 
 use crate::common::manifold::client::assert_reclaimed;
@@ -43,7 +46,12 @@ use crate::common::{
 fn fresh_uses_peer() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
     let events = Trace::new();
-    run(server.local_addr().expect("peer address"), false, &events);
+    run(
+        server.local_addr().expect("peer address"),
+        false,
+        &events,
+        |native| native.expect("native creation and retirement"),
+    );
     assert!(*events.values().expect("recorded observations") == [Ok(())]);
     let [main, aux] = [(); 2].map(|()| {
         server
@@ -65,7 +73,12 @@ fn fresh_uses_peer() {
 fn abandon_drains_lane() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
     let events = Trace::new();
-    run(server.local_addr().expect("peer address"), true, &events);
+    run(
+        server.local_addr().expect("peer address"),
+        true,
+        &events,
+        |native| native.expect("native creation and retirement"),
+    );
     assert!(events.values().expect("recorded observations").is_empty());
     server
         .accept_for(GUARD)
@@ -96,10 +109,11 @@ fn startup_hides_target() {
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("prepare side connector topology");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    match dope_core::driver::life::creation::try_run(
+    ().try_run(
         config,
         storage_plan,
         (),
+        &mut reports,
         |(), storage, stage| {
             let driver_storage = storage.pinned().get_ref();
 
@@ -138,17 +152,10 @@ fn startup_hides_target() {
                 drop(alarms);
             };
         },
-        &mut reports,
-    ) {
-        Ok(output) => output,
-        Err(dope_core::driver::life::creation::Error::Create { ref cause, .. }) => {
-            Err(cause.kind()).expect("native creation")
-        }
-        Err(dope_core::driver::life::creation::Error::Domain(cause)) => {
-            Err(cause.cause().map_storage(|rejected| &rejected.cause))
-                .expect("native storage and retirement")
-        }
-    };
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("native creation and retirement");
     audit.checked((0, 0));
     assert!(events.values().expect("startup observations").is_empty());
     assert_reclaimed(&reports);
@@ -182,10 +189,11 @@ fn empty_side_preserves_primary_timeout_quota() {
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("side connector layout");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    match dope_core::driver::life::creation::try_run(
+    ().try_run(
         config,
         storage_plan,
         (),
+        &mut reports,
         |(), storage, stage| {
             let driver_storage = storage.pinned().get_ref();
 
@@ -201,7 +209,7 @@ fn empty_side_preserves_primary_timeout_quota() {
                 let plan = plan.bind(wire::Identity, hash);
                 {
                     let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), dope_manifold::service::bindings::failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
-                    stage.with_quiesce(Limited { inner: pool }, Duration::from_secs(2), |app| {
+                    session::Session::run_for(stage, Limited { inner: pool }, Duration::from_secs(2), |app| {
                         let progress = dope_test::fibers::TEST.try_wait(app, &ready.handle(), 2);
                         for _ in 0..2 {
                             server
@@ -218,17 +226,10 @@ fn empty_side_preserves_primary_timeout_quota() {
                 dope_test::fibers::Wait::Reached,
             );
         },
-        &mut reports,
-    ) {
-        Ok(output) => output,
-        Err(dope_core::driver::life::creation::Error::Create { ref cause, .. }) => {
-            Err(cause.kind()).expect("native creation")
-        }
-        Err(dope_core::driver::life::creation::Error::Domain(cause)) => {
-            Err(cause.cause().map_storage(|rejected| &rejected.cause))
-                .expect("native storage and retirement")
-        }
-    };
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("native creation and retirement");
     assert!(
         events
             .values()
@@ -274,10 +275,11 @@ fn forced_finish_settles_queued_side_requests() {
     .expect("connector claims")
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("side shutdown layout");
-    match dope_core::driver::life::creation::try_run(
+    ().try_run(
         config,
         storage_plan,
         (),
+        &mut (),
         |(), storage, stage| {
             let driver_storage = storage.pinned().get_ref();
 
@@ -301,7 +303,7 @@ fn forced_finish_settles_queued_side_requests() {
                     dope_runtime::random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
                     let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), dope_manifold::service::bindings::failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side client");
-                    stage.with_quiesce(Limited { inner: pool }, Duration::ZERO, |app| {
+                    session::Session::run_for(stage, Limited { inner: pool }, Duration::ZERO, |app| {
                         assert_eq!(
                             dope_test::fibers::TEST
                                 .try_wait(app, &connected, 2)
@@ -350,17 +352,10 @@ fn forced_finish_settles_queued_side_requests() {
                 }
             };
         },
-        &mut (),
-    ) {
-        Ok(output) => output,
-        Err(dope_core::driver::life::creation::Error::Create { ref cause, .. }) => {
-            Err(cause.kind()).expect("native creation")
-        }
-        Err(dope_core::driver::life::creation::Error::Domain(cause)) => {
-            Err(cause.cause().map_storage(|rejected| &rejected.cause))
-                .expect("native storage and retirement")
-        }
-    };
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("native creation and retirement");
     audit.checked((0, 0));
     for _ in 0..2 {
         server
@@ -409,10 +404,11 @@ fn cancelled_native_slots_bound_retry_promotion() {
     )
     .expect("side retry layout");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    match dope_core::driver::life::creation::try_run(
+    ().try_run(
         config,
         storage_plan,
         (),
+        &mut reports,
         |(), storage, stage| {
             let driver_storage = storage.pinned().get_ref();
 
@@ -437,7 +433,7 @@ fn cancelled_native_slots_bound_retry_promotion() {
                     dope_runtime::random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
                     let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), dope_manifold::service::bindings::failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side connector");
-                    stage.with_quiesce(
+                    session::Session::run_for(stage,
                         Retry::new(pool, registry, &events, done.handle()),
                         Duration::from_secs(2),
                         |app| dope_test::fibers::TEST.try_wait(app, &done.handle(), 4),
@@ -451,17 +447,10 @@ fn cancelled_native_slots_bound_retry_promotion() {
                 dope_test::fibers::Wait::Reached
             );
         },
-        &mut reports,
-    ) {
-        Ok(output) => output,
-        Err(dope_core::driver::life::creation::Error::Create { ref cause, .. }) => {
-            Err(cause.kind()).expect("native creation")
-        }
-        Err(dope_core::driver::life::creation::Error::Domain(cause)) => {
-            Err(cause.cause().map_storage(|rejected| &rejected.cause))
-                .expect("native storage and retirement")
-        }
-    };
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("native creation and retirement");
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
     audit.checked((0, 0));
     for _ in 0..2 {
@@ -484,7 +473,12 @@ fn cancelled_native_slots_bound_retry_promotion() {
     }
 }
 
-fn run(addr: SocketAddr, eager: bool, events: &Trace<Result<(), Error>, 4>) {
+fn run(
+    addr: SocketAddr,
+    eager: bool,
+    events: &Trace<Result<(), Error>, 4>,
+    finish: impl for<'error> FnOnce(Result<(), creation::Cause<'error, &'error alloc::Error>>),
+) {
     let joining = LocalGate::new();
     let conn = joining.handle();
     let sending = LocalGate::new();
@@ -514,10 +508,11 @@ fn run(addr: SocketAddr, eager: bool, events: &Trace<Result<(), Error>, 4>) {
     .expect("prepare side connector topology");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    match dope_core::driver::life::creation::try_run(
+    ().run(
         config,
         storage_plan,
         (),
+        &mut reclaim1,
         |(), storage, stage| {
             let driver_storage = storage.pinned().get_ref();
 
@@ -541,7 +536,7 @@ fn run(addr: SocketAddr, eager: bool, events: &Trace<Result<(), Error>, 4>) {
                 let plan = plan.bind(wire, hash);
                 {
                     let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), dope_manifold::service::bindings::failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
-                    stage.with_quiesce(pool, Duration::from_secs(2), |app| {
+                    session::Session::run_for(stage, pool, Duration::from_secs(2), |app| {
                         assert_eq!(
                             dope_test::fibers::TEST
                                 .try_wait(app, &conn, 1)
@@ -559,17 +554,8 @@ fn run(addr: SocketAddr, eager: bool, events: &Trace<Result<(), Error>, 4>) {
             };
             result.expect("side connector application teardown");
         },
-        &mut reclaim1,
-    ) {
-        Ok(output) => output,
-        Err(dope_core::driver::life::creation::Error::Create { ref cause, .. }) => {
-            Err(cause.kind()).expect("native creation")
-        }
-        Err(dope_core::driver::life::creation::Error::Domain(cause)) => {
-            Err(cause.cause().map_storage(|rejected| &rejected.cause))
-                .expect("native storage and retirement")
-        }
-    };
+        finish,
+    );
     assert_reclaimed(&reclaim1);
 
     audit.checked((0, 0));

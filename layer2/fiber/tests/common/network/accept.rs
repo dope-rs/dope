@@ -1,3 +1,4 @@
+use dope::core::io::event::Dispatch;
 use std::{
     cell::Cell,
     net::{SocketAddr, TcpListener},
@@ -141,7 +142,7 @@ unsafe impl<'d, L: executor::raw::App<'d>> executor::raw::App<'d> for App<'_, L>
 
     unsafe fn sweep<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        sweep: &mut executor::raw::Sweep<'driver, 'turn, 'd, impl io::Report>,
+        sweep: &mut schedule::raw::Sweep<'driver, 'turn, 'd, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -219,10 +220,10 @@ unsafe impl<'d, L: executor::raw::App<'d>> executor::raw::App<'d> for App<'_, L>
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let (bit, deferred) = match done.as_ref() {
             Kind::Accept(done) => (
                 1,

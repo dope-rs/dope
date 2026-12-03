@@ -103,7 +103,7 @@ fn accepts_after_exhaustion_and_cancellation() {
                                 ));
                                 assert!(tasks.as_ref().owners().register(owner).is_ok());
                                 let (result, peer) = Scope::with(tasks.as_mut(), |tasks| {
-                                    app.drive_for(
+                                    app.drive_on(
                                         scenario::TIMEOUT,
                                         CancelFirst {
                                             tasks,

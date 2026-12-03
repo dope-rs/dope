@@ -195,7 +195,7 @@ fn immediate_reuses_slot() {
                         turn.wait(bound, Duration::from_millis(10))
                             .expect("causal reconnect wait");
                     }
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("session completion")
                 .expect("application completion");
@@ -325,7 +325,7 @@ fn borrowed_attempt_context() {
                         turn.wait(bound, Duration::from_millis(10))
                             .expect("borrowed attempt wait");
                     }
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("session completion")
                 .expect("application completion");
@@ -457,7 +457,7 @@ fn pool_recycles() {
                     turn.wait(bound, Duration::from_millis(10))
                         .expect("pooled reconnect wait");
                 }
-                app.run_for(TIMEOUT).map(|_| ())
+                app.run(TIMEOUT).map(|_| ())
             }).expect("session completion").expect("application completion");
             assert!(
                 !elapsed.get(),
@@ -761,7 +761,7 @@ fn route_cache_keeps_the_issuing_shard() {
                             turn.wait(bound, Duration::from_millis(10))?;
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     });
                     assert!(
                         authentication.failed.is_none(),

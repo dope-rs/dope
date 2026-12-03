@@ -27,6 +27,81 @@ impl Range {
     }
 }
 
+pub trait Input<'d> {
+    type Source: Time;
+    type Error: Into<super::Error>;
+
+    fn admit(self, current: clock::Clock<'_, 'd>) -> Result<Self::Source, Self::Error>;
+}
+
+impl Input<'_> for () {
+    type Source = Wall;
+    type Error = std::convert::Infallible;
+
+    fn admit(self, _current: clock::Clock<'_, '_>) -> Result<Wall, Self::Error> {
+        Ok(Wall)
+    }
+}
+
+impl Input<'_> for time::Duration {
+    type Source = Bound<End>;
+    type Error = Range;
+
+    fn admit(self, _current: clock::Clock<'_, '_>) -> Result<Self::Source, Range> {
+        Bound::until(Wall, self)
+    }
+}
+
+impl<'d> Input<'d> for clock::Deadline<'d> {
+    type Source = Self;
+    type Error = super::regress::Regression;
+
+    fn admit(self, current: clock::Clock<'_, 'd>) -> Result<Self, Self::Error> {
+        check(self.into_raw(), current)?;
+        Ok(self)
+    }
+}
+
+impl<'d> Input<'d> for (clock::Deadline<'d>, time::Duration) {
+    type Source = Bound<End, clock::Deadline<'d>>;
+    type Error = super::Error;
+
+    fn admit(self, current: clock::Clock<'_, 'd>) -> Result<Self::Source, super::Error> {
+        let source = self.0.admit(current).map_err(super::Error::from)?;
+        Bound::until(source, self.1).map_err(super::Error::from)
+    }
+}
+
+impl Input<'_> for Bound<Span> {
+    type Source = Self;
+    type Error = std::convert::Infallible;
+
+    fn admit(self, _current: clock::Clock<'_, '_>) -> Result<Self, Self::Error> {
+        Ok(self)
+    }
+}
+
+pub(crate) fn sample<'d>(
+    current: clock::Clock<'_, 'd>,
+    start: Option<clock::Deadline<'d>>,
+) -> Result<clock::Sample, super::Error> {
+    let now = start.map_or_else(time::Instant::now, clock::Deadline::into_raw);
+    check(now, current)?;
+    Ok(clock::Sample::new(now))
+}
+
+pub(crate) fn check(
+    now: time::Instant,
+    current: clock::Clock<'_, '_>,
+) -> Result<(), super::regress::Regression> {
+    let current = current.now().into_raw();
+    if now < current {
+        Err(super::regress::Regression::new(now, current))
+    } else {
+        Ok(())
+    }
+}
+
 pub trait Time: Copy {
     const FIXED: bool = false;
 
@@ -114,7 +189,7 @@ impl Limit for Span {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct End(time::Instant);
+pub struct End(time::Instant);
 
 impl Limit for End {
     fn left(self, wall: time::Instant) -> time::Duration {

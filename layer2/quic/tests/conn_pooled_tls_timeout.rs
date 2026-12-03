@@ -112,7 +112,7 @@ fn rejects_initial_before_tls_admission() {
                             wire.len()
                         );
                         loop {
-                            let mut turn = app.turn_wall().expect("Initial receive turn");
+                            let mut turn = app.turn(()).expect("Initial receive turn");
                             let applied = if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "Initial receive deadline");
                                 let events = endpoint.handler();
@@ -151,12 +151,12 @@ fn rejects_initial_before_tls_admission() {
                                 let _ = turn.finish().expect("finish Initial receive");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("Initial receive wait");
                         }
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -238,7 +238,7 @@ fn returns_client_timeout_lease() {
                 let mut completion = session::Completion::new();
                 core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
                     let (handle, admitted) = loop {
-                        let mut turn = app.turn_wall().expect("client admission turn");
+                        let mut turn = app.turn(()).expect("client admission turn");
                         if let Some((mut endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "client admission deadline");
                             let handle = endpoint
@@ -271,7 +271,7 @@ fn returns_client_timeout_lease() {
                             let _ = turn.finish().expect("finish client admission");
                             break (handle, admitted);
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("client admission wait");
                     };
                     loop {
@@ -285,16 +285,16 @@ fn returns_client_timeout_lease() {
                                 break;
                             }
                         }
-                        let mut turn = app.turn_wall().expect("client publication turn");
+                        let mut turn = app.turn(()).expect("client publication turn");
                         if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "client publication deadline");
                             assert!(endpoint.handler().errors.is_empty());
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("client publication wait");
                     }
                     loop {
-                        let mut turn = app.turn_wall().expect("client retirement turn");
+                        let mut turn = app.turn(()).expect("client retirement turn");
                         let retired = if let Some((mut endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "client retirement deadline");
                             assert!(endpoint.handler().errors.is_empty());
@@ -331,11 +331,11 @@ fn returns_client_timeout_lease() {
                             let _ = turn.finish().expect("finish client retirement");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("client retirement wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -406,7 +406,7 @@ fn returns_server_timeout_lease() {
                         initial.len()
                     );
                     let handle = loop {
-                        let mut turn = app.turn_wall().expect("server admission turn");
+                        let mut turn = app.turn(()).expect("server admission turn");
                         if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "server admission deadline");
                             assert!(endpoint.handler().received.is_empty());
@@ -416,11 +416,11 @@ fn returns_server_timeout_lease() {
                                 break handle;
                             }
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("server admission wait");
                     };
                     loop {
-                        let mut turn = app.turn_wall().expect("server retirement turn");
+                        let mut turn = app.turn(()).expect("server retirement turn");
                         let retired = if let Some((mut endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "server retirement deadline");
                             assert!(endpoint.handler().received.is_empty());
@@ -441,7 +441,7 @@ fn returns_server_timeout_lease() {
                             let _ = turn.finish().expect("finish server retirement");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("server retirement wait");
                     }
                     assert_eq!(
@@ -451,7 +451,7 @@ fn returns_server_timeout_lease() {
                         initial.len()
                     );
                     loop {
-                        let mut turn = app.turn_wall().expect("server lease reuse turn");
+                        let mut turn = app.turn(()).expect("server lease reuse turn");
                         let admitted = if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "server lease reuse deadline");
                             assert!(endpoint.handler().received.is_empty());
@@ -474,11 +474,11 @@ fn returns_server_timeout_lease() {
                             let _ = turn.finish().expect("finish server lease reuse");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("server lease reuse wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");

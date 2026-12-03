@@ -1,9 +1,15 @@
 use std::{cell::Cell, pin};
 
-use dope::{
-    core::driver::{life, schedule, settings, settings::Routes},
-    core::executor::{self, session},
-    core::io,
+use dope::core::{
+    driver::{
+        life, schedule,
+        settings::{self, Routes},
+    },
+    executor::{
+        self,
+        session::{self, Session},
+    },
+    io,
 };
 use dope_fiber::{
     reply,
@@ -175,7 +181,7 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
         &mut self,
         session: &mut life::Core<'_, 'region, (), impl io::Report>,
     ) -> session::Result<()> {
-        session.with_quiesce(self, scenario::TIMEOUT, |_| ())
+        Session::run_for(session, self, scenario::TIMEOUT, |_| ())
     }
 }
 

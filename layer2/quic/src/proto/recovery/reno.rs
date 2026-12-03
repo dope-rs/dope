@@ -85,10 +85,6 @@ impl NewReno {
         self.cwnd
     }
 
-    pub(crate) const fn threshold(&self) -> u64 {
-        self.ssthresh
-    }
-
     pub(crate) const fn mtu(&self) -> u64 {
         self.max_datagram_size
     }

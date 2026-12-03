@@ -1,6 +1,6 @@
 use std::{marker, mem};
 
-use crate::conn::wire::path::{self, reset};
+use crate::conn::wire::path::{self, peer, reset};
 use crate::proto::path::Peer;
 
 /// Active-path amplification credit tied to the borrowed routing state.
@@ -50,14 +50,14 @@ impl<'a> Ingress<'a> {
         if !self.is_active() {
             return None;
         }
-        let (bytes, outer_bytes) = self
+        let (bytes, outer) = self
             .path
             .address
             .ingress
             .map_or((bytes, bytes), |source| (source.bytes, source.outer_bytes));
         Some(Credit {
             bytes,
-            outer_bytes,
+            outer_bytes: outer,
             path: marker::PhantomData,
         })
     }
@@ -71,39 +71,35 @@ impl<'a> Ingress<'a> {
 
     pub(in crate::conn) fn has_reset(&self, source: Option<Peer>, token: reset::Token) -> bool {
         let source = source.or_else(|| self.path.address.ingress.map(|ingress| ingress.address));
-        let Some(source) = source else {
-            return self.path.peer.has_active(token);
+        let cid = if source.is_none() || self.path.address.active == source {
+            Some(&self.path.peer.active)
+        } else {
+            match self.path.peer.spare.selected() {
+                peer::Selection::Candidate(cid)
+                    if self
+                        .path
+                        .address
+                        .candidate
+                        .and_then(|route| self.path.address.get(route.path()))
+                        .is_some_and(|route| Some(route.address) == source) =>
+                {
+                    Some(cid)
+                }
+                peer::Selection::Previous(cid)
+                    if self
+                        .path
+                        .address
+                        .previous
+                        .and_then(|route| self.path.address.get(route.path()))
+                        .is_some_and(|route| Some(route.address) == source) =>
+                {
+                    Some(cid)
+                }
+                _ => None,
+            }
         };
-        if self.path.address.active == Some(source) {
-            return self.path.peer.has_active(token);
-        }
-        if self
-            .path
-            .address
-            .candidate
-            .and_then(|route| self.path.address.get(route.path()))
-            .is_some_and(|route| route.address == source)
-            && self.path.peer.has_spare(token)
-        {
-            return true;
-        }
-        self.path
-            .address
-            .previous
-            .and_then(|route| self.path.address.get(route.path()))
-            .is_some_and(|route| route.address == source)
-            && self.path.peer.has_previous(token)
-    }
-
-    pub(in crate::conn) fn source(&self) -> Option<Peer> {
-        self.path.address.ingress.map(|source| source.address)
-    }
-
-    pub(in crate::conn) fn response(&self) -> Option<path::Key> {
-        let source = self.source()?;
-        (Some(source) != self.path.address.active)
-            .then(|| self.path.address.key_for(source))
-            .flatten()
+        cid.and_then(peer::Cid::token)
+            .is_some_and(|known| token.matches(known))
     }
 
     pub(in crate::conn) fn peer(&self) -> Option<Peer> {

@@ -1,12 +1,8 @@
-use crate::conn::output::control::journal::storage;
 use std::time;
 
-use crate::conn::output::{journals, transmit::permit::fit};
 use crate::wire::packet::header;
-use crate::{conn, stream};
 
 pub(in crate::conn) mod epochs;
-pub(in crate::conn) mod timer;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::conn) struct Streak {
@@ -60,51 +56,3 @@ impl Streak {
 }
 
 const _: () = assert!(crate::proto::recovery::rtt::PACKET_THRESHOLD <= 3);
-
-impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
-    conn::Machine<'d, DOMAIN, B, TRACKED>
-{
-    pub fn try_loss(&mut self, now: time::Instant) -> Result<(), conn::Timing> {
-        self.advance_recovery(now)
-            .map_err(|error| self.fail_timing(error))
-    }
-
-    fn advance_recovery(&mut self, now: time::Instant) -> Result<(), conn::Timing> {
-        if self.try_terminal(now)? {
-            return Ok(());
-        }
-        if let Some(idle) = self.egress.recovery.timer.idle
-            && now >= idle
-        {
-            self.close_now();
-            self.peer.reconcile.insert(conn::Effects::LIFECYCLE);
-            return Ok(());
-        }
-        let Some(deadline) = fit::loss_deadline(self) else {
-            return Ok(());
-        };
-        if now < deadline {
-            return Ok(());
-        }
-
-        let conn::Machine {
-            egress,
-            control,
-            handshake: tls,
-            streams,
-            ..
-        } = &mut *self;
-        let lost = journals::try_loss(egress, control, tls, &mut streams.state, now, false)?;
-        if !lost && let Some(epoch) = egress.recovery.timer.pto_epoch {
-            egress.recovery.probe.epoch = Some(epoch);
-            egress.recovery.probe.allowance.arm();
-            tls.crypto.arm_probes(epoch);
-            if epoch == conn::Epoch::Application {
-                storage::raw::arm(control);
-                streams.transmit.deliveries.arm_probes();
-            }
-            egress.recovery.probe.count.increment();
-        }
-        egress.try_update_timer(&tls.keys, streams.local(), now)
-    }
-}

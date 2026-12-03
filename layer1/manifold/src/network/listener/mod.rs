@@ -61,12 +61,12 @@ mod incoming {
                     control::admit_deadline(self.as_mut(), target, now, turn.reborrow(), driver)
                 {
                     wake.wake();
-                    return ControlFlow::Break(member.into_dispatch());
+                    return ControlFlow::Break(member.dispatch());
                 }
                 let work = match A::Input::reserve(turn.app(), false) {
                     schedule::Capacity::Available(work) => work,
                     schedule::Capacity::Exhausted => {
-                        return ControlFlow::Break(member.into_dispatch());
+                        return ControlFlow::Break(member.dispatch());
                     }
                 };
                 (key, work)
@@ -74,7 +74,7 @@ mod incoming {
                 let work = match A::Input::reserve(turn.app(), false) {
                     schedule::Capacity::Available(work) => work,
                     schedule::Capacity::Exhausted => {
-                        return ControlFlow::Break(member.into_dispatch());
+                        return ControlFlow::Break(member.dispatch());
                     }
                 };
                 (
@@ -437,7 +437,7 @@ mod incoming {
         ) where
             T: observed::Control<'d, EOF>,
         {
-            let value = member.into_occupied();
+            let value = member.into_slot();
             let this = self.project();
             let writer::Owner {
                 pool,
@@ -455,11 +455,11 @@ mod incoming {
             let token = value.token();
             let flow = value.flow();
             let Ok(key) = keys.parse(token) else {
-                driver.receive_result(token, flow, T::result(value.value()));
+                driver.received(token, flow, T::result(value.value()));
                 return;
             };
             let Ok((resident, recv)) = slab.try_entry(key.connection()) else {
-                driver.receive_result(token, flow, T::result(value.value()));
+                driver.received(token, flow, T::result(value.value()));
                 return;
             };
             policy::native::<true, EOF, ID, A, T>(

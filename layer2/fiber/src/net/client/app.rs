@@ -8,7 +8,7 @@ use dope::{
             route::Identity,
             schedule::{self, clock},
         },
-        executor::task::wake::RootWaker,
+        executor::task::context::wake::RootWaker,
     },
     manifold::{
         app::receive::{self as input, limits},

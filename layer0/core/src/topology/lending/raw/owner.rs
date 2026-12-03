@@ -1,3 +1,4 @@
+use crate::io::event::Dispatch;
 use std::{marker, ops, pin};
 
 use crate::driver::{self, schedule, settings};
@@ -79,7 +80,7 @@ where
 
     unsafe fn sweep<'app, 'driver, 'turn>(
         app: pin::Pin<&'app mut Self>,
-        sweep: &mut executor::raw::Sweep<'driver, 'turn, 'd, impl crate::io::Report>,
+        sweep: &mut schedule::raw::Sweep<'driver, 'turn, 'd, impl crate::io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -133,10 +134,10 @@ where
 
     fn dispatch<'event>(
         app: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         T::dispatch(lending::raw::Project::exclusive(app), event, turn, driver)
     }
 

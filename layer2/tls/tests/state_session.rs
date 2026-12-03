@@ -3,7 +3,7 @@ pub mod common;
 use std::sync::Arc;
 
 use common::{
-    fiber::client::sessions,
+    fiber::client::Case,
     state::{name, signing_key},
 };
 use dope_tls::{config, tls::client::Plan};
@@ -30,14 +30,30 @@ fn cloned_plan_policy() {
     config.alpn_protocols = vec![b"other".to_vec()];
     let other = Plan::new(Arc::new(config), name());
 
-    sessions(
+    let (reports, peer) = Case {
         server,
-        [
+        plans: [
             (plan.clone(), Some(HandshakeKind::Full)),
             (plan, Some(HandshakeKind::Resumed)),
             (separate, Some(HandshakeKind::Full)),
             (other, None),
         ],
-        Some(b"h2"),
-    );
+    }
+    .run(Some(b"h2"), |native| {
+        assert!(
+            matches!(&native,
+                Ok(Ok(Ok(Ok(Ok((bytes, rejected))))))
+                    if rejected.unwrap_or(bytes.as_slice() == b"x")
+            ),
+            "TLS session: {native:?}"
+        );
+    })
+    .expect("native TLS peer started");
+    for report in reports {
+        assert!(
+            matches!(&report, Ok(Ok(Ok(events))) if events.is_empty()),
+            "native retirement: {report:?}"
+        );
+    }
+    peer.expect("peer joined").expect("native TLS peer");
 }

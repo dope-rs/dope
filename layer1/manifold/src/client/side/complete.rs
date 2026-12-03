@@ -1,17 +1,19 @@
 use std::pin;
 
 use dope_core::{
+    Errno,
     driver::{
         life,
-        route::{self, Identity, table},
+        route::{self, Identity, kind, table},
         schedule,
     },
     io::{
         self,
         event::{
-            Member,
-            net::{connect, send, socket},
+            Entry, Member,
+            net::{connect, socket},
         },
+        transfer,
     },
 };
 use o3::mem::quota;
@@ -76,10 +78,11 @@ where
 
     fn send<'event, K: route::Selection>(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        done: Member<'event, 'd, send::Completion<'d>, K>,
+        done: Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<(), Member<'event, 'd, send::Completion<'d>, K>> {
+    ) -> Result<(), Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>>
+    {
         let (done, vacant) = done.take_routed();
         drop(vacant);
         machine.complete(done, turn, driver);
@@ -302,10 +305,11 @@ where
 
     fn send<'event, K: route::Selection>(
         mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        done: Member<'event, 'd, send::Completion<'d>, K>,
+        done: Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<(), Member<'event, 'd, send::Completion<'d>, K>> {
+    ) -> Result<(), Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>>
+    {
         let primary = table::Capacity::from(machine.as_ref().project_ref().links.primary);
         if primary.contains(done.get().token().slot()) {
             let (done, vacant) = done.take_routed();

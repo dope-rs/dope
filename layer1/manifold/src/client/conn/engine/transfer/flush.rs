@@ -19,7 +19,7 @@ use crate::{
     network::{
         connection::{
             egress,
-            pool::recv::storage::queue::Ops as _,
+            pool::{pending, recv::storage::queue::Ops as _},
             slot::{transmit::outcome::Retention, types},
         },
         wire,
@@ -53,7 +53,8 @@ where
         let this = self.project();
         let state = this.state;
         let target = this.drive.target();
-        let Some((mut round, flights, egress, runtime, pending)) = this.links.pool.ready_round()
+        let Some((mut round, flights, egress, runtime, pending)) =
+            pending::Round::new(&mut *this.links.pool)
         else {
             return;
         };

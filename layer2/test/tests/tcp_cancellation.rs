@@ -5,7 +5,11 @@ use dope_core::{
         life::{creation::Attempt, domain},
         settings,
     },
-    executor::{Build as _, drive, session::Completion, task},
+    executor::{
+        Build as _, drive,
+        session::Session,
+        task::{self, PollFn},
+    },
 };
 use dope_test::harness::{
     observe::Trace,
@@ -29,16 +33,13 @@ fn cancel_precedes_ready() {
                 for result in [
                     stream.read(&mut byte),
                     stream.write(&[1]),
-                    stream.write_vectored(&[&[1]]),
+                    stream.writev(&[&[1]]),
                 ] {
                     assert!(matches!(result, Err(Error::Cancelled)));
                 }
                 assert_eq!(stream.read(&mut []).expect("empty read"), 0);
                 assert_eq!(stream.write(&[]).expect("empty write"), 0);
-                assert_eq!(
-                    stream.write_vectored(&[&[], &[]]).expect("empty vectors"),
-                    0
-                );
+                assert_eq!(stream.writev(&[&[], &[]]).expect("empty vectors"), 0);
             },
             |peer| {
                 let socket = Peer::at(peer.addr()).try_connect().expect("connect");
@@ -76,34 +77,32 @@ fn native_is_not_cancelled() {
                 let socket = Peer::at(peer.addr()).try_connect().expect("connect");
                 socket.read_exact(&mut [0]).expect("worker ready");
                 let mut create = Attempt::new();
-                let generation = peer
+                let run = peer
                     .completion()
                     .try_build(&mut create, settings::Config::default())
                     .map_err(|error| format!("{:?}", error.kind()))
                     .expect("executor");
-                let mut finish = Completion::new();
                 let mut teardown = domain::Teardown::default();
-                generation
-                    .run(
-                        &mut teardown,
-                        (),
-                        (),
-                        |(), _, core| {
-                            let trace = Trace::<_, 0>::new();
-                            core.with_app(&mut finish, &trace, |app| {
-                                let result = app.drive(task::poll_fn(|_| {
-                                    socket.shutdown(net::Shutdown::Write).expect("EOF");
-                                    Poll::<()>::Pending
-                                }));
-                                assert!(matches!(result, Err(drive::Error::Shutdown)));
-                            })
-                            .expect("application cleanup");
-                        },
-                        &mut (),
-                    )
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("executor completion");
+                run.run(
+                    &mut teardown,
+                    (),
+                    (),
+                    |(), _, core| {
+                        let trace = Trace::<_, 0>::new();
+                        Session::run(core, &trace, |app| {
+                            let result = app.drive(PollFn::new(|_| {
+                                socket.shutdown(net::Shutdown::Write).expect("EOF");
+                                Poll::<()>::Pending
+                            }));
+                            assert!(matches!(result, Err(drive::Error::Shutdown)));
+                        })
+                        .expect("application cleanup");
+                    },
+                    &mut (),
+                )
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("executor completion");
                 peer.finish().expect("finish");
             },
         )
@@ -113,7 +112,7 @@ fn native_is_not_cancelled() {
 }
 
 #[test]
-fn standalone_accept_and_peek() {
+fn standalone_accept_peek() {
     let listener = TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("bind");
     assert!(listener.try_accept().expect("empty listener").is_none());
     let client = Peer::at(listener.local_addr().expect("address"))
@@ -123,10 +122,7 @@ fn standalone_accept_and_peek() {
         .accept_for(Duration::from_secs(1))
         .expect("accept")
         .expect("connected client");
-    assert_eq!(
-        client.write_vectored(&[b"pe", b"", b"ek"]).expect("write"),
-        4
-    );
+    assert_eq!(client.writev(&[b"pe", b"", b"ek"]).expect("write"), 4);
     let mut first = [0];
     assert_eq!(server.peek(&mut first).expect("peek"), 1);
     assert_eq!(first, [b'p']);

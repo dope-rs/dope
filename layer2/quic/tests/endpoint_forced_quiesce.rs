@@ -9,21 +9,26 @@ use common::{
     suite::peers::tls,
 };
 use dope::{
-    core::driver::life::domain,
-    core::executor::{drive, session},
+    core::executor::{
+        drive,
+        session::{self, Session},
+    },
     runtime::shutdown,
 };
 use dope_quic::{
-    client::{self, EndpointSpec, build},
+    client::{Config, EndpointSpec, build},
     conn::life::options::Options,
     proto::param,
-    runtime::{endpoint, receive},
+    runtime::{
+        endpoint::{client, server},
+        receive,
+    },
     stream::release::Cause,
 };
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
-fn forced_finish_returns_owners_and_delivers_close() {
+fn forced_finish_reclaims() {
     let (signing, public) = peer::raw(0x37).expect("identity");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -33,71 +38,65 @@ fn forced_finish_returns_owners_and_delivers_close() {
         .bidi_count(1)
         .try_build()
         .expect("zero stream credit");
-    let server = endpoint::server::Plan::<0, receive::Copied>::from_params(
+    let server = server::Plan::<0, receive::Copied>::from_params(
         BIND,
         signing.server().expect("server TLS"),
         params.clone(),
         ENDPOINT,
     )
     .expect("server plan");
-    let client = endpoint::client::Plan::<1>::new(BIND, ENDPOINT).expect("client plan");
+    let client = client::Plan::<1>::new(BIND, ENDPOINT).expect("client plan");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let observed = Observed::default();
     observed.stop.set(Some(stop));
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(64, (server.as_ref(), client.as_ref())).expect("driver claims"),
     );
-    let mut retirement = domain::Teardown::default();
-    generation
-        .run(
-            &mut retirement,
-            (),
-            (),
-            |_, _, core| {
-                let (server, client) = {
-                    let driver = core.driver();
-                    let server = server.bind(Server(&observed), driver).expect("server");
-                    let client = build::Builder::owned(
-                        vec![EndpointSpec {
-                            addr: server.local_addr(),
-                            authority: tls::client(public).expect("client authority"),
-                        }],
-                        Options::try_from(params).expect("client options"),
-                        Client(&observed),
-                        Immediate::default(),
-                        client::Config {
-                            event_budget: 1,
-                            retry_budget: 1,
-                        },
-                    )
-                    .bind(client, driver)
-                    .expect("client");
-                    (server, client)
-                };
-                let mut completion = session::Completion::new();
-                let result = core.with_quiesce(
-                    &mut completion,
-                    App { server, client },
-                    Duration::ZERO,
-                    |app| app.run_for(TIMEOUT).map(|_| ()),
-                );
-                let unexpected = observed.unexpected.get();
-                assert!(unexpected.is_none(), "{unexpected:?}");
-                assert!(matches!(
-                    result,
-                    Err(session::Error::Quiesce {
-                        output: Ok(()),
-                        drive: drive::Error::QuiescenceTimeout,
-                        disarm: None,
-                    })
-                ));
-            },
-            &mut (),
-        )
+    let output = runtime.run(
+        (),
+        (),
+        |_, _, core| {
+            let (server, client) = {
+                let driver = core.driver();
+                let server = server.bind(Server(&observed), driver).expect("server");
+                let client = build::Builder::owned(
+                    vec![EndpointSpec {
+                        addr: server.local_addr(),
+                        authority: tls::client(public).expect("client authority"),
+                    }],
+                    Options::try_from(params).expect("client options"),
+                    Client(&observed),
+                    Immediate::default(),
+                    Config {
+                        event_budget: 1,
+                        retry_budget: 1,
+                    },
+                )
+                .bind(client, driver)
+                .expect("client");
+                (server, client)
+            };
+            Session::run_for(core, App { server, client }, Duration::ZERO, |app| {
+                app.run(TIMEOUT).map(|_| ())
+            })
+        },
+        &mut (),
+    );
+    let result = output
         .as_ref()
         .map_err(|error| error.cause())
         .expect("driver retirement");
+    let failure = observed.failure.get();
+    assert!(failure.is_none(), "{failure:?}");
+    assert!(matches!(
+        result,
+        Err(session::Error::Quiesce {
+            output: Ok(()),
+            drive: drive::Error::QuiescenceTimeout,
+            disarm: None,
+        })
+    ));
     assert_eq!(observed.ready.get(), 2);
     assert!(observed.server_closed.get());
     assert!(observed.client_closed.get());

@@ -27,8 +27,8 @@ impl slot::Recycle for Recycle<'_> {
     type Value = queue::Entry;
 
     fn recycle(self, value: &mut Self::Value) {
-        self.control.clear(&mut value.reset_stream);
-        self.control.remove(&mut value.credit.blocked);
+        self.control.storage.clear(&mut value.reset_stream);
+        self.control.storage.remove(&mut value.credit.blocked);
         if let Some(group) = value.delivery_group.take() {
             self.deliveries.cancel(group);
         }

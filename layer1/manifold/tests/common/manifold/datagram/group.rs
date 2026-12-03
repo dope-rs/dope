@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{
     cell::Cell, marker::PhantomData, net, num::NonZero, ops::ControlFlow, pin::Pin, task::Poll,
 };
@@ -107,7 +108,7 @@ pub struct Handler<'a, 'd> {
 
 impl<'a, 'd> Handler<'a, 'd> {
     pub fn bind(
-        plan: group::plan::Plan<KeyTag<0>>,
+        plan: group::Plan<KeyTag<0>>,
         first: net::SocketAddr,
         members: net::SocketAddr,
         state: State,
@@ -312,10 +313,10 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
 
     fn dispatch<'event>(
         mut owner: Pin<&mut Self>,
-        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.as_mut().project();
         let received = match event.select() {
             Selected::RecvData(member) => this.sockets.as_mut().data(member, &mut *driver)?,
@@ -334,7 +335,7 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
                 }
                 return ControlFlow::Continue(());
             }
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
         if let Some((source, received)) = received {
             Self::packet(owner, received, source);

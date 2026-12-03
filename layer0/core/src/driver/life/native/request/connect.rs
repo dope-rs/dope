@@ -6,10 +6,8 @@ use dope_sys::{
 use crate::{
     Backend,
     driver::{
-        life::{
-            self,
-            native::{host::Host, request},
-        },
+        Local,
+        life::native::{host::Host, request},
         retained::flight,
         route::{self, kind},
     },
@@ -21,21 +19,21 @@ use crate::{
 
 #[cfg(target_os = "linux")]
 use dope_sys::{
-    engine::ring::Backend as _,
-    io::{reactor::submit::Queue as _, socket::option::tuning::raw::Chain as _},
+    engine::ring::{self, Backend as _},
+    io::{reactor::submit::Queue as _, socket::option::tuning},
     ring::ready::Ready as _,
     table::token::{Codec, Tuning as _},
 };
 
 #[cfg(target_os = "linux")]
-type NativeToken = <Host<Backend> as dope_sys::engine::ring::Context>::Token;
+type NativeToken = <Host<Backend> as ring::Context>::Token;
 
 #[cfg(target_os = "linux")]
 /// # Safety
 /// The descriptor, route and flight storage belong to this driver. Retain the address
 /// and descriptor through terminal completion or native quiescence.
 pub(crate) unsafe fn connect<'d, Tag>(
-    local: &mut life::Local<'d>,
+    local: &mut Local<'d>,
     slots: &flight::Slots<'d, Tag>,
     target: route::Operation<'d, Tag, kind::Connect>,
     fd: &handles::Descriptor<'d>,
@@ -70,7 +68,7 @@ where
 /// The descriptor, route and flight storage belong to this driver. Retain the address
 /// and descriptor through terminal completion or native quiescence.
 pub(crate) unsafe fn connect<'d, Tag>(
-    local: &mut life::Local<'d>,
+    local: &mut Local<'d>,
     slots: &flight::Slots<'d, Tag>,
     target: route::Operation<'d, Tag, kind::Connect>,
     fd: &handles::Descriptor<'d>,
@@ -105,7 +103,7 @@ where
 /// # Safety
 /// Retain the admitted descriptor and any terminal address through native completion.
 pub(crate) unsafe fn submit_options<'d, Tag, C>(
-    local: &mut life::Local<'d>,
+    local: &mut Local<'d>,
     slots: &flight::Slots<'d, Tag>,
     target: route::Operation<'d, Tag, C>,
     fd: &handles::Descriptor<'d>,
@@ -138,7 +136,7 @@ where
     };
     let state = unsafe { table.admitted(slot) };
     let values = unsafe { state.begin(reserved.key(), count.count(), terminal) };
-    unsafe { ready.submit(values, options, slot, token) };
+    unsafe { tuning::raw::Chain::submit(ready, values, options, slot, token) };
     Ok(reserved.commit())
 }
 
@@ -146,7 +144,7 @@ where
 /// # Safety
 /// The descriptor and typed route belong to these slots and remain live through completion.
 pub(crate) unsafe fn peer<'d, Tag>(
-    local: &mut life::Local<'d>,
+    local: &mut Local<'d>,
     slots: &flight::Slots<'d, Tag>,
     target: route::Operation<'d, Tag, kind::Tuning>,
     fd: &handles::Descriptor<'d>,
@@ -176,7 +174,7 @@ where
 
 #[cfg(target_os = "macos")]
 pub(crate) fn peer<'d>(
-    local: &mut life::Local<'d>,
+    local: &mut Local<'d>,
     fd: &handles::Descriptor<'d>,
 ) -> Result<u32, dope_sys::Errno> {
     use dope_sys::{
@@ -191,5 +189,5 @@ pub(crate) fn peer<'d>(
         .files
         .borrow(slot)
         .ok_or(dope_sys::Errno::BAD_DESCRIPTOR)?;
-    dope_kqueue::peer_uid(native)
+    Backend::peer_uid(native)
 }

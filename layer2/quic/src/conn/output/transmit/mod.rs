@@ -3,14 +3,14 @@ use o3::{
     depot::capacity::{self, Reason},
 };
 
-use std::{collections, num::NonZero};
+use std::{collections, convert::Infallible, num::NonZero};
 
 use crate::conn::output::{Count, control};
 use crate::security::crypto;
 use crate::wire::packet::header;
 use crate::{conn, proto::datagram};
 
-mod batch;
+pub(crate) mod batch;
 
 pub(in crate::conn) mod builder;
 mod effects;
@@ -89,13 +89,16 @@ impl From<Admission> for Error {
 }
 
 impl<P> From<(alloc::Error, usize)> for Admission<P> {
-    fn from((error, requested): (alloc::Error, usize)) -> Self {
-        Self::Payload { error, requested }
+    fn from((error, needed): (alloc::Error, usize)) -> Self {
+        Self::Payload {
+            error,
+            requested: needed,
+        }
     }
 }
 
-impl<P> From<std::convert::Infallible> for Admission<P> {
-    fn from(value: std::convert::Infallible) -> Self {
+impl<P> From<Infallible> for Admission<P> {
+    fn from(value: Infallible) -> Self {
         match value {}
     }
 }
@@ -140,88 +143,34 @@ impl Admission<crypto::Dimensions> {
                 reason,
             },
             Self::Stream { records, reason } => Admission::Stream { records, reason },
-            Self::StreamCredit { sent, additional } => Admission::StreamCredit { sent, additional },
-            Self::Packets { error, requested } => Admission::Packets { error, requested },
-            Self::Segments { error, requested } => Admission::Segments { error, requested },
-            Self::Payload { error, requested } => Admission::Payload { error, requested },
+            Self::StreamCredit {
+                sent,
+                additional: added,
+            } => Admission::StreamCredit {
+                sent,
+                additional: added,
+            },
+            Self::Packets {
+                error,
+                requested: needed,
+            } => Admission::Packets {
+                error,
+                requested: needed,
+            },
+            Self::Segments {
+                error,
+                requested: needed,
+            } => Admission::Segments {
+                error,
+                requested: needed,
+            },
+            Self::Payload {
+                error,
+                requested: needed,
+            } => Admission::Payload {
+                error,
+                requested: needed,
+            },
         }
-    }
-}
-
-impl<'d, const DOMAIN: u8, B: crate::stream::Recv> conn::Machine<'d, DOMAIN, B, 0> {
-    pub fn send(
-        &mut self,
-        now: std::time::Instant,
-    ) -> (
-        Vec<crate::wire::packet::long::retry::Suffix>,
-        Result<(), Error>,
-    ) {
-        let packets = if self.control.has_probe_output() {
-            1
-        } else {
-            conn::MAX_BATCH_PACKETS
-        };
-        let capacity = self.egress.datagrams.pending_datagrams.len().min(packets);
-        let mut out = match alloc::VecExt::try_new(capacity) {
-            Ok(out) => out,
-            Err(error) => {
-                return (
-                    Vec::new(),
-                    Err(Admission::Packets {
-                        error,
-                        requested: capacity,
-                    }
-                    .into()),
-                );
-            }
-        };
-        let result = self.fill_output::<_, 0, 1>(
-            &mut out,
-            &(),
-            now,
-            packets,
-            crate::proto::recovery::pmtud::MAX_PMTU as usize,
-            &mut [],
-        );
-        (out, result)
-    }
-}
-
-impl<'d, const DOMAIN: u8, B: crate::stream::Recv> conn::Machine<'d, DOMAIN, B, 0> {
-    pub fn send_into<'a>(
-        &mut self,
-        bytes: &'a mut Vec<u8>,
-        ranges: &'a mut Vec<std::ops::Range<u16>>,
-        now: std::time::Instant,
-        packets: usize,
-        maximum: usize,
-    ) -> (
-        impl ExactSizeIterator<Item = &'a mut [u8]> + use<'a, 'd, DOMAIN, B>,
-        Result<(), Error>,
-    ) {
-        let maximum = maximum.min(self.egress.cc.metrics().current_mtu() as usize);
-        let packets =
-            packets
-                .min(conn::MAX_BATCH_PACKETS)
-                .min(if self.control.has_probe_output() {
-                    1
-                } else {
-                    conn::MAX_BATCH_PACKETS
-                });
-        bytes.clear();
-        ranges.clear();
-        let result = self.fill_output::<_, 0, 1>(
-            &mut (&mut *bytes, &mut *ranges),
-            &(),
-            now,
-            packets,
-            maximum,
-            &mut [],
-        );
-        // SAFETY: only successful publication appended to these cleared, exclusively held owners.
-        let packets = unsafe {
-            crate::conn::wire::packet::raw::packets(bytes.as_mut_slice(), ranges.as_slice())
-        };
-        (packets, result)
     }
 }

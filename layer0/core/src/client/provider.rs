@@ -2,7 +2,7 @@ use std::marker;
 
 use crate::driver;
 
-use crate::driver::life::domain;
+use crate::driver::{life::domain, settings, settings::{claim, errors}};
 use crate::executor::{self, session};
 use crate::{client, topology::lending};
 use std::convert::Infallible;
@@ -76,8 +76,8 @@ impl<'d, A: lending::Root<'d>, B: lending::Root<'d>> Provider<'d> for Pair<'d, A
     }
 }
 
-pub trait Setup: driver::settings::Resource + Sized {
-    type Profile: driver::settings::Profile;
+pub trait Setup: settings::Resource + Sized {
+    type Profile: settings::Profile;
     type Error;
     type NativeError;
     type Pending<'d>: 'd
@@ -90,6 +90,10 @@ pub trait Setup: driver::settings::Resource + Sized {
     where
         Self: 'd,
         'd: 'storage;
+
+    fn config(&self) -> Result<settings::Config, errors::Claim> {
+        claim::Needs::from_tree(self)?.apply_to(settings::Config::for_profile::<Self::Profile>())
+    }
 
     fn prepare<'storage, 'd: 'storage>(
         self,
@@ -116,25 +120,16 @@ pub trait Bind<'d, Pending: 'd> {
         'd: 'port;
 }
 
-pub fn config<P: Setup>(
-    provider: &P,
-) -> Result<driver::settings::Config, driver::settings::errors::Claim> {
-    driver::settings::claim::Needs::from_tree(provider)?
-        .apply_to(driver::settings::Config::for_profile::<P::Profile>())
-}
-
 #[derive(Debug)]
 pub enum Build<E, N> {
     Prepare(E),
     Native(N),
 }
 
-pub type SetupError<P> = Build<<P as Setup>::Error, <P as Setup>::NativeError>;
-
 pub enum Error<O, B, T, E, Q: executor::Startup = ()> {
     Create {
         operation: O,
-        cause: executor::create::Error,
+        cause: executor::Error,
     },
     Output(E),
     Run(lending::Error<B, Result<T, E>, Q::Error>),
@@ -144,7 +139,7 @@ pub enum Error<O, B, T, E, Q: executor::Startup = ()> {
 #[derive(Debug)]
 pub enum Cause<'a, B, E, X> {
     Build(&'a B),
-    Create(executor::create::Kind<'a>),
+    Create(executor::Kind<'a>),
     Output(&'a E),
     Session(session::Cause<'a, X>),
     Close {

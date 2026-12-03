@@ -1,14 +1,15 @@
-use dope_core::executor::{self, create};
+use dope_core::executor;
 use dope_core::{
     driver::{
-        life::{creation, domain},
+        Driver,
+        life::domain,
         settings,
     },
     platform::{affinity, affinity::Binding},
     random,
 };
 
-use crate::process::{self, gate, runtime::bus};
+use crate::process::{self, gate, control};
 
 pub struct Context<'run> {
     affinity: Binding,
@@ -17,7 +18,7 @@ pub struct Context<'run> {
 }
 
 impl<'run> Context<'run> {
-    pub(super) const fn new(bind: Binding, seed: random::Seed, tx: bus::Tx<'run>) -> Self {
+    pub(super) const fn new(bind: Binding, seed: random::Seed, tx: control::Tx<'run>) -> Self {
         Self {
             affinity: bind,
             seed,
@@ -45,11 +46,11 @@ impl<'run> executor::Build for Context<'run> {
     fn try_build(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, create::Error> {
+    ) -> Result<domain::Generation<Self::Shutdown>, executor::Error> {
         self.shutdown.attach(
-            creation::try_seed(config, self.seed)
+            Driver::try_seed(config, self.seed)
                 .map(domain::Generation::new)
-                .map_err(create::Error::from),
+                .map_err(executor::Error::from),
         )
     }
 }

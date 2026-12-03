@@ -10,6 +10,7 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
+use dope_test::fibers;
 use dope_test::harness::{
     peer::{self, Peer},
     signals::{Gate, Progress as _},
@@ -18,10 +19,10 @@ use o3::buffer::storage;
 
 use crate::common::{
     manifold::listener::terminal::{
-        Ingress, OWNED_REPLY, Probe, accepted,
+        Ingress, OWNED_REPLY, Observation, Probe,
         wire::{self, Event, Mode, Wire},
     },
-    scenario::case::listener::Listener,
+    scenario::case::Listener,
 };
 
 #[test]
@@ -33,8 +34,8 @@ fn resumes_owned_plaintext() {
         Rc::clone(&events),
         Mode::CleanOnEof { control: false },
     ));
-    let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default()).direct(0);
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::<receive::Coupled>::new::<1>(Default::default()).direct(0);
+    let (logic, wiring) = (
         Probe {
             close: close.clone(),
             retired: retired.clone(),
@@ -45,42 +46,51 @@ fn resumes_owned_plaintext() {
                 )
                 .expect("nonempty owned reply"),
             )),
-            observe: accepted,
+            observe: |event: Observation<'_>| assert!(matches!(event, Observation::Owned(Ok(())))),
         },
         Rc::clone(&wire),
     );
-    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
-        |case| {
-            Peer::at(case.inspect().local_addr())
-                .with(
-                    |stream| -> Result<_, peer::Error> {
-                        stream.write_all(b"x")?;
-                        let mut response = [0; OWNED_REPLY.len()];
-                        stream.read_exact(&mut response)?;
-                        Ok(response)
-                    },
-                    |peer| {
-                        reached(
-                            dope_test::fibers::TEST.try_wait(case, &close, 1),
-                            close.hits(),
-                            1,
-                        );
-                        reached(
-                            dope_test::fibers::TEST.try_wait(case, &retired, 1),
-                            retired.hits(),
-                            1,
-                        );
-                        assert_eq!(
-                            &peer.finish().expect("peer finish").expect("peer I/O"),
-                            OWNED_REPLY
-                        );
-                    },
-                )
-                .expect("peer");
-        },
-    );
+    {
+        let reports = setup
+            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    Peer::at(case.inspect().local_addr())
+                        .with(
+                            |stream| -> Result<_, peer::Error> {
+                                stream.write_all(b"x")?;
+                                let mut response = [0; OWNED_REPLY.len()];
+                                stream.read_exact(&mut response)?;
+                                Ok(response)
+                            },
+                            |peer| {
+                                reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
+                                reached(
+                                    fibers::TEST.try_wait(case, &retired, 1),
+                                    retired.hits(),
+                                    1,
+                                );
+                                assert_eq!(
+                                    &peer.finish().expect("peer finish").expect("peer I/O"),
+                                    OWNED_REPLY
+                                );
+                            },
+                        )
+                        .expect("peer");
+                },
+                |native| {
+                    native
+                        .expect("native lifecycle")
+                        .expect("application lifecycle")
+                },
+            )
+            .expect("listener layout");
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
     wire.check();
     assert!(
         events.take().as_slice()
@@ -100,43 +110,48 @@ fn retires_plaintext() {
     let retired = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::CleanOnData));
-    let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let (logic, wiring) = (
         Probe {
             close: close.clone(),
             retired: retired.clone(),
             events: events.clone(),
             ingress: Ingress::Reply,
-            observe: accepted,
+            observe: |event: Observation<'_>| assert!(matches!(event, Observation::Write(Ok(())))),
         },
         Rc::clone(&wire),
     );
-    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
-        |case| {
-            Peer::at(case.inspect().local_addr())
-                .exchange(b"terminal".to_vec(), |peer| {
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &close, 1),
-                        close.hits(),
-                        1,
-                    );
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &retired, 1),
-                        retired.hits(),
-                        1,
-                    );
-                    assert!(
-                        peer.finish()
-                            .expect("peer finish")
-                            .expect("peer I/O")
-                            .is_empty()
-                    );
-                })
-                .expect("peer");
-        },
-    );
+    {
+        let reports = setup
+            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    Peer::at(case.inspect().local_addr())
+                        .exchange(b"terminal".to_vec(), |peer| {
+                            reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
+                            reached(fibers::TEST.try_wait(case, &retired, 1), retired.hits(), 1);
+                            assert!(
+                                peer.finish()
+                                    .expect("peer finish")
+                                    .expect("peer I/O")
+                                    .is_empty()
+                            );
+                        })
+                        .expect("peer");
+                },
+                |native| {
+                    native
+                        .expect("native lifecycle")
+                        .expect("application lifecycle")
+                },
+            )
+            .expect("listener layout");
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
     wire.check();
     assert!(
         events.take().as_slice()

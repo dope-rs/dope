@@ -155,43 +155,15 @@ fn change(set: &mut Set, old: Option<control::Lane>, new: Option<control::Lane>)
     }
 }
 
-pub(in crate::conn) fn arm(pending: &mut control::Pending) {
-    let set = &mut pending.storage;
-    let flight = &mut set.flight;
-    let cycle = flight.round;
-    let next = if let Some(next) = cycle.checked_add(1) {
-        next
-    } else {
-        for index in 0..set.slots.initialized().raw() {
-            let Some((epoch, _)) = set.slots.entry_at(index) else {
-                continue;
-            };
-            let key = Handle::<control::Tag, { owner::MAX }>::from_parts(Parts::new(index, epoch));
-            let mut live =
-                unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&mut set.slots, key)) };
-            if let Status::InFlight {
-                probe_round: round, ..
-            } = &mut compact::raw::write(&mut live).status
-            {
-                *round = 0;
-            }
-        }
-        1
-    };
-    flight.round = next;
-    flight.cursor = flight.chain.first();
-}
-
 /// # Safety
 /// This emission retains the original revision, record and encoded state.
 pub(in crate::conn::output) unsafe fn commit<B: Recv>(
-    pending: &mut control::Pending,
+    set: &mut Set,
     key: revision::Key,
     state: State,
     receive: &mut receive::State<B>,
     peer: &mut stream::Peer,
 ) {
-    let set = &mut pending.storage;
     let parts = key.parts().0;
     let handle = Handle::<control::Tag, { owner::MAX }>::from_parts(parts);
     let record = {
@@ -285,12 +257,12 @@ where
 }
 
 pub(in crate::conn) fn lose<B: Recv>(
-    pending: &mut control::Pending,
+    set: &mut Set,
     handle: revision::Key,
     streams: &mut stream::State<'_, B>,
 ) {
     let (parts, revision) = handle.parts();
-    let Some(slot) = pending.storage.slots.get(parts.index(), parts.generation()) else {
+    let Some(slot) = set.slots.get(parts.index(), parts.generation()) else {
         return;
     };
     if slot.revision != revision {
@@ -310,7 +282,7 @@ pub(in crate::conn) fn lose<B: Recv>(
         record,
         delivery::Control::PathValidation(_) | delivery::Control::PathResponse(_)
     ) {
-        unsafe { remove_at(&mut pending.storage, index, control::kind(record), status) };
+        unsafe { remove_at(set, index, control::kind(record), status) };
         return;
     }
     let status = if let Some(carriers) = NonZero::new(carriers.get() - 1) {
@@ -319,12 +291,11 @@ pub(in crate::conn) fn lose<B: Recv>(
             probe_round: round,
         }
     } else {
-        unsafe { leave_flight(&mut pending.storage, index, control::kind(record)) };
+        unsafe { leave_flight(set, index, control::kind(record)) };
         Status::Queued
     };
     let key = Handle::<control::Tag, { owner::MAX }>::from_parts(parts);
-    let mut live =
-        unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&mut pending.storage.slots, key)) };
+    let mut live = unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&mut set.slots, key)) };
     compact::raw::write(&mut live).status = status;
     if matches!(status, Status::Queued) {
         match record {

@@ -1,3 +1,4 @@
+use crate::conn::output::delivery;
 use std::mem;
 
 use crate::conn::output::control;
@@ -29,11 +30,9 @@ impl<B: Recv> Active<'_, B> {
         let id = self.id();
         let handle = map::Handle::from_storage(self.inner.handle());
         let stream = &mut self.inner.get_mut().state;
-        ctrl.try_stream(
+        ctrl.storage.try_queue(
             &mut stream.max_stream_data,
-            id,
-            handle,
-            stream.credit.desired(base),
+            delivery::Control::MaxStreamData(id, handle, stream.credit.desired(base)),
         )?;
         stream.clear_credit();
         Ok(())

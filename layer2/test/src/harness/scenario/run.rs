@@ -1,5 +1,5 @@
 use dope_core::{Errno, platform::thread};
-use dope_runtime::process::{failure::bus, lifecycle};
+use dope_runtime::process::{failure::bus, control};
 
 
 use crate::harness::scenario::process::deadline;
@@ -11,7 +11,7 @@ pub enum Error<E> {
     Start(thread::Error),
     ShutdownCreate(bus::Create),
     ShutdownFire(Errno),
-    Readiness(lifecycle::WaitError),
+    Readiness(control::WaitError),
     Server {
         output: Result<(), E>,
         report: bus::Report,

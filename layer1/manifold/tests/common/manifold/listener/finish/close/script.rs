@@ -1,7 +1,4 @@
-use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
-use o3::buffer::write::Sink as _;
-use std::{convert, net, pin::Pin, time};
+use std::{convert, mem::MaybeUninit, pin::Pin, time};
 
 use dope_core::{
     driver::{self, route::Identity},
@@ -9,43 +6,43 @@ use dope_core::{
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
-    network::listener::{
-        conn::{self, write},
-        handler::{self, Application, failures},
+    network::{
+        connection::egress::{self, exec::Fallible},
+        listener::{
+            conn::{self, deadline, write, write::error},
+            handler::{self, Application, failures},
+        },
     },
 };
-use dope_test::harness::{peer, peer::Peer, signals::Gate};
-use o3::buffer::{bytes::TryRetain, resident};
+use dope_test::harness::{observe::Trace, signals::Gate};
+use o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _, write::consume};
 
 use crate::common::manifold::listener::finish::close::wire::Wire;
 
-pub struct App {
+pub struct App<'a> {
     pub(crate) payload: Option<Vec<u8>>,
     pub(crate) close: Gate,
     pub(crate) chunk: Option<Gate>,
-    pub(crate) timeout: Option<conn::deadline::Kind>,
+    pub(crate) timeout: Option<deadline::Kind>,
     pub(crate) abandon: bool,
+    pub(crate) faults: &'a Trace<Failure, 4>,
 }
 
 #[derive(Debug)]
-pub enum Read {
-    Connect(peer::Error),
-    Write(peer::Error),
-    Receive(peer::Error),
+pub enum Failure {
+    Admission(error::Admission),
+    Output(consume::Error),
+    Deadline(deadline::Error),
+    Empty,
+    State(u8),
+    Close(u8),
+    Timeout { abandon: bool, pending: bool },
+    Work { before: usize, after: usize },
+    Receipt,
+    Expiry { expected: deadline::Kind, actual: Option<deadline::Kind> },
 }
 
-pub struct Script(pub(crate) net::SocketAddr);
-impl Script {
-    pub fn try_read(self) -> Result<Vec<u8>, Read> {
-        let stream = Peer::at(self.0)
-            .try_read(time::Duration::from_secs(10))
-            .map_err(Read::Connect)?;
-        stream.write_all(b"REQ").map_err(Read::Write)?;
-        Peer::try_read_all(&stream).map_err(Read::Receive)
-    }
-}
-
-impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     type Conn = u8;
     type Build = convert::Infallible;
     type Wire = Wire;
@@ -65,7 +62,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
 
     fn timing(&self) -> handler::Timing {
         if self.abandon {
-            handler::Timing::timeout(time::Duration::from_millis(50))
+            handler::Timing::Timeout(time::Duration::from_millis(50))
         } else {
             handler::Timing::default()
         }
@@ -74,25 +71,49 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     fn timeout(
         self: Pin<&mut Self>,
         _: &mut u8,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
-        assert!(self.abandon);
-        assert!(matches!(
-            conn.pending_output(),
-            dope_manifold::network::connection::egress::Pending::Present
-        ));
+        let pending = matches!(conn.pending_output(), egress::Pending::Present);
+        if !self.abandon || !pending {
+            self.faults.record(Failure::Timeout { abandon: self.abandon, pending });
+            return handler::Timeout::CloseAfter;
+        }
         let before = conn.work().remaining();
         for _ in 0..2 {
-            let mut output_slot = std::mem::MaybeUninit::uninit();
-            let mut output = conn
-                .try_prefix(driver, &mut output_slot)
-                .expect("queued admission");
-            output.get_mut().header().write_byte(b'X').unwrap();
-            drop(output);
-            assert_eq!(conn.work().remaining(), before);
+            {
+                let mut slot = MaybeUninit::uninit();
+                let mut output = match conn.try_prefix(driver, &mut slot) {
+                    Ok(output) => output,
+                    Err(cause) => {
+                        self.faults.record(Failure::Admission(cause));
+                        return handler::Timeout::CloseAfter;
+                    }
+                };
+                if let Err(cause) = output.get_mut().header().write_byte(b'X') {
+                    self.faults.record(Failure::Output(cause));
+                    return handler::Timeout::CloseAfter;
+                }
+            }
+            let after = conn.work().remaining();
+            if after != before {
+                self.faults.record(Failure::Work { before, after });
+            }
         }
-        self.chunk.as_ref().expect("abandonment receipt").hit();
+        if let Some(gate) = self.chunk.as_ref() {
+            gate.hit();
+        } else {
+            self.faults.record(Failure::Receipt);
+        }
         handler::Timeout::CloseAfter
     }
 
@@ -106,176 +127,82 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     }
 
     fn close(self: Pin<&mut Self>, state: &mut u8, _: conn::Id<'d, ID>) {
-        assert!(*state <= 1);
+        if *state > 1 {
+            self.faults.record(Failure::Close(*state));
+        }
         self.as_ref().get_ref().close.hit();
     }
 
     fn retired(self: Pin<&mut Self>, _: &mut u8, conn: conn::Retired<'_, 'd, ID>) {
         if let Some(expected) = self.timeout {
-            assert!(
-                matches!(conn.failure(), Some(conn::Failure::Timeout(kind)) if *kind == expected),
-                "missing {expected:?} expiry"
-            );
+            let actual = match conn.failure() {
+                Some(conn::Failure::Timeout(kind)) => Some(*kind),
+                _ => None,
+            };
+            if actual != Some(expected) {
+                self.faults.record(Failure::Expiry { expected, actual });
+            }
         }
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
     where
         'w: 'call,
     {
-        assert!(!chunk.as_ref().is_empty());
+        if chunk.as_ref().is_empty() {
+            self.faults.record(Failure::Empty);
+            return Outcome::CloseAfter;
+        }
         if let Some(gate) = self.as_ref().get_ref().chunk.as_ref() {
             gate.hit();
         }
         let Some(reply) = self.as_ref().get_ref().payload.as_ref() else {
             return Outcome::Continue;
         };
-        let mut output_slot = std::mem::MaybeUninit::uninit();
-        let mut output = conn
-            .try_prefix(driver, &mut output_slot)
-            .expect("prefix admission");
+        let mut slot = MaybeUninit::uninit();
+        let mut output = match conn.try_prefix(driver, &mut slot) {
+            Ok(output) => output,
+            Err(cause) => {
+                self.faults.record(Failure::Admission(cause));
+                return Outcome::CloseAfter;
+            }
+        };
         let mut prefix = output.get_mut().header();
-        assert_eq!(*state, 0);
+        if *state != 0 {
+            self.faults.record(Failure::State(*state));
+            return Outcome::CloseAfter;
+        }
         *state = 1;
-        prefix.write_slice(reply).unwrap();
+        if let Err(cause) = prefix.write_slice(reply) {
+            self.faults.record(Failure::Output(cause));
+            return Outcome::CloseAfter;
+        }
         write::Output::finish(output, write::End::Open);
         if self.abandon {
-            conn.try_ensure_deadline(driver.driver_ref().clock().now())
-                .expect("abandonment deadline");
-            Outcome::Continue
+            match conn.try_ensure_deadline(driver.driver_ref().clock().now()) {
+                Ok(()) => Outcome::Continue,
+                Err(cause) => {
+                    self.faults.record(Failure::Deadline(cause));
+                    Outcome::CloseAfter
+                }
+            }
         } else {
             Outcome::CloseAfter
         }
     }
-}
-
-pub fn deadline(draining: bool, abandon: bool) {
-    use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
-    use dope_manifold::network::listener::conn::deadline::Kind;
-    use dope_test::{harness::signals::Progress as _, reclaim::Reports};
-    use std::time::Duration;
-
-    use crate::common::manifold::{listener::defer::Profile, root::until_hits};
-    use dope_core::{
-        driver::{
-            route::table::conn::Capacity,
-            settings::{Resource as _, claim::Needs},
-        },
-        io::socket,
-    };
-    use dope_manifold::{
-        app::{env::Bundle, receive},
-        network::listener::{self, config, handler, topology},
-    };
-    use dope_net::tcp::Tcp;
-    use o3::base::time::Positive;
-
-    let entered = Gate::new();
-    let release = Gate::new();
-    let received = Gate::new();
-    let closed = Gate::new();
-    let layout = topology::Layout::<KeyTag<0>, receive::Borrowed>::new(Capacity::fixed::<1>());
-    let settings = layout
-        .include_in(Needs::new())
-        .expect("listener resources")
-        .resolve::<Profile>()
-        .expect("listener settings");
-    let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    dope_test::run_with(settings, (), (), &mut reports, |(), _, core| {
-        let config = config::Prepared {
-            connections: Capacity::fixed::<1>(),
-            per_ip: None,
-            direct_flights: usize::from(!abandon).into(),
-            bind: ([127, 0, 0, 1], 0).into(),
-            backlog: socket::Backlog::fixed::<1>(),
-            stream: Default::default(),
-            transport: Default::default(),
-            egress: dope_net::link::egress::Config::shared(if abandon {
-                dope_net::link::egress::Credit::fixed::<2, 32768>()
-            } else {
-                dope_net::link::egress::Credit::fixed::<0, 0>()
-            }),
-        };
-        let hash = dope_runtime::random::HashState::new(core.driver(), listener::Domain::DEFAULT);
-        let wire = Wire::waiting(entered.clone(), release.clone());
-        let install =
-            listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Profile>, _>::new(config, wire);
-        let install = if draining {
-            install.with_life(handler::Lifetime::graceful(
-                Positive::from_millis::<20>(),
-                Positive::from_millis::<20>(),
-            ))
-        } else {
-            install
-        };
-        {
-            let install = install;
-            let app = App {
-                payload: (!draining).then(|| b"R".to_vec()),
-                close: closed.clone(),
-                chunk: Some(received.clone()),
-                timeout: Some(if draining { Kind::Drain } else { Kind::Send }),
-                abandon,
-            };
-            let watch = listener::Watch::new();
-            let prepared = install
-                .prepare::<_, _, _>(hash, core.driver())
-                .expect("listener installation");
-            let server = prepared
-                .build(app, &watch, core.driver())
-                .expect("listener installation");
-
-            let addr = server.local_addr();
-            let start = core.driver().driver_ref().clock().now().into();
-            let bounded = core
-                .with_at_for(server, start, Duration::from_secs(2), |app| {
-                    let peer = Peer::at(addr).try_connect().expect("connect peer");
-                    peer.write_all(b"REQ").expect("write request");
-                    app.drive_at_for(
-                        start,
-                        Duration::from_secs(1),
-                        until_hits(if abandon { &entered } else { &received }, 1),
-                    )
-                    .expect("initial listener progress");
-                    let begin = start
-                        .try_add(Duration::from_millis(if abandon {
-                            50
-                        } else if draining {
-                            21
-                        } else {
-                            0
-                        }))
-                        .expect("close coordinate");
-                    app.drive_at_for(
-                        begin,
-                        Duration::from_secs(1),
-                        until_hits(
-                            if abandon { &received } else { &entered },
-                            if abandon { 2 } else { 1 },
-                        ),
-                    )
-                    .expect("close waits for wire storage");
-                    assert_eq!(closed.hits(), 0);
-                    let due = start
-                        .try_add(Duration::from_millis(if draining { 42 } else { 101 }))
-                        .expect("deadline coordinate");
-                    let bounded = app
-                        .drive_at_for(due, Duration::from_millis(200), until_hits(&closed, 1))
-                        .is_ok();
-                    assert_eq!(release.hits(), 0);
-                    release.hit();
-                    bounded
-                })
-                .expect("listener teardown");
-            assert!(bounded, "close wait lost its deadline; draining={draining}");
-        }
-    });
-    assert!(reports.events().expect("reclaimed events").is_empty());
 }

@@ -1,3 +1,4 @@
+use dope::core::executor::{Build as _, session::Session};
 use std::{mem::MaybeUninit, num::NonZero, time::Duration};
 
 use dope::core::driver::{
@@ -11,12 +12,10 @@ use dope::manifold::network::wire::terminal;
 use dope::manifold::{network::listener, timing::Balanced};
 use dope::net::tcp::Tcp;
 use dope::runtime::random;
-use dope_fiber::{
-    net::{
-        error::read::Read,
-        read::{self, Lease},
-        server::{Config, Listener, Plan},
-    },
+use dope_fiber::net::{
+    error::read::Read,
+    read::{self, Lease},
+    server::{Config, Listener, Plan},
 };
 use dope_test::{
     alloc::Tracker,
@@ -96,7 +95,7 @@ fn run_credit(body: &'static [u8], recv: Receive, joined: bool, fail: bool, esca
         .and_then(|needs| needs.resolve::<Balanced>())
         .expect("listener configuration");
     let mut reports = Reports::<1>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    dope_test::run_with(
+    ().run(
         config
             .with_queues(state::QUEUES)
             .with_receive(recv)
@@ -168,242 +167,213 @@ fn run_credit(body: &'static [u8], recv: Receive, joined: bool, fail: bool, esca
                         Ok::<(), Error>(())
                     },
                     |peers| {
-                        let driven =
-                            scope.with_quiesce(App { pool }, TIMEOUT, |app| {
-                                let held = app.drive(accept.accept());
-                                let held = held.expect("drive held connection accept");
-                                let mut held = held.ok().expect("accept held connection");
-                                let other = app.drive(accept.accept());
-                                let other = other.expect("drive independent connection accept");
-                                let mut other = other.ok().expect("accept independent connection");
+                        let driven = Session::run_for(scope, App { pool }, TIMEOUT, |app| {
+                            let held = app.drive(accept.accept());
+                            let held = held.expect("drive held connection accept");
+                            let mut held = held.ok().expect("accept held connection");
+                            let other = app.drive(accept.accept());
+                            let other = other.expect("drive independent connection accept");
+                            let mut other = other.ok().expect("accept independent connection");
 
-                                let warm = if fail {
-                                    let warm = app
-                                        .drive(other.read())
-                                        .expect("drive receive credit")
-                                        .ok()
-                                        .flatten()
-                                        .expect("provided receive credit");
-                                    assert_eq!(AsRef::<[u8]>::as_ref(&*warm), READY);
-                                    assert!(matches!(
-                                        app.drive(held.write_all(READY)),
-                                        Ok(Ok(()))
-                                    ));
-                                    Some(warm)
-                                } else {
-                                    None
-                                };
+                            let warm = if fail {
+                                let warm = app
+                                    .drive(other.read())
+                                    .expect("drive receive credit")
+                                    .ok()
+                                    .flatten()
+                                    .expect("provided receive credit");
+                                assert_eq!(AsRef::<[u8]>::as_ref(&*warm), READY);
+                                assert!(matches!(app.drive(held.write_all(READY)), Ok(Ok(()))));
+                                Some(warm)
+                            } else {
+                                None
+                            };
 
-                                let result = app.drive(held.read());
-                                let first = result.expect("drive first record read");
-                                let mut first = first
-                                    .map_err(|cause| {
-                                        format!("{:?}", cause.map_ref(terminal::Error::causes))
-                                    })
-                                    .expect("read first TLS record")
-                                    .expect("peer must supply first record");
-                                if joined {
-                                    let ((), alloc) = Tracker::usage(|| {
-                                        assert_eq!(
-                                            first.remaining(),
-                                            FIRST.len() + body.len()
-                                        );
-                                        let start = AsRef::<[u8]>::as_ref(&*first).as_ptr();
-                                        assert!(
-                                            buffer::View::new(&*first).as_ref()
-                                                .starts_with(FIRST),
-                                            "coalesced plaintext keeps its prefix",
-                                        );
-                                        assert_eq!(
-                                            first.remaining(),
-                                            FIRST.len() + body.len()
-                                        );
-                                        assert_eq!(AsRef::<[u8]>::as_ref(&*first).as_ptr(), start);
-                                        Consume::try_consume(&mut first, FIRST.len())
-                                            .expect("first coalesced prefix");
-                                        assert_eq!(first.remaining(), body.len());
-                                        let next = buffer::View::new(&*first);
-                                        let next = next.as_ref();
-                                        assert_eq!(next, body);
-                                    });
-                                    assert_eq!(alloc, (0, 0));
-                                }
-                                assert_eq!(first.as_ref(), body);
-
-                                let result = match warm {
-                                    Some(warm) => {
-                                        drop(warm);
-                                        Tracker::fail_after(0, || app.drive(other.read()))
-                                    }
-                                    None => {
-                                        assert!(matches!(
-                                            app.drive(other.write_all(READY)),
-                                            Ok(Ok(()))
-                                        ));
-                                        if escaped {
-                                            let saved = retain(&mut first, &budget)
-                                                .expect("retain staged backing")
-                                                .try_owned()
-                                                .expect("staged backing owns its pool slot");
-                                            drop(first);
-                                            peers
-                                                .finish()
-                                                .expect("join after both peers sent")
-                                                .expect("TLS peer exchange");
-                                            assert!(matches!(
-                                                app.drive_for(
-                                                    Duration::from_millis(50),
-                                                    other.read(),
-                                                ),
-                                                Err(drive::Error::Timeout)
-                                            ));
-                                            assert_eq!(saved.as_ref(), body);
-                                            drop(saved);
-                                            for (stream, expected) in [
-                                                (&mut other, INDEPENDENT),
-                                                (&mut held, AFTER_RELEASE),
-                                            ] {
-                                                let mut next = app
-                                                    .drive_for(TIMEOUT, stream.read())
-                                                    .expect("released stage resumes receive")
-                                                    .map_err(|cause| {
-                                                        format!(
-                                                            "{:?}",
-                                                            cause.map_ref(terminal::Error::causes)
-                                                        )
-                                                    })
-                                                    .expect("receive after final owner drop")
-                                                    .expect("peer record");
-                                                assert_eq!(next.as_ref(), expected);
-                                                next.try_consume(expected.len())
-                                                    .expect("consume resumed peer record");
-                                            }
-                                            return;
-                                        }
-
-                                        app.drive(other.read())
-                                    }
-                                };
-                                let probe = result.expect("drive independent record read");
-                                if fail {
-                                    let cause = match probe {
-                                        Err(Read::Wire(cause)) => Some(cause),
-                                        _ => None,
-                                    }
-                                    .expect("exact receive pool allocation failure");
-                                    assert!(matches!(
-                                        cause.into_parts(),
-                                        (
-                                            dope_tls::Error::Allocation(
-                                                o3::alloc::Error::Exhausted
-                                            ),
-                                            None
-                                        )
-                                    ));
-                                    assert_eq!(AsRef::<[u8]>::as_ref(&*first), body);
-                                } else {
-                                    let probe = probe
-                                        .map_err(|cause| {
-                                            format!("{:?}", cause.map_ref(terminal::Error::causes))
-                                        })
-                                        .expect("read independent TLS record")
-                                        .expect("peer must supply independent record");
-                                    let ((), alloc) = Tracker::usage(move || {
-                                        let mut probe = probe;
-                                        assert_eq!(probe.as_ref(), INDEPENDENT);
-                                        probe
-                                            .try_consume(INDEPENDENT.len())
-                                            .expect("consume independent plaintext");
-                                        assert_eq!(probe.remaining(), 0);
-                                    });
-                                    assert_eq!(alloc, (0, 0));
-                                }
-
-                                let (saved, alloc) = Tracker::usage(|| {
-                                    assert_eq!(
-                                        buffer::View::new(&*first).as_ref(),
-                                        body,
-                                        "the receive owner lends its current head",
-                                    );
-                                    assert_eq!(
-                                        first.remaining(),
-                                        body.len(),
-                                        "the lent head is not consumed"
-                                    );
-                                    assert_eq!(AsRef::<[u8]>::as_ref(&*first), body);
-                                    Consume::try_consume(&mut first, 2)
-                                        .expect("two bytes fit the owned current head");
-                                    assert_eq!(first.remaining(), body.len() - 2);
-                                    assert_eq!(
-                                        buffer::View::new(&*first).as_ref(),
-                                        &body[2..],
-                                    );
-                                    let saved = retain(&mut first, &budget);
-                                    assert_eq!(first.remaining(), 0);
+                            let result = app.drive(held.read());
+                            let first = result.expect("drive first record read");
+                            let mut first = first
+                                .map_err(|cause| {
+                                    format!("{:?}", cause.map_ref(terminal::Error::causes))
+                                })
+                                .expect("read first TLS record")
+                                .expect("peer must supply first record");
+                            if joined {
+                                let ((), alloc) = Tracker::usage(|| {
+                                    assert_eq!(first.remaining(), FIRST.len() + body.len());
+                                    let start = AsRef::<[u8]>::as_ref(&*first).as_ptr();
                                     assert!(
-                                        buffer::View::new(&*first).as_ref()
-                                            .is_empty()
+                                        buffer::View::new(&*first).as_ref().starts_with(FIRST),
+                                        "coalesced plaintext keeps its prefix",
                                     );
-                                    assert_eq!(Consume::try_consume(&mut first, 0,), Ok(()),);
-                                    drop(first);
-                                    saved
+                                    assert_eq!(first.remaining(), FIRST.len() + body.len());
+                                    assert_eq!(AsRef::<[u8]>::as_ref(&*first).as_ptr(), start);
+                                    Consume::try_consume(&mut first, FIRST.len())
+                                        .expect("first coalesced prefix");
+                                    assert_eq!(first.remaining(), body.len());
+                                    let next = buffer::View::new(&*first);
+                                    let next = next.as_ref();
+                                    assert_eq!(next, body);
                                 });
                                 assert_eq!(alloc, (0, 0));
-                                let saved = saved.expect("retain admitted plaintext owner");
-                                assert_eq!(saved.as_ref(), &body[2..]);
-                                if fail {
+                            }
+                            assert_eq!(first.as_ref(), body);
+
+                            let result = match warm {
+                                Some(warm) => {
+                                    drop(warm);
+                                    Tracker::fail_after(0, || app.drive(other.read()))
+                                }
+                                None => {
                                     assert!(matches!(
-                                        app.drive(held.write_all(READY)),
+                                        app.drive(other.write_all(READY)),
                                         Ok(Ok(()))
                                     ));
+                                    if escaped {
+                                        let saved = retain(&mut first, &budget)
+                                            .expect("retain staged backing")
+                                            .try_owned()
+                                            .expect("staged backing owns its pool slot");
+                                        drop(first);
+                                        peers
+                                            .finish()
+                                            .expect("join after both peers sent")
+                                            .expect("TLS peer exchange");
+                                        assert!(matches!(
+                                            app.drive_on(Duration::from_millis(50), other.read(),),
+                                            Err(drive::Error::Timeout)
+                                        ));
+                                        assert_eq!(saved.as_ref(), body);
+                                        drop(saved);
+                                        for (stream, expected) in
+                                            [(&mut other, INDEPENDENT), (&mut held, AFTER_RELEASE)]
+                                        {
+                                            let mut next = app
+                                                .drive_on(TIMEOUT, stream.read())
+                                                .expect("released stage resumes receive")
+                                                .map_err(|cause| {
+                                                    format!(
+                                                        "{:?}",
+                                                        cause.map_ref(terminal::Error::causes)
+                                                    )
+                                                })
+                                                .expect("receive after final owner drop")
+                                                .expect("peer record");
+                                            assert_eq!(next.as_ref(), expected);
+                                            next.try_consume(expected.len())
+                                                .expect("consume resumed peer record");
+                                        }
+                                        return;
+                                    }
+
+                                    app.drive(other.read())
                                 }
-                                peers
-                                    .finish()
-                                    .expect("join after peer records")
-                                    .expect("TLS peer exchange");
-                                if body.len() > recv.buffer_len().into_nonzero().get() as usize {
-                                    assert_eq!(
-                                        budget.resident(),
-                                        0,
-                                        "staged pool backing is already owned"
-                                    );
+                            };
+                            let probe = result.expect("drive independent record read");
+                            if fail {
+                                let cause = match probe {
+                                    Err(Read::Wire(cause)) => Some(cause),
+                                    _ => None,
                                 }
-                                let result = app.drive(held.read());
-                                let next = result.expect("drive resumed record read");
-                                let next = next
+                                .expect("exact receive pool allocation failure");
+                                assert!(matches!(
+                                    cause.into_parts(),
+                                    (
+                                        dope_tls::Error::Allocation(o3::alloc::Error::Exhausted),
+                                        None
+                                    )
+                                ));
+                                assert_eq!(AsRef::<[u8]>::as_ref(&*first), body);
+                            } else {
+                                let probe = probe
                                     .map_err(|cause| {
                                         format!("{:?}", cause.map_ref(terminal::Error::causes))
                                     })
-                                    .expect("read resumed TLS record")
-                                    .expect("peer must supply resumed record");
+                                    .expect("read independent TLS record")
+                                    .expect("peer must supply independent record");
                                 let ((), alloc) = Tracker::usage(move || {
-                                    let mut next = next;
-                                    assert_eq!(next.as_ref(), AFTER_RELEASE);
-                                    next.try_consume(AFTER_RELEASE.len())
-                                        .expect("consume resumed plaintext");
-                                    assert_eq!(next.remaining(), 0);
+                                    let mut probe = probe;
+                                    assert_eq!(probe.as_ref(), INDEPENDENT);
+                                    probe
+                                        .try_consume(INDEPENDENT.len())
+                                        .expect("consume independent plaintext");
+                                    assert_eq!(probe.remaining(), 0);
                                 });
                                 assert_eq!(alloc, (0, 0));
+                            }
 
+                            let (saved, alloc) = Tracker::usage(|| {
                                 assert_eq!(
-                                    saved.as_ref(),
-                                    &body[2..],
-                                    "resuming preserves the retained owner"
+                                    buffer::View::new(&*first).as_ref(),
+                                    body,
+                                    "the receive owner lends its current head",
                                 );
-                                let ((), alloc) = Tracker::usage(|| drop(saved));
-                                assert_eq!(alloc, (0, 0));
+                                assert_eq!(
+                                    first.remaining(),
+                                    body.len(),
+                                    "the lent head is not consumed"
+                                );
+                                assert_eq!(AsRef::<[u8]>::as_ref(&*first), body);
+                                Consume::try_consume(&mut first, 2)
+                                    .expect("two bytes fit the owned current head");
+                                assert_eq!(first.remaining(), body.len() - 2);
+                                assert_eq!(buffer::View::new(&*first).as_ref(), &body[2..],);
+                                let saved = retain(&mut first, &budget);
+                                assert_eq!(first.remaining(), 0);
+                                assert!(buffer::View::new(&*first).as_ref().is_empty());
+                                assert_eq!(Consume::try_consume(&mut first, 0,), Ok(()),);
+                                drop(first);
+                                saved
+                            });
+                            assert_eq!(alloc, (0, 0));
+                            let saved = saved.expect("retain admitted plaintext owner");
+                            assert_eq!(saved.as_ref(), &body[2..]);
+                            if fail {
+                                assert!(matches!(app.drive(held.write_all(READY)), Ok(Ok(()))));
+                            }
+                            peers
+                                .finish()
+                                .expect("join after peer records")
+                                .expect("TLS peer exchange");
+                            if body.len() > recv.buffer_len().into_nonzero().get() as usize {
                                 assert_eq!(
                                     budget.resident(),
                                     0,
-                                    "last owner returns resident credit"
+                                    "staged pool backing is already owned"
                                 );
+                            }
+                            let result = app.drive(held.read());
+                            let next = result.expect("drive resumed record read");
+                            let next = next
+                                .map_err(|cause| {
+                                    format!("{:?}", cause.map_ref(terminal::Error::causes))
+                                })
+                                .expect("read resumed TLS record")
+                                .expect("peer must supply resumed record");
+                            let ((), alloc) = Tracker::usage(move || {
+                                let mut next = next;
+                                assert_eq!(next.as_ref(), AFTER_RELEASE);
+                                next.try_consume(AFTER_RELEASE.len())
+                                    .expect("consume resumed plaintext");
+                                assert_eq!(next.remaining(), 0);
                             });
+                            assert_eq!(alloc, (0, 0));
+
+                            assert_eq!(
+                                saved.as_ref(),
+                                &body[2..],
+                                "resuming preserves the retained owner"
+                            );
+                            let ((), alloc) = Tracker::usage(|| drop(saved));
+                            assert_eq!(alloc, (0, 0));
+                            assert_eq!(budget.resident(), 0, "last owner returns resident credit");
+                        });
                         assert!(driven.is_ok(), "drive retained credit");
                     },
                 )
                 .expect("spawn TLS clients");
             assert!(rejected.is_empty(), "TLS open failed");
         },
+        |native| native.expect("native lifecycle"),
     );
     assert!(
         reports

@@ -11,7 +11,7 @@ use dope_sys::{
     Cloexec, Errno, Nonblock,
     io::{
         socket,
-        socket::{SetupOrigin, Socket as _, addr::Local},
+        socket::{SetupOrigin, Socket as _, addr::Local, option::Source as _},
     },
 };
 pub use error::Error;
@@ -71,7 +71,7 @@ impl Config {
     /// Builds the reuse and fast-open policy for a TCP listener.
     /// `Some(backlog)` requires Fast Open before binding and fails creation
     /// when the platform does not support it.
-    pub fn for_tcp(reuse: Option<Reuse>, fast: Option<Backlog>) -> Self {
+    pub const fn for_tcp(reuse: Option<Reuse>, fast: Option<Backlog>) -> Self {
         Self {
             reuse,
             fast_open: fast,

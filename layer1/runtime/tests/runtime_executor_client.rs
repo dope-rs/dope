@@ -1,12 +1,17 @@
-use dope_core::driver::life::creation::Attempt;
-use dope_core::executor::session::{self, Completion};
-use dope_test::harness::scenario::TIMEOUT;
+use dope_core::executor::session;
+use dope_core::executor::{Build as _, session::Session};
+use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 pub mod common;
 
-use std::{cell::RefCell, hint, mem, time::Duration};
+use std::{cell::RefCell, convert::Infallible, hint, mem, time::Duration};
 
-use dope_core::driver::schedule::{self, clock};
+use dope_core::driver::{
+    route::Id,
+    schedule::{self, clock},
+    settings::errors::Claim,
+};
 use dope_core::executor::{InstallError, drive};
+use dope_runtime::process::{control, failure::bus};
 use dope_test::alloc::Tracker;
 
 use crate::common::{runtime::executor::client::*, scenario::rt::Configured};
@@ -15,150 +20,120 @@ use crate::common::{runtime::executor::client::*, scenario::rt::Configured};
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn manual_clock_and_allocation() {
+fn manual_clock_alloc() {
     let mut polls = Some(0);
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    {
-        let generation = Configured::throughput().generation();
-        let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_core::executor::enter(
-            generation,
-            &mut teardown,
-            (),
-            dope_test::scope::Run::new(|_, mut session| {
-                let start = (session
-                    .driver()
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_millis(1)))
+    ().try_run(
+        Configured::throughput().config(),
+        (),
+        (),
+        &mut reports,
+        |_, _, session| {
+            let clock = session.driver_ref().clock();
+            let start = clock
+                .now()
+                .try_add(Duration::from_millis(1))
                 .expect("manual start deadline");
-                assert!(
-                    session
-                        .with_at_for(&mut finish, App { value: 0 }, start, TIMEOUT, |mut app| {
-                            let warm = app
-                                .drive_for(start, TIMEOUT, Immediate(0, &mut polls))
-                                .expect("warm manual drive");
-                            assert!(clock::Deadline::from(warm.now()) == start);
-                            assert_eq!(warm.into_output(), 0);
-                            let usage = dope_test::alloc::Tracker::during(|| {
-                                for output in 0..ITERATIONS {
-                                    let fixed = app
-                                        .drive_for(start, TIMEOUT, Immediate(output, &mut polls))
-                                        .expect("manual drive");
-                                    assert_eq!(hint::black_box(fixed.into_output()), output);
-                                }
-                            });
-                            assert_eq!(usage, (0, 0));
-                            let later =
-                                (start.try_add(Duration::from_secs(7))).expect("later deadline");
+            assert!(
+                Session::run_at(session, App { value: 0 }, start, TIMEOUT, |app| {
+                    let warm = app
+                        .drive_on((start, TIMEOUT), Immediate(0, &mut polls))
+                        .expect("warm manual drive");
+                    assert!(clock::Deadline::from(clock.now()) == start);
+                    assert_eq!(warm, 0);
+                    let usage = Tracker::during(|| {
+                        for output in 0..ITERATIONS {
                             let fixed = app
-                                .drive_for(later, TIMEOUT, Immediate(13, &mut polls))
-                                .expect("later logical turn");
-                            assert!(clock::Deadline::from(fixed.now()) == later);
-                            assert_eq!(fixed.output(), &13);
+                                .drive_on((start, TIMEOUT), Immediate(output, &mut polls))
+                                .expect("manual drive");
+                            assert_eq!(hint::black_box(fixed), output);
+                        }
+                    });
+                    assert_eq!(usage, (0, 0));
+                    let later = (start.try_add(Duration::from_secs(7))).expect("later deadline");
+                    let fixed = app
+                        .drive_on((later, TIMEOUT), Immediate(13, &mut polls))
+                        .expect("later logical turn");
+                    assert!(clock::Deadline::from(clock.now()) == later);
+                    assert_eq!(fixed, 13);
 
-                            let error =
-                                match app.drive_for(start, TIMEOUT, Immediate(21, &mut polls)) {
-                                    Err(drive::Error::ClockMovedBackwards(error)) => Some(error),
-                                    _ => None,
-                                }
-                                .expect("logical time regression must retain its exact failure");
-                            assert_eq!(
-                                error.current().checked_duration_since(error.requested()),
-                                Some(Duration::from_secs(7))
-                            );
-                        })
-                        .is_ok()
-                );
-            }),
-            |event| reports.push(event),
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("executor completion");
-    };
+                    let error = match app.drive_on((start, TIMEOUT), Immediate(21, &mut polls)) {
+                        Err(drive::Error::ClockMovedBackwards(error)) => Some(error),
+                        _ => None,
+                    }
+                    .expect("logical time regression must retain its exact failure");
+                    assert_eq!(
+                        error.current().checked_duration_since(error.requested()),
+                        Some(Duration::from_secs(7))
+                    );
+                })
+                .is_ok()
+            );
+        },
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("executor completion");
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
     assert_eq!(polls, Some(ITERATIONS + 2));
 }
 
 #[test]
 fn rejects_wall_regression() {
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    {
-        let generation = Configured::throughput().generation();
-        let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_core::executor::enter(
-            generation,
-            &mut teardown,
-            (),
-            dope_test::scope::Run::new(|_, mut session| {
-                let future = session
-                    .driver()
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(3600))
-                    .expect("manual future");
-                assert!(
-                    session
-                        .with_at_for(&mut finish, App { value: 0 }, future, TIMEOUT, |_| {})
-                        .is_ok()
-                );
+    ().try_run(
+        Configured::throughput().config(),
+        (),
+        (),
+        &mut reports,
+        |_, _, session| {
+            let future = session
+                .driver()
+                .driver_ref()
+                .clock()
+                .now()
+                .try_add(Duration::from_secs(3600))
+                .expect("manual future");
+            assert!(Session::run_at(session, App { value: 0 }, future, TIMEOUT, |_| {}).is_ok());
 
-                let mut called = false;
-                assert!(matches!(
-                    session.with_app(&mut finish, App { value: 0 }, |_| called = true),
-                    Err(session::Error::Drive(drive::Error::ClockMovedBackwards(_)))
-                ));
-                assert!(!called);
-                assert!(
-                    session
-                        .with_at_for(&mut finish, App { value: 0 }, future, TIMEOUT, |_| {})
-                        .is_ok()
-                );
-            }),
-            |event| reports.push(event),
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("executor completion");
-    };
+            let mut called = false;
+            assert!(matches!(
+                Session::run(session, App { value: 0 }, |_| called = true),
+                Err(session::Error::Drive(drive::Error::ClockMovedBackwards(_)))
+            ));
+            assert!(!called);
+            assert!(Session::run_at(session, App { value: 0 }, future, TIMEOUT, |_| {}).is_ok());
+        },
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("executor completion");
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
 }
 
 #[test]
 fn reject_keeps_clock() {
-    let mut finish = Completion::new();
-    let mut create = Attempt::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    let (main, worker) =
-        dope_runtime::process::lifecycle::Main::try_pair().expect("installation lifecycle");
+    let (main, worker) = control::Main::try_pair().expect("installation lifecycle");
     let outcome = worker.run(|source| {
-        let executor = Configured::throughput().try_source(&mut create, source);
-        executor
-            .as_ref()
-            .map_err(|error| error.kind())
-            .expect("executor creation");
-        {
-            let generation = executor.ok().expect("validated executor");
-            let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            dope_core::executor::enter(
-                generation,
-                &mut teardown,
+        source
+            .try_run(
+                Configured::throughput().config(),
                 (),
-                dope_test::scope::Run::new(|_, mut session| {
+                (),
+                &mut reports,
+                |_, _, session| {
                     let future = session
                         .driver()
                         .driver_ref()
@@ -169,8 +144,7 @@ fn reject_keeps_clock() {
                     let events = RefCell::new(Vec::new());
                     let mut called = false;
                     assert!(matches!(
-                        session.with_at_for(
-                            &mut finish,
+                        Session::run_at(session,
                             Rejected::<true>(&events, Some(&main)),
                             future,
                             TIMEOUT,
@@ -182,17 +156,22 @@ fn reject_keeps_clock() {
                         })
                             if count.get() == schedule::LIMIT + 1 && limit == schedule::LIMIT
                     ));
-                    let lifecycle = [
-                        Lifecycle::Installed,
-                        Lifecycle::Stopped,
-                        Lifecycle::Finished,
-                        Lifecycle::Dropped,
-                    ];
-                    assert_eq!(events.borrow().as_slice(), lifecycle);
+                    assert!(
+                        matches!(
+                            events.borrow().as_slice(),
+                            [
+                                Lifecycle::Installed,
+                                Lifecycle::Stopped(Some(Ok(()))),
+                                Lifecycle::Finished,
+                                Lifecycle::Dropped,
+                            ]
+                        ),
+                        "failure precedes cleanup: {:?}",
+                        events.borrow()
+                    );
                     events.borrow_mut().clear();
                     assert!(matches!(
-                        session.with_at_for(
-                            &mut finish,
+                        Session::run_at(session,
                             Rejected::<false>(&events, None),
                             future,
                             TIMEOUT,
@@ -200,76 +179,82 @@ fn reject_keeps_clock() {
                         ),
                         Err(session::Error::Install {
                             cause: InstallError::Claim(
-                                dope_core::driver::settings::errors::Claim::DuplicateRoute(id)
+                                Claim::DuplicateRoute(id)
                             ),
                             disarm: None,
-                        }) if id == dope_core::driver::route::Id::fixed::<3>()
+                        }) if id == Id::fixed::<3>()
                     ));
-                    assert_eq!(events.borrow().as_slice(), lifecycle);
+                    assert!(
+                        matches!(
+                            events.borrow().as_slice(),
+                            [
+                                Lifecycle::Installed,
+                                Lifecycle::Stopped(None),
+                                Lifecycle::Finished,
+                                Lifecycle::Dropped,
+                            ]
+                        ),
+                        "claim rejection lifecycle: {:?}",
+                        events.borrow()
+                    );
                     assert!(matches!(
-                        session.with_app(&mut finish, App { value: 0 }, |_| called = true),
+                        Session::run(session, App { value: 0 }, |_| called = true),
                         Err(session::Error::Drive(drive::Error::ClockMovedBackwards(error)))
                             if error.current() == future.into_raw()
                     ));
                     assert!(!called);
-                }),
-                |event| reports.push(event),
+                },
             )
             .as_ref()
             .map_err(|error| error.cause())
             .expect("executor completion");
-        };
-        Ok::<_, std::convert::Infallible>(())
+        Ok::<_, Infallible>(())
     });
     assert!(matches!(
         outcome,
-        dope_runtime::process::lifecycle::Outcome::Failed {
+        control::Outcome::Failed {
             output: Ok(()),
-            report: dope_runtime::process::failure::bus::Report::Clean,
+            report: bus::Report::Clean,
         }
     ));
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
 }
 
 #[test]
 fn issued_is_owned() {
     let mut polls = Some(0);
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    {
-        let generation = Configured::throughput().generation();
-        let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_core::executor::enter(
-            generation,
-            &mut teardown,
-            (),
-            dope_test::scope::Run::new(|_, mut session| {
-                assert!(
-                    session
-                        .with_quiesce(&mut finish, App { value: 7 }, TIMEOUT, |mut app| {
-                            let client = app.root_client();
-                            assert!(matches!(app.drive(Immediate(7, &mut polls)), Ok(7)));
-                            assert!(matches!(app.drive(Immediate(11, &mut polls)), Ok(11)));
-                            let (lease, value) = client.parts();
-                            assert_eq!(mem::size_of_val(lease), 0);
-                            assert_eq!(value, 7);
-                        })
-                        .is_ok()
-                );
-            }),
-            |event| reports.push(event),
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("executor completion");
-    };
+    ().try_run(
+        Configured::throughput().config(),
+        (),
+        (),
+        &mut reports,
+        |_, _, session| {
+            assert!(
+                Session::run_for(session, App { value: 7 }, TIMEOUT, |app| {
+                    let client = app.root_client();
+                    assert!(matches!(app.drive(Immediate(7, &mut polls)), Ok(7)));
+                    assert!(matches!(app.drive(Immediate(11, &mut polls)), Ok(11)));
+                    let (lease, value) = client.parts();
+                    assert_eq!(mem::size_of_val(lease), 0);
+                    assert_eq!(value, 7);
+                })
+                .is_ok()
+            );
+        },
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("executor completion");
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
     assert_eq!(polls, Some(2));
 }
@@ -277,47 +262,42 @@ fn issued_is_owned() {
 #[test]
 fn issues_client() {
     let mut polls = Some(0);
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    {
-        let generation = Configured::throughput().generation();
-        let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_core::executor::enter(
-            generation,
-            &mut teardown,
-            (),
-            dope_test::scope::Run::new(|_, mut session| {
-                assert!(
-                    session
-                        .with_quiesce(
-                            &mut finish,
-                            Owner {
-                                source: App { value: 29 }
-                            },
-                            TIMEOUT,
-                            |mut app| {
-                                assert!(matches!(app.drive(Immediate(0, &mut polls)), Ok(0)));
-                                let usage = dope_test::alloc::Tracker::during(|| {
-                                    let client = app.root_client();
-                                    assert!(matches!(app.drive(Immediate(31, &mut polls)), Ok(31)));
-                                    assert_eq!(client.parts().1, 29);
-                                });
-                                assert_eq!(usage, (0, 0));
-                            }
-                        )
-                        .is_ok()
-                );
-            }),
-            |event| reports.push(event),
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("executor completion");
-    };
+    ().try_run(
+        Configured::throughput().config(),
+        (),
+        (),
+        &mut reports,
+        |_, _, session| {
+            assert!(
+                Session::run_for(
+                    session,
+                    Owner {
+                        source: App { value: 29 }
+                    },
+                    TIMEOUT,
+                    |app| {
+                        assert!(matches!(app.drive(Immediate(0, &mut polls)), Ok(0)));
+                        let usage = Tracker::during(|| {
+                            let client = app.root_client();
+                            assert!(matches!(app.drive(Immediate(31, &mut polls)), Ok(31)));
+                            assert_eq!(client.parts().1, 29);
+                        });
+                        assert_eq!(usage, (0, 0));
+                    }
+                )
+                .is_ok()
+            );
+        },
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("executor completion");
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
     assert_eq!(polls, Some(2));
 }
@@ -325,43 +305,38 @@ fn issues_client() {
 #[test]
 fn immediate_no_alloc() {
     let mut polls = Some(0);
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    {
-        let generation = Configured::throughput().generation();
-        let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_core::executor::enter(
-            generation,
-            &mut teardown,
-            (),
-            dope_test::scope::Run::new(|_, mut session| {
-                assert!(
-                    session
-                        .with_quiesce(&mut finish, App { value: 0 }, TIMEOUT, |mut app| {
-                            assert!(matches!(app.drive(Immediate(0, &mut polls)), Ok(0)));
-                            let usage = Tracker::during(|| {
-                                for output in 0..ITERATIONS {
-                                    let actual = app
-                                        .drive(Immediate(output, &mut polls))
-                                        .expect("immediate drive");
-                                    assert_eq!(hint::black_box(actual), output);
-                                }
-                            });
-                            assert_eq!(usage, (0, 0));
-                        })
-                        .is_ok()
-                );
-            }),
-            |event| reports.push(event),
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("executor completion");
-    };
+    ().try_run(
+        Configured::throughput().config(),
+        (),
+        (),
+        &mut reports,
+        |_, _, session| {
+            assert!(
+                Session::run_for(session, App { value: 0 }, TIMEOUT, |app| {
+                    assert!(matches!(app.drive(Immediate(0, &mut polls)), Ok(0)));
+                    let usage = Tracker::during(|| {
+                        for output in 0..ITERATIONS {
+                            let actual = app
+                                .drive(Immediate(output, &mut polls))
+                                .expect("immediate drive");
+                            assert_eq!(hint::black_box(actual), output);
+                        }
+                    });
+                    assert_eq!(usage, (0, 0));
+                })
+                .is_ok()
+            );
+        },
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("executor completion");
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
     assert_eq!(polls, Some(ITERATIONS + 1));
 }

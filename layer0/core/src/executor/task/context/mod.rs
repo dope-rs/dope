@@ -1,4 +1,4 @@
-use core::{cell, mem, pin, task};
+use core::{cell, mem, pin, task::Poll};
 
 use o3::base::cell::region;
 
@@ -10,7 +10,7 @@ use crate::{
             ready::{self, wake::Waker},
         },
     },
-    executor::task as abi,
+    executor::{root, task},
 };
 pub mod raw;
 pub mod wake;
@@ -38,22 +38,22 @@ impl<'call, 'turn, 'd: 'turn> Admission<'call, 'turn, 'd> {
     /// Transfers the existing credit exactly once and returns the context for
     /// subsequent work. A completed task remains pending without repolling its
     /// former fiber; additional child polls through the context pay a credit.
-    pub fn poll<F: abi::Fiber<'d>>(
+    pub fn poll<F: task::Fiber<'d>>(
         self,
-        fiber: pin::Pin<&mut abi::Task<F>>,
-    ) -> (task::Poll<F::Output>, &'call mut Context<'turn, 'd>) {
-        let result = fiber.poll_admitted(&mut *self.context);
+        fiber: pin::Pin<&mut task::Task<F>>,
+    ) -> (Poll<F::Output>, &'call mut Context<'turn, 'd>) {
+        let result = fiber.poll(&mut *self.context);
         (result, self.context)
     }
 
     /// Transfers the existing credit to one child stream and returns the same
     /// context. End drops the child; later admitted calls return `Ready(None)`
     /// without polling it again.
-    pub fn poll_next<S: abi::Stream<'d>>(
+    pub fn poll_next<S: task::Stream<'d>>(
         self,
-        stream: pin::Pin<&mut abi::Task<S>>,
-    ) -> (task::Poll<Option<S::Item>>, &'call mut Context<'turn, 'd>) {
-        let result = stream.poll_next_admitted(&mut *self.context);
+        stream: pin::Pin<&mut task::Task<S>>,
+    ) -> (Poll<Option<S::Item>>, &'call mut Context<'turn, 'd>) {
+        let result = stream.poll_next(&mut *self.context);
         (result, self.context)
     }
 }
@@ -83,12 +83,12 @@ const _: () = {
 /// Result of polling one child with the current application budget.
 #[must_use = "a poll either carries its result or reports exhaustion"]
 pub enum PollResult<T> {
-    Polled(task::Poll<T>),
+    Polled(Poll<T>),
     Exhausted,
 }
 
 const _: () = {
-    assert!(mem::size_of::<PollResult<()>>() == mem::size_of::<Option<task::Poll<()>>>());
+    assert!(mem::size_of::<PollResult<()>>() == mem::size_of::<Option<Poll<()>>>());
 };
 
 pub struct Context<'poll, 'd: 'poll> {
@@ -100,6 +100,17 @@ pub struct Context<'poll, 'd: 'poll> {
 }
 
 impl<'poll, 'd: 'poll> Context<'poll, 'd> {
+    pub(in crate::executor) fn poll_root<F: task::Fiber<'d>>(
+        call: root::Context<'poll, 'd, F>,
+    ) -> Poll<F::Output> {
+        let (fiber, target, work, driver) = call.into_parts();
+        let mut context = Self::new(target, work, driver);
+        F::poll(PollCall {
+            fiber,
+            context: &mut context,
+        })
+    }
+
     pub(crate) fn from_waker(
         wake: wake::Waker<'d>,
         root: wake::RootWaker<'d>,
@@ -162,14 +173,14 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
     /// Exhaustion reactivates the current wake target and returns `Pending`.
     pub fn poll<'call, F>(
         &'call mut self,
-        fiber: pin::Pin<&'call mut abi::Task<F>>,
-    ) -> task::Poll<F::Output>
+        fiber: pin::Pin<&'call mut task::Task<F>>,
+    ) -> Poll<F::Output>
     where
-        F: abi::Fiber<'d>,
+        F: task::Fiber<'d>,
     {
         match self.try_poll(fiber) {
             PollResult::Polled(poll) => poll,
-            PollResult::Exhausted => task::Poll::Pending,
+            PollResult::Exhausted => Poll::Pending,
         }
     }
 
@@ -177,12 +188,26 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
     /// A completed task returns `Polled(Pending)` without consuming credit.
     pub fn try_poll<'call, F>(
         &'call mut self,
-        fiber: pin::Pin<&'call mut abi::Task<F>>,
+        fiber: pin::Pin<&'call mut task::Task<F>>,
     ) -> PollResult<F::Output>
     where
-        F: abi::Fiber<'d>,
+        F: task::Fiber<'d>,
     {
-        fiber.try_poll(self)
+        let mut state = fiber.project().state;
+        let Some(fiber) = state.as_mut().as_pin_mut() else {
+            return PollResult::Polled(Poll::Pending);
+        };
+        let Continue::Permit(_permit) = self.try_continue() else {
+            return PollResult::Exhausted;
+        };
+        let result = F::poll(PollCall {
+            fiber,
+            context: self,
+        });
+        if result.is_ready() {
+            state.set(None);
+        }
+        PollResult::Polled(result)
     }
 
     /// Reserves one additional application credit for continued inline work.

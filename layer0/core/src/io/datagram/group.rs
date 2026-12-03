@@ -1,7 +1,7 @@
 use std::{cell, marker, mem, net, os::fd};
 
 use dope_sys::io::socket::{
-    Domain, Kind, Prepare, Socket as _,
+    Domain, Kind, Prepare, Reuse, option::Source as _,
     route::{self, Attach, Source as _, count},
 };
 use o3::alloc::VecExt as _;
@@ -77,7 +77,7 @@ impl Group {
         let handle = socket::Handle::new(file);
         Backend::set_reuse::<crate::Errno>(
             fd::AsFd::as_fd(handle.owned()),
-            dope_sys::io::socket::Reuse::Port,
+            Reuse::Port,
         )
         .map_err(|errno| Error::Syscall {
             operation: Operation::ReusePort,

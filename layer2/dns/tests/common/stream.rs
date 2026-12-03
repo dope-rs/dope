@@ -1,9 +1,12 @@
 use std::{cell::Cell, mem, net::SocketAddr, task::Poll};
 
 use dope::{
-    core::driver::route::KeyTag,
+    core::{
+        driver::{life, route::KeyTag, schedule::clock::Deadline},
+        executor::{root, session::Session},
+        io,
+    },
     manifold::service::discover::{self, RefreshAt as _},
-    runtime::executor::{root, session},
 };
 use dope_dns::{Report, Resolver, Target, lookup::refresh};
 use dope_test::harness::{
@@ -11,9 +14,12 @@ use dope_test::harness::{
     scenario::TIMEOUT,
 };
 
-use crate::common::refresh::{
-    ADDRESSES, Advance, DATAGRAM_ROUTE, Failure, LANES, Resolution, Run, STREAM_ROUTE,
-    server::{Failure as PeerFailure, Stub},
+use crate::common::{
+    refresh::{
+        ADDRESSES, Advance, DATAGRAM_ROUTE, Failure, LANES, Resolution, Run, STREAM_ROUTE,
+        server::{self, Stub},
+    },
+    socket,
 };
 
 #[derive(Clone, Copy)]
@@ -25,40 +31,39 @@ enum Stage {
     Done,
 }
 
-pub struct Server {
-    pub address: SocketAddr,
-    pub other: SocketAddr,
-    listener: TcpAcceptor<'static>,
-    udp: udp::Socket<'static>,
-    fallback: TcpAcceptor<'static>,
-    socket: udp::Socket<'static>,
-    stream: Option<Connection>,
+pub struct Server<'peer> {
+    listener: TcpAcceptor<'peer>,
+    udp: udp::Socket<'peer>,
+    fallback: TcpAcceptor<'peer>,
+    socket: udp::Socket<'peer>,
+    stream: Option<Connection<'peer>>,
     queries: [Vec<u8>; 2],
     stage: Stage,
 }
 
-impl Server {
-    pub fn new() -> Result<Self, PeerFailure> {
-        let (address, listener, udp) = crate::common::socket::bind().map_err(PeerFailure::Io)?;
-        let (other, fallback, socket) = crate::common::socket::bind().map_err(PeerFailure::Io)?;
-        let udp = udp::Socket::try_adopt(udp).map_err(PeerFailure::Io)?;
-        let socket = udp::Socket::try_adopt(socket).map_err(PeerFailure::Io)?;
+impl<'peer> Server<'peer> {
+    pub fn new() -> Result<(Self, [SocketAddr; 2]), server::Failure> {
+        let (address, listener, udp) = socket::bind().map_err(server::Failure::Io)?;
+        let (other, fallback, socket) = socket::bind().map_err(server::Failure::Io)?;
+        let udp = udp::Socket::try_adopt(udp).map_err(server::Failure::Io)?;
+        let socket = udp::Socket::try_adopt(socket).map_err(server::Failure::Io)?;
         udp.nonblock(true);
         socket.nonblock(true);
-        Ok(Self {
-            address,
-            other,
-            listener: TcpAcceptor::try_adopt(listener).map_err(PeerFailure::Io)?,
-            udp,
-            fallback: TcpAcceptor::try_adopt(fallback).map_err(PeerFailure::Io)?,
-            socket,
-            stream: None,
-            queries: [Vec::new(), Vec::new()],
-            stage: Stage::Datagrams(0),
-        })
+        Ok((
+            Self {
+                listener: TcpAcceptor::try_adopt(listener).map_err(server::Failure::Io)?,
+                udp,
+                fallback: TcpAcceptor::try_adopt(fallback).map_err(server::Failure::Io)?,
+                socket,
+                stream: None,
+                queries: [Vec::new(), Vec::new()],
+                stage: Stage::Datagrams(0),
+            },
+            [other, address],
+        ))
     }
 
-    fn poll(&mut self) -> Result<bool, PeerFailure> {
+    fn poll(&mut self) -> Result<bool, server::Failure> {
         match self.stage {
             Stage::Datagrams(round) => {
                 let socket = if round < 2 { &self.socket } else { &self.udp };
@@ -68,13 +73,13 @@ impl Server {
                     Err(peer::Error::Syscall(error)) if error.is_block() || error.is_intr() => {
                         return Ok(false);
                     }
-                    Err(error) => return Err(PeerFailure::Io(error)),
+                    Err(error) => return Err(server::Failure::Io(error)),
                 };
-                let mut reply = Stub::truncated(&packet[..len]).ok_or(PeerFailure::Packet)?;
+                let mut reply = Stub::truncated(&packet[..len]).ok_or(server::Failure::Packet)?;
                 if round < 2 {
                     reply[2..4].copy_from_slice(&0x8185u16.to_be_bytes());
                 }
-                socket.send_to(&reply, peer).map_err(PeerFailure::Io)?;
+                socket.send_to(&reply, peer).map_err(server::Failure::Io)?;
                 self.stage = if round == 3 {
                     Stage::Queries(peer, false)
                 } else {
@@ -87,7 +92,7 @@ impl Server {
             Stage::Queries(_, _) | Stage::Replies(_) => {}
         }
         if self.stream.is_none() {
-            let Some(stream) = self.listener.try_accept().map_err(PeerFailure::Io)? else {
+            let Some(stream) = self.listener.try_accept().map_err(server::Failure::Io)? else {
                 return Ok(false);
             };
             self.stream = Some(Connection::new(stream));
@@ -97,14 +102,14 @@ impl Server {
         };
         match stream.poll()? {
             Poll::Pending => {}
-            Poll::Ready(Event::Closed(error)) => return Err(PeerFailure::Io(error)),
+            Poll::Ready(Event::Closed(error)) => return Err(server::Failure::Io(error)),
             Poll::Ready(Event::Query(query)) => {
                 let Stage::Queries(peer, second) = self.stage else {
                     unreachable!("query")
                 };
                 self.queries[usize::from(second)] = query;
                 if second {
-                    self.udp.send_to(&[0], peer).map_err(PeerFailure::Io)?;
+                    self.udp.send_to(&[0], peer).map_err(server::Failure::Io)?;
                     self.stage = Stage::Waiting;
                     return Ok(true);
                 }
@@ -126,12 +131,12 @@ impl Server {
     }
 }
 
-struct Until<'a> {
-    server: &'a mut Server,
+struct Until<'a, 'peer> {
+    server: &'a mut Server<'peer>,
     run: &'a Run,
 }
 
-impl<'d> root::Root<'d> for Until<'_> {
+impl<'d> root::Root<'d> for Until<'_, '_> {
     type Output = Result<bool, Advance>;
 
     fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
@@ -144,7 +149,7 @@ impl<'d> root::Root<'d> for Until<'_> {
             return Poll::Ready(if matches!(this.server.stage, Stage::Done) {
                 Ok(true)
             } else {
-                Err(Advance::Signal(PeerFailure::Phase))
+                Err(Advance::Signal(server::Failure::Phase))
             });
         }
         match this.server.poll() {
@@ -158,91 +163,90 @@ impl<'d> root::Root<'d> for Until<'_> {
     }
 }
 
-pub fn compose<'report, 'i, 'life: 'i, 's: 'life, 'd: 's, R: Report>(
-    server: Server,
-    owner: Resolver<
-        'life,
-        's,
-        'd,
-        KeyTag<DATAGRAM_ROUTE>,
-        KeyTag<STREAM_ROUTE>,
-        LANES,
-        ADDRESSES,
-        R,
-    >,
-    mut session: session::Session<'i, 'life, 'd, ()>,
-    finish: &'report mut session::Completion,
-) -> Result<(), Failure<'report>> {
-    let target = Target::parse("service.example:443").map_err(Failure::Target)?;
-    let run = Run::new(false, 1);
-    let now = session.driver().driver_ref().clock().now();
-    let (result, ()) = session.with_provider(finish, owner, |cold| {
-        let resolver = cold.root_client();
-        let mut session = match cold.admit(Some(now.into())) {
-            Ok(session) => session,
-            Err(session) => return (session.complete(), ()),
-        };
-        let mut query = match resolver
-            .discovery::<refresh::Transport>(session.driver().state_token(), target)
-        {
-            Ok(query) => query,
-            Err(error) => return (session.reject(error), ()),
-        };
-        query.refresh_at(now, discover::Reason::Startup);
-        let next = Cell::new(Some(now.into()));
-        let app = Resolution {
-            discovery: query,
-            run: &run,
-            next: &next,
-        };
-        let completed = session.with_at_for(app, TIMEOUT, |mut app| {
-            let mut server = server;
-            let now = now.into();
-            loop {
-                let done = app
-                    .drive_for(
-                        now,
-                        TIMEOUT,
-                        Until {
-                            server: &mut server,
-                            run: &run,
-                        },
-                    )
-                    .map_err(Advance::Drive)?
-                    .into_output()?;
-                if let Some(error) = run.fault.take() {
-                    return Err(error);
-                }
-                if done {
-                    break;
-                }
-                let Some(stream) = &mut server.stream else {
-                    unreachable!("stream")
-                };
-                stream
-                    .reply(mem::take(&mut server.queries[0]))
-                    .map_err(Advance::Signal)?;
-                server.stage = Stage::Replies(false);
-            }
-            match server
-                .fallback
-                .try_accept()
-                .map_err(PeerFailure::Io)
-                .map_err(Advance::Signal)?
+impl<'peer> Server<'peer> {
+    pub fn run<'env: 'd, 'life, 's: 'life, 'd: 's, R: Report, N: io::Report>(
+        self,
+        owner: Resolver<
+            'life,
+            's,
+            'd,
+            KeyTag<DATAGRAM_ROUTE>,
+            KeyTag<STREAM_ROUTE>,
+            LANES,
+            ADDRESSES,
+            R,
+        >,
+        core: &mut life::Core<'env, 'd, (), N>,
+    ) -> Result<(), Failure> {
+        let target = Target::parse("service.example:443").map_err(Failure::Target)?;
+        let run = Run::new(false, 1);
+        let now = core.driver().driver_ref().clock().now();
+        let (result, ()) = Session::lend(core, owner, |core, head| {
+            let resolver = head.root_client();
+            let mut session = match Session::admit(core, head, Some(now.into())) {
+                Ok(session) => session,
+                Err(done) => return (done, ()),
+            };
+            let mut query = match resolver
+                .discovery::<refresh::Transport>(session.driver().state_token(), target)
             {
-                None => Ok(()),
-                Some(_) => Err(Advance::Signal(PeerFailure::Peer)),
-            }
+                Ok(query) => query,
+                Err(error) => return (session.reject(error), ()),
+            };
+            query.refresh_at(now, discover::Reason::Startup);
+            let next = Cell::new(Some(now.into()));
+            let app = Resolution {
+                discovery: query,
+                run: &run,
+                next: &next,
+            };
+            let done = session.with_at_for(app, TIMEOUT, |app| {
+                let mut server = self;
+                let now = Deadline::from(now);
+                loop {
+                    let done = app
+                        .drive_on(
+                            (now, TIMEOUT),
+                            Until {
+                                server: &mut server,
+                                run: &run,
+                            },
+                        )
+                        .map_err(Advance::Drive)??;
+                    if let Some(error) = run.fault.take() {
+                        return Err(error);
+                    }
+                    if done {
+                        break;
+                    }
+                    let Some(stream) = &mut server.stream else {
+                        unreachable!("stream")
+                    };
+                    stream
+                        .reply(mem::take(&mut server.queries[0]))
+                        .map_err(Advance::Signal)?;
+                    server.stage = Stage::Replies(false);
+                }
+                match server
+                    .fallback
+                    .try_accept()
+                    .map_err(server::Failure::Io)
+                    .map_err(Advance::Signal)?
+                {
+                    None => Ok(()),
+                    Some(_) => Err(Advance::Signal(server::Failure::Peer)),
+                }
+            });
+            (done, ())
         });
-        (completed, ())
-    });
-    match result {
-        Ok(Ok(())) => match run.fault.take() {
-            Some(error) => Err(Failure::Advance(error)),
-            None => Ok(()),
-        },
-        Ok(Err(error)) => Err(Failure::Advance(error)),
-        Err(error) => Err(Failure::from(error)),
+        match result {
+            Ok(Ok(())) => match run.fault.take() {
+                Some(error) => Err(Failure::Advance(error)),
+                None => Ok(()),
+            },
+            Ok(Err(error)) => Err(Failure::Advance(error)),
+            Err(error) => Err(Failure::from(error)),
+        }
     }
 }
 
@@ -258,13 +262,13 @@ pub(super) enum Event {
     Closed(peer::Error),
 }
 
-pub(super) struct Connection {
-    stream: Stream<'static>,
+pub(super) struct Connection<'peer> {
+    stream: Stream<'peer>,
     frame: Frame,
 }
 
-impl Connection {
-    pub(super) fn new(stream: Stream<'static>) -> Self {
+impl<'peer> Connection<'peer> {
+    pub(super) fn new(stream: Stream<'peer>) -> Self {
         stream.nonblock(true);
         Self {
             stream,
@@ -272,16 +276,16 @@ impl Connection {
         }
     }
 
-    pub(super) fn reply(&mut self, query: Vec<u8>) -> Result<(), PeerFailure> {
-        let reply = Stub::answer(&query, 0, &[30], false).ok_or(PeerFailure::Packet)?;
-        let len = u16::try_from(reply.len()).map_err(PeerFailure::Length)?;
+    pub(super) fn reply(&mut self, query: Vec<u8>) -> Result<(), server::Failure> {
+        let reply = Stub::answer(&query, 0, &[30], false).ok_or(server::Failure::Packet)?;
+        let len = u16::try_from(reply.len()).map_err(server::Failure::Length)?;
         self.frame = Frame::Reply(len.to_be_bytes(), reply, 0);
         Ok(())
     }
 
-    pub(super) fn poll(&mut self) -> Result<Poll<Event>, PeerFailure> {
+    pub(super) fn poll(&mut self) -> Result<Poll<Event>, server::Failure> {
         match self.advance() {
-            Err(PeerFailure::Io(peer::Error::Syscall(error)))
+            Err(server::Failure::Io(peer::Error::Syscall(error)))
                 if error.is_block() || error.is_intr() =>
             {
                 Ok(Poll::Pending)
@@ -290,13 +294,13 @@ impl Connection {
         }
     }
 
-    fn advance(&mut self) -> Result<Poll<Event>, PeerFailure> {
+    fn advance(&mut self) -> Result<Poll<Event>, server::Failure> {
         match &mut self.frame {
             Frame::Prefix(prefix, read) => {
                 let count = self
                     .stream
                     .read(&mut prefix[*read..])
-                    .map_err(PeerFailure::Io)?;
+                    .map_err(server::Failure::Io)?;
                 if count == 0 {
                     return Ok(Poll::Ready(Event::Closed(peer::Error::UnexpectedEof)));
                 }
@@ -304,7 +308,7 @@ impl Connection {
                 if *read == prefix.len() {
                     let len = usize::from(u16::from_be_bytes(*prefix));
                     if len == 0 {
-                        return Err(PeerFailure::Packet);
+                        return Err(server::Failure::Packet);
                     }
                     self.frame = Frame::Query(vec![0; len], 0);
                 }
@@ -313,9 +317,9 @@ impl Connection {
                 let count = self
                     .stream
                     .read(&mut query[*read..])
-                    .map_err(PeerFailure::Io)?;
+                    .map_err(server::Failure::Io)?;
                 if count == 0 {
-                    return Err(PeerFailure::Io(peer::Error::UnexpectedEof));
+                    return Err(server::Failure::Io(peer::Error::UnexpectedEof));
                 }
                 *read += count;
                 if *read == query.len() {
@@ -326,12 +330,12 @@ impl Connection {
             }
             Frame::Reply(prefix, reply, sent) => {
                 let write = if *sent < prefix.len() {
-                    self.stream.write_vectored(&[&prefix[*sent..], reply])
+                    self.stream.writev(&[&prefix[*sent..], reply])
                 } else {
                     self.stream.write(&reply[*sent - prefix.len()..])
                 };
                 let count = match write {
-                    Ok(0) => return Err(PeerFailure::Io(peer::Error::WriteZero)),
+                    Ok(0) => return Err(server::Failure::Io(peer::Error::WriteZero)),
                     Ok(count) => count,
                     Err(peer::Error::Syscall(error))
                         if error.is_pipe()
@@ -341,7 +345,7 @@ impl Connection {
                     {
                         return Ok(Poll::Ready(Event::Closed(peer::Error::Syscall(error))));
                     }
-                    Err(error) => return Err(PeerFailure::Io(error)),
+                    Err(error) => return Err(server::Failure::Io(error)),
                 };
                 *sent += count;
                 if *sent == prefix.len() + reply.len() {

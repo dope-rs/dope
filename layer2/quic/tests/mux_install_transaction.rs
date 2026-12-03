@@ -191,7 +191,7 @@ fn installs_then_rebinds() {
                             .expect("replacement wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -329,7 +329,7 @@ fn shares_server_cid() {
                             .expect("server established wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -530,7 +530,7 @@ fn rejects_foreign_close() {
                             .expect("second retirement wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("second native retirement")
                 .expect("application");

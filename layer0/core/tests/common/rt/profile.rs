@@ -1,12 +1,5 @@
 use dope_core::driver::settings;
 
-pub(crate) struct Throughput;
-
-impl settings::Profile for Throughput {
-    const QUEUES: settings::QueueLayout = settings::QueueLayout::fixed::<4096, 65_536>();
-    const RECEIVE: settings::Receive = settings::Receive::fixed::<1024, { 64 * 1024 }>();
-}
-
 pub struct Receive;
 
 impl settings::Profile for Receive {

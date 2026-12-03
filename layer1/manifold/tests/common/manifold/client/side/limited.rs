@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{ops::ControlFlow, pin::Pin};
 
 use dope_core::{
@@ -82,10 +83,10 @@ unsafe impl<'d, M: raw::App<'d, ParkPlan = ()>> raw::App<'d> for Limited<M> {
 
     fn dispatch<'event>(
         app: Pin<&mut Self>,
-        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         M::dispatch(app.project().inner, event, turn, &mut *driver)
     }
 

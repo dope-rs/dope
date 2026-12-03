@@ -1,19 +1,29 @@
-use crate::common::manifold::client::error;
+use crate::common::manifold::client::{self, error};
+use dope_core::executor::Build as _;
+use dope_core::{Backend, dope_sys::io::socket::option::Source as _, executor::session::Session};
 pub mod common;
 
 use std::{cell::Cell, net, rc::Rc, time::Duration};
 
 use dope_core::{
     Errno,
-    driver::route::{Id, KeyTag},
+    driver::{
+        route::{Id, KeyTag, Tag},
+        settings::claim::Needs,
+    },
 };
 use dope_manifold::network::connection::egress;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::env::Bundle,
     client::{close::Reason, deadline},
+    service::bindings::failures,
 };
-use dope_net::tcp::Tcp;
+use dope_net::{
+    link::egress::{Config, Credit, Entries, Resident},
+    tcp::Tcp,
+};
+use dope_runtime::random;
 use dope_test::{
     fibers,
     harness::{
@@ -29,7 +39,7 @@ use o3::buffer::storage::{self, Shared};
 use crate::common::{
     contract::Report,
     manifold::client::send::{
-        Flight, policy, profile,
+        Flight, profile,
         reject::{self, Reject},
         wait::{self, PAYLOAD_BYTES},
     },
@@ -46,49 +56,48 @@ fn impossible_send() {
 
     let audit = Rc::new(Report::default());
 
-    let scenario_connector =
+    let setup =
         Connector::<{ reject::MAX }>::new(address, Duration::from_secs(1), Duration::from_secs(1))
-            .egress(dope_net::link::egress::Config::shared(
-                dope_net::link::egress::Credit::fixed::<1, 1>(),
-            ));
-    let scenario_application = Reject {
+            .egress(Config::shared(Credit::fixed::<1, 1>()));
+    let logic = Reject {
         audit: audit.clone(),
 
         pending: Cell::new(false),
         closed,
         reason: &reason,
     };
-    let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+    let (settings, plan, catalog) = setup
         .prepare::<KeyTag<0>, Bundle<Tcp, Identity, profile::Slow>>()
         .expect("prepare actual client layout");
 
     {
-        let mut reports = dope_test::reclaim::Reports::new(
-            scenario_runtime,
-            [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
+        let mut reports = Reports::new(settings, [<KeyTag<0> as Tag>::ROUTE]);
+        let output = ().run(
+            settings,
+            (),
+            (),
+            &mut reports,
+            |(), _, session| {
+                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, profile::Slow>>(
+                    plan,
+                    catalog,
+                    logic,
+                    session.driver(),
+                )
+                .expect("native preparation");
+                Session::run_for(session, host, Duration::from_secs(2), |case| {
+                    assert_eq!(
+                        fibers::TEST
+                            .try_wait(case, &closed, 1)
+                            .expect("progress wait"),
+                        fibers::Wait::Reached
+                    );
+                })
+                .expect("application lifecycle")
+            },
+            |native| native.expect("native lifecycle"),
         );
-        let output =
-            dope_test::run_with(scenario_runtime, (), (), &mut reports, |(), _, session| {
-                let scenario_host =
-                    Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, profile::Slow>>(
-                        scenario_plan,
-                        scenario_catalog,
-                        scenario_application,
-                        session.driver(),
-                    )
-                    .expect("native preparation");
-                session
-                    .with_quiesce(scenario_host, std::time::Duration::from_secs(2), |case| {
-                        assert_eq!(
-                            dope_test::fibers::TEST
-                                .try_wait(case, &closed, 1)
-                                .expect("progress wait"),
-                            fibers::Wait::Reached
-                        );
-                    })
-                    .expect("application lifecycle")
-            });
-        crate::common::manifold::client::assert_reclaimed(&reports);
+        client::assert_reclaimed(&reports);
         output
     };
 
@@ -105,7 +114,7 @@ fn impossible_send() {
 }
 
 #[test]
-fn flushes_input_during_kernel_flight() {
+fn flight_flushes_input() {
     peer::AcceptScript::with(
         |listener| {
             let stream = listener.accept().expect("scripted peer");
@@ -130,67 +139,56 @@ fn flushes_input_during_kernel_flight() {
 
             let audit = Rc::new(Report::default());
 
-            let scenario_connector = Connector::<{ wait::MAX }>::new(
+            let setup = Connector::<{ wait::MAX }>::new(
                 peer.addr(),
                 Duration::from_secs(1),
                 Duration::from_secs(1),
             )
-            .egress(dope_net::link::egress::Config::shared(
-                dope_net::link::egress::Credit::new(
-                    dope_net::link::egress::Entries::new(4),
-                    dope_net::link::egress::Resident::new(PAYLOAD_BYTES as u32),
-                ),
-            ));
-            let scenario_application =
+            .egress(Config::shared(Credit::new(
+                Entries::new(4),
+                Resident::new(PAYLOAD_BYTES as u32),
+            )));
+            let logic =
                 Flight::new(payload, canceled, closed, &reason, audit.clone()).blocked(flushed);
-            let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+            let (settings, plan, catalog) = setup
                 .prepare::<KeyTag<0>, Bundle<Tcp, Identity, profile::Slow>>()
                 .expect("prepare actual client layout");
 
             {
-                let mut reports = dope_test::reclaim::Reports::new(
-                    scenario_runtime,
-                    [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
-                );
-                let output = dope_test::run_with(
-                    scenario_runtime,
+                let mut reports = Reports::new(settings, [<KeyTag<0> as Tag>::ROUTE]);
+                let output = ().run(
+                    settings,
                     (),
                     (),
                     &mut reports,
                     |(), _, session| {
-                        let scenario_host =
-                            Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, profile::Slow>>(
-                                scenario_plan,
-                                scenario_catalog,
-                                scenario_application,
-                                session.driver(),
+                        let host = Connector::build::<
+                            KeyTag<0>,
+                            _,
+                            Bundle<Tcp, Identity, profile::Slow>,
+                        >(plan, catalog, logic, session.driver())
+                        .expect("native preparation");
+                        Session::run_for(session, host, Duration::from_secs(2), |case| {
+                            assert_eq!(
+                                fibers::TEST
+                                    .try_wait(case, &flushed, 1)
+                                    .expect("input flush wait"),
+                                fibers::Wait::Reached
+                            );
+                            assert_eq!(canceled.hits(), 0);
+                            assert_eq!(closed.hits(), 0);
+                            assert_eq!(
+                                fibers::TEST
+                                    .try_wait(case, &closed, 1)
+                                    .expect("progress wait"),
+                                fibers::Wait::Reached
                             )
-                            .expect("native preparation");
-                        session
-                            .with_quiesce(
-                                scenario_host,
-                                std::time::Duration::from_secs(2),
-                                |case| {
-                                    assert_eq!(
-                                        dope_test::fibers::TEST
-                                            .try_wait(case, &flushed, 1)
-                                            .expect("input flush wait"),
-                                        fibers::Wait::Reached
-                                    );
-                                    assert_eq!(canceled.hits(), 0);
-                                    assert_eq!(closed.hits(), 0);
-                                    assert_eq!(
-                                        dope_test::fibers::TEST
-                                            .try_wait(case, &closed, 1)
-                                            .expect("progress wait"),
-                                        fibers::Wait::Reached
-                                    )
-                                },
-                            )
-                            .expect("application lifecycle")
+                        })
+                        .expect("application lifecycle")
                     },
+                    |native| native.expect("native lifecycle"),
                 );
-                crate::common::manifold::client::assert_reclaimed(&reports);
+                client::assert_reclaimed(&reports);
                 output
             };
 
@@ -223,18 +221,18 @@ fn recv_error_after_close() {
 }
 
 #[test]
-fn bound_consumes_transmit_before_quarantine() {
-    policy::check_transmit::<true, true>();
+fn consume_before_close() {
+    check_transmit::<true, true>();
 }
 
 #[test]
-fn bound_default_retains_transmit() {
-    policy::check_transmit::<false, false>();
+fn default_retains_transmit() {
+    check_transmit::<false, false>();
 }
 
 #[test]
-fn bound_retains_transmit_once_before_quarantine() {
-    policy::check_transmit::<false, true>();
+fn retain_once_before_close() {
+    check_transmit::<false, true>();
 }
 
 fn check_retirement(shutdown: bool, fault: Option<Errno>) {
@@ -253,8 +251,8 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
     let address = listener.local_addr().expect("listener address");
     let ready = LocalGate::new();
     let ready = ready.handle();
-    let quarantined = LocalGate::new();
-    let quarantined = quarantined.handle();
+    let isolated = LocalGate::new();
+    let isolated = isolated.handle();
     let canceled = LocalGate::new();
     let canceled = canceled.handle();
     let closed = LocalGate::new();
@@ -276,35 +274,35 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
         plan::Spec::new(Duration::from_secs(1), Duration::from_secs(1)).expect("retry bounds"),
     )
     .expect("client layout");
-    let runtime = match dope_core::driver::settings::claim::Needs::from_tree(&plan) {
+    let runtime = match Needs::from_tree(&plan) {
         Ok(needs) => needs.resolve::<profile::Fast>(),
         Err(cause) => Err(cause),
     }
     .expect("client settings");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    dope_test::run_with(runtime, (), (), &mut reports, |(), _, runtime| {
+    ().run( runtime, (), (), &mut reports, |(), _, runtime| {
         let payload = Shared::try_copy(b"x").expect("request payload");
         let app = Flight::new(payload, canceled, closed, &reason, audit.clone()).closing(
             ready,
-            quarantined,
+            isolated,
             shutdown,
         );
         let wire = wire::Wire::waiting(entered.clone(), release.clone());
-        let hash = dope_runtime::random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
+        let hash = random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
         let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
         {
             let host = plan
                 .bind(wire, hash)
                 .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, wire::Wire, profile::Fast>, 1>(
                     ingress::Plan::none(),
-                    dope_manifold::service::bindings::failures::Root,
+                    failures::Root,
                     app,
                     peers,
                     runtime.driver(),
                 )
                 .expect("client installation");
 
-            let result = runtime.with_quiesce(
+            let result = Session::run_for(runtime,
                 queued::Host {
                     inner: host,
                     state: fault.clone(),
@@ -335,9 +333,9 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
                 reason.get(),
             );
         }
-    });
+    }, |native| native.expect("native lifecycle"));
     assert_eq!(release.hits(), 0);
-    assert_eq!(quarantined.hits(), 1, "late close must preserve retirement");
+    assert_eq!(isolated.hits(), 1, "late close must preserve retirement");
     assert_eq!(closed.hits(), 1);
     assert_eq!(
         reason.get(),
@@ -359,5 +357,146 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
         assert_ne!(entered.hits(), 0, "retirement reaches the held wire");
         audit.no_faults();
     }
+    assert!(reports.events().expect("reclaimed events").is_empty());
+}
+
+fn check_transmit<const TAKE: bool, const REPORT: bool>() {
+    use dope_core::driver::settings::claim::Needs;
+    use dope_manifold::{
+        client::{conn, session::ingress},
+        network::{client::topology::plan, connection::event},
+        service::{Endpoint, Revision, Snapshot, bindings::failures, health, sync},
+    };
+    use dope_runtime::random::HashState;
+    use dope_test::harness::scenario;
+
+    use crate::common::manifold::client::send::policy::{Event, Logic, Probe};
+
+    let listener =
+        peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("reset listener");
+    let address = listener.local_addr().expect("listener address");
+    let plan = plan::Plan::<KeyTag<0>, 1>::new(
+        1,
+        plan::Spec::new(Duration::from_secs(1), Duration::from_secs(1)).expect("retry bounds"),
+    )
+    .expect("client layout");
+    let config = Needs::from_tree(&plan)
+        .expect("client claims")
+        .resolve::<profile::Slow>()
+        .expect("client settings");
+    let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, core| {
+            let probe = Probe::default();
+            let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
+            let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
+            let native = plan
+                .bind(Identity, hash)
+                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, profile::Slow>, 1>(
+                    ingress::Plan::none(),
+                    failures::Root,
+                    Logic::<TAKE, REPORT>::new(
+                        &probe,
+                        Shared::try_copy(b"x").expect("send payload"),
+                    ),
+                    peers,
+                    core.driver(),
+                )
+                .expect("client installation");
+            Session::run_for(core, native, scenario::TIMEOUT, |app| {
+                let ready = fibers::TEST.try_wait(app, &probe, 1);
+                assert!(
+                    matches!(ready, Ok(fibers::Wait::Reached)),
+                    "connect: {ready:?}; callbacks: {:?}",
+                    probe.errors.values(),
+                );
+                let peer = listener
+                    .accept_for(scenario::TIMEOUT)
+                    .expect("accept peer")
+                    .expect("connected peer");
+                peer.shutdown(net::Shutdown::Write).expect("receive EOF");
+                let eof = fibers::TEST.try_wait(app, &probe.eof, 1);
+                assert!(
+                    matches!(eof, Ok(fibers::Wait::Reached)),
+                    "EOF: {eof:?}; callbacks: {:?}",
+                    probe.errors.values(),
+                );
+                Backend::reset::<peer::Error>(&peer).expect("reset on close");
+                drop(peer);
+                probe.release.hit();
+                probe
+                    .target
+                    .get()
+                    .expect("connected readiness target")
+                    .wake();
+                let closed = fibers::TEST.try_wait(app, &probe.closed, 1);
+                assert!(
+                    matches!(closed, Ok(fibers::Wait::Reached)),
+                    "retirement: {closed:?}; callbacks: {:?}",
+                    probe.errors.values(),
+                );
+            })
+            .expect("client lifecycle");
+            let errors = probe.errors.values().expect("callback observations");
+            assert!(errors.is_empty(), "{errors:?}");
+            let events = probe.events.values().expect("lifecycle observations");
+            let id = probe.connection.get().expect("connected generation");
+            assert!(matches!(events.first(), Some(Event::Connected(None))));
+            for event in &*events {
+                match event {
+                    Event::Connected(previous) => assert!(previous.is_none()),
+                    Event::Sent(pending) => assert!(*pending == egress::Pending::Absent),
+                    Event::Eof(target) => assert!(target.is_some()),
+                    Event::Quiesce(actual) => assert_eq!(*actual, id),
+                    _ => {}
+                }
+            }
+            let failure = events
+                .iter()
+                .find_map(|event| match event {
+                    Event::Offered(_, failure) | Event::Closed(_, _, Some(failure), _) => {
+                        Some(*failure)
+                    }
+                    _ => None,
+                })
+                .expect("exact send failure");
+            assert!(
+                matches!(failure, conn::Transmit::Io(event::SendFailure::Queued(error))
+                    if error.is_pipe() || error.is_reset()),
+                "unexpected native send failure: {failure:?}",
+            );
+            let expected = [
+                REPORT.then_some(Event::Offered(id, failure)),
+                Some(Event::Quarantine(id, Reason::Transport)),
+                Some(Event::Cleared(id, 0)),
+                Some(Event::Cleared(id, 1)),
+                Some(Event::Cleared(id, 2)),
+                Some(Event::Closed(
+                    id,
+                    Reason::Transport,
+                    (!(REPORT && TAKE)).then_some(failure),
+                    if REPORT { 0 } else { 2 },
+                )),
+            ];
+            assert!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event,
+                        Event::Offered(..)
+                            | Event::Quarantine(..)
+                            | Event::Cleared(..)
+                            | Event::Closed(..)
+                    ))
+                    .eq(expected.iter().flatten()),
+                "exact close order and diagnostic ownership"
+            );
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert!(reports.events().expect("reclaimed events").is_empty());
 }

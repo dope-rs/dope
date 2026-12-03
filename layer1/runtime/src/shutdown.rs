@@ -2,15 +2,16 @@ use std::{convert::Infallible, os::fd};
 
 use crate::process::{
     failure::bus,
-    lifecycle::{self, Main},
+    control::{self, Main},
 };
 use dope_core::{
     Errno,
     driver::{
-        life::{creation, domain},
+        Driver,
+        life::domain,
         settings,
     },
-    executor::{self, create},
+    executor,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +49,7 @@ pub struct Trigger(Main);
 
 impl Pair {
     pub fn new() -> Result<Self, CreateError> {
-        let (main, event) = lifecycle::pair().map_err(CreateError::Pair)?;
+        let (main, event) = control::pair().map_err(CreateError::Pair)?;
         let guard = main.duplicate().map_err(CreateError::Duplicate)?;
         Ok(Self {
             source: Source {
@@ -73,15 +74,20 @@ impl executor::Build for Source {
     fn try_build(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, create::Error> {
-        domain::Generation::new(creation::try_driver(config)?)
+    ) -> Result<domain::Generation<Self::Shutdown>, executor::Error> {
+        domain::Generation::new(Driver::try_new(config)?)
             .poll(self, <Self as executor::Startup>::INTEREST)
-            .map_err(create::Error::from)
+            .map_err(executor::Error::from)
     }
 }
 
 impl executor::Startup for Source {
     type Error = Infallible;
+    type Target = Infallible;
+
+    fn failed(target: &Self::Target) {
+        match *target {}
+    }
 }
 
 impl Trigger {

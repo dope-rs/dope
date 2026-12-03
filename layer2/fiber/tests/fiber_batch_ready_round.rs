@@ -1,6 +1,4 @@
-use dope::{
-    core::executor::session::{Completion, Error},
-};
+use dope::core::executor::session::{Completion, Error};
 use dope_fiber::wait::Slot;
 use dope_test::harness::scenario;
 
@@ -52,7 +50,7 @@ fn preserves_ready_round() {
                 let (outputs, (allocs, bytes)) = Tracker::usage(|| {
                     session
                         .with_quiesce(&mut finish, Empty, scenario::TIMEOUT, |mut app| {
-                            app.drive_for(
+                            app.drive_on(
                                 scenario::TIMEOUT,
                                 Once::new(dope_fiber::fiber!('_ => async move {
                                     let mut domain = Pool::<WIDTH>::acquire().await?;

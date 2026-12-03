@@ -13,12 +13,12 @@ impl Count {
     pub(in crate::conn::output) const ZERO: Self = Self(0);
 
     pub(in crate::conn::output) const fn new<const N: usize>(len: array::Len<N>) -> Self {
-        const {
-            assert!(conn::PACKET_CONTROL_CAPACITY == conn::PACKET_STREAM_CAPACITY);
-            assert!(N <= conn::PACKET_CONTROL_CAPACITY);
-            assert!(N < 1usize << u8::BITS);
-        }
+        const { assert!(N <= conn::PACKET_CONTROL_CAPACITY) };
         Self(len.get() as u8)
+    }
+
+    pub(in crate::conn::output) fn limit(value: usize) -> Self {
+        Self(value.min(conn::PACKET_CONTROL_CAPACITY) as u8)
     }
 
     pub const fn get(self) -> u8 {
@@ -26,4 +26,8 @@ impl Count {
     }
 }
 
-const _: () = assert!(mem::size_of::<Count>() == 1);
+const _: () = {
+    assert!(conn::PACKET_CONTROL_CAPACITY == conn::PACKET_STREAM_CAPACITY);
+    assert!(conn::PACKET_CONTROL_CAPACITY < 1usize << u8::BITS);
+    assert!(mem::size_of::<Count>() == 1);
+};

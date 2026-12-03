@@ -1,6 +1,20 @@
-use std::{mem, net, os::fd};
+use std::{
+    cell::Cell,
+    env::consts,
+    mem, net,
+    os::fd,
+    time::{Duration, Instant},
+};
 
-use dope_core::io::datagram;
+use dope_core::{
+    driver::{
+        retained::flight,
+        route::{Epoch, KeyTag, indices::SlotIndex, kind},
+        settings::FileSlots,
+    },
+    executor::{Build as _, session::Session},
+    io::{datagram, fd::handles::Descriptor, socket::install::Install},
+};
 use dope_sys::io::socket::route::{
     Plan, count,
     selector::{Bootstrap, PrefixPlan},
@@ -8,13 +22,131 @@ use dope_sys::io::socket::route::{
 use dope_test::alloc::Tracker;
 
 pub mod common;
-use common::rt::route::{self, Packet, SELECTOR};
+use common::rt::{
+    self,
+    route::{Packet, Received, SELECTOR, Window},
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn selector_routes_and_rejects_packets() {
+fn routes_packets() {
+    let drive = |group: &mut datagram::Group, packets: Vec<Packet>, retire: bool| {
+        let input = (
+            group.local_addr(),
+            group.entries().collect::<Vec<_>>(),
+            packets,
+            retire,
+        );
+        let config = rt::quic::<4, 512>().with_files(FileSlots::fixed::<0, 4>());
+        ().run(
+            config,
+            (),
+            input,
+            &mut (),
+            |(addr, entries, packets, retire), _, core| {
+                let (_, context, _) = core.split();
+                let slots = context
+                    .context()
+                    .storage()
+                    .try_flights(flight::Need::<KeyTag<7>>::new(
+                        flight::Capacity::fixed::<4>(),
+                    ))
+                    .expect("receive flights")
+                    .slots();
+                let mut sockets = Vec::new();
+                for (index, lease) in entries {
+                    let (socket, local) =
+                        Install::adopt_routed(context.context(), lease).expect("routed adoption");
+                    assert_eq!(local, addr);
+                    if retire && index == count::Index::ZERO {
+                        Descriptor::close(Descriptor::from(socket), context);
+                        continue;
+                    }
+                    let target = context
+                        .driver_ref()
+                        .targets::<KeyTag<7>>()
+                        .bind(
+                            SlotIndex::try_from(index.into_raw() as u32).expect("route slot"),
+                            Epoch::INITIAL,
+                        )
+                        .operation::<kind::Recv>();
+                    drop(
+                        slots
+                            .recv_dgram(context.context(), &socket, target)
+                            .expect("receive admission"),
+                    );
+                    sockets.push(socket);
+                }
+                let loopback = if addr.is_ipv4() {
+                    net::SocketAddr::from(([127, 0, 0, 1], 0))
+                } else {
+                    net::SocketAddr::from((net::Ipv6Addr::LOCALHOST, 0))
+                };
+                let senders = [(); 2].map(|()| {
+                    let socket = net::UdpSocket::bind(loopback).expect("sender");
+                    socket.set_broadcast(true).expect("broadcast sender");
+                    socket
+                });
+                let output = Cell::new(None);
+                let seen = Cell::new(0);
+                Session::run(
+                    core,
+                    Received {
+                        sockets,
+                        packet: &output,
+                        seen: &seen,
+                    },
+                    |app| {
+                        for packet in packets {
+                            for sender in &senders {
+                                let mut address = loopback;
+                                if packet.broadcast {
+                                    address.set_ip([127, 255, 255, 255].into());
+                                }
+                                address.set_port(addr.port());
+                                sender
+                                    .send_to(&packet.bytes, address)
+                                    .expect("send datagram");
+                                seen.set(0);
+                                app.drive_on(
+                                    Duration::from_secs(1),
+                                    Window {
+                                        seen: &seen,
+                                        deadline: Instant::now() + Duration::from_millis(100),
+                                    },
+                                )
+                                .expect("routed receive window");
+                                assert_eq!(
+                                    seen.get(),
+                                    usize::from(packet.worker.is_some()),
+                                    "missing or duplicate packet"
+                                );
+                                if let Some((worker, decoded)) = output.take() {
+                                    assert_eq!(packet.worker, Some(worker), "wrong worker");
+                                    let (source, payload) = match decoded {
+                                        datagram::Decoded::Packet { source, payload } => {
+                                            Ok((source, payload))
+                                        }
+                                        other => Err(mem::discriminant(&other)),
+                                    }
+                                    .expect("complete datagram");
+                                    assert_eq!(
+                                        source,
+                                        sender.local_addr().expect("sender address")
+                                    );
+                                    assert_eq!(payload.as_ref(), packet.bytes);
+                                }
+                            }
+                        }
+                    },
+                )
+                .expect("routed owner retirement");
+            },
+            |native| native.expect("routed retirement"),
+        );
+    };
     let count = count::Count::try_from(2).expect("route count");
     let prefix = PrefixPlan::fixed::<31, 0xc0, 0x14, 0x16>();
     for framing in [None, Some(prefix)] {
@@ -24,7 +156,11 @@ fn selector_routes_and_rejects_packets() {
         }
         let address = net::SocketAddr::from(([127, 0, 0, 1], 0));
         let group = datagram::Group::bind(address, plan);
-        if !route::is_available(&group, address, plan) {
+        if consts::OS == "macos" {
+            assert_eq!(
+                group.as_ref().err(),
+                Some(&datagram::Error::Unsupported { address, plan })
+            );
             return;
         }
         let mut group = group.expect("routing group");
@@ -91,21 +227,17 @@ fn selector_routes_and_rejects_packets() {
                 broadcast: false,
             });
         }
-        route::run(&mut group, packets, false);
+        drive(&mut group, packets, false);
     }
-}
-
-#[test]
-fn bootstrap_routes_variable_keys() {
-    let bootstrap = Bootstrap::fixed::<1, 1, 0xe0, 0xc0, 8, 20>();
+    let boot = Bootstrap::fixed::<1, 1, 0xe0, 0xc0, 8, 20>();
     let prefix = PrefixPlan::fixed::<31, 0xc0, 0x14, 0x16>();
     let cid = [0xa5; 255];
     let issued = [1; 9];
     let mut tail = [0xa5; 20];
     tail[19] = 0xa4;
-    for (width, workers, bootstrap) in [
-        (2_u16, [Some(1), Some(1), Some(1), Some(0)], bootstrap),
-        (3, [Some(1), Some(1), Some(2), Some(0)], bootstrap),
+    for (width, workers, boot) in [
+        (2_u16, [Some(1), Some(1), Some(1), Some(0)], boot),
+        (3, [Some(1), Some(1), Some(2), Some(0)], boot),
         (
             2,
             [Some(1), None, None, None],
@@ -115,15 +247,12 @@ fn bootstrap_routes_variable_keys() {
         let count = count::Count::try_from(width).expect("dense route count");
         let outside = [width as u8; 9];
         for framing in [None, Some(prefix)] {
-            let mut plan = Plan::new(count, SELECTOR).with_bootstrap(bootstrap);
+            let mut plan = Plan::new(count, SELECTOR).with_bootstrap(boot);
             if let Some(prefix) = framing {
                 plan = plan.with_prefix(prefix);
             }
             let address = net::SocketAddr::from(([127, 0, 0, 1], 0));
             let group = datagram::Group::bind(address, plan);
-            if !route::is_available(&group, address, plan) {
-                return;
-            }
             let mut group = group.expect("bootstrap group");
             let mut packets = Vec::new();
             for (first, version, key, expected, missing) in [
@@ -175,13 +304,9 @@ fn bootstrap_routes_variable_keys() {
                     broadcast: false,
                 });
             }
-            route::run(&mut group, packets, false);
+            drive(&mut group, packets, false);
         }
     }
-}
-
-#[test]
-fn wildcard_filters_fanout_and_retains_retired_indices() {
     let count = count::Count::try_from(3).expect("route count");
     let plan = Plan::new(count, SELECTOR);
     for address in [
@@ -189,12 +314,9 @@ fn wildcard_filters_fanout_and_retains_retired_indices() {
         net::SocketAddr::from((net::Ipv6Addr::UNSPECIFIED, 0)),
     ] {
         let group = datagram::Group::bind(address, plan);
-        if !route::is_available(&group, address, plan) {
-            return;
-        }
         let mut group = group.expect("wildcard group");
         let mut packets = Vec::new();
-        for broadcast in [false, true]
+        for fanout in [false, true]
             .into_iter()
             .take(if address.is_ipv4() { 2 } else { 1 })
         {
@@ -204,11 +326,11 @@ fn wildcard_filters_fanout_and_retains_retired_indices() {
                 packets.push(Packet {
                     bytes,
                     worker: (key < 3).then_some(usize::from(key)),
-                    broadcast,
+                    broadcast: fanout,
                 });
             }
         }
-        route::run(&mut group, packets, true);
+        drive(&mut group, packets, true);
         let packets = [0, 2].map(|key| {
             let mut bytes = vec![0; 10];
             bytes[1] = key;
@@ -218,7 +340,7 @@ fn wildcard_filters_fanout_and_retains_retired_indices() {
                 broadcast: false,
             }
         });
-        route::run(&mut group, packets.into(), false);
+        drive(&mut group, packets.into(), false);
     }
 }
 
@@ -229,7 +351,11 @@ fn preserves_dense_routes() {
         let address = net::SocketAddr::from(([127, 0, 0, 1], 0));
         let plan = Plan::new(count, SELECTOR);
         let (group, activity) = Tracker::measure(|| datagram::Group::bind(address, plan));
-        if !route::is_available(&group, address, plan) {
+        if consts::OS == "macos" {
+            assert_eq!(
+                group.as_ref().err(),
+                Some(&datagram::Error::Unsupported { address, plan })
+            );
             return;
         }
         let mut group = group.expect("routing group");
@@ -259,7 +385,11 @@ fn rejects_bound_address() {
     let count = count::Count::try_from(256).expect("route count");
     let plan = Plan::new(count, SELECTOR);
     let (failed, activity) = Tracker::measure(|| datagram::Group::bind(address, plan));
-    if !route::is_available(&failed, address, plan) {
+    if consts::OS == "macos" {
+        assert_eq!(
+            failed.as_ref().err(),
+            Some(&datagram::Error::Unsupported { address, plan })
+        );
         return;
     }
     let error = failed.err().expect("occupied address admitted");

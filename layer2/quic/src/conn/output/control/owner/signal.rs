@@ -1,6 +1,6 @@
 use std::marker;
 
-use crate::conn::output::control::{self, kind, owner};
+use crate::conn::output::control::{self, owner};
 use crate::{errors::Code, wire::varint::VarInt};
 
 const DEFERRED: u64 = 1 << 62;
@@ -35,12 +35,12 @@ impl<Kind> Signal<Kind> {
     }
 
     pub(in crate::conn) fn defer(&mut self, pending: &mut control::Pending, value: Code) {
-        pending.remove(&mut self.owner());
-        self.set_deferred(value);
+        pending.storage.remove(&mut self.owner());
+        *self = Self::pending(value);
     }
 
-    fn set_deferred(&mut self, value: Code) {
-        self.0 = DEFERRED | value.get();
+    pub(in crate::conn) const fn pending(value: Code) -> Self {
+        Self(DEFERRED | value.get(), marker::PhantomData)
     }
 
     pub(in crate::conn::output::control) fn owner(&self) -> Option<owner::Key<Kind>> {
@@ -57,15 +57,5 @@ impl<Kind> Signal<Kind> {
 
     pub(in crate::conn::output::control) fn clear(&mut self) {
         self.0 = 0;
-    }
-}
-
-impl Signal<kind::ResetStream> {
-    pub(in crate::conn) fn defer_if_empty(&mut self, value: Code) -> bool {
-        if !self.is_empty() {
-            return false;
-        }
-        self.set_deferred(value);
-        true
     }
 }

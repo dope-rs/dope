@@ -59,23 +59,23 @@ fn connected_admission() {
             let mut driver = scope.context();
             let datagram = UdpSocket::bind(common::LOCALHOST).expect("wrong kind");
             assert!(matches!(
-                Install::adopt_connected(&mut *driver, datagram.into()),
+                Install::adopt_peer(&mut *driver, datagram.into()),
                 Err(install::Error::Adopt(install::adopt::Error::StreamKind { actual }))
                     if actual == libc::SOCK_DGRAM
             ));
             assert!(matches!(
-                Install::adopt_connected(&mut *driver, listener.into()),
+                Install::adopt_peer(&mut *driver, listener.into()),
                 Err(install::Error::System { operation: install::Operation::Validate, fault })
                     if fault.is_not_connected()
             ));
             let (unix, _other) = UnixStream::pair().expect("non-Internet stream");
             assert!(matches!(
-                Install::adopt_connected(&mut *driver, unix.into()),
+                Install::adopt_peer(&mut *driver, unix.into()),
                 Err(install::Error::Address(socket::Error::Unsupported { family, .. }))
                     if family == libc::AF_UNIX
             ));
             let installed =
-                Install::adopt_connected(&mut *driver, stream.into()).expect("returned slot");
+                Install::adopt_peer(&mut *driver, stream.into()).expect("returned slot");
             assert_eq!(control.local_addr().expect("preserved source"), source);
             assert_eq!(control.peer_addr().expect("preserved peer"), address);
             assert!(matches!(
@@ -84,7 +84,7 @@ fn connected_admission() {
             ));
             let datagram = UdpSocket::bind(common::LOCALHOST).expect("full input");
             assert!(matches!(
-                Install::adopt_connected(&mut *driver, datagram.into()),
+                Install::adopt_peer(&mut *driver, datagram.into()),
                 Err(install::Error::Slot(install::slot::Error::Capacity {
                     available: 0
                 }))

@@ -14,6 +14,7 @@ use crate::{
             schedule::{
                 queue,
                 ready::{Global, owned},
+                selected,
             },
         },
         scope::Scope,
@@ -88,26 +89,69 @@ impl<'a, 's, 'd, F, D, T: Copy, Source: 'a> Admission<'a, 's, 'd, F, D, T, Sourc
         id
     }
 
-    pub fn install<P: schedule::selected::Variant<F>>(
+    pub fn install<P: selected::Variant<F>>(
         mut self,
         value: P::Value,
         target: T,
     ) -> (
         schedule::Id<'s, 'd, D>,
-        schedule::selected::State<'a, 'd, F, T, Source, P>,
+        selected::State<'a, 'd, F, T, Source, P>,
     ) {
+        // SAFETY: this writes the complete selected value to this reservation.
+        unsafe {
+            self.as_mut_ptr::<P>().write(value);
+            self.finish::<P>(target)
+        }
+    }
+
+    pub fn start<P, V, I, A, M>(
+        mut self,
+        tag: P,
+        maker: M,
+        input: A,
+        id: I,
+        target: T,
+    ) -> (
+        schedule::Id<'s, 'd, D>,
+        selected::State<'a, 'd, F, T, Source, P>,
+    )
+    where
+        P: selected::Variant<F, Value = selected::Future<P, V, I>>,
+        M: FnOnce(A) -> V,
+    {
+        let value = self.as_mut_ptr::<P>();
+        // SAFETY: these are every field of P::Value in this unpublished slot.
+        // The original maker runs once; publishing establishes the first pin.
+        unsafe {
+            ptr::addr_of_mut!((*value).future).write(maker(input));
+            ptr::addr_of_mut!((*value).id).write(id);
+            ptr::addr_of_mut!((*value).tag).write(tag);
+            self.finish::<P>(target)
+        }
+    }
+
+    fn as_mut_ptr<P: selected::Variant<F>>(&mut self) -> *mut P::Value {
         const {
             assert!(core::mem::size_of::<P::Value>() <= core::mem::size_of::<F>());
             assert!(core::mem::align_of::<F>() >= core::mem::align_of::<P::Value>());
         }
+        let entry = self.slot.uninit().as_mut_ptr();
+        // SAFETY: the original reservation exclusively owns the unpinned fiber field.
+        unsafe { ptr::addr_of_mut!((*entry).fiber).cast::<P::Value>() }
+    }
+
+    // SAFETY: P::Value is fully initialized in this reservation's fiber field.
+    unsafe fn finish<P: selected::Variant<F>>(
+        mut self,
+        target: T,
+    ) -> (
+        schedule::Id<'s, 'd, D>,
+        selected::State<'a, 'd, F, T, Source, P>,
+    ) {
         let index = Global::from_slot(self.slot.index());
         let entry = self.slot.uninit().as_mut_ptr();
-        // SAFETY: P::Value establishes this complete F variant at the final address.
-        // Binding and target belong to the same unpublished reservation.
+        // SAFETY: binding and target complete this same unpublished Task.
         unsafe {
-            ptr::addr_of_mut!((*entry).fiber)
-                .cast::<P::Value>()
-                .write(value);
             ptr::addr_of_mut!((*entry).binding).write(self.binding);
             ptr::addr_of_mut!((*entry).target).write(target);
         }
@@ -115,7 +159,7 @@ impl<'a, 's, 'd, F, D, T: Copy, Source: 'a> Admission<'a, 's, 'd, F, D, T, Sourc
         let (key, occupied) = unsafe { self.slot.publish() };
         let dequeued = self.prepared.attach(index);
         (schedule::Id::new(key, self.proof), unsafe {
-            schedule::selected::State::new(occupied, dequeued)
+            selected::State::new(occupied, dequeued)
         })
     }
 }
@@ -172,7 +216,7 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Storage<'d, F
         Some(unsafe {
             Entry::new(
                 occupied,
-                schedule::selected::Attached {
+                selected::Attached {
                     queue: storage.queue.into_ref(),
                     index: Global::from_slot(id.key.index()),
                 },

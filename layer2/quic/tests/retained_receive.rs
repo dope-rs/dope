@@ -335,7 +335,7 @@ fn retains_receive_owners() {
                     },
                     TIMEOUT,
                     |app| {
-                        let result = app.run_for(TIMEOUT);
+                        let result = app.run(TIMEOUT);
                         assert!(
                             app.inspect().get_ref().stop.is_none(),
                             "original owners consumed"
@@ -511,7 +511,7 @@ fn reuses_pooled_tls() {
                         },
                         TIMEOUT,
                         |app| {
-                            let result = app.run_for(TIMEOUT);
+                            let result = app.run(TIMEOUT);
                             assert!(
                                 app.inspect().get_ref().stop.is_none(),
                                 "pooled owners consumed"

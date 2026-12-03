@@ -297,7 +297,7 @@ fn full_journal_sends_before_retry() {
                     },
                     TIMEOUT,
                     |app| {
-                        let result = app.run_for(TIMEOUT);
+                        let result = app.run(TIMEOUT);
                         assert!(
                             app.inspect().get_ref().stop.is_none(),
                             "native control and credit progress"

@@ -40,7 +40,7 @@ use reactor::{
     sq,
 };
 pub(crate) use reactor::{register::Register, ring::Ring};
-pub use uring::{Uring, try_crc32};
+pub use uring::Uring;
 
 use crate::{
     driver::{

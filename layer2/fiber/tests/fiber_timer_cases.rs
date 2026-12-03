@@ -19,7 +19,7 @@ use std::{
 use dope::core::driver::settings::demands::slots;
 use dope_fiber::{
     BlockOn,
-    abi::{Pending, Ready, poll_fn},
+    abi::{Pending, PollFn, Ready},
     task::time::{budget, clock::Clock},
 };
 
@@ -112,7 +112,7 @@ fn reuses_timer_slot() {
                     drop(budget.sleep(Duration::ZERO));
                     let first = budget.timeout(Ready::new(1_u8)).await;
                     assert!(matches!(first, Ok(1)));
-                    poll_fn(|context| {
+                    PollFn::new(|context| {
                         let pending = budget.timeout(Pending::<Infallible>::new());
                         let mut task = pin!(dope_fiber::abi::Task::new(pending));
                         assert!(context.poll(task.as_mut()).is_pending());
@@ -227,7 +227,7 @@ fn checks_ready_child_time() {
         (),
         dope_test::scope::Run::new(|_, mut sess| {
             let done = sess.with_quiesce(&mut finish, Empty, scenario::TIMEOUT, |mut app| {
-                app.block_on(poll_fn(|mut context| {
+                app.block_on(PollFn::new(|mut context| {
                     let driver = context.as_mut().driver();
                     let now = driver.driver_ref().clock().now();
                     let timer = driver.driver_ref().timer();
@@ -235,7 +235,7 @@ fn checks_ready_child_time() {
                         .expect("reserve the only timer slot");
                     let mut scope = budget.scope(now, Duration::from_nanos(1));
                     let check = scope.checkpoint();
-                    let child = poll_fn(move |_| {
+                    let child = PollFn::new(move |_| {
                         let started = Instant::now();
                         loop {
                             if let Err(elapsed) = check.check() {

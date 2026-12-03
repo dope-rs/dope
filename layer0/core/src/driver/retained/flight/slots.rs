@@ -182,7 +182,7 @@ impl<'d, Tag: route::Tag, B> Retained<'d, Tag, B> {
         if !done.get().completion.is_attached() {
             return Ok(None);
         }
-        let complete = crate::io::event::net::send::Owned::consume(done.into_occupied());
+        let complete = crate::io::event::net::send::Owned::consume(done.into_slot());
         // SAFETY: same-group admission proves B's allocation layout; ATTACHED
         // retains initialization after any intervening quiescent Finish.
         Ok(Some(unsafe {

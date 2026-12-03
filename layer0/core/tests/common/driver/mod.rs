@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::task::Poll;
 
 use dope_core::{driver::route::Identity, io::socket::install::Install};
@@ -13,7 +14,7 @@ use std::{net::SocketAddr, ops::ControlFlow};
 
 use dope_core::{
     driver,
-    driver::{life, retained::flight, route, schedule::state::scope::Guard},
+    driver::{life, retained::flight, route, schedule::state::Guard},
     io::{
         fd::handles,
         socket::{install, install::slot},
@@ -146,10 +147,10 @@ unsafe impl<'d, const N: usize> dope_core::executor::raw::App<'d> for Received<'
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
             dope_core::io::event::Selected::RecvData(member) => {
                 assert!(
@@ -165,7 +166,7 @@ unsafe impl<'d, const N: usize> dope_core::executor::raw::App<'d> for Received<'
             dope_core::io::event::Selected::RecvExhausted(member) => {
                 assert_eq!(member.get().flow(), dope_core::io::event::batch::Flow::Last);
             }
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         }
         ControlFlow::Continue(())
     }
@@ -190,13 +191,13 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Socket<'_, 'd> {
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             dope_core::io::event::Selected::Socket(member) => member,
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
         assert!(this.target.matches(member.get().token()));
         let (done, _) = member.take();
@@ -226,15 +227,15 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Blocked<'_, 'd> {
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = this.get_mut();
         this.count.set(this.count.get() + 1);
         if let Some(spare) = this.spare.take() {
             handles::Descriptor::close(spare, driver);
-            let event = event.into_dispatch();
+            let event = event.dispatch();
             let route = event.route();
             let event = event
                 .scoped::<std::marker::PhantomData<route::KeyTag<0>>>()
@@ -249,7 +250,7 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Blocked<'_, 'd> {
         }
         let member = match event.select() {
             dope_core::io::event::Selected::RecvData(member) => member,
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
         let (done, _) = member.take();
         let (_, _, data) = done.into_parts();
@@ -279,13 +280,13 @@ unsafe impl<'d, const N: usize> dope_core::executor::raw::App<'d> for Shutdown<'
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             dope_core::io::event::Selected::Send(member) => member,
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
         let this = this.get_mut();
         let index = this
@@ -348,10 +349,10 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Datagrams<'_, 'd> {
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         use dope_core::io::{
             datagram,
             event::{Selected, batch::Flow},
@@ -379,7 +380,7 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Datagrams<'_, 'd> {
                 assert!(this.sequence.get() + 1 >= this.receives);
                 assert!(!this.finished.replace(true));
             }
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         }
         this.events.set(this.events.get() + 1);
         ControlFlow::Continue(())
@@ -405,17 +406,17 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for RetiredDatagram<'_, 'd> {
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             dope_core::io::event::Selected::RecvCancelled(member) => member,
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
         assert!(this.flight.matches(member.get().token()));
         assert_eq!(member.get().flow(), dope_core::io::event::batch::Flow::Last);
-        driver.receive_result(
+        driver.received(
             member.get().token(),
             member.get().flow(),
             Err(dope_core::Errno::CANCELED),
@@ -444,13 +445,13 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for FullQueue<'_, 'd> {
         driver::settings::Routes::singleton::<route::KeyTag<0>>();
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
             dope_core::io::event::Selected::Send(_) => this.events.set(this.events.get() + 1),
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         }
         ControlFlow::Continue(())
     }
@@ -474,15 +475,15 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for CancelQueue<'_, 'd> {
         driver::settings::Routes::singleton::<route::KeyTag<0>>();
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             dope_core::io::event::Selected::RecvCancelled(member) => member,
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
-        driver.receive_result(
+        driver.received(
             member.get().token(),
             member.get().flow(),
             Err(dope_core::Errno::CANCELED),
@@ -513,13 +514,13 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for SocketQueue<'_, '_, 'd> {
         driver::settings::Routes::singleton::<route::KeyTag<1>>();
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
             dope_core::io::event::Selected::Connect(_) => this.events.set(this.events.get() + 1),
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         }
         ControlFlow::Continue(())
     }

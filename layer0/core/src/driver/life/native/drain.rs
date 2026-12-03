@@ -70,7 +70,7 @@ impl<'a, 'd, Report: io::Report> Drain<'a, 'd, Report> {
         };
         let ctx = &mut *self.context;
         match record {
-            Record::Descriptor(pending) => ctx.release(pending),
+            Record::Descriptor(pending) => pending.submit(ctx),
             Record::Route(id) => {
                 ctx.context().storage().release(id);
                 Poll::Ready(())

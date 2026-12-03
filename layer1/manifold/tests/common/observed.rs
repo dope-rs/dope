@@ -1,5 +1,6 @@
+use dope_core::io::event::Dispatch;
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::connection::egress::{self, exec::Fallible};
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope_core::{
@@ -42,7 +43,6 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Coupled<true>;
-    const DRAIN_NOTIFY: bool = true;
 
     fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
         match cause {}
@@ -65,8 +65,9 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
         self: Pin<&Self>,
         state: &bool,
         _: conn::Ref<'_, 'w, 'd, KeyTag<0>, Control>,
+        pending: egress::Pending,
     ) -> bool {
-        *state
+        *state || matches!(pending, egress::Pending::Present)
     }
 
     fn activate<'e>(
@@ -214,10 +215,10 @@ where
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let (received, hold) = match done.as_ref() {
             io::event::Kind::RecvData(_) => (true, this.state.hold.get()),

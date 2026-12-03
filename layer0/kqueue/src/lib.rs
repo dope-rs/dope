@@ -1,5 +1,4 @@
 pub use reactor::{Completion, Event, Keyed};
-pub use sockets::peer_uid;
 use std::{
     convert, iter, mem, num,
     os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd},
@@ -64,6 +63,45 @@ mod store;
 pub struct Kqueue;
 
 impl Kqueue {
+    pub fn peer_uid(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
+        let mut uid = 0;
+        let mut gid = 0;
+        // SAFETY: the admitted slot owns this fd; both outputs remain live for the call.
+        let status = unsafe { libc::getpeereid(fd.as_raw_fd(), &mut uid, &mut gid) };
+        // SAFETY: getpeereid returns zero or -1 and preserves the failing errno.
+        unsafe { kernel::raw::Status::new(status).try_zero::<Self, Errno>() }?;
+        Ok(uid)
+    }
+
+    pub fn try_crc32() -> Result<bool, Errno> {
+        if let Some(enabled) = thread::raw::crc32() {
+            return Ok(enabled);
+        }
+        let mut failure = None;
+        for name in [c"hw.optional.armv8_crc32", c"hw.optional.arm.FEAT_CRC32"] {
+            let mut enabled = 0_i32;
+            let mut len = mem::size_of_val(&enabled);
+            // SAFETY: both keys return a native integer into initialized exclusive storage.
+            let result = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    (&mut enabled as *mut i32).cast(),
+                    &mut len,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if result == -1 {
+                // SAFETY: the failed query's positive errno is unchanged on this thread.
+                let error = unsafe { kernel::raw::Code::last::<Kqueue>() }.into();
+                failure.get_or_insert(error);
+            } else if len == mem::size_of_val(&enabled) && enabled != 0 {
+                return Ok(true);
+            }
+        }
+        failure.map_or(Ok(false), Err)
+    }
+
     /// Fresh native descriptors need only the close-on-exec assignment.
     fn cloexec(file: BorrowedFd<'_>) -> Result<(), Cloexec> {
         Self::set_retry::<{ libc::F_SETFD }, Errno>(file, libc::FD_CLOEXEC).map_err(Cloexec::Set)
@@ -73,7 +111,7 @@ impl Kqueue {
     /// assignment before surfacing its exact failure.
     fn nosigpipe(file: BorrowedFd<'_>) -> Result<(), Errno> {
         loop {
-            match <Self as socket::Socket>::set_option::<Errno>(
+            match <Self as option::Source>::set_option::<Errno>(
                 file,
                 libc::SOL_SOCKET,
                 libc::SO_NOSIGPIPE,
@@ -162,36 +200,6 @@ impl kernel::Source for Kqueue {
     type Returned = convert::Infallible;
 }
 
-#[inline]
-pub fn try_crc32() -> Result<bool, Errno> {
-    if let Some(enabled) = thread::raw::crc32() {
-        return Ok(enabled);
-    }
-    let mut failure = None;
-    for name in [c"hw.optional.armv8_crc32", c"hw.optional.arm.FEAT_CRC32"] {
-        let mut enabled = 0_i32;
-        let mut len = mem::size_of_val(&enabled);
-        // SAFETY: both keys return a native integer into initialized exclusive storage.
-        let result = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                (&mut enabled as *mut i32).cast(),
-                &mut len,
-                ptr::null_mut(),
-                0,
-            )
-        };
-        if result == -1 {
-            // SAFETY: the failed query's positive errno is unchanged on this thread.
-            let error = unsafe { kernel::raw::Code::last::<Kqueue>() }.into();
-            failure.get_or_insert(error);
-        } else if len == mem::size_of_val(&enabled) && enabled != 0 {
-            return Ok(true);
-        }
-    }
-    failure.map_or(Ok(false), Err)
-}
-
 impl Thread for Kqueue {
     type Timer = convert::Infallible;
     type Receiver = signal::raw::Receiver;
@@ -275,8 +283,26 @@ impl socket::Socket for Kqueue {
         Ok(file)
     }
 
+    fn pair() -> Result<(OwnedFd, OwnedFd), record::Error> {
+        let (left, right) =
+            Self::try_pair::<Errno>(libc::SOCK_STREAM).map_err(record::Error::Open)?;
+        for (file, end) in [
+            (left.as_fd(), record::End::Left),
+            (right.as_fd(), record::End::Right),
+        ] {
+            Kqueue::cloexec(file).map_err(|error| record::Error::Cloexec { end, error })?;
+            Kqueue::nosigpipe(file).map_err(|error| record::Error::Sigpipe { end, error })?;
+        }
+        Ok((left, right))
+    }
+}
+
+impl option::Source for Kqueue {
+    const KEEP_IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+
     /// Darwin's listening-state query requires a TCP socket.
     fn is_listening(file: BorrowedFd<'_>) -> Result<bool, socket::ListeningError> {
+        const LISTEN: u8 = 1;
         // SAFETY: the native record contains only integers and padding.
         let mut info: libc::tcp_connection_info = unsafe { mem::zeroed() };
         let capacity = mem::size_of_val(&info) as libc::socklen_t;
@@ -297,25 +323,8 @@ impl socket::Socket for Kqueue {
         if len == 0 || len > capacity {
             return Err(socket::ListeningError::Length { actual: len });
         }
-        Ok(info.tcpi_state == 1) // Darwin TCPS_LISTEN.
+        Ok(info.tcpi_state == LISTEN)
     }
-
-    fn pair() -> Result<(OwnedFd, OwnedFd), record::Error> {
-        let (left, right) =
-            Self::try_pair::<Errno>(libc::SOCK_STREAM).map_err(record::Error::Open)?;
-        for (file, end) in [
-            (left.as_fd(), record::End::Left),
-            (right.as_fd(), record::End::Right),
-        ] {
-            Kqueue::cloexec(file).map_err(|error| record::Error::Cloexec { end, error })?;
-            Kqueue::nosigpipe(file).map_err(|error| record::Error::Sigpipe { end, error })?;
-        }
-        Ok((left, right))
-    }
-}
-
-impl option::Source for Kqueue {
-    const KEEP_IDLE: libc::c_int = libc::TCP_KEEPALIVE;
 }
 
 impl addr::Source for Kqueue {

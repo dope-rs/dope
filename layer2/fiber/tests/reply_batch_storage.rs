@@ -1,12 +1,12 @@
+use dope::core::driver::settings::Config;
+use dope::manifold::timing::Throughput;
 use dope::core::driver::route::{Epoch, KeyTag, indices::SlotIndex};
-use dope::core::driver::{
-    life::creation,
-    schedule::{clock, ready::Readiness},
-};
-use dope::core::executor::task::Context;
+use dope::core::driver::schedule::{clock, ready::Readiness};
+use dope::core::executor::Build as _;
+use dope::core::executor::task::context::Context;
 use dope_fiber::reply::{LaneIndex, Storage, Work, layout, recv::Accepted, usage};
 use o3::base::cell::region;
-use std::{task::Poll, time::Instant};
+use std::{num::NonZero, task::Poll, time::Instant};
 
 pub mod common;
 use common::storage::replies::{
@@ -15,7 +15,7 @@ use common::storage::replies::{
 };
 
 #[test]
-fn collected_reservation_refunds_before_publication() {
+fn refunds_unpublished() {
     use dope_fiber::reply::input::Target;
     let bytes = b"sample";
     region::Token::scope(|mut token| {
@@ -32,7 +32,7 @@ fn collected_reservation_refunds_before_publication() {
         let Ok(Target::Collected(input)) = lane.select(&mut token).input() else {
             panic!("collected input")
         };
-        let plan = (bytes.as_slice(), std::num::NonZero::new(2).unwrap());
+        let plan = (bytes.as_slice(), NonZero::new(2).expect("two payload items"));
         let amount = usage::Counted::new(bytes.len() as u32, plan.1);
         let Ok(held) = input.reserve(amount) else {
             panic!("collected reservation")
@@ -67,13 +67,14 @@ fn collected_reservation_refunds_before_publication() {
 }
 
 #[test]
-fn terminal_poll_retains_result_and_exact_error() {
+fn retains_terminal() {
     let values = Drops::new();
     let failures = Drops::new();
-    creation::try_run(
-        dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>(),
+    ().run(
+        Config::for_profile::<Throughput>(),
         (),
         (&values, &failures),
+        &mut (),
         |(values, failures), _, core| {
             let (_, context, control) = core.split();
             let mut turn = control.begin_at(clock::Sample::new(Instant::now()));
@@ -190,19 +191,15 @@ fn terminal_poll_retains_result_and_exact_error() {
             assert!(matches!(ready.take(), Readiness::Ready));
             ordinary.retire();
         },
-        &mut (),
         |result| {
-            result
-                .as_ref()
-                .map_err(creation::Error::cause)
-                .expect("driver lifecycle");
+            result.expect("driver lifecycle");
         },
     );
     assert_eq!((values.count(), failures.count()), (3, 1));
 }
 
 #[test]
-fn drain_retires_visited_items() {
+fn drains_visited() {
     for stop in [2, 4] {
         let source = Drops::new();
         region::Token::scope(|mut token| {

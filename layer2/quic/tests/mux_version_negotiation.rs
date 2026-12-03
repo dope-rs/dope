@@ -138,7 +138,7 @@ fn server_negotiates() {
                         }
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -346,7 +346,7 @@ fn client_negotiation_and_retry() {
                             }
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native retirement")
                     .expect("application");

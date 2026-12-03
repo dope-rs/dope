@@ -1,31 +1,37 @@
 pub mod common;
 
 use common::{
-    peer, recovery,
+    peer, recovery, retry,
     suite::peers::{
-        packet::{Error as PeerError, Session, bytes},
+        packet::{self, Session, bytes},
         tls::Authentication,
     },
 };
 use dope::{
-    core::{
-        driver::{life::domain, route::Id},
-        executor::session,
-    },
+    core::{driver::route::Id, executor::session},
     runtime::shutdown,
 };
 use dope_quic::{
     conn::{Epoch, life::options::Options},
     proto::param,
     runtime::{endpoint::server, receive},
-    wire::{frame, packet::cid, varint::VarInt},
+    security::crypto,
+    wire::{
+        frame::{self, decode},
+        packet::cid,
+        varint::VarInt,
+    },
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{
+    peer::{Error, udp::Socket},
+    scenario::TIMEOUT,
+};
+use dope_tls::config;
 use std::{net::SocketAddr, time::Duration};
 
 #[test]
-fn cid_and_path_publication_keep_original_owners() {
-    for (limit, reply_count) in [(2_u64, 17_u64), (8, 17), (4, 1)] {
+fn retain_cid_path_owners() {
+    for (limit, wanted) in [(2_u64, 17_u64), (8, 17), (4, 1)] {
         let params = param::Set::builder()
             .idle_ms(30_000)
             .datagram(Some(65_535))
@@ -41,49 +47,42 @@ fn cid_and_path_publication_keep_original_owners() {
             .try_build()
             .expect("original path options");
         let (identity, public) = peer::raw(0x39).expect("original path identity");
-        let config = dope_tls::config::raw::Identity::client(public).expect("client TLS");
+        let config = config::raw::Identity::client(public).expect("client TLS");
         let mut peer = Session::try_new(config, &params).expect("original TLS peer");
         let initial = peer.initial().expect("original Initial");
         let plan = server::Plan::<0, receive::Copied>::new(
-            common::retry::BIND,
+            retry::BIND,
             identity.server().expect("server TLS"),
             options,
-            common::retry::ENDPOINT,
+            retry::ENDPOINT,
         )
         .expect("native path server");
-        let settings =
-            common::retry::Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
-        let active = Socket::bind(common::retry::BIND).expect("active peer socket");
-        let candidate =
+        let settings = retry::Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
+        let active = Socket::bind(retry::BIND).expect("active peer socket");
+        let probe =
             Socket::bind(SocketAddr::from(([127, 0, 0, 2], 0))).expect("candidate peer socket");
         active.nonblock(true);
-        candidate.nonblock(true);
-        let active_address = active.local_addr().expect("active peer address");
+        probe.nonblock(true);
+        let address = active.local_addr().expect("active peer address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let driver = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        driver
             .run(
-                &mut native,
                 (),
                 (),
                 |(), _, core| {
-                    let (endpoint, timeout) = {
-                        let driver = core.driver();
-                        let timeout = driver
-                            .clock()
-                            .now()
-                            .try_add(Duration::from_secs(2))
-                            .expect("native path deadline");
-                        let endpoint = plan
-                            .bind(Authentication::<0>::default(), driver)
-                            .expect("installed path server");
-                        (endpoint, timeout)
-                    };
+                    let timeout = core
+                        .driver_ref()
+                        .clock()
+                        .now()
+                        .try_add(Duration::from_secs(2))
+                        .expect("native path deadline");
+                    let endpoint = plan
+                        .bind(Authentication::<0>::default(), core.driver())
+                        .expect("installed path server");
                     let remote = endpoint.local_addr();
-                    let mut completion = session::Completion::new();
-                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                         assert_eq!(
                             active.send_to(&initial, remote).expect("Initial send"),
                             initial.len(),
@@ -92,7 +91,7 @@ fn cid_and_path_publication_keep_original_owners() {
                         let finished = loop {
                             let mut buffer = [0; 2048];
                             let finished = match active.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                Err(Error::Syscall(error)) if error.is_block() => None,
                                 result => {
                                     let (len, from) = result.expect("native handshake output");
                                     assert_eq!(from, remote);
@@ -108,20 +107,20 @@ fn cid_and_path_publication_keep_original_owners() {
                                         );
                                     }
                                     match peer.finish(None) {
-                                        Err(PeerError::NotDone) => None,
+                                        Err(packet::Error::NotDone) => None,
                                         result => Some(result.expect("client Finished")),
                                     }
                                 }
                             };
-                            let mut turn = app.turn_wall().expect("native handshake turn");
-                            if let Some((_endpoint, step)) = turn.step() {
+                            let mut turn = app.turn(()).expect("native handshake turn");
+                            if let Some((_server, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "handshake deadline");
                             }
                             if let Some(finished) = finished {
                                 let _ = turn.finish().expect("finish handshake turn");
                                 break finished;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native handshake wait");
                         };
                         assert_eq!(
@@ -132,7 +131,7 @@ fn cid_and_path_publication_keep_original_owners() {
                             for _ in 0..32 {
                                 let mut buffer = [0; 2048];
                                 match active.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    Err(Error::Syscall(error)) if error.is_block() => break,
                                     result => {
                                         let (len, from) = result.expect("native handshake output");
                                         assert_eq!(from, remote);
@@ -150,7 +149,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                     }
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native establishment turn");
+                            let mut turn = app.turn(()).expect("native establishment turn");
                             let handle = if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "establishment deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -164,7 +163,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                 let _ = turn.finish().expect("finish establishment turn");
                                 break handle;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native establishment wait");
                         };
 
@@ -186,7 +185,7 @@ fn cid_and_path_publication_keep_original_owners() {
                             for _ in 0..32 {
                                 let mut buffer = [0; 2048];
                                 let (len, from) = match active.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    Err(Error::Syscall(error)) if error.is_block() => break,
                                     result => result.expect("native setup output"),
                                 };
                                 assert_eq!(from, remote);
@@ -210,18 +209,18 @@ fn cid_and_path_publication_keep_original_owners() {
                                     );
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native setup settlement");
+                            let mut turn = app.turn(()).expect("native setup settlement");
                             let settled = if let Some((mut endpoint, step)) = turn.step() {
                                 let now = step.now();
                                 assert!(!timeout.is_due(now), "setup ACK deadline");
                                 assert!(endpoint.handler().errors.is_empty());
-                                endpoint.with_conn(now, handle, |connection| {
-                                    let conn = connection.expect("same live connection");
+                                endpoint.with_conn(now, handle, |access| {
+                                    let conn = access.expect("same live connection");
                                     let view = conn.view();
                                     let settled = view.unacked(Epoch::Initial) == 0
                                         && view.unacked(Epoch::Handshake) == 0
                                         && view.unacked(Epoch::Application) == 0;
-                                    if settled && reply_count == 1 {
+                                    if settled && wanted == 1 {
                                         assert!(view.smoothed_rtt().is_some());
                                         assert!(view.min_rtt().is_some());
                                         assert!(view.is_valid());
@@ -239,12 +238,12 @@ fn cid_and_path_publication_keep_original_owners() {
                                 let _ = turn.finish().expect("finish setup settlement");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native setup wait");
                         }
 
-                        let (initial_cid, replacement_cid) = loop {
-                            let mut turn = app.turn_wall().expect("native local CID publication");
+                        let (old_cid, new_cid) = loop {
+                            let mut turn = app.turn(()).expect("native local CID publication");
                             let ids = if let Some((endpoint, step)) = turn.step() {
                                 assert!(
                                     !timeout.is_due(step.now()),
@@ -290,11 +289,19 @@ fn cid_and_path_publication_keep_original_owners() {
                                 let _ = turn.finish().expect("finish local CID publication");
                                 break (first, next);
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native local CID wait");
                         };
-                        peer.set_target(initial_cid);
-                        let stale = if reply_count != 1 {
+                        peer.set_target(old_cid);
+                        let stale = if wanted != 1 {
+                            let offered = param::Codec::decode(
+                                peer.tls
+                                    .quic_transport_parameters()
+                                    .expect("server transport parameters"),
+                            )
+                            .expect("authenticated server parameters");
+                            assert!(offered.identity().initial() == Some(&old_cid));
+                            let token = offered.identity().reset().expect("initial CID reset token");
                             let live = peer
                                 .packet(&[frame::TYPE_DATAGRAM, 0x10])
                                 .expect("original live-CID ciphertext");
@@ -303,8 +310,8 @@ fn cid_and_path_publication_keep_original_owners() {
                                 .expect("original held old-CID ciphertext");
                             for wire in [&live, &stale] {
                                 assert_eq!(
-                                    &wire[1..1 + initial_cid.as_slice().len()],
-                                    initial_cid.as_slice()
+                                    &wire[1..1 + old_cid.as_slice().len()],
+                                    old_cid.as_slice()
                                 );
                             }
                             assert_eq!(
@@ -313,13 +320,13 @@ fn cid_and_path_publication_keep_original_owners() {
                             );
                             loop {
                                 let mut turn =
-                                    app.turn_wall().expect("native live-CID consumption");
-                                let delivered = if let Some((mut endpoint, step)) = turn.step() {
+                                    app.turn(()).expect("native live-CID consumption");
+                                let arrived = if let Some((mut endpoint, step)) = turn.step() {
                                     let now = step.now();
                                     assert!(!timeout.is_due(now), "live-CID deadline");
                                     assert!(endpoint.handler().errors.is_empty());
-                                    endpoint.with_conn(now, handle, |connection| {
-                                        let mut conn = connection.expect("live original CID");
+                                    endpoint.with_conn(now, handle, |access| {
+                                        let mut conn = access.expect("live original CID");
                                         let Some(bytes) = conn.recv_datagram() else {
                                             return false;
                                         };
@@ -330,15 +337,15 @@ fn cid_and_path_publication_keep_original_owners() {
                                 } else {
                                     false
                                 };
-                                if delivered {
+                                if arrived {
                                     let _ = turn.finish().expect("finish live-CID consumption");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("native live-CID wait");
                             }
-                            peer.set_target(replacement_cid);
-                            Some(stale)
+                            peer.set_target(new_cid);
+                            Some((stale, token))
                         } else {
                             None
                         };
@@ -352,13 +359,13 @@ fn cid_and_path_publication_keep_original_owners() {
                             active.send_to(&wire, remote).expect("spare CID send"),
                             wire.len()
                         );
-                        let mut acknowledged = None;
-                        let mut replacement_notice = None;
+                        let mut acked = None;
+                        let mut notice = None;
                         loop {
                             for _ in 0..32 {
                                 let mut buffer = [0; 2048];
                                 let (len, from) = match active.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    Err(Error::Syscall(error)) if error.is_block() => break,
                                     result => result.expect("native CID output"),
                                 };
                                 assert_eq!(from, remote);
@@ -371,7 +378,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                 let opened = peer.open(wire).expect("authenticated CID output");
                                 let mut rest = opened.body();
                                 while let Some((&tag, tail)) = rest.split_first() {
-                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                    let mut cursor = decode::Cursor::new(tail);
                                     match tag {
                                         frame::TYPE_PADDING
                                         | frame::TYPE_PING
@@ -389,7 +396,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                                     cursor.skip().expect("ACK ECN");
                                                 }
                                             }
-                                            acknowledged = Some(largest.get());
+                                            acked = Some(largest.get());
                                         }
                                         frame::TYPE_CRYPTO => {
                                             cursor.skip().expect("CRYPTO offset");
@@ -413,7 +420,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                             .expect("published CID");
                                             cursor.array::<16>().expect("reset token");
                                             if sequence == limit {
-                                                replacement_notice = Some((sequence, floor, id));
+                                                notice = Some((sequence, floor, id));
                                             }
                                         }
                                         value => assert_eq!(
@@ -425,12 +432,12 @@ fn cid_and_path_publication_keep_original_owners() {
                                     rest = cursor.rest();
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native CID admission");
+                            let mut turn = app.turn(()).expect("native CID admission");
                             let observed = if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "CID admission deadline");
                                 assert!(endpoint.handler().errors.is_empty());
-                                if acknowledged.is_some()
-                                    && (stale.is_none() || replacement_notice.is_some())
+                                if acked.is_some()
+                                    && (stale.is_none() || notice.is_some())
                                 {
                                     if stale.is_some() {
                                         let (_, _, view) =
@@ -451,9 +458,9 @@ fn cid_and_path_publication_keep_original_owners() {
                                                 .collect::<Vec<_>>(),
                                             (1..=limit).collect::<Vec<_>>(),
                                         );
-                                        assert!(ids.iter().all(|(_, id)| *id != initial_cid));
+                                        assert!(ids.iter().all(|(_, id)| *id != old_cid));
                                         let (sequence, _, id) =
-                                            replacement_notice.expect("published replacement");
+                                            notice.expect("published replacement");
                                         assert!(ids.contains(&(sequence, id)));
                                     }
                                     true
@@ -467,15 +474,15 @@ fn cid_and_path_publication_keep_original_owners() {
                                 let _ = turn.finish().expect("finish CID admission");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native CID wait");
                         }
 
-                        let notice_number = acknowledged.expect("original notice ACK");
-                        if let Some(stale) = stale {
-                            let (_, _, reused_cid) =
-                                replacement_notice.expect("published replacement CID");
-                            peer.set_target(reused_cid);
+                        let notice_n = acked.expect("original notice ACK");
+                        let mut reset = if let Some((stale, token)) = stale {
+                            let (_, _, reused) =
+                                notice.expect("published replacement CID");
+                            peer.set_target(reused);
                             assert_eq!(
                                 active.send_to(&stale, remote).expect("retired-CID send"),
                                 stale.len()
@@ -484,8 +491,8 @@ fn cid_and_path_publication_keep_original_owners() {
                                 .packet(&[frame::TYPE_DATAGRAM, 0x30])
                                 .expect("original current-route ciphertext");
                             assert_eq!(
-                                &current[1..1 + reused_cid.as_slice().len()],
-                                reused_cid.as_slice(),
+                                &current[1..1 + reused.as_slice().len()],
+                                reused.as_slice(),
                             );
                             assert_eq!(
                                 active
@@ -495,18 +502,18 @@ fn cid_and_path_publication_keep_original_owners() {
                             );
                             loop {
                                 let mut turn =
-                                    app.turn_wall().expect("native replacement-CID consumption");
-                                let delivered = if let Some((mut endpoint, step)) = turn.step() {
+                                    app.turn(()).expect("native replacement-CID consumption");
+                                let arrived = if let Some((mut endpoint, step)) = turn.step() {
                                     let now = step.now();
                                     assert!(!timeout.is_due(now), "replacement-CID deadline");
                                     assert!(endpoint.handler().errors.is_empty());
-                                    endpoint.with_conn(now, handle, |connection| {
+                                    endpoint.with_conn(now, handle, |access| {
                                         let mut conn =
-                                            connection.expect("same replacement-CID connection");
+                                            access.expect("same replacement-CID connection");
                                         assert!(
                                             conn.view()
                                                 .local_cids()
-                                                .all(|cid| cid != initial_cid.as_slice())
+                                                .all(|cid| cid != old_cid.as_slice())
                                         );
                                         let Some(bytes) = conn.recv_datagram() else {
                                             return false;
@@ -518,20 +525,23 @@ fn cid_and_path_publication_keep_original_owners() {
                                 } else {
                                     false
                                 };
-                                if delivered {
+                                if arrived {
                                     let _ =
                                         turn.finish().expect("finish replacement-CID consumption");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("native replacement-CID wait");
                             }
-                        }
+                            Some(token)
+                        } else {
+                            None
+                        };
 
                         let mut request = Vec::new();
-                        for token in 0_u64..reply_count {
+                        for token in 0_u64..wanted {
                             request.push(frame::TYPE_PATH_CHALLENGE);
-                            if reply_count == 1 {
+                            if wanted == 1 {
                                 request.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
                             } else {
                                 request.extend_from_slice(&token.to_be_bytes());
@@ -541,7 +551,7 @@ fn cid_and_path_publication_keep_original_owners() {
                         let credit = wire.len() * 3;
                         assert!(credit < 1_200);
                         assert_eq!(
-                            candidate
+                            probe
                                 .send_to(&wire, remote)
                                 .expect("candidate challenges send"),
                             wire.len(),
@@ -551,18 +561,18 @@ fn cid_and_path_publication_keep_original_owners() {
                         loop {
                             for _ in 0..32 {
                                 let mut buffer = [0; 2048];
-                                let (len, from) = match candidate.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                let (len, from) = match probe.recv_from(&mut buffer) {
+                                    Err(Error::Syscall(error)) if error.is_block() => break,
                                     result => result.expect("native candidate responses"),
                                 };
                                 assert_eq!(from, remote);
-                                if reply_count == 1 {
+                                if wanted == 1 {
                                     assert_eq!(len, credit);
                                 }
                                 sent += len;
                                 assert!(sent <= credit);
                                 let wire = peer
-                                    .receive(&mut buffer[..len], &candidate, remote, None)
+                                    .receive(&mut buffer[..len], &probe, remote, None)
                                     .expect("native response input")
                                     .expect("Application response");
                                 assert_eq!(&wire[1..9], &[0x59, 65, 0, 0, 0, 0, 0, 0]);
@@ -576,7 +586,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                         );
                                         break;
                                     }
-                                    if reply_count == 1 {
+                                    if wanted == 1 {
                                         assert_eq!(tag, frame::TYPE_PATH_RESPONSE);
                                     } else {
                                         assert!(matches!(
@@ -592,7 +602,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                     rest = tail;
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native partial response");
+                            let mut turn = app.turn(()).expect("native partial response");
                             if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "partial response deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -601,29 +611,29 @@ fn cid_and_path_publication_keep_original_owners() {
                                 let _ = turn.finish().expect("finish partial response");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native response wait");
                         }
                         replies.sort_unstable();
-                        let expanded_response = if reply_count == 1 {
+                        let delayed = if wanted == 1 {
                             assert_eq!(replies, vec![u64::from_be_bytes([1, 2, 3, 4, 5, 6, 7, 8])]);
                             let mut wire = peer
                                 .packet(&[frame::TYPE_PING])
                                 .expect("fresh candidate credit");
-                            let short_credit = wire.len() * 3;
-                            assert!(short_credit < 1_200);
-                            let mut challenges = Vec::new();
-                            for minimum in [short_credit, 1_200] {
+                            let budget = wire.len() * 3;
+                            assert!(budget < 1_200);
+                            let mut tokens = Vec::new();
+                            for minimum in [budget, 1_200] {
                                 assert_eq!(
-                                    candidate
+                                    probe
                                         .send_to(&wire, remote)
                                         .expect("candidate validation input"),
                                     wire.len(),
                                 );
-                                let challenge = loop {
+                                let nonce = loop {
                                     let mut buffer = [0; 2048];
-                                    let token = match candidate.recv_from(&mut buffer) {
-                                        Err(native::Error::Syscall(error)) if error.is_block() => {
+                                    let token = match probe.recv_from(&mut buffer) {
+                                        Err(Error::Syscall(error)) if error.is_block() => {
                                             None
                                         }
                                         result => {
@@ -638,7 +648,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                             let wire = peer
                                                 .receive(
                                                     &mut buffer[..len],
-                                                    &candidate,
+                                                    &probe,
                                                     remote,
                                                     None,
                                                 )
@@ -664,7 +674,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                         }
                                     };
                                     let mut turn =
-                                        app.turn_wall().expect("native candidate validation");
+                                        app.turn(()).expect("native candidate validation");
                                     if let Some((endpoint, step)) = turn.step() {
                                         assert!(
                                             !timeout.is_due(step.now()),
@@ -674,31 +684,31 @@ fn cid_and_path_publication_keep_original_owners() {
                                         let (_, _, view) = endpoint
                                             .inspect(handle)
                                             .expect("same active connection");
-                                        assert_eq!(view.peer_address(), Some(active_address));
+                                        assert_eq!(view.peer_address(), Some(address));
                                     }
                                     if let Some(token) = token {
                                         let _ = turn.finish().expect("finish candidate challenge");
                                         break token;
                                     }
-                                    turn.wait_wall(Duration::from_millis(10))
+                                    turn.wait((), Duration::from_millis(10))
                                         .expect("candidate challenge wait");
                                 };
-                                challenges.push(challenge);
+                                tokens.push(nonce);
                                 if minimum < 1_200 {
                                     let mut response = vec![frame::TYPE_PATH_RESPONSE];
-                                    response.extend_from_slice(&challenge);
+                                    response.extend_from_slice(&nonce);
                                     wire =
                                         peer.packet(&response).expect("short challenge response");
                                 }
                             }
-                            let short = challenges[0];
-                            let expanded = challenges[1];
+                            let short = tokens[0];
+                            let expanded = tokens[1];
                             assert_ne!(short, expanded);
                             let mut response = vec![frame::TYPE_PATH_RESPONSE];
                             response.extend_from_slice(&short);
                             let wire = peer.packet(&response).expect("delayed short response");
                             assert_eq!(
-                                candidate
+                                probe
                                     .send_to(&wire, remote)
                                     .expect("duplicate address proof send"),
                                 wire.len(),
@@ -708,16 +718,16 @@ fn cid_and_path_publication_keep_original_owners() {
                             None
                         };
 
-                        let stream = if reply_count != 1 {
+                        let stream = if wanted != 1 {
                             Some(loop {
                                 let mut turn =
-                                    app.turn_wall().expect("native active stream admission");
+                                    app.turn(()).expect("native active stream admission");
                                 let stream = if let Some((mut endpoint, step)) = turn.step() {
                                     let now = step.now();
                                     assert!(!timeout.is_due(now), "active stream deadline");
                                     assert!(endpoint.handler().errors.is_empty());
-                                    Some(endpoint.with_conn(now, handle, |connection| {
-                                        let mut conn = connection.expect("same active connection");
+                                    Some(endpoint.with_conn(now, handle, |access| {
+                                        let mut conn = access.expect("same active connection");
                                         let stream = conn.open_uni().expect("active stream credit");
                                         conn.send(stream, b"active-after-expiry")
                                             .expect("active payload");
@@ -731,18 +741,18 @@ fn cid_and_path_publication_keep_original_owners() {
                                     let _ = turn.finish().expect("finish active stream admission");
                                     break stream;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("native stream admission wait");
                             })
                         } else {
                             None
                         };
+                        let mut found = false;
                         loop {
-                            let mut found = false;
                             for _ in 0..32 {
                                 let mut buffer = [0; 2048];
                                 let (len, from) = match active.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    Err(Error::Syscall(error)) if error.is_block() => break,
                                     result => result.expect("native active packet"),
                                 };
                                 assert_eq!(from, remote);
@@ -752,10 +762,21 @@ fn cid_and_path_publication_keep_original_owners() {
                                 else {
                                     continue;
                                 };
-                                let opened = peer.open(wire).expect("authenticated active output");
+                                let matched = wire.len() == 30
+                                    && wire[0] & 0xc0 == 0x40
+                                    && wire.last_chunk::<16>() == reset.as_ref();
+                                let opened = match peer.open(wire) {
+                                    Err(packet::Error::Crypto(crypto::Error::Decrypt(
+                                        rustls::Error::DecryptError,
+                                    ))) if matched => {
+                                        reset = None;
+                                        continue;
+                                    }
+                                    result => result.expect("authenticated active output"),
+                                };
                                 let mut rest = opened.body();
                                 while let Some((&tag, tail)) = rest.split_first() {
-                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                    let mut cursor = decode::Cursor::new(tail);
                                     match tag {
                                         frame::TYPE_PADDING
                                         | frame::TYPE_PING
@@ -768,8 +789,8 @@ fn cid_and_path_publication_keep_original_owners() {
                                             cursor
                                                 .ranges(count, largest, first)
                                                 .expect("ACK ranges");
-                                            found |= reply_count == 1
-                                                && largest.get() == notice_number + 4;
+                                            found |= wanted == 1
+                                                && largest.get() == notice_n + 4;
                                             if tag == frame::TYPE_ACK_ECN {
                                                 for _ in 0..3 {
                                                     cursor.skip().expect("ACK ECN");
@@ -827,41 +848,41 @@ fn cid_and_path_publication_keep_original_owners() {
                                     rest = cursor.rest();
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native active stream output");
+                            let mut turn = app.turn(()).expect("native active stream output");
                             if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "active output deadline");
                                 assert!(endpoint.handler().errors.is_empty());
                                 let (_, _, view) =
                                     endpoint.inspect(handle).expect("same active connection");
-                                assert_eq!(view.peer_address(), Some(active_address));
+                                assert_eq!(view.peer_address(), Some(address));
                             }
-                            if reply_count != 1 {
+                            if wanted != 1 {
                                 let mut buffer = [0; 2048];
                                 assert!(
-                                    matches!(candidate.recv_from(&mut buffer),
-                                    Err(native::Error::Syscall(error)) if error.is_block()),
+                                    matches!(probe.recv_from(&mut buffer),
+                                    Err(Error::Syscall(error)) if error.is_block()),
                                     "credit-exhausted path retains its last response",
                                 );
                             }
-                            if found {
+                            if found && reset.is_none() {
                                 let _ = turn.finish().expect("finish active stream output");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native active output wait");
                         }
 
-                        if let Some((mut response, expanded)) = expanded_response {
+                        if let Some((mut response, expanded)) = delayed {
                             response[1..].copy_from_slice(&expanded);
                             let wire = peer.packet(&response).expect("expanded challenge response");
                             assert_eq!(
-                                candidate
+                                probe
                                     .send_to(&wire, remote)
                                     .expect("expanded proof send"),
                                 wire.len(),
                             );
                             loop {
-                                let mut turn = app.turn_wall().expect("native path activation");
+                                let mut turn = app.turn(()).expect("native path activation");
                                 let complete = if let Some((endpoint, step)) = turn.step() {
                                     assert!(
                                         !timeout.is_due(step.now()),
@@ -872,7 +893,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                         .inspect(handle)
                                         .expect("same validated connection");
                                     if view.peer_address()
-                                        == Some(candidate.local_addr().expect("candidate address"))
+                                        == Some(probe.local_addr().expect("candidate address"))
                                     {
                                         assert_eq!(view.smoothed_rtt(), None);
                                         assert_eq!(view.min_rtt(), None);
@@ -887,7 +908,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                     let _ = turn.finish().expect("finish path activation");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("native path activation wait");
                             }
                         } else {
@@ -905,7 +926,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                 .packet(&[frame::TYPE_PADDING])
                                 .expect("fresh old-route credit");
                             assert_eq!(
-                                candidate
+                                probe
                                     .send_to(&wire, remote)
                                     .expect("old-route padding send"),
                                 wire.len(),
@@ -914,15 +935,15 @@ fn cid_and_path_publication_keep_original_owners() {
                                 let mut replies = Vec::new();
                                 for _ in 0..32 {
                                     let mut buffer = [0; 2048];
-                                    let (len, from) = match candidate.recv_from(&mut buffer) {
-                                        Err(native::Error::Syscall(error)) if error.is_block() => {
+                                    let (len, from) = match probe.recv_from(&mut buffer) {
+                                        Err(Error::Syscall(error)) if error.is_block() => {
                                             break;
                                         }
                                         result => result.expect("native retained response"),
                                     };
                                     assert_eq!(from, remote);
                                     let wire = peer
-                                        .receive(&mut buffer[..len], &candidate, remote, None)
+                                        .receive(&mut buffer[..len], &probe, remote, None)
                                         .expect("retained response input")
                                         .expect("Application response");
                                     assert_eq!(&wire[1..9], &[0x59, 65, 0, 0, 0, 0, 0, 0]);
@@ -950,7 +971,7 @@ fn cid_and_path_publication_keep_original_owners() {
                                     }
                                 }
                                 let mut turn = app
-                                    .turn_wall()
+                                    .turn(())
                                     .expect("native retained response settlement");
                                 if let Some((endpoint, step)) = turn.step() {
                                     assert!(
@@ -964,12 +985,12 @@ fn cid_and_path_publication_keep_original_owners() {
                                     let _ = turn.finish().expect("finish retained response");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("native retained response wait");
                             }
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native session retirement")
                     .expect("native partial response application");

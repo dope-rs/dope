@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use dope_core::{
     driver::{
         self, life,
@@ -25,10 +26,10 @@ unsafe impl<'d, ID: route::App> raw::App<'d> for Capture<'_, 'd, ID> {
     const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
     fn dispatch<'event>(
         this: Pin<&mut Self>,
-        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: driver::schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         assert!(
             this.done
                 .replace(Some(event.into_event().into_inner()))
@@ -99,11 +100,10 @@ where
     Q: dope_core::executor::Startup,
 {
     let timeout = std::time::Duration::from_secs(1);
-    app.drive_for(timeout, Ready)
-        .expect("descriptor retirement");
+    app.drive_on(timeout, Ready).expect("descriptor retirement");
     let peer = std::net::TcpStream::connect(address).expect("peer");
     peer.set_nonblocking(true).expect("nonblocking peer");
-    let done = match app.drive_for(timeout, Next(done)).expect("native accept") {
+    let done = match app.drive_on(timeout, Next(done)).expect("native accept") {
         io::event::Kind::Accept(done) => Some(done),
         _ => None,
     }
@@ -173,13 +173,13 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Accepted<'_, 'd> {
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: dope_core::driver::schedule::Turn<'_, 'd>,
         _: &mut dope_core::driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             dope_core::io::event::Selected::Accept(member) => member,
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
         assert!(this.flight.matches(member.get().token()));
         let (done, _) = member.take();

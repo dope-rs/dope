@@ -104,7 +104,7 @@ fn retains_stage_receipt() {
                     next,
                 },
                 TIMEOUT,
-                |app| app.run_for(TIMEOUT).map(|_| ()),
+                |app| app.run(TIMEOUT).map(|_| ()),
             )
             .expect("session finish")
             .expect("application finish");

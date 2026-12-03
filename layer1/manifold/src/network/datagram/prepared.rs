@@ -11,25 +11,18 @@ use dope_core::{
         },
         storage::Resident,
     },
-    io::{
-        datagram::Lease,
-        socket::{self, install::Install},
-    },
+    io::socket::{self, install::Install},
 };
 use o3::buffer::{self, pool, resident::Budget};
 
 use crate::{
     app::creation,
     network::datagram::{
-        self, packet, send,
+        self, Source, packet,
+        send::{self, flights},
         socket::{receive, sender},
     },
 };
-
-pub enum Source<'g> {
-    Bind(net::SocketAddr),
-    Adopt(Lease<'g>),
-}
 
 /// Driver-bound resources awaiting their one socket binding.
 #[must_use = "prepared datagram resources must be consumed by one socket"]
@@ -46,7 +39,7 @@ pub struct Prepared<
             <ID as route::Materialize<Send>>::With,
         ),
         2,
-        send::flights::Backing<'d, B, M>,
+        flights::Backing<'d, B, M>,
     >,
     pub(in crate::network::datagram) retention: packet::Retainer<'d>,
 }
@@ -74,7 +67,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
             ),
             Source::Adopt(lease) => Install::adopt_routed(route.driver(), lease),
         };
-        let (fixed_fd, bound_addr) = bound
+        let (fixed_fd, addr) = bound
             .map_err(dope_net::BindingError::Bootstrap)
             .map_err(creation::Error::Binding)?;
         let target = fixed_fd
@@ -82,7 +75,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
             .targets()
             .bind(datagram::RECV_ARM_TAG, route::Epoch::INITIAL);
         let claim = route.into_claim();
-        let floor = claim.next_generation();
+        let floor = claim.next_epoch();
         let binding = claim.store(fixed_fd);
         let flights = driver
             .storage()
@@ -95,7 +88,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
             recv_flights: recv,
             sender: self.sender.commit(send, floor),
             binding,
-            bound_addr,
+            bound_addr: addr,
             priority: datagram::Step::Application,
         })
     }

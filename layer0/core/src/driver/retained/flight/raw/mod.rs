@@ -9,7 +9,7 @@ use crate::driver::{self, retained::flight};
 
 /// Prepares this driver's arena while retaining its exclusive preparation loan.
 pub(in crate::driver) fn prepare<'a, 'd, Tags, const GROUPS: usize, B>(
-    local: &'a mut driver::life::Local<'d>,
+    local: &'a mut driver::Local<'d>,
     need: flight::Need<Tags, GROUPS, B>,
 ) -> Result<flight::Prepared<'a, 'd, Tags, GROUPS, B>, alloc::Error> {
     // SAFETY: this consumed Context exclusively lends preparation for 'a.

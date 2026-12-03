@@ -1,37 +1,52 @@
 use std::{marker, mem, pin, time};
 
-use dope_sys::engine;
+#[cfg(target_os = "linux")]
+use crate::{Backend, ring::cqe::Envelope};
+#[cfg(target_os = "macos")]
+use dope_sys::io::reactor::ready::{self, Backend as _};
 #[cfg(target_os = "macos")]
 use dope_sys::memory::Context as _;
+use dope_sys::{engine, engine::register};
+#[cfg(target_os = "linux")]
+use dope_sys::{
+    engine::ring::{Backend as _, Context},
+    io::{
+        reactor::submit::{self, Control, Poll as _, Ready as _},
+        socket::option::tuning::Quiesce as _,
+    },
+    ring::{
+        enter,
+        ready::{Complete as _, Ready as _},
+    },
+    table::token::Codec as _,
+};
 use finish::Finish;
+use native::drain;
+#[cfg(target_os = "linux")]
+use native::host::Host;
 use o3::base::{
     cell::{brand, region},
     marker::ThreadBound,
 };
-#[cfg(target_os = "macos")]
-use o3::{buffer, buffer::storage::provided::fixed};
-use state::scope;
+#[cfg(target_os = "linux")]
+use o3::mem::slot;
+use recovery::Cause;
 
 use crate::{
-    Engine, driver,
+    completion, driver,
+    driver::{Local, Native},
     driver::{
-        result::poll,
+        result::{poll, poll::fault},
         retained::flight::cancel,
         route::{self, kind},
     },
     driver::{
-        retained::flight,
-        route::lease::Registry,
-        schedule,
-        schedule::state,
-        storage,
-        storage::{resident, resident::Alloc},
+        retained::flight, route::lease::Registry, schedule, schedule::state, storage,
+        storage::resident,
     },
-    io,
-    io::event::{
-        batch,
-        net::{accept, recv},
-    },
+    executor::{self, drive, drive::turn::scope::Boot, session},
+    io::event::{batch, net::accept},
+    io::{self, transfer},
 };
 
 pub mod creation;
@@ -40,11 +55,6 @@ pub mod finish;
 pub(crate) mod native;
 pub mod recovery;
 
-#[cfg(target_os = "linux")]
-type Native<'d> = &'d mut Engine;
-#[cfg(target_os = "macos")]
-type Native<'d> = fixed::Loan<'d, Engine>;
-
 /// Application completions still require ordinary driver dispatch before startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Busy;
@@ -52,24 +62,10 @@ pub struct Busy;
 /// Owner-bound primitives for generated installation roots.
 pub mod raw;
 
-/// Mutable driver-local authority owned by one generative scope.
-pub struct Local<'d> {
-    pub(crate) driver: driver::Reference<'d>,
-    pub(crate) backend: Native<'d>,
-    pub(in crate::driver) retry: bool,
-    pub(crate) flights: &'d flight::Arena,
-    pub(in crate::driver) resident: Alloc<'d>,
-    pub(in crate::driver) routes: Registry,
-    pub(crate) region: (
-        region::Token<region::Identity<'d>>,
-        region::Token<region::Identity<'d, 1>>,
-    ),
-}
-
 /// Generation-owned source and the policy responsible for its transitions.
 pub struct Lifecycle<'d, Report> {
     pub(crate) local: Local<'d>,
-    pub(crate) source: Option<dope_sys::engine::register::Source<'d>>,
+    pub(crate) source: Option<register::Source<'d>>,
     pub(crate) resuming: bool,
     pub(crate) pending: bool,
     pub(crate) report: &'d mut Report,
@@ -115,20 +111,12 @@ impl<'d, Report: io::Report> Lifecycle<'d, Report> {
         });
     }
 
-    /// Releases the exact receive owner before reporting its completed length.
-    pub fn reclaim(&mut self, done: recv::Data<'d, impl route::Selection>) {
-        let (target, flow, buffer) = done.into_parts();
-        let result = Ok(buffer.len());
-        drop(buffer);
-        self.receive_result(target, flow, result);
-    }
-
     /// Reports one already classified receive control or released data prefix.
-    pub fn receive_result(
+    pub fn received(
         &mut self,
         target: route::Erased<'d, kind::Recv, impl route::Selection>,
         flow: batch::Flow,
-        result: Result<io::transfer::Len, crate::Errno>,
+        result: Result<transfer::Len, crate::Errno>,
     ) {
         self.report.report(io::Reclaimed::RecvRoute {
             target: target.into_token(),
@@ -136,26 +124,25 @@ impl<'d, Report: io::Report> Lifecycle<'d, Report> {
             flow,
         });
     }
-}
-impl<'d, Report: io::Report> Lifecycle<'d, Report> {
-    pub fn commit(&mut self, work: scope::Reactor<'_, 'd>) -> Result<poll::Commit, poll::Error> {
+
+    pub fn commit(&mut self, work: state::Reactor<'_, 'd>) -> Result<poll::Commit, poll::Error> {
         work.reclaim(self);
         let retry = self.local.retry;
         let owner = self.driver_ref();
         #[cfg(target_os = "linux")]
         let pending = {
             use dope_sys::{
-                engine::ring::Backend as _, io::reactor::submit::Queue as _,
+                engine::ring::{Backend as _, Context},
+                io::reactor::submit::Queue as _,
                 ring::ready::Ready as _,
             };
             drop(work.quota);
             let backend = &mut *self.local.backend;
-            let busy =
-                retry
-                    || owner.has_deferred()
-                    || <crate::ring::cqe::Tuning as dope_uring::Progress<
-                        crate::ring::cqe::Token,
-                    >>::has_pending(backend.tuning());
+            let busy = retry
+                || owner.has_deferred()
+                || dope_uring::Progress::<<Host<Backend> as Context>::Token>::has_pending(
+                    backend.tuning(),
+                );
             backend.ring().commit().map_err(poll::Error::from_backend)?;
             busy || !backend.ring().submission().is_empty()
         };
@@ -185,7 +172,7 @@ impl<'d, Report: io::Report> Lifecycle<'d, Report> {
 
     pub fn wait(
         &mut self,
-        work: scope::Reactor<'_, 'd>,
+        work: state::Reactor<'_, 'd>,
         timeout: Option<time::Duration>,
     ) -> Result<(), poll::Error> {
         work.reclaim(self);
@@ -200,12 +187,184 @@ impl<'d, Report: io::Report> Lifecycle<'d, Report> {
         self.local.retry = false;
         Ok(())
     }
+
+    pub(crate) fn retire(&mut self) {
+        while let Some(pending) = self.local.driver.descriptors().retirement().pending() {
+            if pending.submit(self).is_pending() {
+                break;
+            }
+        }
+    }
+
+    fn completions(&mut self) -> Result<(), fault::Fault> {
+        let mut first = None;
+        loop {
+            #[cfg(target_os = "linux")]
+            let result = {
+                let mut storage = mem::MaybeUninit::uninit();
+                let mut packet =
+                    match Envelope::next(slot::raw::Vacant::new(&mut storage), &mut self.local) {
+                        Some(Some(packet)) => packet,
+                        Some(None) => continue,
+                        None => break,
+                    };
+                completion::reclaim(self, packet.get_mut())
+            };
+            #[cfg(target_os = "macos")]
+            let result = {
+                let Some(entry) = self.local.backend.next() else {
+                    break;
+                };
+                completion::reclaim(self, entry)
+            };
+            if let Err(cause) = result {
+                first.get_or_insert(cause);
+                self.report.report(io::Reclaimed::Fault(cause));
+            }
+        }
+        match first {
+            None => Ok(()),
+            Some(cause) => Err(cause),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn acquired(&mut self) -> Result<(), Cause> {
+        self.local.backend.ring().acquire();
+        loop {
+            if let Err(cause) = self.completions() {
+                self.local.backend.ring().publish();
+                return Err(Cause::Completion(cause));
+            }
+            if self.local.backend.ring().refresh().get() == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain(&mut self) -> Result<(), Cause> {
+        loop {
+            self.acquired()?;
+            match self.local.backend.ring().advance().map_err(Cause::file)? {
+                enter::Progress::Entered => continue,
+                enter::Progress::Idle => {
+                    if !self.local.flights.is_pending() {
+                        return Ok(());
+                    }
+                }
+            }
+            self.local
+                .backend
+                .ring()
+                .try_wait(None)
+                .map_err(Cause::file)?;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_stop(&mut self) -> Result<(), Cause> {
+        dope_uring::Progress::<<Host<Backend> as Context>::Token>::cancel_all(
+            self.local.backend.tuning(),
+        );
+        self.local.backend.ring().submit().map_err(Cause::file)?;
+        self.local
+            .backend
+            .ring()
+            .cancel_all()
+            .map_err(Cause::file)?;
+        self.drain()?;
+        if !self.local.backend.tuning().is_quiescent() {
+            return Err(Cause::Tuning);
+        }
+        self.try_reap()
+    }
+
+    fn try_reap(&mut self) -> Result<(), Cause> {
+        #[cfg(target_os = "linux")]
+        {
+            loop {
+                self.retire();
+                self.local.backend.ring().submit().map_err(Cause::file)?;
+                self.drain()?;
+                let files = self.local.driver.descriptors().retirement();
+                if files.has_inflight() {
+                    self.local
+                        .backend
+                        .ring()
+                        .try_wait(None)
+                        .map_err(Cause::file)?;
+                    continue;
+                }
+                if !files.has_pending() {
+                    break;
+                }
+            }
+            self.local.backend.ring().flush();
+            if self.local.backend.tuning().is_quiescent() {
+                Ok(())
+            } else {
+                Err(Cause::Tuning)
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let reactor = match self.local.backend.quiesce() {
+                Ok(()) => None,
+                Err(ready::Failures { first, rest }) => {
+                    self.report
+                        .report(io::Reclaimed::Reactor(poll::Cause::from(first)));
+                    for cause in rest.into_iter().flatten() {
+                        self.report
+                            .report(io::Reclaimed::Reactor(poll::Cause::from(cause)));
+                    }
+                    Some(first)
+                }
+            };
+            let done = self.completions().err();
+            match (reactor, done) {
+                (None, None) => {
+                    self.retire();
+                    Ok(())
+                }
+                (None, Some(cause)) => Err(Cause::Completion(cause)),
+                (Some(cause), done) => Err(Cause::Reactor {
+                    cause: poll::Cause::from(cause),
+                    completion: done,
+                }),
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        native::Access::new(&mut self.local).reclaim(usize::MAX);
+        drain::routes(&mut self.local);
+        #[cfg(target_os = "linux")]
+        let result = self.try_stop();
+        #[cfg(target_os = "macos")]
+        let result = self.try_reap();
+        if let Err(cause) = result {
+            recovery::terminate(cause);
+        }
+        self.local.flights.finish();
+    }
+
+    fn suspend(&mut self) {
+        self.resuming = true;
+        self.stop();
+    }
+}
+
+struct Key<'app, 'd: 'app, D> {
+    anchor: raw::Anchor<'app>,
+    driver: marker::PhantomData<*mut &'d ()>,
+    owner: marker::PhantomData<*mut D>,
 }
 
 /// Owns one native generation and every authority lent while it is running.
 pub struct Core<'env: 'd, 'd, Q, Report> {
     pub(crate) lifecycle: Lifecycle<'d, Report>,
-    pub(crate) work: schedule::state::Core<'d>,
+    pub(crate) work: state::Core<'d>,
     pub(crate) token: region::Token<brand::Identity<'d>>,
     pub(crate) pending: Option<io::Event<'d>>,
     pub(crate) source: &'d Q,
@@ -213,6 +372,84 @@ pub struct Core<'env: 'd, 'd, Q, Report> {
 }
 
 impl<'env: 'd, 'd, Q, Report: io::Report> Core<'env, 'd, Q, Report> {
+    pub(crate) fn install<'app, D>(
+        &'app mut self,
+        start: schedule::clock::Sample,
+        backing: pin::Pin<&'app executor::raw::Backing<'d, D>>,
+    ) -> session::App<'app, 'env, 'd, D, Report, Q>
+    where
+        'd: 'app,
+        D: executor::raw::App<'d>,
+    {
+        let (token, driver, schedule) = self.split();
+        schedule.sample(start);
+        let stored = backing.pin();
+        let key: Key<'app, 'd, D> = Key {
+            anchor: raw::Anchor::new(),
+            driver: marker::PhantomData,
+            owner: marker::PhantomData,
+        };
+        let mut install = Install::new(key, driver.driver_ref());
+        D::install(token.pin_mut(stored).project().app, install.reborrow());
+        session::App {
+            core: self,
+            stored,
+            install,
+        }
+    }
+
+    /// # Safety
+    /// Resume only the exact stopped head and plan returned by child native finish.
+    pub(crate) unsafe fn resume<'app, D>(
+        &'app mut self,
+        backing: pin::Pin<&'app executor::raw::Backing<'d, D>>,
+    ) -> session::App<'app, 'env, 'd, D, Report, Q>
+    where
+        'd: 'app,
+        D: executor::raw::App<'d>,
+    {
+        let stored = backing.pin();
+        let driver = self.driver_ref();
+        let key: Key<'app, 'd, D> = Key {
+            anchor: raw::Anchor::new(),
+            driver: marker::PhantomData,
+            owner: marker::PhantomData,
+        };
+        // SAFETY: child native finish ended the loans of this exact stopped parent.
+        unsafe { D::released(self.token.pin_mut(stored).project().app) };
+        let install = Install::new(key, driver);
+        session::App {
+            core: self,
+            stored,
+            install,
+        }
+    }
+
+    pub(crate) fn shutdown<'app, D>(
+        app: &mut session::App<'app, 'env, 'd, D, Report, Q>,
+        start: schedule::clock::Sample,
+    ) where
+        'd: 'app,
+        D: executor::raw::App<'d>,
+    {
+        let (token, driver, schedule) = app.core.split();
+        let turn = schedule.begin_at(start);
+        let mut owner = token.pin_mut(app.stored).project().app;
+        // SAFETY: the generative client body ended before shutdown of its owner.
+        unsafe { D::released(owner.as_mut()) };
+        D::shutdown(owner, turn.turn(), driver);
+    }
+
+    pub fn drive<R>(&mut self, root: R) -> Result<R::Output, drive::Error>
+    where
+        R: executor::boot::Root<'d>,
+        Q: executor::Startup,
+    {
+        let observer = self.source;
+        let state = Boot::try_new(self).map_err(drive::Error::from);
+        drive::block::run_boot(state, root, observer)
+    }
+
     pub fn driver(&mut self) -> &mut Local<'d> {
         &mut self.lifecycle.local
     }
@@ -230,7 +467,7 @@ impl<'env: 'd, 'd, Q, Report: io::Report> Core<'env, 'd, Q, Report> {
     ) -> (
         &mut region::Token<brand::Identity<'d>>,
         &mut Lifecycle<'d, Report>,
-        &mut schedule::state::Core<'d>,
+        &mut state::Core<'d>,
     ) {
         (&mut self.token, &mut self.lifecycle, &mut self.work)
     }
@@ -244,36 +481,34 @@ impl<'env: 'd, 'd, Q, Report: io::Report> Core<'env, 'd, Q, Report> {
     }
 
     pub fn quiesce(&mut self) {
-        self.lifecycle.suspend_native();
-        self.lifecycle.resume_native();
+        self.lifecycle.suspend();
+        self.rearm();
     }
 
     pub(crate) fn finish<'app, H, T>(
-        &mut self,
+        app: session::App<'app, 'env, 'd, H::Joined<T>, Report, Q>,
         forced: bool,
-        stored: pin::Pin<
-            &'app region::Value<
-                brand::Identity<'d>,
-                crate::executor::raw::Stored<
-                    H::Joined<T>,
-                    <H::Joined<T> as crate::executor::raw::Layout<'d>>::ParkPlan,
-                >,
-            >,
-        >,
-        install: Install<'app, 'd>,
     ) -> (H::Retired, Option<dope_sys::Errno>)
     where
         'd: 'app,
         H: crate::topology::lending::raw::Head<'d>,
         T: crate::executor::raw::App<'d>,
     {
-        self.pending = None;
-        let mut finish = Finish::new(&mut self.lifecycle, forced);
-        let output =
-            crate::executor::raw::retire::<H, T>(stored, install, &mut self.token, &mut finish);
-        let disarm = finish.disarm_error();
-        finish.resume();
-        (output, disarm)
+        let session::App {
+            core,
+            stored,
+            install,
+        } = app;
+        core.pending = None;
+        let result = {
+            let mut finish = Finish::new(&mut core.lifecycle, forced);
+            let stored = core.token.pin_mut(stored).project();
+            // SAFETY: the sole stopped App consumed its root and Install after native suspension.
+            let output = unsafe { H::retire::<T>(stored.app, install, &mut finish, stored.park) };
+            (output, finish.disarm_error())
+        };
+        core.rearm();
+        result
     }
 
     fn run_storage<S, I, F, R, E, Reject>(
@@ -321,9 +556,80 @@ impl<'env: 'd, 'd, Q, Report: io::Report> Core<'env, 'd, Q, Report> {
         if mem::take(&mut self.lifecycle.pending) {
             self.lifecycle.report.report(io::Reclaimed::Shutdown);
         }
-        self.lifecycle.stop_native();
-        self.lifecycle.reap_native();
+        self.lifecycle.stop();
+        self.reap();
         epochs::Closed { _seal: () }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_rearm(&mut self) -> Result<(), Cause> {
+        'retire: loop {
+            self.lifecycle.retire();
+            self.lifecycle
+                .local
+                .backend
+                .ring()
+                .submit()
+                .map_err(Cause::file)?;
+            loop {
+                self.lifecycle.acquired()?;
+                let source = self.lifecycle.source;
+                let files = self.lifecycle.local.driver.descriptors().retirement();
+                let flights = self.lifecycle.local.flights;
+                let (ring, tuning) = self.lifecycle.local.backend.split();
+                let Some(vacancy) = ring.try_idle().map_err(Cause::file)? else {
+                    continue;
+                };
+                if flights.is_pending() {
+                    drop(vacancy);
+                    ring.try_wait(None).map_err(Cause::file)?;
+                    continue;
+                }
+                if files.has_inflight() {
+                    drop(vacancy);
+                    ring.try_wait(None).map_err(Cause::file)?;
+                    continue 'retire;
+                }
+                if files.has_pending() {
+                    continue 'retire;
+                }
+                if !tuning.is_quiescent() {
+                    return Err(Cause::Tuning);
+                }
+                if let Some(source) = source {
+                    let entry = <Backend as Control>::Poll::new(
+                        source,
+                        <Host<Backend> as Context>::Token::shutdown(),
+                    );
+                    // SAFETY: this generation retains the exact descriptor; the idle ring owns
+                    // this vacancy, and no SQPOLL can submit before the owned next poll.
+                    unsafe { submit::raw::Vacancy::borrow(vacancy, entry.entry()) }.push();
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        native::Access::new(&mut self.lifecycle.local).reclaim(usize::MAX);
+        drain::routes(&mut self.lifecycle.local);
+        if let Err(cause) = self.lifecycle.try_reap() {
+            recovery::terminate(cause);
+        }
+        self.lifecycle.local.flights.finish();
+    }
+
+    fn rearm(&mut self) {
+        native::Access::new(&mut self.lifecycle.local).reclaim(usize::MAX);
+        drain::routes(&mut self.lifecycle.local);
+        #[cfg(target_os = "linux")]
+        let result = self.try_rearm();
+        #[cfg(target_os = "macos")]
+        let result = self.lifecycle.try_reap();
+        if let Err(cause) = result {
+            recovery::terminate(cause);
+        }
+        self.lifecycle.resuming = false;
     }
 }
 
@@ -361,7 +667,7 @@ impl<'env, Q, Report: io::Report> Root<'_, 'env, Q, Report> {
             region: regions,
         };
         Core {
-            work: schedule::state::Core::new(local.driver),
+            work: state::Core::new(local.driver),
             lifecycle: Lifecycle {
                 local,
                 source: self.source.descriptor(),
@@ -405,3 +711,9 @@ const _: () = {
     assert!(mem::size_of::<Install<'static, 'static>>() == 0);
     assert!(mem::align_of::<Install<'static, 'static>>() == 1);
 };
+
+unsafe impl<'app, 'd: 'app, D> raw::Root<'app> for Key<'app, 'd, D> {
+    fn anchor(self) -> raw::Anchor<'app> {
+        self.anchor
+    }
+}

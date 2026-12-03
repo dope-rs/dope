@@ -1,14 +1,11 @@
 //! Demand-backed packet recovery journals.
 
-pub(in crate::conn) use pools::Pools;
-pub(in crate::conn::output) use table::try_loss;
-pub(in crate::conn) use table::{Table, try_ack};
 pub(in crate::conn::output) use window::Window;
 
 pub(super) mod controls;
 pub(in crate::conn::output) mod stack;
 pub(in crate::conn) mod streams;
-pub(in crate::conn::output) mod table;
+pub(in crate::conn) mod table;
 
 pub(in crate::conn) mod pools;
 mod window;
@@ -19,9 +16,9 @@ use std::{mem, num::NonZero, time};
 
 /// Carrier upper bounds derived from one bounded packet plan.
 #[derive(Clone, Copy)]
-pub(in crate::conn::output) struct Demand {
-    pub(in crate::conn::output) controls: Count,
-    pub(in crate::conn::output) streams: Count,
+pub(in crate::conn) struct Demand {
+    pub(in crate::conn) controls: Count,
+    pub(in crate::conn) streams: Count,
 }
 
 #[derive(Clone, Copy)]
@@ -103,11 +100,11 @@ impl Transmission {
         self.0 & Self::IN_FLIGHT != 0
     }
 
-    pub(in crate::conn::output) fn has_ack_after(self) -> bool {
+    pub(in crate::conn::output) fn has_after(self) -> bool {
         self.0 & Self::ACK_AFTER != 0
     }
 
-    pub(in crate::conn::output::journals) fn set_ack_after(&mut self) {
+    pub(in crate::conn::output::journals) fn mark_after(&mut self) {
         self.0 |= Self::ACK_AFTER;
     }
 }

@@ -5,7 +5,7 @@ use dope_sys::{
     io::{
         reactor::retry::{self, Attempt},
         socket,
-        socket::{Socket as _, msg::Header},
+        socket::{msg::Header, option::Source as _},
     },
     kernel,
 };

@@ -170,7 +170,7 @@ fn reject_reuses_slot() {
                                 .expect("retirement wait");
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native retirement")
                     .expect("application");

@@ -1,3 +1,5 @@
+use dope_core::{Backend, dope_sys::io::socket::option::Source as _};
+use dope_test::harness::peer::Error;
 pub mod common;
 
 use common::manifold::listener::reached;
@@ -9,74 +11,76 @@ use common::{
         Ingress, Observation, Probe, Scoped,
         wire::{self, Event, Fault, Mode, Wire},
     },
-    scenario::case::listener::Listener,
+    scenario::case::Listener,
 };
 use dope_manifold::{
     app::{env::Bundle, receive},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
+use dope_test::fibers;
 use dope_test::harness::{
     GUARD,
     peer::{Half, Peer},
     signals::{Gate, Progress as _},
 };
 
-fn terminal(event: Observation<'_>) {
-    use dope_manifold::network::listener::conn::{Failure, write};
-    assert!(match event {
-        Observation::Deadline(armed) => armed.is_ok(),
-        Observation::Write(result) => matches!(result, Ok(())),
-        Observation::Owned(result) => result.is_ok(),
-        Observation::Replay => true,
-        Observation::Failure(cause) => matches!(
-            cause,
-            Some(Failure::Write(write::body::Failure::Capacity(
-                write::Reject::Header
-            )))
-        ),
-    });
-}
-
 #[test]
 fn keeps_write_failure() {
+    use dope_manifold::network::listener::conn::{Failure, write, write::body};
     let rejected = Gate::new();
     let retired = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
-    let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let (logic, wiring) = (
         Probe::<_> {
             close: Gate::new(),
             retired: retired.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Rejected(rejected.clone()),
-            observe: terminal,
+            observe: |event: Observation<'_>| {
+                assert!(matches!(
+                    event,
+                    Observation::Failure(Some(Failure::Write(body::Failure::Capacity(
+                        write::Reject::Header
+                    ))))
+                ))
+            },
         },
         Rc::clone(&wire),
     );
-    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
-        |case| {
-            let peer = Peer::at(case.inspect().local_addr())
-                .try_connect()
-                .expect("peer");
-            peer.write_all(b"reject").expect("write trigger");
-            reached(
-                dope_test::fibers::TEST.try_wait(case, &rejected, 1),
-                rejected.hits(),
-                1,
-            );
-            assert_eq!(retired.hits(), 0);
-            Peer::try_reset(peer).expect("reset rejected connection");
-            reached(
-                dope_test::fibers::TEST.try_wait(case, &retired, 1),
-                retired.hits(),
-                1,
-            );
-        },
-    );
+    {
+        let reports = setup
+            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    let peer = Peer::at(case.inspect().local_addr())
+                        .try_connect()
+                        .expect("peer");
+                    peer.write_all(b"reject").expect("write trigger");
+                    reached(
+                        fibers::TEST.try_wait(case, &rejected, 1),
+                        rejected.hits(),
+                        1,
+                    );
+                    assert_eq!(retired.hits(), 0);
+                    Backend::reset::<Error>(peer).expect("reset rejected connection");
+                    reached(fibers::TEST.try_wait(case, &retired, 1), retired.hits(), 1);
+                },
+                |native| {
+                    native
+                        .expect("native lifecycle")
+                        .expect("application lifecycle")
+                },
+            )
+            .expect("listener layout");
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
 }
 
 #[test]
@@ -85,46 +89,59 @@ fn hard_abort_wins() {
     let done = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
-    let scenario_listener = Listener::<receive::Coupled>::new::<4>(Default::default());
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::<receive::Coupled>::new::<4>(Default::default());
+    let (logic, wiring) = (
         Probe::<_> {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Fail,
-            observe: terminal,
+            observe: |event: Observation<'_>| {
+                assert!(matches!(
+                    event,
+                    Observation::Deadline(Ok(()))
+                        | Observation::Write(Ok(()))
+                        | Observation::Owned(Ok(()))
+                        | Observation::Replay
+                ))
+            },
         },
         Rc::clone(&wire),
     );
-    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
-        |case| {
-            Peer::at(case.inspect().local_addr())
-                .with(
-                    |stream| Half::try_run(stream, b"abort before eof observation"),
-                    |peer| {
-                        reached(
-                            dope_test::fibers::TEST.try_wait(case, &close, 1),
-                            close.hits(),
-                            1,
-                        );
-                        reached(
-                            dope_test::fibers::TEST.try_wait(case, &done, 1),
-                            done.hits(),
-                            1,
-                        );
-                        assert!(
-                            peer.finish()
-                                .expect("peer finish")
-                                .expect("peer I/O")
-                                .is_empty()
-                        );
-                    },
-                )
-                .expect("peer spawn");
-        },
-    );
+    {
+        let reports = setup
+            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    Peer::at(case.inspect().local_addr())
+                        .with(
+                            |stream| Half::try_run(stream, b"abort before eof observation"),
+                            |peer| {
+                                reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
+                                reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                                assert!(
+                                    peer.finish()
+                                        .expect("peer finish")
+                                        .expect("peer I/O")
+                                        .is_empty()
+                                );
+                            },
+                        )
+                        .expect("peer spawn");
+                },
+                |native| {
+                    native
+                        .expect("native lifecycle")
+                        .expect("application lifecycle")
+                },
+            )
+            .expect("listener layout");
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
     wire.check();
     assert_eq!(wire.eof_count(), 0);
     assert!(
@@ -144,43 +161,56 @@ fn app_failure_wins() {
     let done = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::CleanOnData));
-    let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let (logic, wiring) = (
         Probe::<_> {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Fail,
-            observe: terminal,
+            observe: |event: Observation<'_>| {
+                assert!(matches!(
+                    event,
+                    Observation::Deadline(Ok(()))
+                        | Observation::Write(Ok(()))
+                        | Observation::Owned(Ok(()))
+                        | Observation::Replay
+                ))
+            },
         },
         Rc::clone(&wire),
     );
-    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
-        |case| {
-            Peer::at(case.inspect().local_addr())
-                .exchange(b"clean terminal application failure".to_vec(), |peer| {
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &close, 1),
-                        close.hits(),
-                        1,
-                    );
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &done, 1),
-                        done.hits(),
-                        1,
-                    );
-                    assert!(
-                        peer.finish()
-                            .expect("peer finish")
-                            .expect("peer I/O")
-                            .is_empty()
-                    );
-                })
-                .expect("peer spawn");
-        },
-    );
+    {
+        let reports = setup
+            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    Peer::at(case.inspect().local_addr())
+                        .exchange(b"clean terminal application failure".to_vec(), |peer| {
+                            reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
+                            reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                            assert!(
+                                peer.finish()
+                                    .expect("peer finish")
+                                    .expect("peer I/O")
+                                    .is_empty()
+                            );
+                        })
+                        .expect("peer spawn");
+                },
+                |native| {
+                    native
+                        .expect("native lifecycle")
+                        .expect("application lifecycle")
+                },
+            )
+            .expect("listener layout");
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
     wire.check();
     assert!(
         events.take().as_slice()
@@ -199,32 +229,49 @@ fn keeps_accept_failure() {
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::CleanOnData));
     let cause = receive::Failure::ParseCapacity;
-    let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let (logic, wiring) = (
         Probe::<_> {
             close: Gate::new(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::AcceptFailure(cause),
-            observe: terminal,
+            observe: |event: Observation<'_>| {
+                assert!(matches!(
+                    event,
+                    Observation::Deadline(Ok(()))
+                        | Observation::Write(Ok(()))
+                        | Observation::Owned(Ok(()))
+                        | Observation::Replay
+                ))
+            },
         },
         Rc::clone(&wire),
     );
-    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
-        |case| {
-            let peer = Peer::at(case.inspect().local_addr())
-                .try_read(GUARD)
-                .expect("peer");
-            reached(
-                dope_test::fibers::TEST.try_wait(case, &done, 1),
-                done.hits(),
-                1,
-            );
-            assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
-        },
-    );
+    {
+        let reports = setup
+            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    let peer = Peer::at(case.inspect().local_addr())
+                        .try_read(GUARD)
+                        .expect("peer");
+                    reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                    assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
+                },
+                |native| {
+                    native
+                        .expect("native lifecycle")
+                        .expect("application lifecycle")
+                },
+            )
+            .expect("listener layout");
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
     wire.check();
     assert!(events.take().as_slice() == [Event::Close, Event::Application(cause), Event::Retired,]);
 }
@@ -238,37 +285,53 @@ fn drains_scoped_tail() {
         Rc::clone(&events),
         Mode::FailOnData { closing: false },
     ));
-    let scenario_listener = Listener::<receive::Scoped>::new::<4>(Default::default());
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::<receive::Scoped>::new::<4>(Default::default());
+    let (logic, wiring) = (
         Scoped {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
-            observe: terminal,
+            observe: |event: Observation<'_>| {
+                assert!(matches!(
+                    event,
+                    Observation::Deadline(Ok(()))
+                        | Observation::Write(Ok(()))
+                        | Observation::Owned(Ok(()))
+                        | Observation::Replay
+                ))
+            },
         },
         Rc::clone(&wire),
     );
-    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
-        |case| {
-            Peer::at(case.inspect().local_addr())
-                .exchange(b"scoped terminal".to_vec(), |peer| {
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &close, 1),
-                        close.hits(),
-                        1,
-                    );
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &done, 1),
-                        done.hits(),
-                        1,
-                    );
-                    assert_eq!(peer.finish().expect("peer finish").expect("peer I/O"), b"!");
-                })
-                .expect("peer spawn");
-        },
-    );
+    {
+        let reports = setup
+            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    Peer::at(case.inspect().local_addr())
+                        .exchange(b"scoped terminal".to_vec(), |peer| {
+                            reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
+                            reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                            assert_eq!(
+                                peer.finish().expect("peer finish").expect("peer I/O"),
+                                b"!"
+                            );
+                        })
+                        .expect("peer spawn");
+                },
+                |native| {
+                    native
+                        .expect("native lifecycle")
+                        .expect("application lifecycle")
+                },
+            )
+            .expect("listener layout");
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
     wire.check();
     let events = events.take();
     let [
@@ -306,38 +369,54 @@ fn sends_control_first() {
                 closing: closing.is_some(),
             },
         ));
-        let scenario_listener = Listener::<receive::Coupled>::new::<4>(Default::default());
-        let (scenario_application, scenario_wire) = (
+        let setup = Listener::<receive::Coupled>::new::<4>(Default::default());
+        let (logic, wiring) = (
             Probe::<_> {
                 close: close.clone(),
                 retired: done.clone(),
                 events: Rc::clone(&events),
                 ingress: Ingress::Fail,
-                observe: terminal,
+                observe: |event: Observation<'_>| {
+                    assert!(matches!(
+                        event,
+                        Observation::Deadline(Ok(()))
+                            | Observation::Write(Ok(()))
+                            | Observation::Owned(Ok(()))
+                            | Observation::Replay
+                    ))
+                },
             },
             Rc::clone(&wire),
         );
-        scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
-            scenario_application,
-            scenario_wire,
-            |case| {
-                Peer::at(case.inspect().local_addr())
-                    .exchange(b"application abort".to_vec(), |peer| {
-                        reached(
-                            dope_test::fibers::TEST.try_wait(case, &close, 1),
-                            close.hits(),
-                            1,
-                        );
-                        reached(
-                            dope_test::fibers::TEST.try_wait(case, &done, 1),
-                            done.hits(),
-                            1,
-                        );
-                        assert_eq!(peer.finish().expect("peer finish").expect("peer I/O"), b"!");
-                    })
-                    .expect("peer spawn");
-            },
-        );
+        {
+            let reports = setup
+                .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
+                    logic,
+                    wiring,
+                    |case| {
+                        Peer::at(case.inspect().local_addr())
+                            .exchange(b"application abort".to_vec(), |peer| {
+                                reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
+                                reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                                assert_eq!(
+                                    peer.finish().expect("peer finish").expect("peer I/O"),
+                                    b"!"
+                                );
+                            })
+                            .expect("peer spawn");
+                    },
+                    |native| {
+                        native
+                            .expect("native lifecycle")
+                            .expect("application lifecycle")
+                    },
+                )
+                .expect("listener layout");
+            assert!(
+                reports.events().expect("reclaimed events").is_empty(),
+                "{reports:?}"
+            );
+        }
         wire.check();
         assert!(
             events.take().as_slice()
@@ -359,43 +438,56 @@ fn abandons_stalled_control() {
     let done = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::StallOnData));
-    let scenario_listener = Listener::<receive::Coupled>::new::<4>(Default::default());
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::<receive::Coupled>::new::<4>(Default::default());
+    let (logic, wiring) = (
         Probe::<_> {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Close,
-            observe: terminal,
+            observe: |event: Observation<'_>| {
+                assert!(matches!(
+                    event,
+                    Observation::Deadline(Ok(()))
+                        | Observation::Write(Ok(()))
+                        | Observation::Owned(Ok(()))
+                        | Observation::Replay
+                ))
+            },
         },
         Rc::clone(&wire),
     );
-    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
-        |case| {
-            Peer::at(case.inspect().local_addr())
-                .exchange(b"stalled terminal control".to_vec(), |peer| {
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &close, 1),
-                        close.hits(),
-                        1,
-                    );
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &done, 1),
-                        done.hits(),
-                        1,
-                    );
-                    assert!(
-                        peer.finish()
-                            .expect("peer finish")
-                            .expect("peer I/O")
-                            .is_empty()
-                    );
-                })
-                .expect("peer spawn");
-        },
-    );
+    {
+        let reports = setup
+            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    Peer::at(case.inspect().local_addr())
+                        .exchange(b"stalled terminal control".to_vec(), |peer| {
+                            reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
+                            reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                            assert!(
+                                peer.finish()
+                                    .expect("peer finish")
+                                    .expect("peer I/O")
+                                    .is_empty()
+                            );
+                        })
+                        .expect("peer spawn");
+                },
+                |native| {
+                    native
+                        .expect("native lifecycle")
+                        .expect("application lifecycle")
+                },
+            )
+            .expect("listener layout");
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
     wire.check();
     assert!(
         events.take().as_slice()

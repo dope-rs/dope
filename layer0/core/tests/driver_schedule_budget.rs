@@ -84,7 +84,7 @@ fn resume_refunds_delivery() {
                     },
                     |mut app| {
                         let first = app
-                            .drive_for(
+                            .drive_on(
                                 Duration::from_secs(1),
                                 Seen {
                                     count: &total,

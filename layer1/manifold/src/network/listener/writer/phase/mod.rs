@@ -248,7 +248,8 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
         deadlines,
         writes,
     } = this.owner;
-    let Some((mut round, flights, egress, runtime, pending)) = pool.ready_round() else {
+    let Some((mut round, flights, egress, runtime, pending)) = pending::Round::new(&mut **pool)
+    else {
         return;
     };
     while let Some((mut resident, mut recv)) = round.next(turn.reborrow().maint()) {
@@ -427,14 +428,6 @@ where
         );
         let gated = <A::Input as receive::Policy>::APPLICATION_GATED
             || <A::Input as receive::Policy>::EGRESS_COUPLED;
-        let enabled = gated && A::is_gated(&connection.state.conn);
-        let paused = enabled
-            && <A::Input as receive::Policy>::APPLICATION_GATED
-            && A::is_blocked(
-                app.as_ref(),
-                &connection.state.conn,
-                conn::Ref::new(&connection.control),
-            );
         let close = match unheld {
             Some(flow::Flow::Inflight) => Readiness::Waiting,
             _ => connection.close_due(gate),
@@ -448,17 +441,19 @@ where
             None => flow::unheld(&sending, send, queue.pending()),
         };
         let output = base.observe(&sending);
-        let held = enabled
-            && <A::Input as receive::Policy>::EGRESS_COUPLED
-            && !matches!(output, flow::Flow::Clear)
-            && !A::can_receive(
-                app.as_ref(),
-                &connection.state.conn,
-                conn::Ref::new(&connection.control),
-            );
+        let paused = gated && A::is_blocked(
+            app.as_ref(),
+            &connection.state.conn,
+            conn::Ref::new(&connection.control),
+            if matches!(output, flow::Flow::Clear) {
+                egress::Pending::Absent
+            } else {
+                egress::Pending::Present
+            },
+        );
         let retry = output.runnable(sending.is_waiting());
         let finish = matches!(output, flow::Flow::Clear) && close == Readiness::Due;
-        if paused || held {
+        if paused {
             let connection = &mut **resident.get_mut();
             if connection
                 .control
@@ -652,8 +647,8 @@ where
             scope.cancel_send();
             let body = scope.state.send.sent(scope.writes);
             writer::release(app.as_mut(), key, body, handler::Disposition::Sent);
-            if A::NOTIFY || A::DRAIN_NOTIFY {
-                handler::send::notify(app.as_mut(), app_state, scope, driver);
+            if A::NOTIFY {
+                A::send(app.as_mut(), app_state, scope, driver);
             }
             None
         }

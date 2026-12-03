@@ -2,7 +2,7 @@ pub mod common;
 
 use common::{
     driver::{support::Targets as _, tuning::Tuned},
-    rt::{Runtime, finish},
+    rt,
     wake::Seen,
 };
 use dope_core::{
@@ -11,7 +11,7 @@ use dope_core::{
         route::{FrameworkTag, KeyTag, Tag, kind},
         settings,
     },
-    executor::session,
+    executor::{Build as _, session::Session},
     io::{
         fd::handles::Descriptor,
         socket::{
@@ -21,24 +21,23 @@ use dope_core::{
         },
     },
 };
-use dope_test::{
-    reclaim::Reports,
-    scope::{Driver, Run},
-};
+use dope_test::reclaim::Reports;
 use o3::mem::slot;
-use std::{cell::Cell, mem::MaybeUninit, time::Duration};
+use std::{array, cell::Cell, mem::MaybeUninit, time::Duration};
 
 #[test]
 fn tracks_fixed_slots() {
     let setting = option::Buffer::try_from(4096_usize).expect("socket buffer size");
     let options = option::Set::new(Some(setting), None, None, None, None, None, None);
-    let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<0, 2>());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Driver::new(runtime.config()).run(
+    let config = rt::quic::<2, 8>().with_files(settings::FileSlots::fixed::<0, 2>());
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    ().run(
+        config,
         (),
-        Run::new(|_, mut session| {
-            let mut driver = session.driver();
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
             let flights = driver
                 .storage()
                 .try_flights(flight::Need::<KeyTag<1>>::new(
@@ -46,79 +45,82 @@ fn tracks_fixed_slots() {
                 ))
                 .expect("flight fixture")
                 .slots();
-            let sockets: [_; 2] = std::array::from_fn(|_| {
-                let (socket, _) =
-                    Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
-                        .expect("bound datagram socket");
+            let sockets: [_; 2] = array::from_fn(|_| {
+                let (socket, _) = Install::bind_udp(driver, common::LOCALHOST, common::DATAGRAM)
+                    .expect("bound datagram socket");
                 Descriptor::from(socket)
             });
             assert_ne!(sockets[0].index(), sockets[1].index());
-            let submissions = sockets.map(|socket| {
+            let issued = sockets.map(|socket| {
                 let index = socket.index();
                 let owner = driver.driver_ref().tuned_target::<KeyTag<1>>(index);
                 let target = owner.operation::<kind::Tuning>();
-                let tuning = Tuning::try_new(&mut driver, &flights, owner, socket, options)
+                let tuning = Tuning::try_new(driver, &flights, owner, socket, options)
                     .map_err(|rejected| rejected.into_parts().1)
                     .expect("tuning submission");
                 (index, target, tuning)
             });
-            let targets = submissions.each_ref().map(|(_, target, _)| *target);
-            let indices = submissions.each_ref().map(|(index, _, _)| *index);
+            let targets = issued.each_ref().map(|(_, target, _)| *target);
+            let indices = issued.each_ref().map(|(index, _, _)| *index);
             let mut places = [MaybeUninit::uninit(), MaybeUninit::uninit()];
-            let mut submissions = submissions.into_iter();
+            let mut issued = issued.into_iter();
             let mut pending = places.each_mut().map(|place| {
-                let (index, _, tuning) = submissions.next().expect("two fixed submissions");
+                let (index, _, tuning) = issued.next().expect("two fixed submissions");
                 match tuning {
                     Tuning::Applied(socket) => {
                         assert_eq!(socket.index(), index);
-                        Descriptor::close(socket, session.scope().lifecycle());
+                        Descriptor::close(socket, core.split().1);
                         None
                     }
                     Tuning::Pending(pending) => Some(slot::raw::Vacant::new(place).insert(pending)),
                 }
             });
             let expected = pending.iter().filter(|pending| pending.is_some()).count();
-            let mut done = [None, None];
+            let mut done = Ok([None, None]);
             let count = Cell::new(0);
-            let mut completion = session::Completion::new();
-            session
-                .with_app(
-                    &mut completion,
-                    Tuned {
-                        pending: &mut pending,
-                        targets,
-                        done: &mut done,
-                        count: &count,
-                    },
-                    |mut app| {
-                        app.drive_for(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected,
-                                first: None,
-                            },
-                        )
-                        .expect("fixed tuning completions");
-                    },
-                )
-                .expect("fixed tuning owner retirement");
+            Session::run(
+                core,
+                Tuned {
+                    pending: &mut pending,
+                    targets,
+                    done: &mut done,
+                    count: &count,
+                },
+                |app| {
+                    app.drive_on(
+                        Duration::from_secs(1),
+                        Seen {
+                            count: &count,
+                            expected,
+                            first: None,
+                        },
+                    )
+                    .expect("fixed tuning completions");
+                },
+            )
+            .expect("fixed tuning owner retirement");
+            let done = done
+                .as_mut()
+                .map_err(|event| {
+                    let token = event.token();
+                    (token.route(), token.slot(), token.epoch(), event.outcome())
+                })
+                .expect("matching tuning completion");
             assert_eq!(count.get(), expected);
             for ((pending, done), index) in pending.into_iter().zip(done).zip(indices) {
                 if let Some(pending) = pending {
                     assert_eq!(pending.fd().index(), index);
-                    let done = done.expect("typed tuning completion");
+                    let done = done.take().expect("typed tuning completion");
                     let (socket, outcome) = pending::Tuning::complete(pending, &done)
                         .ok()
                         .expect("matching batch authority");
                     assert_eq!(outcome, Ok(()));
                     assert_eq!(socket.index(), index);
-                    Descriptor::close(socket, session.scope().lifecycle());
+                    Descriptor::close(socket, core.split().1);
                 }
             }
-        }),
-        &mut reports,
-        finish,
+        },
+        |native| native.expect("native retirement"),
     );
     assert!(
         reports.events().expect("valid reclamation").is_empty(),

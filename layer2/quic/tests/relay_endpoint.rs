@@ -28,24 +28,26 @@ use dope_quic::{
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 
 use common::{
+    peer::Initial,
     recovery,
+    runtime::relay,
     routing::{CONFIG, Capture},
 };
 
 #[test]
-fn native_bind_precedes_application() {
+fn bind_precedes_app() {
     use dope::{core::io::socket::install, manifold::app::creation, net::BindingError};
     use endpoint::BindError;
-    use std::{io, net::UdpSocket};
+    use std::{io, net::{Ipv4Addr, UdpSocket}};
 
-    let occupied = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("reserve address");
+    let occupied = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve address");
     let address = occupied.local_addr().expect("reserved address");
     let tls = common::peer::raw(0x38)
         .expect("identity")
         .0
         .server()
         .expect("server TLS");
-    let attempt = |application: Result<(), &'static str>| {
+    let attempt = |app: Result<(), &'static str>| {
         let plan = server::Plan::<0, receive::Copied>::new(
             address,
             tls.clone(),
@@ -60,11 +62,11 @@ fn native_bind_precedes_application() {
             ))
             .expect("driver configuration");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let runtime = recovery::executor(source, settings);
         let mut native = domain::Teardown::default();
         let mut report = ();
         let mut calls = 0;
-        let returned = generation.run(
+        let returned = runtime.run(
             &mut native,
             (),
             (),
@@ -75,7 +77,7 @@ fn native_bind_precedes_application() {
                         calls += 1;
                         assert!(matches!(UdpSocket::bind(address),
                             Err(error) if error.kind() == io::ErrorKind::AddrInUse));
-                        Ok(match application {
+                        Ok(match app {
                             Ok(()) => Ok(endpoint.local_addr()),
                             Err(cause) => Err(cause),
                         })
@@ -109,7 +111,7 @@ fn native_bind_precedes_application() {
 }
 
 #[test]
-fn receive_extent_keeps_inner_capacity() {
+fn extent_keeps_capacity() {
     let bind = routing::Single::new(([127, 0, 0, 1], 0).into());
     let direct = endpoint::Plan::<0, receive::Copied>::new(CONFIG).expect("direct plan");
     let relay = endpoint::Plan::<0, receive::Copied>::single(CONFIG, &bind).expect("relay plan");
@@ -129,7 +131,7 @@ fn receive_extent_keeps_inner_capacity() {
 }
 
 #[test]
-fn outer_packet_bound_is_checked_before_native_binding() {
+fn extent_precedes_bind() {
     let bind = routing::Single::new(([127, 0, 0, 1], 0).into());
     let mut config = CONFIG;
     config.packet_buffer_bytes = 1199;
@@ -159,7 +161,7 @@ fn outer_packet_bound_is_checked_before_native_binding() {
 }
 
 #[test]
-fn outgoing_budget_charges_every_prefix() {
+fn budget_charges_prefixes() {
     let bind = routing::Single::new(([127, 0, 0, 1], 0).into());
     let mut config = CONFIG;
     config.outgoing_bytes_capacity = 1 << 30;
@@ -180,11 +182,11 @@ fn outgoing_budget_charges_every_prefix() {
 }
 
 #[test]
-fn native_binding_rejects_mismatched_framing() {
+fn bind_rejects_framing() {
     let (identity, _) = common::peer::raw(0x36).expect("identity");
     let source = identity.server().expect("server");
-    let authority = accept::Authority::new(source.clone(), Options::default()).expect("authority");
-    let pool = servers::Pool::<0>::new(authority, NonZero::<usize>::MIN);
+    let issuer = accept::Authority::new(source.clone(), Options::default()).expect("authority");
+    let pool = servers::Pool::<0>::new(issuer, NonZero::<usize>::MIN);
     let address = ([127, 0, 0, 1], 0).into();
     let bind = routing::Single::new(address);
     let direct = endpoint::Plan::<0, receive::Copied>::new(CONFIG).expect("direct plan");
@@ -203,10 +205,10 @@ fn native_binding_rejects_mismatched_framing() {
         ))
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut native = domain::Teardown::default();
     let mut report = ();
-    generation
+    runtime
         .run(
             &mut native,
             (),
@@ -224,11 +226,11 @@ fn native_binding_rejects_mismatched_framing() {
                         if usize::from(prefix.extent().get()) == Ticket::LEN,
                 ));
                 let ipv6 = routing::Single::new("[::1]:0".parse().expect("IPv6 address"));
-                let ipv6_plan =
+                let plan_v6 =
                     endpoint::Plan::<0, receive::Copied>::single(CONFIG, &ipv6).expect("IPv6 plan");
                 assert!(matches!(
                     pool::Binding::new(&pool).bind_single(
-                        routing::Single::new(address), Capture, ipv6_plan, driver,
+                        routing::Single::new(address), Capture, plan_v6, driver,
                     ),
                     Err(endpoint::BindError::Framing {
                         plan: Some((_, expected)), socket: Some((_, actual)),
@@ -238,7 +240,7 @@ fn native_binding_rejects_mismatched_framing() {
                     .bind(Capture, driver)
                     .expect("owned unsharded native UDP binding");
                 assert!(endpoint.local_addr().port() != 0);
-                assert!(endpoint.is_empty());
+                assert_eq!(endpoint.len(), 0);
                 stop.fire().expect("shutdown");
             },
             &mut report,
@@ -250,32 +252,32 @@ fn native_binding_rejects_mismatched_framing() {
 
 #[test]
 #[ignore = "requires native reuse-port routing"]
-fn routed_binding_rejects_mismatched_framing() {
+fn routed_rejects_framing() {
     let (identity, _) = common::peer::raw(0x37).expect("identity");
-    let authority = accept::Authority::new(identity.server().expect("server"), Options::default())
+    let issuer = accept::Authority::new(identity.server().expect("server"), Options::default())
         .expect("authority");
-    let pool = servers::Pool::<0>::new(authority, NonZero::<usize>::MIN);
+    let pool = servers::Pool::<0>::new(issuer, NonZero::<usize>::MIN);
     let address = ([127, 0, 0, 1], 0).into();
     let count = routing::Count::try_from(2).expect("two shards");
-    let mut relayed_group =
+    let mut relays =
         routing::Group::bind_relay(address, count).expect("relay routing group");
-    let relayed = relayed_group.split().next().expect("relay shard binding");
-    let mut direct_group = routing::Group::bind(address, count).expect("direct routing group");
-    let direct = direct_group.split().next().expect("direct shard binding");
-    let direct_plan = endpoint::Plan::<0, receive::Copied>::new(CONFIG).expect("direct plan");
-    let relay_plan =
+    let relayed = relays.split().next().expect("relay shard binding");
+    let mut directs = routing::Group::bind(address, count).expect("direct routing group");
+    let direct = directs.split().next().expect("direct shard binding");
+    let plain = endpoint::Plan::<0, receive::Copied>::new(CONFIG).expect("direct plan");
+    let routed =
         endpoint::Plan::<0, receive::Copied>::routed(CONFIG, &relayed).expect("routed relay plan");
-    let settings = Needs::from_tree(&relay_plan)
+    let settings = Needs::from_tree(&routed)
         .expect("claims")
         .apply_exact(config::Config::driver(
             settings::Datagram::fixed::<2, 1200>(),
         ))
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut native = domain::Teardown::default();
     let mut report = ();
-    generation
+    runtime
         .run(
             &mut native,
             (),
@@ -284,14 +286,14 @@ fn routed_binding_rejects_mismatched_framing() {
                 let driver = core.driver();
                 assert!(matches!(
                     pool::Binding::new(&pool).bind_routed(
-                        relayed, Capture, direct_plan, driver,
+                        relayed, Capture, plain, driver,
                     ),
                     Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
                         if usize::from(prefix.extent().get()) == Ticket::LEN,
                 ));
                 assert!(matches!(
                     pool::Binding::new(&pool).bind_routed(
-                        direct, Capture, relay_plan, driver,
+                        direct, Capture, routed, driver,
                     ),
                     Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
                         if usize::from(prefix.extent().get()) == Ticket::LEN,
@@ -307,7 +309,7 @@ fn routed_binding_rejects_mismatched_framing() {
 
 #[test]
 #[ignore = "requires native reuse-port routing"]
-fn owned_routed_server_starts_application() {
+fn owned_routes_start_app() {
     let address = ([127, 0, 0, 1], 0).into();
     let count = routing::Count::try_from(2).expect("two shards");
     let mut opened = [false; 2];
@@ -348,10 +350,10 @@ fn owned_routed_server_starts_application() {
             ))
             .expect("driver configuration");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let runtime = recovery::executor(source, settings);
         let mut native = domain::Teardown::default();
         let mut report = ();
-        let returned = generation.run(
+        let returned = runtime.run(
             &mut native,
             (),
             (),
@@ -371,7 +373,7 @@ fn owned_routed_server_starts_application() {
                         .expect("ticket key")
                         .issue(0, sender.local_addr().expect("peer address"))
                 });
-                let initial = common::peer::Initial::new(
+                let initial = Initial::new(
                     &[0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa4],
                     &[0x42; 8],
                     0,
@@ -379,7 +381,7 @@ fn owned_routed_server_starts_application() {
                 .seal(&[0])
                 .expect("external Initial");
                 let wire =
-                    common::runtime::relay::frame(ticket, &initial).expect("Initial framing");
+                    relay::frame(ticket, &initial).expect("Initial framing");
                 assert_eq!(
                     sender
                         .send_to(&wire, first.local_addr())

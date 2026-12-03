@@ -1,3 +1,7 @@
+use dope_core::{
+    driver::schedule::clock::Deadline,
+    executor::{Build as _, session::Session},
+};
 pub mod common;
 
 use crate::common::manifold::client::reached;
@@ -63,7 +67,7 @@ fn eof_retries_finish() {
                     scenario_runtime,
                     [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
                 );
-                let output = dope_test::run_with(
+                let output = ().run(
                     scenario_runtime,
                     (),
                     (),
@@ -97,31 +101,26 @@ fn eof_retries_finish() {
                             session.driver(),
                         )
                         .expect("native preparation");
-                        session
-                            .with_quiesce(
-                                scenario_host,
-                                std::time::Duration::from_secs(2),
-                                |case| {
-                                    reached(
-                                        dope_test::fibers::TEST.try_wait(case, &blocked, 1),
-                                        &audit,
-                                    );
-                                    reached(
-                                        dope_test::fibers::TEST.try_wait(case, &commit, 1),
-                                        &audit,
-                                    );
-                                    reached(
-                                        dope_test::fibers::TEST.try_wait(case, &settled, 1),
-                                        &audit,
-                                    );
-                                    reached(
-                                        dope_test::fibers::TEST.try_wait(case, &closed, 1),
-                                        &audit,
-                                    );
-                                },
-                            )
-                            .expect("application lifecycle")
+                        Session::run_for(
+                            session,
+                            scenario_host,
+                            std::time::Duration::from_secs(2),
+                            |case| {
+                                reached(
+                                    dope_test::fibers::TEST.try_wait(case, &blocked, 1),
+                                    &audit,
+                                );
+                                reached(dope_test::fibers::TEST.try_wait(case, &commit, 1), &audit);
+                                reached(
+                                    dope_test::fibers::TEST.try_wait(case, &settled, 1),
+                                    &audit,
+                                );
+                                reached(dope_test::fibers::TEST.try_wait(case, &closed, 1), &audit);
+                            },
+                        )
+                        .expect("application lifecycle")
                     },
+                    |native| native.expect("native lifecycle"),
                 );
                 crate::common::manifold::client::assert_reclaimed(&reports);
                 output
@@ -183,7 +182,7 @@ fn eof_blocked_waits_and_cancels() {
                         scenario_runtime,
                         [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
                     );
-                    let output = dope_test::run_with(
+                    let output = ().run(
                         scenario_runtime,
                         (),
                         (),
@@ -222,12 +221,19 @@ fn eof_blocked_waits_and_cancels() {
                             )
                             .expect("native preparation");
                             let now = session.driver().driver_ref().clock().now();
-                            session
-                                .with_at_for(host, now.into(), Duration::from_secs(2), |app| {
+                            Session::run_at(
+                                session,
+                                host,
+                                now.into(),
+                                Duration::from_secs(2),
+                                |app| {
                                     // The root completes at blocked. The subsequent fixed
                                     // point must observe the empty connection queue.
-                                    app.drive_at_for(now.into(), GUARD, until_hits(&blocked, 1))
-                                        .expect("blocked EOF reaches a fixed point");
+                                    app.drive_on(
+                                        (Deadline::from(now), GUARD),
+                                        until_hits(&blocked, 1),
+                                    )
+                                    .expect("blocked EOF reaches a fixed point");
                                     audit.checked((0, 0));
                                     assert_eq!(waiting.hits(), 1, "blocked connection became idle");
                                     assert_eq!(finishes.get(), 1);
@@ -239,12 +245,14 @@ fn eof_blocked_waits_and_cancels() {
                                         } else {
                                             now.clamp_add(lifetime.get())
                                         };
-                                        app.drive_at_for(at, GUARD, until_hits(&closed, 1))
+                                        app.drive_on((at, GUARD), until_hits(&closed, 1))
                                             .expect("blocked EOF connection closed");
                                     }
-                                })
-                                .expect("application lifecycle")
+                                },
+                            )
+                            .expect("application lifecycle")
                         },
+                        |native| native.expect("native lifecycle"),
                     );
                     crate::common::manifold::client::assert_reclaimed(&reports);
                     output
@@ -298,8 +306,12 @@ fn eof_commits_then_settles() {
                 scenario_runtime,
                 [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
             );
-            let output =
-                dope_test::run_with(scenario_runtime, (), (), &mut reports, |(), _, session| {
+            let output = ().run(
+                scenario_runtime,
+                (),
+                (),
+                &mut reports,
+                |(), _, session| {
                     let scenario_host =
                         Connector::build::<KeyTag<0>, _, Bundle<Tcp, wire::Identity, Balanced>>(
                             scenario_plan,
@@ -308,8 +320,11 @@ fn eof_commits_then_settles() {
                             session.driver(),
                         )
                         .expect("native preparation");
-                    session
-                        .with_quiesce(scenario_host, std::time::Duration::from_secs(2), |case| {
+                    Session::run_for(
+                        session,
+                        scenario_host,
+                        std::time::Duration::from_secs(2),
+                        |case| {
                             reached(dope_test::fibers::TEST.try_wait(case, &conn, 1), audit);
                             let stream = listener
                                 .accept_for(GUARD)
@@ -342,9 +357,12 @@ fn eof_commits_then_settles() {
                             }
                             reached(dope_test::fibers::TEST.try_wait(case, &closed, 1), audit);
                             stream
-                        })
-                        .expect("application lifecycle")
-                });
+                        },
+                    )
+                    .expect("application lifecycle")
+                },
+                |native| native.expect("native lifecycle"),
+            );
             crate::common::manifold::client::assert_reclaimed(&reports);
             output
         };

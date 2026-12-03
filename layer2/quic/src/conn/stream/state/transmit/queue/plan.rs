@@ -23,20 +23,6 @@ use queue::budget;
 use send::admit;
 use transmit::queue;
 
-pub(in crate::conn) fn check_copy<'d>(
-    queue: &mut queue::Map<'d>,
-    data: &[u8],
-) -> Result<(), Error> {
-    queue
-        .data
-        .budget
-        .admit(outbound::Charge::for_copy(data))
-        .map_err(|error| match error {
-            budget::Denied::Blocked => Error::Capacity,
-            budget::Denied::TooLarge => Error::ValueOutOfRange,
-        })
-}
-
 pub(in crate::conn) trait Target: Copy {
     type Error: From<Error>;
 
@@ -69,9 +55,10 @@ impl Target for Id {
         credit: VarInt,
         mode: queue::Preparation,
     ) -> Result<Option<queue::Slot<'a>>, Error> {
-        Ok(core
-            .try_prepared(queue::Id::new(self), None, credit, mode, table)?
-            .map(|(_, entry)| entry))
+        Ok(
+            queue::prepare(core, queue::Id::new(self), None, credit, mode, table)?
+                .map(|(_, entry)| entry),
+        )
     }
 }
 
@@ -93,7 +80,7 @@ impl Target for resident::Local {
         credit: VarInt,
         mode: queue::Preparation,
     ) -> Result<Option<queue::Slot<'a>>, resident::Error> {
-        core.try_live(self, credit, mode, table)
+        queue::live(core, self, credit, mode, table)
     }
 }
 
@@ -112,7 +99,7 @@ pub struct Admission<'a, 'd, W: send::raw::Batch<'d>, const TRACKED: usize = 1> 
     chunks: depot::capacity::Count,
     append: varint::Span,
     next: usize,
-    charge: outbound::Charge,
+    charge: stream::Charge,
     reconcile: conn::Effects<TRACKED, &'a mut u8>,
 }
 
@@ -151,7 +138,7 @@ impl<'d, W: send::raw::Batch<'d>, const TRACKED: usize> Admission<'_, 'd, W, TRA
         data.budget.commit(charge, &mut data.buffers);
         entry.get_mut().append(append, boundary);
         data.pending = next;
-        entry.refresh(&mut data.dirty, true);
+        queue::Occupied { entry, data }.refresh(true);
 
         reconcile.insert(conn::Effects::STREAMS);
     }
@@ -184,7 +171,7 @@ impl<'d, W: send::raw::Batch<'d>, const TRACKED: usize> Discard<'_, 'd, W, TRACK
 }
 
 impl<'d, B: stream::Recv> Streams<'d, B> {
-    pub(in crate::conn::stream::state::transmit) fn prepare<'a, T, W, const TRACKED: usize>(
+    pub(in crate::conn) fn prepare<'a, T, W, const TRACKED: usize>(
         &'a mut self,
         target: T,
         owner: W,
@@ -228,7 +215,7 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
                     };
                 }
             };
-            let charge = outbound::Charge {
+            let charge = stream::Charge {
                 wire_bytes,
                 resident_bytes,
                 segments,

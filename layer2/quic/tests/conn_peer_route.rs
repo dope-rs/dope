@@ -1,13 +1,16 @@
+use common::retry;
+use dope_quic::runtime::endpoint::config::Config;
+use dope_tls::config;
 pub mod common;
 
 use common::{
-    peer, recovery,
+    recovery,
     runtime::relay,
     suite::{
         mux::dispatch::ReplyEvents,
         peers::{
             config::Parameters as _,
-            packet::{self, Error as PeerError, Session, bytes, params},
+            packet::{self, Session, bytes, params},
             tls::Authentication,
         },
     },
@@ -15,7 +18,6 @@ use common::{
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -32,7 +34,7 @@ use dope_quic::{
     errors,
     proto::param,
     runtime::{
-        endpoint::{self, client, server},
+        endpoint::{client, owner, server},
         receive, routing,
     },
     wire::{
@@ -40,13 +42,13 @@ use dope_quic::{
         packet::{cid, long},
     },
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{peer, peer::udp::Socket, scenario::TIMEOUT};
 use rustls::{client::ClientSessionStore as _, pki_types::ServerName};
 use std::{sync::Arc, time::Duration};
 
 #[test]
 fn accepts_opaque_peer_cids() {
-    let (identity, public) = peer::raw(0x60).expect("original identity");
+    let (identity, public) = common::peer::raw(0x60).expect("original identity");
     let params = param::Set::builder()
         .initial_data(4096)
         .stream_uni(2048)
@@ -54,7 +56,7 @@ fn accepts_opaque_peer_cids() {
         .try_build()
         .expect("original parameters");
     let mut peer = Session::try_new(
-        dope_tls::config::raw::Identity::client(public).expect("client TLS"),
+        config::raw::Identity::client(public).expect("client TLS"),
         &params,
     )
     .expect("peer session");
@@ -67,31 +69,29 @@ fn accepts_opaque_peer_cids() {
         .try_build()
         .expect("original receive options");
     let plan = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        retry::BIND,
         identity.server().expect("server TLS"),
         options,
-        endpoint::config::Config {
+        Config {
             packet_buffer_bytes: input,
-            ..common::retry::ENDPOINT
+            ..retry::ENDPOINT
         },
     )
     .expect("native endpoint plan");
     let settings = Needs::from_tree(plan.as_ref())
         .expect("endpoint claim")
-        .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+        .apply_to(Config::driver(settings::Datagram::new(
             settings::Buffers::try_from(32u32).expect("receive entries"),
             Len::try_from(input).expect("protected input admission"),
         )))
         .expect("driver resources");
-    let socket = Socket::bind(common::retry::BIND).expect("peer socket");
+    let socket = Socket::bind(retry::BIND).expect("peer socket");
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let executor = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    executor
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -105,13 +105,12 @@ fn accepts_opaque_peer_cids() {
                     )
                 };
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     relay::send(&socket, remote, None, &initial).expect("Initial send");
                     let mut buffer = initial;
                     let finish = loop {
                         let finished = match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => None,
+                            Err(peer::Error::Syscall(error)) if error.is_block() => None,
                             result => {
                                 let (len, from) = result.expect("native handshake output");
                                 assert_eq!(from, remote);
@@ -119,7 +118,7 @@ fn accepts_opaque_peer_cids() {
                                     .receive(&mut buffer[..len], &socket, remote, None)
                                     .expect("peer handshake input");
                                 match peer.finish(None) {
-                                    Err(PeerError::NotDone) => None,
+                                    Err(packet::Error::NotDone) => None,
                                     result => Some(result.expect("peer Finished")),
                                 }
                             }
@@ -156,7 +155,7 @@ fn accepts_opaque_peer_cids() {
                         relay::send(&socket, remote, None, &packet).expect("CID update send");
                         loop {
                             let emitted = match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                Err(peer::Error::Syscall(error)) if error.is_block() => false,
                                 result => {
                                     let (len, from) = result.expect("native CID output");
                                     assert_eq!(from, remote);
@@ -200,7 +199,7 @@ fn accepts_opaque_peer_cids() {
                             .expect("final CID wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("opaque CID application");
@@ -222,36 +221,33 @@ fn reuses_opaque_peer_cid() {
     let auth = clients::Authority::try_new(config, name.clone()).expect("client authority");
     let policy = Arc::new(policy);
     let opaque = cid::Id::try_from([0x63; 9]).expect("opaque server CID");
-    let socket = Socket::bind(common::retry::BIND).expect("server socket");
+    let socket = Socket::bind(retry::BIND).expect("server socket");
     socket.nonblock(true);
-    let server_address = socket.local_addr().expect("server address");
+    let srv_addr = socket.local_addr().expect("server address");
     let mut again = None;
     for (resumed, policy) in [(false, Arc::clone(&policy)), (true, policy)] {
-        let options = Options::try_pto().expect("original transport options");
-        let server_params = options.params().clone();
+        let options = Options::try_datagram::<1500>().expect("original transport options");
+        let srv_parm = options.params().clone();
         let plan = client::Plan::<0>::new(
-            common::retry::BIND,
-            endpoint::config::Config {
+            retry::BIND,
+            Config {
                 packet_buffer_bytes: 2048,
-                ..common::retry::ENDPOINT
+                ..retry::ENDPOINT
             },
         )
         .expect("native client plan");
-        let settings =
-            common::retry::Events::settings(32, plan.as_ref()).expect("native endpoint claim");
+        let settings = retry::Events::settings(32, plan.as_ref()).expect("native endpoint claim");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let executor = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation.run(&mut native, (), (), |(), _, core| {
+        executor.run((), (), |(), _, core| {
             let (endpoint, bound) = {
                 let driver = core.driver();
                 let bound: Bound<Span> = TIMEOUT.into();
-                (plan.bind(Authentication::default(), driver).expect("client endpoint"), bound)
+                (plan.bind::<_, owner::Owned>(Authentication::default(), driver).expect("client endpoint"), bound)
             };
             let remote = endpoint.local_addr();
-            let mut completion = session::Completion::new();
-            core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                 let handle = loop {
                     let mut turn = app.turn(bound).expect("connect turn");
                     if let Some((mut endpoint, step)) = turn.step() {
@@ -259,7 +255,7 @@ fn reuses_opaque_peer_cid() {
                         let handle = if resumed {
                             let saved = again.take().expect("original reconnect owner");
                             let failure = endpoint.reconnect(
-                                now, Options::try_pto().expect("wrong-route options"),
+                                now, Options::try_datagram::<1500>().expect("wrong-route options"),
                                 saved, routing::Shard::from_index(0x64),
                             ).err().expect("saved route rejects wrong shard");
                             assert!(matches!(failure.error(), errors::Connect::InvalidConfig));
@@ -272,7 +268,7 @@ fn reuses_opaque_peer_cid() {
                             handle
                         } else {
                             endpoint.connect_with(
-                                now, server_address, &auth, options, packet::CID.to_vec(),
+                                now, srv_addr, &auth, options, packet::CID.to_vec(),
                             ).expect("original Plain connection")
                         };
                         let _ = turn.finish().expect("finish connect turn");
@@ -283,7 +279,7 @@ fn reuses_opaque_peer_cid() {
                 let mut server = loop {
                     let mut buffer = [0; 2048];
                     let received = match socket.recv_from(&mut buffer) {
-                        Err(native::Error::Syscall(error)) if error.is_block() => None,
+                        Err(peer::Error::Syscall(error)) if error.is_block() => None,
                         result => {
                             let (len, from) = result.expect("client Initial");
                             assert_eq!(from, remote);
@@ -296,7 +292,7 @@ fn reuses_opaque_peer_cid() {
                             }
                             let original = packet.dcid().into_owned();
                             let mut encoded = Vec::new();
-                            server_params.bind_server(&opaque, &original, None, None)
+                            srv_parm.bind_server(&opaque, &original, None, None)
                                 .encode(&mut encoded).expect("bound server parameters");
                             let mut server = Session::try_server(
                                 Arc::clone(&policy), opaque, original, encoded,
@@ -320,7 +316,7 @@ fn reuses_opaque_peer_cid() {
                 loop {
                     let mut buffer = [0; 2048];
                     match socket.recv_from(&mut buffer) {
-                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
                         result => {
                             let (len, from) = result.expect("client TLS flight");
                             assert_eq!(from, remote);
@@ -365,14 +361,15 @@ fn reuses_opaque_peer_cid() {
                             if let Some((mut endpoint, step)) = turn.step() {
                                 let now = step.now();
                                 assert!(endpoint.handler().errors.is_empty());
-                                let saved = endpoint.with_conn(now, handle, |connection| {
-                                    connection.expect("same live connection").try_saved()
+                                let saved = endpoint.with_conn(now, handle, |conn| {
+                                    conn.expect("same live connection").try_saved()
                                 }).expect("retained authority");
                                 if let Some(saved) = saved {
                                     let saved = if value == 0x45 {
                                         assert!(endpoint.inspect(handle).is_some());
                                         let failure = endpoint.reconnect(
-                                            now, Options::try_pto(), saved, routing::Plain,
+                                            now, Options::try_datagram::<1500>().expect("original reconnect bounds"),
+                                            saved, routing::Plain,
                                         ).err().expect("occupied native client retains saved owner");
                                         assert!(matches!(failure.error(), errors::Connect::Capacity));
                                         failure.into_parts().1.expect("capacity retains capability")
@@ -393,7 +390,7 @@ fn reuses_opaque_peer_cid() {
                     }
                 }
                 stop.fire().expect("shutdown");
-                app.run_for(TIMEOUT).map(|_| ())
+                app.run(TIMEOUT).map(|_| ())
             }).expect("native retirement").expect("opaque reconnect application");
         }, &mut teardown)
             .as_ref().map_err(|error| error.cause()).expect("driver retirement");
@@ -404,7 +401,7 @@ fn reuses_opaque_peer_cid() {
             loop {
                 let mut pending = [0; 2048];
                 match socket.recv_from(&mut pending) {
-                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                    Err(peer::Error::Syscall(error)) if error.is_block() => break,
                     result => {
                         let _ = result.expect("retired client output");
                     }

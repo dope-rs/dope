@@ -225,10 +225,7 @@ mod raw;
 
 mod incoming {
     use crate::{
-        app::{
-            env,
-            receive::ingress::Ingress,
-        },
+        app::{env, receive::ingress::Ingress},
         client::{
             app, attempt,
             conn::{
@@ -589,13 +586,13 @@ mod incoming {
             let state = this.state;
             let target = this.drive.target();
             let Ok(key) = pool.keys.parse(token) else {
-                driver.receive_result(token, flow, T::result(member.get().value()));
-                drop(member.into_occupied());
+                driver.received(token, flow, T::result(member.get().value()));
+                drop(member.into_slot());
                 return;
             };
             let Ok((resident, recv)) = pool.slab.try_entry(key.connection()) else {
-                driver.receive_result(token, flow, T::result(member.get().value()));
-                drop(member.into_occupied());
+                driver.received(token, flow, T::result(member.get().value()));
+                drop(member.into_slot());
                 return;
             };
             receiver::control::<true, EOF, ID, N, S, E, X, F, T>(
@@ -603,7 +600,7 @@ mod incoming {
                 target,
                 resident,
                 recv,
-                member.into_occupied(),
+                member.into_slot(),
                 &pool.flights,
                 &mut pool.egress,
                 &mut pool.runtime,

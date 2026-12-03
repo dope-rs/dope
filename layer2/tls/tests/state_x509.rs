@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{sync::Arc, time::Duration};
 
-use common::{Signer, fiber::client::sessions, times::Fixed};
+use common::{Signer, fiber::client::Case, times::Fixed};
 use dope_tls::{config::Ext as _, tls::client::Plan};
 use rustls::{
     ClientConfig, HandshakeKind, RootCertStore, ServerConfig,
@@ -35,12 +35,28 @@ fn clones_resume() {
         .expect("server identity");
     server.time_provider = clock;
 
-    sessions(
+    let (reports, peer) = Case {
         server,
-        [
+        plans: [
             (plan.clone(), Some(HandshakeKind::Full)),
             (plan, Some(HandshakeKind::Resumed)),
         ],
-        None,
-    );
+    }
+    .run(None, |native| {
+        assert!(
+            matches!(&native,
+                Ok(Ok(Ok(Ok(Ok((bytes, rejected))))))
+                    if rejected.unwrap_or(bytes.as_slice() == b"x")
+            ),
+            "TLS session: {native:?}"
+        );
+    })
+    .expect("native TLS peer started");
+    for report in reports {
+        assert!(
+            matches!(&report, Ok(Ok(Ok(events))) if events.is_empty()),
+            "native retirement: {report:?}"
+        );
+    }
+    peer.expect("peer joined").expect("native TLS peer");
 }

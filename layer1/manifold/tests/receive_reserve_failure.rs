@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::time::Duration;
@@ -26,40 +27,48 @@ fn batched_keeps_cause() {
             .resolve::<Throughput>()
             .expect("driver layout");
         let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        dope_test::run_with(runtime, (), (), &mut reports, |(), _, scope| {
-            let state = State::new(retry);
-            let hash =
-                dope_runtime::random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
-            {
-                let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
-                    config,
-                    domain::Local::new(&state),
-                );
-                let app = App::<receive::Borrowed>::new(&state);
-                let watch = listener::Watch::new();
-                let prepared = install
-                    .prepare::<_, _, _>(hash, scope.driver())
-                    .expect("install listener");
-                let listener = prepared
-                    .build(app, &watch, scope.driver())
-                    .expect("install listener");
+        ().run(
+            runtime,
+            (),
+            (),
+            &mut reports,
+            |(), _, scope| {
+                let state = State::new(retry);
+                let hash =
+                    dope_runtime::random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
+                {
+                    let install =
+                        listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
+                            config,
+                            domain::Local::new(&state),
+                        );
+                    let app = App::<receive::Borrowed>::new(&state);
+                    let watch = listener::Watch::new();
+                    let prepared = install
+                        .prepare::<_, _, _>(hash, scope.driver())
+                        .expect("install listener");
+                    let listener = prepared
+                        .build(app, &watch, scope.driver())
+                        .expect("install listener");
 
-                let addr = listener.local_addr();
-                let result = scope.with_quiesce(listener, Duration::from_secs(2), |app| {
-                    let peer = Peer::at(addr).try_connect().expect("connect peer");
-                    peer.write_all(b"failure").expect("write receive");
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &state.closed, 1)
-                            .expect("drive failed receive"),
-                        fibers::Wait::Reached,
-                        "receive close deadline"
-                    );
-                });
-                assert!(result.is_ok(), "finish failed receive");
-            };
-            state.check();
-        });
+                    let addr = listener.local_addr();
+                    let result = Session::run_for(scope, listener, Duration::from_secs(2), |app| {
+                        let peer = Peer::at(addr).try_connect().expect("connect peer");
+                        peer.write_all(b"failure").expect("write receive");
+                        assert_eq!(
+                            fibers::TEST
+                                .try_wait(app, &state.closed, 1)
+                                .expect("drive failed receive"),
+                            fibers::Wait::Reached,
+                            "receive close deadline"
+                        );
+                    });
+                    assert!(result.is_ok(), "finish failed receive");
+                };
+                state.check();
+            },
+            |native| native.expect("native lifecycle"),
+        );
         reports.closed().expect("retired descriptors");
     }
 }
@@ -74,40 +83,48 @@ fn scoped_keeps_cause() {
             .resolve::<Throughput>()
             .expect("driver layout");
         let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        dope_test::run_with(runtime, (), (), &mut reports, |(), _, scope| {
-            let state = State::new(retry);
-            let hash =
-                dope_runtime::random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
-            {
-                let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
-                    config,
-                    domain::Local::new(&state),
-                );
-                let app = App::<receive::Scoped>::new(&state);
-                let watch = listener::Watch::new();
-                let prepared = install
-                    .prepare::<_, _, _>(hash, scope.driver())
-                    .expect("install listener");
-                let listener = prepared
-                    .build(app, &watch, scope.driver())
-                    .expect("install listener");
+        ().run(
+            runtime,
+            (),
+            (),
+            &mut reports,
+            |(), _, scope| {
+                let state = State::new(retry);
+                let hash =
+                    dope_runtime::random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
+                {
+                    let install =
+                        listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
+                            config,
+                            domain::Local::new(&state),
+                        );
+                    let app = App::<receive::Scoped>::new(&state);
+                    let watch = listener::Watch::new();
+                    let prepared = install
+                        .prepare::<_, _, _>(hash, scope.driver())
+                        .expect("install listener");
+                    let listener = prepared
+                        .build(app, &watch, scope.driver())
+                        .expect("install listener");
 
-                let addr = listener.local_addr();
-                let result = scope.with_quiesce(listener, Duration::from_secs(2), |app| {
-                    let peer = Peer::at(addr).try_connect().expect("connect peer");
-                    peer.write_all(b"failure").expect("write receive");
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &state.closed, 1)
-                            .expect("drive failed receive"),
-                        fibers::Wait::Reached,
-                        "receive close deadline"
-                    );
-                });
-                assert!(result.is_ok(), "finish failed receive");
-            };
-            state.check();
-        });
+                    let addr = listener.local_addr();
+                    let result = Session::run_for(scope, listener, Duration::from_secs(2), |app| {
+                        let peer = Peer::at(addr).try_connect().expect("connect peer");
+                        peer.write_all(b"failure").expect("write receive");
+                        assert_eq!(
+                            fibers::TEST
+                                .try_wait(app, &state.closed, 1)
+                                .expect("drive failed receive"),
+                            fibers::Wait::Reached,
+                            "receive close deadline"
+                        );
+                    });
+                    assert!(result.is_ok(), "finish failed receive");
+                };
+                state.check();
+            },
+            |native| native.expect("native lifecycle"),
+        );
         reports.closed().expect("retired descriptors");
     }
 }

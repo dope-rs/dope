@@ -1,3 +1,4 @@
+use dope::core::io::event::Dispatch;
 use std::{
     cell::Cell,
     env, fs, mem,
@@ -211,10 +212,10 @@ unsafe impl<'p, 'd, ID: driver::route::Identity, R: Return<Item: Target>> App<'d
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let kind = event.as_ref();
         let completed = match kind {

@@ -1,5 +1,5 @@
 use dope_core::driver::{life::domain, settings};
-use dope_core::executor::{self, create};
+use dope_core::executor;
 
 pub struct Configured(settings::Config);
 
@@ -23,20 +23,10 @@ impl Configured {
         self.0
     }
 
-    #[track_caller]
-    pub fn generation(self) -> domain::Generation {
-        let executor = self.try_source(());
-        match executor {
-            Ok(executor) => Ok(executor),
-            Err(ref error) => Err(error.kind()),
-        }
-        .expect("executor creation")
-    }
-
     pub fn try_source<B: executor::Build>(
         self,
         source: B,
-    ) -> Result<domain::Generation<B::Shutdown>, create::Error> {
+    ) -> Result<domain::Generation<B::Shutdown>, executor::Error> {
         source.try_build(self.0)
     }
 }

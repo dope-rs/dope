@@ -1,22 +1,14 @@
-use std::marker;
+use std::{marker, mem};
 
 use dope_sys::Errno;
 use o3::base::cell::region;
 
 use crate::{
     driver::{self, life::Lifecycle, receive::credit, route, route::kind, schedule::clock},
-    io::{
-        self,
-        event::{batch::Flow, net::recv},
-        transfer,
-    },
+    io::{self, event::batch::Flow, transfer},
 };
 
 /// Post-quiescence access to driver resource finalization.
-///
-/// File-table mutation is deliberately absent: descriptors remain affine
-/// fields of their owner and are reclaimed only after that owner is dropped.
-///
 #[must_use]
 pub struct Finish<'a, 'd, Report> {
     lifecycle: &'a mut Lifecycle<'d, Report>,
@@ -25,17 +17,13 @@ pub struct Finish<'a, 'd, Report> {
 }
 
 impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
-    pub(super) fn new(lifecycle: &'a mut Lifecycle<'d, Report>, forced: bool) -> Self {
-        lifecycle.suspend_native();
+    pub(super) fn new(life: &'a mut Lifecycle<'d, Report>, forced: bool) -> Self {
+        life.suspend();
         Self {
-            lifecycle,
+            lifecycle: life,
             forced,
             disarm: None,
         }
-    }
-
-    pub(super) fn resume(self) {
-        self.lifecycle.resume_native();
     }
 
     /// Returns whether cooperative draining ended before owner quiescence. The
@@ -61,18 +49,13 @@ impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
         self.lifecycle.driver_ref().clock()
     }
 
-    /// Returns an observed receive to its quiescent driver and reports its result.
-    pub fn reclaim(&mut self, done: recv::Data<'d, impl driver::route::Selection>) {
-        self.lifecycle.reclaim(done);
-    }
-
-    pub fn receive_result(
+    pub fn received(
         &mut self,
         target: route::Erased<'d, kind::Recv, impl route::Selection>,
         flow: Flow,
         result: Result<transfer::Len, Errno>,
     ) {
-        self.lifecycle.receive_result(target, flow, result);
+        self.lifecycle.received(target, flow, result);
     }
 
     /// Region authority paired with this exact post-quiescence proof.
@@ -105,8 +88,8 @@ impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
 
 const _: () = {
     assert!(
-        std::mem::size_of::<Finish<'static, 'static, ()>>()
-            == std::mem::size_of::<(&'static mut Lifecycle<'static, ()>, bool)>()
+        mem::size_of::<Finish<'static, 'static, ()>>()
+            == mem::size_of::<(&'static mut Lifecycle<'static, ()>, bool)>()
     );
 };
 
@@ -132,5 +115,5 @@ impl<'a, 'd> Credit<'a, 'd> {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Credit<'static, 'static>>() == 0);
+    assert!(mem::size_of::<Credit<'static, 'static>>() == 0);
 };

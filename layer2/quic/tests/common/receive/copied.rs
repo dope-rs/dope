@@ -1,11 +1,15 @@
-use dope::core::driver::schedule::clock;
+use crate::common::runtime::gso;
+use dope::{
+    core::{driver::schedule::clock, io::datagram::ReceiveError},
+    manifold::network::datagram::{RejectCause, send},
+};
 use dope_quic::{
-    conn::{id, scope::Access},
+    conn::{id, scope::Access, wire::ingress::events},
     errors,
     proto::datagram,
     runtime::{
         endpoint::{self, Endpoint, owner},
-        mux::handler,
+        mux::handler::{self, writable},
     },
     stream::{RecvBuffer, release, send::admit},
 };
@@ -16,17 +20,29 @@ use std::{net::SocketAddr, pin::Pin};
 pub struct Capture<'d> {
     pub received: Option<errors::Receive>,
     pub transmitted: Option<errors::Transmit<id::Driver<'d>, 0>>,
-    pub receive_error: Option<dope::core::io::datagram::ReceiveError>,
-    pub rejected: Option<dope::manifold::network::datagram::RejectCause>,
-    pub failed: Option<dope::manifold::network::datagram::send::Outcome>,
+    pub receive_error: Option<ReceiveError>,
+    pub rejected: Option<RejectCause>,
+    pub failed: Option<send::Outcome>,
     pub ready: Option<id::Handle<id::Driver<'d>, 0>>,
     pub released: usize,
     pub certificates: Vec<String>,
 }
 
+impl Capture<'_> {
+    fn settled(&mut self, outcome: &send::Outcome) {
+        let failure = match outcome {
+            send::Outcome::Sent(_) | send::Outcome::Shutdown => return,
+            send::Outcome::Failed(error) => send::Outcome::Failed(*error),
+            send::Outcome::GsoFailed(error) => send::Outcome::GsoFailed(*error),
+            send::Outcome::Submit(error) => send::Outcome::Submit(*error),
+        };
+        self.failed.get_or_insert(failure);
+    }
+}
+
 impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Capture<'d> {
     type Connection = ();
-    type Writable = handler::writable::Off;
+    type Writable = writable::Off;
     const ESTABLISHED: bool = true;
     const PULL_STREAMS: bool = true;
     const SOCKET: bool = true;
@@ -35,7 +51,7 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 0, RecvBuffer<'d>>,
         _: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<()> {
+    ) -> Option<Self::Connection> {
         Some(())
     }
 
@@ -57,19 +73,11 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         self.get_mut().transmitted.get_or_insert(error);
     }
 
-    fn receive_error(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, 0>,
-        error: dope::core::io::datagram::ReceiveError,
-    ) {
+    fn receive_error(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, 0>, error: ReceiveError) {
         self.get_mut().receive_error.get_or_insert(error);
     }
 
-    fn rejected(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, 0>,
-        error: dope::manifold::network::datagram::RejectCause,
-    ) {
+    fn rejected(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, 0>, error: RejectCause) {
         self.get_mut().rejected.get_or_insert(error);
     }
 
@@ -78,18 +86,11 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         _: id::Domain<id::Driver<'d>, 0>,
         _: <id::Driver<'d> as id::Temporal>::Queued<0>,
         _: SocketAddr,
-        outcome: &dope::manifold::network::datagram::send::Outcome,
+        outcome: &send::Outcome,
         _: &[u8],
         _: clock::Moment<'d>,
     ) {
-        use dope::manifold::network::datagram::send::Outcome;
-        let failure = match outcome {
-            Outcome::Sent(_) | Outcome::Shutdown => return,
-            Outcome::Failed(error) => Outcome::Failed(*error),
-            Outcome::GsoFailed(error) => Outcome::GsoFailed(*error),
-            Outcome::Submit(error) => Outcome::Submit(*error),
-        };
-        self.get_mut().failed.get_or_insert(failure);
+        self.get_mut().settled(outcome);
     }
 
     fn settled_flight(
@@ -97,18 +98,11 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         _: id::Domain<id::Driver<'d>, 0>,
         _: <id::Driver<'d> as id::Temporal>::Flight<0>,
         _: SocketAddr,
-        outcome: &dope::manifold::network::datagram::send::Outcome,
+        outcome: &send::Outcome,
         _: &[u8],
         _: clock::Moment<'d>,
     ) {
-        use dope::manifold::network::datagram::send::Outcome;
-        let failure = match outcome {
-            Outcome::Sent(_) | Outcome::Shutdown => return,
-            Outcome::Failed(error) => Outcome::Failed(*error),
-            Outcome::GsoFailed(error) => Outcome::GsoFailed(*error),
-            Outcome::Submit(error) => Outcome::Submit(*error),
-        };
-        self.get_mut().failed.get_or_insert(failure);
+        self.get_mut().settled(outcome);
     }
 }
 
@@ -117,7 +111,7 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Capture<
     fn release(
         &mut self,
         _: id::Handle<id::Driver<'d>, 0>,
-        _: hold::Charge,
+        _: [hold::Charge; 1],
         _: admit::Source,
         _: release::Cause,
     ) {
@@ -125,8 +119,7 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Capture<
     }
 }
 
-impl<'d, 'peer>
-    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+impl<'d, 'peer> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
     for Pin<&mut &mut Capture<'d>>
 {
     fn certificate(
@@ -154,16 +147,10 @@ pub struct App<'events, 'd, 'pool> {
     pub client: Endpoint<
         'd,
         1,
-        &'events mut crate::common::runtime::gso::Events<'d, 1>,
+        &'events mut gso::Events<'d, 1>,
         Vec<u8>,
         endpoint::Idle,
         owner::Owned,
-        endpoint::Native<
-            'd,
-            1,
-            &'events mut crate::common::runtime::gso::Events<'d, 1>,
-            Vec<u8>,
-            datagram::Sealed<'pool>,
-        >,
+        endpoint::Native<'d, 1, &'events mut gso::Events<'d, 1>, Vec<u8>, datagram::Sealed<'pool>>,
     >,
 }

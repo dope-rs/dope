@@ -23,14 +23,3 @@ impl LocalCidKey {
         (self.0.get() >> 32) as u32
     }
 }
-
-/// Local CID generation distinct from the TLS-bound initial identity.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub(crate) struct RouteKey(pub(super) LocalCidKey);
-
-impl RouteKey {
-    pub(crate) const fn local(self) -> LocalCidKey {
-        self.0
-    }
-}

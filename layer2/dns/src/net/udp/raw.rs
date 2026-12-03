@@ -1,3 +1,4 @@
+use dope::core::io::event::Dispatch;
 use std::{marker::PhantomData, ops::ControlFlow, pin::Pin};
 
 use dope::core::{
@@ -48,10 +49,10 @@ unsafe impl<
 
     fn dispatch<'event>(
         mut owner: Pin<&mut Self>,
-        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let now = driver.driver_ref().clock().now();
         let mut this = owner.as_mut().project();
         let received = match event.select() {
@@ -87,7 +88,7 @@ unsafe impl<
                 }
                 return ControlFlow::Continue(());
             }
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
         if let Some(packet) = received {
             owner.packet(packet, now, driver.context().state_token());

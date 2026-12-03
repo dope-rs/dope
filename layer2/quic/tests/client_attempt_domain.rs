@@ -157,7 +157,7 @@ fn rejects_another_dialer_attempt() {
                             turn.wait(bound, Duration::from_millis(10))
                                 .expect("attempt-domain wait");
                         }
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     },
                 )
                 .expect("session completion")

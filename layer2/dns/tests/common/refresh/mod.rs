@@ -169,18 +169,16 @@ impl Advance {
 }
 
 #[derive(Debug)]
-pub enum Failure<'report> {
+pub enum Failure {
     Install(creation::Error),
     Target(TargetError),
     Lookup(create::Error),
     Advance(Advance),
-    Session(session::Error<'report, Result<(), Advance>>),
+    Session(session::Error<Result<(), Advance>>),
 }
 
-impl<'report> From<lending::Error<'report, create::Error, Result<(), Advance>>>
-    for Failure<'report>
-{
-    fn from(error: lending::Error<'report, create::Error, Result<(), Advance>>) -> Self {
+impl From<lending::Error<create::Error, Result<(), Advance>>> for Failure {
+    fn from(error: lending::Error<create::Error, Result<(), Advance>>) -> Self {
         match error {
             lending::Error::Build(error) => Self::Lookup(error),
             lending::Error::Run(error) => Self::Session(error),

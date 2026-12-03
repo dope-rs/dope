@@ -7,17 +7,17 @@ use dope_core::{
         io::{
             fd::Fd as _,
             poll,
-            socket::{self, Socket as _, addr},
+            socket::{self, Prepare as _, Socket as _, addr, msg, option::Source as _},
         },
+        kernel,
     },
+    io::transfer,
 };
-use dope_runtime::process::lifecycle::Control;
+use dope_runtime::process::control::Control;
 use fd::AsFd as _;
-use o3::base::marker::ThreadBound;
+use o3::{base::marker::ThreadBound, depot::array};
 
-use crate::harness::peer::{Error, IO_TIMEOUT, scripts};
-
-mod raw;
+use crate::harness::{GUARD, peer::{Error, IO_TIMEOUT, scripts}};
 
 /// An owned socket whose blocking operations also observe its worker's cancellation.
 #[derive(Debug)]
@@ -31,6 +31,41 @@ pub struct Stream<'a> {
 }
 
 impl<'a> Stream<'a> {
+    pub(super) fn connect(
+        address: net::SocketAddr,
+        control: Option<Control<'a>>,
+    ) -> Result<Self, Error> {
+        scripts::check(control)?;
+        let address = addr::Internet::from_std::<Backend>(&address);
+        let socket = Backend::open(address.domain(), socket::Kind::Stream).map_err(Error::Create)?;
+        let stream = Self::new(Backend::into_fd(socket), control)?;
+        match address
+            .as_addr()
+            .try_connect::<Backend, Errno>(stream.as_fd())
+        {
+            Ok(()) => {}
+            Err(error) if error == Errno::IN_PROGRESS => {
+                let ready = scripts::ready(
+                    control,
+                    poll::Entry::writable(stream.as_fd()),
+                    time::Instant::now(),
+                    Some(GUARD),
+                )?
+                .ok_or(Error::TimedOut)?;
+                let error = Backend::get_option::<{ libc::SO_ERROR }, Errno>(stream.as_fd())?;
+                // SAFETY: SO_ERROR returns exactly zero or a positive native error code.
+                if let Some(error) = unsafe { kernel::raw::Code::from_native(error as libc::intptr_t) } {
+                    return Err(Error::Syscall(error.into()));
+                }
+                if ready & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    return Err(Error::ConnectEvents(ready));
+                }
+            }
+            Err(error) => return Err(Error::Syscall(error)),
+        }
+        Ok(stream)
+    }
+
     pub(super) fn new(socket: fd::OwnedFd, control: Option<Control<'a>>) -> Result<Self, Error> {
         Backend::update::<Nonblock>(socket.as_fd())
             .map_err(socket::Setup::nonblock)
@@ -94,21 +129,24 @@ impl<'a> Stream<'a> {
     }
 
     pub fn read(&self, output: &mut [u8]) -> Result<usize, Error> {
-        self.receive::<0>(output)
-    }
-
-    pub fn peek(&self, output: &mut [u8]) -> Result<usize, Error> {
-        self.receive::<{ libc::MSG_PEEK }>(output)
-    }
-
-    fn receive<const FLAGS: libc::c_int>(&self, output: &mut [u8]) -> Result<usize, Error> {
         if output.is_empty() {
             return Ok(0);
         }
         self.io(
             poll::Entry::readable(self.socket.as_fd()),
             self.read.get(),
-            || Backend::recv::<FLAGS, Errno>(self.socket.as_fd(), output).map(|bytes| bytes.len()),
+            || Backend::recv::<0, Errno>(self.socket.as_fd(), output).map(|bytes| bytes.len()),
+        )
+    }
+
+    pub fn peek(&self, output: &mut [u8]) -> Result<usize, Error> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        self.io(
+            poll::Entry::readable(self.socket.as_fd()),
+            self.read.get(),
+            || Backend::recv::<{ libc::MSG_PEEK }, Errno>(self.socket.as_fd(), output).map(|bytes| bytes.len()),
         )
     }
 
@@ -120,6 +158,41 @@ impl<'a> Stream<'a> {
             poll::Entry::writable(self.socket.as_fd()),
             self.write.get(),
             || Backend::send_quiet::<Errno>(self.socket.as_fd(), input).map(|bytes| bytes.len()),
+        )
+    }
+
+    /// Sends up to eight slices together, capped at the native completion limit.
+    pub fn writev(&self, input: &[&[u8]]) -> Result<usize, Error> {
+        const { assert!(8 <= <Backend as socket::Socket>::MAX_IOVECS) };
+        let count = array::Len::<8>::try_from(input.len()).map_err(Error::Vectors)?;
+        let mut vectors = [msg::Iovec::empty(); 8];
+        let mut left = transfer::MAX_BYTES;
+        for (vector, bytes) in count.prefix_mut(&mut vectors).iter_mut().zip(input) {
+            let len = bytes.len().min(left);
+            *vector = msg::Iovec::from_slice(&bytes[..len]);
+            left -= len;
+        }
+        if left == transfer::MAX_BYTES {
+            return Ok(0);
+        }
+        let mut header = msg::Header::new();
+        header.bind(count.prefix(&vectors));
+        self.io(
+            poll::Entry::writable(self.socket.as_fd()),
+            self.write.get(),
+            || {
+                // SAFETY: the admitted count fits the backend; the exact byte
+                // sum is at most MAX_BYTES. Header, vectors and borrowed input
+                // remain fixed and live through every synchronous attempt.
+                unsafe {
+                    <Backend as socket::raw::Source>::sendmsg::<Errno>(
+                        self.socket.as_fd(),
+                        &header,
+                        libc::MSG_NOSIGNAL,
+                    )
+                }
+                .map(|count| count.get() as usize)
+            },
         )
     }
 

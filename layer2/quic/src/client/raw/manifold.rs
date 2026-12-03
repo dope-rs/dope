@@ -1,5 +1,6 @@
+use dope::core::io::event::Dispatch;
 use crate::client::{self, auth, dialer::Endpoint, protocol};
-use crate::runtime::{endpoint::owner, routing};
+use crate::runtime::{endpoint::owner, mux, routing};
 use dope::core::{
     driver::{self, route, schedule, settings},
     executor,
@@ -93,10 +94,10 @@ where
 
     fn dispatch<'event>(
         owner: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::life::Lifecycle<'d, impl Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         executor::raw::App::dispatch(owner.project().endpoint, event, turn, driver)
     }
 
@@ -120,7 +121,7 @@ where
         if bridge.lifecycle().has_events()
             || ((P::DATAGRAMS == protocol::Datagrams::Pull
                 || P::STREAMS == protocol::Streams::Pull)
-                && core.endpoint.has_ready())
+                && !core.endpoint.mux.state.table.queues[mux::APPLICATION_QUEUE].is_empty())
         {
             return ControlFlow::Break(());
         }

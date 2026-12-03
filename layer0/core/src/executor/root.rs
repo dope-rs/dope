@@ -1,4 +1,6 @@
-use std::{pin, task};
+use std::{pin, task::Poll};
+
+use crate::executor::task::{self, context};
 
 use crate::driver::{
     self,
@@ -82,5 +84,14 @@ impl<'poll, 'd> Budget<'poll, 'd> {
 pub trait Root<'d>: Sized {
     const ADMITTED: bool = false;
     type Output;
-    fn poll(context: Context<'_, 'd, Self>) -> task::Poll<Self::Output>;
+    fn poll(context: Context<'_, 'd, Self>) -> Poll<Self::Output>;
+}
+
+impl<'d, F: task::Fiber<'d>> Root<'d> for F {
+    type Output = F::Output;
+    const ADMITTED: bool = true;
+
+    fn poll(call: Context<'_, 'd, Self>) -> Poll<Self::Output> {
+        context::Context::poll_root(call)
+    }
 }

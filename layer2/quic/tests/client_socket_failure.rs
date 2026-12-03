@@ -99,7 +99,7 @@ fn reports_native_send_failure() {
                         turn.wait(bound, Duration::from_millis(10))?;
                     }
                     stop.fire().expect("shutdown signal");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 });
                 assert!(events.error.is_none(), "{:?}", events.error);
                 assert!(events.terminal.is_none(), "unexpected stream event");

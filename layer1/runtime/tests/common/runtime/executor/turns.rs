@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{cell::Cell, ops::ControlFlow, rc::Rc, task::Poll, thread, time::Instant};
 
 use dope_core::driver::{
@@ -112,8 +113,8 @@ impl<'d> dispatch::Hooks<'d, ()> for Deferred<'_> {
     fn dispatch<'event, S: driver::route::Selection>(
         &mut self,
         _: &mut (),
-        event: raw::Dispatch<'event, 'd, S>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd, S>> {
+        event: Dispatch<'event, 'd, S>,
+    ) -> ControlFlow<Dispatch<'event, 'd, S>> {
         *self.calls = self.calls.and_then(|calls| calls.checked_add(1));
         if *self.calls == Some(1) {
             ControlFlow::Break(event)

@@ -1,6 +1,9 @@
 use std::time;
 
-use dope_core::{driver::settings, executor};
+use dope_core::{
+    driver::settings,
+    executor::{self, session::Session},
+};
 use dope_runtime::process;
 use dope_test::{
     harness::{observe::Trace, scenario::TIMEOUT, server::Pair},
@@ -38,8 +41,7 @@ pub fn serve(source: process::Shutdown<'_>) {
         (),
         |_, _, core| {
             let trace = Trace::<_, 0>::new();
-            let _request = core
-                .with_quiesce(&trace, TIMEOUT, |app| app.run())
+            let _request = Session::run_for(core, &trace, TIMEOUT, |app| app.run(()))
                 .expect("application teardown")
                 .expect("application drive");
             assert!(trace.values().expect("application observations").is_empty());

@@ -22,7 +22,7 @@ use crate::client::attempt::{
 };
 
 type Resident<'a, 'd, T, ID> =
-    slab::Occupied<'a, Node<'d, T, ID>, attempt::Tag<'d, ID>, { u32::MAX }, entries::Interior>;
+    slab::raw::Occupied<'a, Node<'d, T, ID>, attempt::Tag<'d, ID>, { u32::MAX }, entries::Interior>;
 
 mod key;
 pub(super) mod raw;

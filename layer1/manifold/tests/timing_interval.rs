@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time, time::Duration};
@@ -18,14 +19,15 @@ use crate::common::{
 fn reuses_route_after_ticks() {
     let mut reports = Events(Vec::new());
 
-    dope_test::run_with(
+    ().run(
         Runtime::throughput().config(),
         (),
         (),
         &mut reports,
         |(), _, session| {
             let armed = Interval::every_second(&mut session.driver()).expect("interval ready slot");
-            let result = session.with_quiesce(
+            let result = Session::run_for(
+                session,
                 Host::new(armed, Gate::new()),
                 Duration::from_secs(2),
                 |app| {
@@ -38,7 +40,8 @@ fn reuses_route_after_ticks() {
 
             let gate = Gate::new();
             let fired = Interval::every_second(&mut session.driver()).expect("interval ready slot");
-            let result = session.with_quiesce(
+            let result = Session::run_for(
+                session,
                 Host::new(fired, gate.clone()),
                 Duration::from_secs(2),
                 |app| {
@@ -53,7 +56,8 @@ fn reuses_route_after_ticks() {
             let gate = Gate::new();
             let reused =
                 Interval::every_second(&mut session.driver()).expect("interval ready slot");
-            let result = session.with_quiesce(
+            let result = Session::run_for(
+                session,
                 Host::new(reused, gate.clone()),
                 Duration::from_secs(2),
                 |app| {
@@ -69,6 +73,7 @@ fn reuses_route_after_ticks() {
             );
             assert!(result.is_ok(), "reused application teardown");
         },
+        |native| native.expect("native lifecycle"),
     );
     assert!(
         reports.0.is_empty(),
@@ -81,7 +86,7 @@ fn reuses_route_after_ticks() {
 fn observes_manual_time() {
     let mut reports = Events(Vec::new());
 
-    dope_test::run_with(
+    ().run(
         Runtime::throughput().config(),
         (),
         (),
@@ -98,18 +103,19 @@ fn observes_manual_time() {
             let interval =
                 Interval::every_second(&mut session.driver()).expect("interval ready slot");
             let app = Host::recording(interval, Gate::new(), observed.clone());
-            let result = session.with_at_for(app, start, Duration::from_secs(2), |app| {
+            let result = Session::run_at(session, app, start, Duration::from_secs(2), |app| {
                 let now = start
                     .try_add(time::Duration::from_secs(17))
                     .expect("manual turn must fit the clock");
                 let polls = Cell::new(0);
-                app.drive_at(now, Root(&polls))
+                app.drive_on(now, Root(&polls))
                     .expect("manual coordinate turn");
                 assert_eq!(polls.get(), 1, "root polled once");
                 assert_eq!(observed.get(), Some(now.into_raw()));
             });
             assert!(result.is_ok(), "manual application teardown");
         },
+        |native| native.expect("native lifecycle"),
     );
     assert!(
         reports.0.is_empty(),

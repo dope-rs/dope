@@ -22,7 +22,7 @@ use dope::{
     manifold::timing::Balanced,
     net::tcp::Tcp,
 };
-use dope_fiber::{BlockOn as _, abi::poll_fn, net::client::Plan};
+use dope_fiber::{BlockOn as _, abi::PollFn, net::client::Plan};
 use dope_test::{
     fibers,
     harness::{
@@ -158,7 +158,7 @@ fn credit_resumes_receive() {
                                     sent += fibers::TEST
                                         .try_run(
                                             app,
-                                            poll_fn(|context| {
+                                            PollFn::new(|context| {
                                                 match peer.write(&RESPONSE[sent..]) {
                                                     Ok(0) => {
                                                         Poll::Ready(Err(peer::Error::WriteZero))

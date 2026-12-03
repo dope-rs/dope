@@ -13,7 +13,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn terminal_send_preserves_cause_when_full() {
+fn full_terminal_cause() {
     for cause in [
         admit::Cause::Finished,
         admit::Cause::Reset,
@@ -29,7 +29,7 @@ fn terminal_send_preserves_cause_when_full() {
             .send_parts(2)
             .try_build()
             .expect("send budgets");
-        gso::run(
+        gso::Pair::try_run(
             config.try_build().expect("server options"),
             client,
             Duration::from_secs(5),
@@ -37,11 +37,11 @@ fn terminal_send_preserves_cause_when_full() {
                 let mut terminal = None;
                 loop {
                     let mut turn = app.turn(bound).expect("terminal send turn");
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let done = endpoints
+                    if let Some((mut peers, step)) = turn.step() {
+                        let done = peers
                             .client
-                            .with_conn(step.now(), client, |connection| {
-                                let mut conn = connection.expect("client access");
+                            .with_conn(step.now(), client, |conn| {
+                                let mut conn = conn.expect("client access");
                                 let id = match terminal {
                                     Some(id) => id,
                                     None => {
@@ -88,26 +88,26 @@ fn terminal_send_preserves_cause_when_full() {
                                     conn.try_send(stream, send::Buffer::Owned(vec![2; 4])),
                                     SendOutcome::Accepted
                                 ));
-                                let discarded =
+                                let discard =
                                     match conn.try_admit(stream, send::Buffer::Owned(vec![3; 4])) {
-                                        admit::Outcome::Discarded(discarded) => Some(discarded),
+                                        admit::Outcome::Discarded(discard) => Some(discard),
                                         _ => None,
                                     }
                                     .expect("terminal disposition");
-                                assert!(matches!(discarded.get(), send::Buffer::Owned(bytes) if bytes.as_slice() == [3; 4]));
-                                assert_eq!(discarded.cause(), cause);
-                                discarded.commit();
+                                assert!(matches!(discard.get(), send::Buffer::Owned(bytes) if bytes.as_slice() == [3; 4]));
+                                assert_eq!(discard.cause(), cause);
+                                discard.commit();
                                 let handle = conn.resident_handle(id).expect("terminal resident");
-                                let discarded =
+                                let discard =
                                     match conn.try_write(handle, send::Buffer::Owned(vec![4; 4])) {
-                                        admit::Outcome::Discarded(discarded) => Some(discarded),
+                                        admit::Outcome::Discarded(discard) => Some(discard),
                                         _ => None,
                                     }
                                     .expect("resident terminal disposition");
-                                assert!(matches!(discarded.get(), send::Buffer::Owned(bytes) if bytes.as_slice() == [4; 4]));
-                                assert_eq!(discarded.cause(), cause);
-                                discarded.commit();
-                                assert_eq!(conn.view().stream_active(), 64);
+                                assert!(matches!(discard.get(), send::Buffer::Owned(bytes) if bytes.as_slice() == [4; 4]));
+                                assert_eq!(discard.cause(), cause);
+                                discard.commit();
+                                assert_eq!(conn.view().charge().resident_bytes, 64);
                                 true
                             });
                         if done {
@@ -119,6 +119,7 @@ fn terminal_send_preserves_cause_when_full() {
                         .expect("terminal send wait");
                 }
             },
+            |native| native.expect("native lifecycle").expect("endpoint setup").expect("session retirement"),
         )
         .expect("native terminal send");
     }
@@ -128,7 +129,7 @@ fn terminal_send_preserves_cause_when_full() {
 fn implicit_send_capacity() {
     let mut config = Config::new(1 << 20, 1 << 20, 2, 0);
     config.local = Some([0, 0]);
-    gso::run(
+    gso::Pair::try_run(
         config.try_build().expect("two resident slots"),
         Config::default().try_build().expect("client options"),
         Duration::from_secs(5),
@@ -136,9 +137,9 @@ fn implicit_send_capacity() {
             for index in 0..2 {
                 let id = loop {
                     let mut turn = app.turn(bound).expect("peer FIN turn");
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let id = endpoints.client.with_conn(step.now(), client, |connection| {
-                            let mut conn = connection.expect("client access");
+                    if let Some((mut peers, step)) = turn.step() {
+                        let id = peers.client.with_conn(step.now(), client, |conn| {
+                            let mut conn = conn.expect("client access");
                             let stream = conn.open_bidi().expect("peer credit");
                             conn.finish(stream.send()).expect("peer FIN");
                             stream.id()
@@ -150,12 +151,12 @@ fn implicit_send_capacity() {
                 };
                 loop {
                     let mut turn = app.turn(bound).expect("response FIN turn");
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        if endpoints.server.handler().streams.iter().any(
+                    if let Some((mut peers, step)) = turn.step() {
+                        if peers.server.handler().streams.iter().any(
                             |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == id)
                         ) {
-                            endpoints.server.with_conn(step.now(), server, |connection| {
-                                let mut conn = connection.expect("server access");
+                            peers.server.with_conn(step.now(), server, |conn| {
+                                let mut conn = conn.expect("server access");
                                 if index == 0 {
                                     let handle = conn.resident_handle(id).expect("old resident");
                                     conn.try_attach(handle).expect("retain old binding");
@@ -174,15 +175,15 @@ fn implicit_send_capacity() {
                 }
                 loop {
                     let mut turn = app.turn(bound).expect("FIN acknowledgement turn");
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let complete = endpoints.client.with_conn(step.now(), client, |connection| {
-                            let mut conn = connection.expect("client access");
+                    if let Some((mut peers, step)) = turn.step() {
+                        let complete = peers.client.with_conn(step.now(), client, |conn| {
+                            let mut conn = conn.expect("client access");
                             let recv = conn.resolve_recv(id).expect("response direction");
                             let (held, eof) = conn.hold_eof(recv);
                             assert!(held.is_none());
                             eof && conn.view().is_send_complete(id).expect("client send direction")
                         });
-                        if complete && endpoints.server.inspect(server).expect("server").2.is_send_complete(id).expect("response send direction") {
+                        if complete && peers.server.inspect(server).expect("server").2.is_send_complete(id).expect("response send direction") {
                             let _ = turn.finish().expect("finish FIN acknowledgement");
                             break;
                         }
@@ -193,9 +194,9 @@ fn implicit_send_capacity() {
             let mut opened = None;
             let (low, high) = loop {
                 let mut turn = app.turn(bound).expect("replacement open turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    let pair = endpoints.client.with_conn(step.now(), client, |connection| {
-                        let mut conn = connection.expect("client access");
+                if let Some((mut peers, step)) = turn.step() {
+                    let pair = peers.client.with_conn(step.now(), client, |conn| {
+                        let mut conn = conn.expect("client access");
                         let low = match opened {
                             Some(id) => id,
                             None => match conn.open_bidi() {
@@ -222,12 +223,12 @@ fn implicit_send_capacity() {
             assert_eq!((low.get(), high.get()), (8, 12));
             loop {
                 let mut turn = app.turn(bound).expect("implicit capacity turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    if endpoints.server.handler().streams.iter().any(
+                if let Some((mut peers, step)) = turn.step() {
+                    if peers.server.handler().streams.iter().any(
                         |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == high)
                     ) {
-                        endpoints.server.with_conn(step.now(), server, |connection| {
-                            let mut conn = connection.expect("server access");
+                        peers.server.with_conn(step.now(), server, |conn| {
+                            let mut conn = conn.expect("server access");
                             let low = conn.resolve_send(low).expect("implicit peer stream");
                             assert_eq!(conn.send(low, &[2]), Err(Error::Capacity));
                             assert_eq!(conn.finish(low), Err(Error::Capacity));
@@ -257,7 +258,7 @@ fn implicit_send_capacity() {
                                 _ => None,
                             }.expect("unchanged admission owner");
                             assert!(matches!(&owner, send::Buffer::Owned(bytes) if bytes.as_ptr() == pointer));
-                            assert_eq!(conn.view().stream_wire_bytes(), 0);
+                            assert_eq!(conn.view().charge().wire_bytes, 0);
                             assert_eq!(conn.view().stream_resident(), 0);
                             let handle = conn.resident_handle(Id::ZERO).expect("retained old binding");
                             conn.try_release(handle).expect("release old binding");
@@ -272,9 +273,9 @@ fn implicit_send_capacity() {
             let mut received = Vec::new();
             loop {
                 let mut turn = app.turn(bound).expect("retry receive turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    endpoints.client.with_conn(step.now(), client, |connection| {
-                        let mut conn = connection.expect("client access");
+                if let Some((mut peers, step)) = turn.step() {
+                    peers.client.with_conn(step.now(), client, |conn| {
+                        let mut conn = conn.expect("client access");
                         let recv = conn.resolve_recv(low).expect("retry direction");
                         while let Some(held) = conn.hold(recv) {
                             received.extend_from_slice(&held.release(&mut conn));
@@ -290,5 +291,6 @@ fn implicit_send_capacity() {
                 turn.wait(bound, Duration::from_millis(10)).expect("retry receive wait");
             }
         },
+        |native| native.expect("native lifecycle").expect("endpoint setup").expect("session retirement"),
     ).expect("native implicit capacity");
 }

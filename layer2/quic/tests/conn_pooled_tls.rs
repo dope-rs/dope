@@ -141,7 +141,7 @@ fn recycles_client_leases() {
                 let mut completion = session::Completion::new();
                 core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
                     let first = loop {
-                        let mut turn = app.turn_wall().expect("first admission turn");
+                        let mut turn = app.turn(()).expect("first admission turn");
                         if let Some((mut endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "first admission deadline");
                             let first = endpoint
@@ -166,7 +166,7 @@ fn recycles_client_leases() {
                             let _ = turn.finish().expect("finish first admission");
                             break first;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("admission wait");
                     };
                     let mut first_source = None;
@@ -209,7 +209,7 @@ fn recycles_client_leases() {
                                 }
                             }
                         }
-                        let mut turn = app.turn_wall().expect("first handshake turn");
+                        let mut turn = app.turn(()).expect("first handshake turn");
                         let ready = if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "first handshake deadline");
                             assert!(endpoint.handler().errors.is_empty());
@@ -229,12 +229,12 @@ fn recycles_client_leases() {
                             let _ = turn.finish().expect("finish first handshake");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("first handshake wait");
                     }
                     let first_source = first_source.expect("first client source CID");
                     let second = loop {
-                        let mut turn = app.turn_wall().expect("second admission turn");
+                        let mut turn = app.turn(()).expect("second admission turn");
                         if let Some((mut endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "second admission deadline");
                             let second = endpoint
@@ -259,7 +259,7 @@ fn recycles_client_leases() {
                             let _ = turn.finish().expect("finish second admission");
                             break second;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("second admission wait");
                     };
                     for packet in delayed {
@@ -271,7 +271,7 @@ fn recycles_client_leases() {
                         );
                     }
                     loop {
-                        let mut turn = app.turn_wall().expect("ticket application turn");
+                        let mut turn = app.turn(()).expect("ticket application turn");
                         let confirmed = if let Some((mut endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "ticket application deadline");
                             assert!(endpoint.handler().errors.is_empty());
@@ -301,7 +301,7 @@ fn recycles_client_leases() {
                             let _ = turn.finish().expect("finish ticket application");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("ticket application wait");
                     }
                     loop {
@@ -330,7 +330,7 @@ fn recycles_client_leases() {
                                 }
                             }
                         }
-                        let mut turn = app.turn_wall().expect("second handshake turn");
+                        let mut turn = app.turn(()).expect("second handshake turn");
                         let ready = if let Some((mut endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "second handshake deadline");
                             assert!(endpoint.handler().errors.is_empty());
@@ -407,11 +407,11 @@ fn recycles_client_leases() {
                             let _ = turn.finish().expect("finish pool lifecycle");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("second handshake wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -495,7 +495,7 @@ fn recycles_server_leases() {
                         initial.len()
                     );
                     let handle = loop {
-                        let mut turn = app.turn_wall().expect("server admission turn");
+                        let mut turn = app.turn(()).expect("server admission turn");
                         if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "server admission deadline");
                             assert!(endpoint.handler().received.is_empty());
@@ -512,7 +512,7 @@ fn recycles_server_leases() {
                                 break handle;
                             }
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("server admission wait");
                     };
                     assert_eq!(
@@ -520,7 +520,7 @@ fn recycles_server_leases() {
                         probe.len()
                     );
                     loop {
-                        let mut turn = app.turn_wall().expect("server capacity turn");
+                        let mut turn = app.turn(()).expect("server capacity turn");
                         let rejected = if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "server capacity deadline");
                             if let Some(error) = endpoint.handler().received.first() {
@@ -541,7 +541,7 @@ fn recycles_server_leases() {
                             let _ = turn.finish().expect("finish server capacity");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("server capacity wait");
                     }
                     let finish = loop {
@@ -560,7 +560,7 @@ fn recycles_server_leases() {
                                 }
                             }
                         };
-                        let mut turn = app.turn_wall().expect("server handshake turn");
+                        let mut turn = app.turn(()).expect("server handshake turn");
                         if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "server handshake deadline");
                             assert_eq!(endpoint.handler().received.len(), 1);
@@ -570,7 +570,7 @@ fn recycles_server_leases() {
                             let _ = turn.finish().expect("finish server handshake turn");
                             break finish;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("server handshake wait");
                     };
                     assert_eq!(
@@ -578,7 +578,7 @@ fn recycles_server_leases() {
                         finish.len()
                     );
                     loop {
-                        let mut turn = app.turn_wall().expect("server establishment turn");
+                        let mut turn = app.turn(()).expect("server establishment turn");
                         let ready = if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "server establishment deadline");
                             assert_eq!(endpoint.handler().received.len(), 1);
@@ -601,7 +601,7 @@ fn recycles_server_leases() {
                             let _ = turn.finish().expect("finish server establishment");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("server establishment wait");
                     }
                     assert_eq!(
@@ -609,7 +609,7 @@ fn recycles_server_leases() {
                         probe.len()
                     );
                     loop {
-                        let mut turn = app.turn_wall().expect("server lease reuse turn");
+                        let mut turn = app.turn(()).expect("server lease reuse turn");
                         let admitted = if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "server lease reuse deadline");
                             assert_eq!(endpoint.handler().received.len(), 1);
@@ -640,11 +640,11 @@ fn recycles_server_leases() {
                             let _ = turn.finish().expect("finish server lease reuse");
                             break;
                         }
-                        turn.wait_wall(Duration::from_millis(10))
+                        turn.wait((), Duration::from_millis(10))
                             .expect("server lease reuse wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");

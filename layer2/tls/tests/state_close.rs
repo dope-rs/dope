@@ -1,6 +1,11 @@
+use dope::core::executor::{Build as _, session::Session};
 pub mod common;
 
-use std::{cell::{Cell, RefCell}, net::SocketAddr, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::settings::claim::Needs;
@@ -10,9 +15,9 @@ use dope::manifold::app::receive::Borrowed;
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::config::Config;
 use dope::manifold::network::listener::topology::Layout;
+use dope::manifold::network::wire::domain::Owner;
 use dope::manifold::timing;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::domain::Owner;
 use dope::runtime::random;
 use dope_test::{
     fibers,
@@ -102,46 +107,67 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
         .expect("driver configuration");
     let owner = Owner::<Wire, KeyTag<0>>::try_new(net.connections()).expect("TLS storage");
     let mut reports = Reports::<1>::new(drive, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    let (driven, reply) = dope_test::run_with(
-        drive.with_queues(QUEUES), (), owner, &mut reports,
+    let (driven, reply) = ().run(
+        drive.with_queues(QUEUES),
+        (),
+        owner,
+        &mut reports,
         |owner, _, sess| {
             let wire = endpoint::Config::from(Arc::new(key.server().expect("server policy")));
             let Ok(endpoint) = owner.bind(wire);
-            let init = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, timing::Throughput>, _>::new(
-                net, endpoint,
-            );
+            let init =
+                listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, timing::Throughput>, _>::new(
+                    net, endpoint,
+                );
             let hash = random::HashState::new(sess.driver(), listener::Domain::for_listener(0));
             let watch = listener::Watch::new();
-            let prepared = init.prepare(hash, sess.driver()).expect("native preparation");
-            let listen = prepared.build(
-                Reply { body, closes: closes.clone(), observe: &observe, mode },
-                &watch, sess.driver(),
-            ).expect("listener installation");
-            peer::Peer::at(listen.local_addr()).with(
-                move |socket| mode.run(socket, pubkey),
-                |client| {
-                    let driven = sess.with_quiesce(
-                        App { listener: listen }, TIMEOUT,
-                        |app| {
-                            assert_eq!(
-                                fibers::TEST.try_wait(app, &closes, 1)?,
-                                fibers::Wait::Reached,
-                            );
-                            Ok::<(), fibers::Run>(())
-                        },
-                    );
-                    (driven, client.finish())
-                },
-            ).expect("spawn TLS peer")
+            let prepared = init
+                .prepare(hash, sess.driver())
+                .expect("native preparation");
+            let listen = prepared
+                .build(
+                    Reply {
+                        body,
+                        closes: closes.clone(),
+                        observe: &observe,
+                        mode,
+                    },
+                    &watch,
+                    sess.driver(),
+                )
+                .expect("listener installation");
+            peer::Peer::at(listen.local_addr())
+                .with(
+                    move |socket| mode.run(socket, pubkey),
+                    |client| {
+                        let driven =
+                            Session::run_for(sess, App { listener: listen }, TIMEOUT, |app| {
+                                assert_eq!(
+                                    fibers::TEST.try_wait(app, &closes, 1)?,
+                                    fibers::Wait::Reached,
+                                );
+                                Ok::<(), fibers::Run>(())
+                            });
+                        (driven, client.finish())
+                    },
+                )
+                .expect("spawn TLS peer")
         },
+        |native| native.expect("native lifecycle"),
     );
     assert!(
-        reports.events().expect("reclamation observations").is_empty(),
+        reports
+            .events()
+            .expect("reclamation observations")
+            .is_empty(),
         "unexpected reclaimed completions: {reports:?}"
     );
     let fault = fault.into_inner();
     assert!(fault.is_none(), "unexpected TLS event");
-    assert!(matches!(driven, Ok(Ok(()))), "listener shutdown: {driven:?}");
+    assert!(
+        matches!(driven, Ok(Ok(()))),
+        "listener shutdown: {driven:?}"
+    );
     let (closed, got, records) = reply.expect("finish native peer").expect("TLS reply");
     assert!(closed, "close_notify must precede TCP EOF");
     assert_eq!(closes.hits(), 1);

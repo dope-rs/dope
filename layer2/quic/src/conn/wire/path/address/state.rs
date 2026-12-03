@@ -190,7 +190,7 @@ pub(in crate::conn::wire::path) struct Observed {
     pub(in crate::conn::wire::path) validated: bool,
 }
 
-pub(in crate::conn::wire::path) struct State {
+pub(in crate::conn) struct State {
     pub(in crate::conn::wire::path) active: Option<Peer>,
     pub(in crate::conn::wire::path) ingress: Option<Ingress>,
     pub(in crate::conn::wire::path) candidate: Option<Candidate>,
@@ -219,7 +219,7 @@ impl State {
         self.policy.allows(active, source)
     }
 
-    pub(in crate::conn::wire::path) fn next_validation(&self) -> Option<(Validation, Candidate)> {
+    pub(in crate::conn::wire::path) fn validation(&self) -> Option<(Validation, Candidate)> {
         self.candidate
             .map(|item| (Validation::Candidate, item))
             .into_iter()
@@ -248,7 +248,7 @@ impl State {
         &mut self,
         address: Peer,
         bytes: usize,
-        outer_bytes: usize,
+        outer: usize,
     ) -> Result<path::Key, Address> {
         if let Some(path) = self
             .observed
@@ -262,15 +262,15 @@ impl State {
                     bytes,
                 });
             };
-            let Some(outer_received) = path.outer_received.checked_add(outer_bytes as u64) else {
+            let Some(total) = path.outer_received.checked_add(outer as u64) else {
                 return Err(Address::OuterBytes {
                     address,
                     received: path.outer_received,
-                    bytes: outer_bytes,
+                    bytes: outer,
                 });
             };
             path.received = received;
-            path.outer_received = outer_received;
+            path.outer_received = total;
             return Ok(path.key);
         }
         let vacant = self.observed.vacancy().ok_or(Address::Capacity {
@@ -291,7 +291,7 @@ impl State {
             address,
             received: bytes as u64,
             sent: 0,
-            outer_received: outer_bytes as u64,
+            outer_received: outer as u64,
             outer_sent: 0,
             validated: Some(address) == self.active,
         });
@@ -300,6 +300,73 @@ impl State {
 
     pub(in crate::conn::wire::path) fn remove(&mut self, key: path::Key) {
         self.observed.retain(|path| path.key != key);
+    }
+
+    pub(in crate::conn) fn bind(&mut self, address: Peer) {
+        if self.active.is_none() {
+            self.active = Some(address);
+        }
+    }
+
+    pub(in crate::conn) fn begin(
+        &mut self,
+        address: Peer,
+        bytes: usize,
+        outer: usize,
+        token: Option<[[u8; 8]; 2]>,
+    ) {
+        self.ingress = Some(Ingress {
+            address,
+            bytes,
+            outer_bytes: outer,
+            challenge: token,
+        });
+    }
+
+    /// Only the newest authenticated non-probing 1-RTT packet carries intent.
+    pub(in crate::conn) fn intent(&self, number: header::Number) -> Option<path::Intent> {
+        if self
+            .highest_non_probing
+            .is_some_and(|prior| number <= prior)
+        {
+            return None;
+        }
+        Some(path::Intent(number))
+    }
+
+    pub(in crate::conn) fn observe(&mut self, intent: path::Intent) {
+        self.highest_non_probing = Some(intent.0);
+        let ingress = match self.ingress {
+            Some(source) if Some(source.address) != self.active => self.key_for(source.address),
+            _ => None,
+        };
+        if let Some(item) = self.candidate.as_mut() {
+            item.observe(ingress == Some(item.path()));
+        }
+    }
+
+    pub(in crate::conn) fn deadline(&self) -> Option<time::Instant> {
+        self.validation().and_then(|(_, item)| item.deadline())
+    }
+
+    pub(in crate::conn) fn is_retry_due(&self, now: time::Instant) -> bool {
+        self.validation()
+            .is_some_and(|(_, item)| item.is_retry_due(now))
+    }
+
+    pub(in crate::conn) fn overhead(&self) -> usize {
+        self.active
+            .into_iter()
+            .chain(self.observed.iter().map(|path| path.address))
+            .map(Peer::overhead)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(in crate::conn) fn max_payload(&self) -> num::NonZero<u16> {
+        self.active
+            .as_ref()
+            .map_or(num::NonZero::<u16>::MAX, |peer| peer.max_payload())
     }
 }
 

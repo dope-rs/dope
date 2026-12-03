@@ -1,41 +1,170 @@
 pub mod common;
 
-use common::manifold::listener::finish::close::{script, wire::Wire};
-use dope_core::driver::route::KeyTag;
-use dope_manifold::{app::env::Bundle, network::listener::conn::deadline::Kind};
-use dope_net::tcp::Tcp;
-use dope_test::harness::{
-    peer::Peer,
-    signals::{Gate, Progress as _},
+use std::time::Duration;
+
+use common::{
+    manifold::{
+        listener::{
+            defer::Profile,
+            finish::close::{script, wire::Wire},
+        },
+        root::until_hits,
+    },
+    scenario::case::{Failure, Listener},
 };
+use dope_core::{
+    driver::{
+        route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
+        settings::{Resource as _, claim::Needs},
+    },
+    executor::{Build as _, session::Session},
+    io::socket,
+};
+use dope_manifold::{
+    app::{env::Bundle, receive},
+    network::listener::{self, config, conn::deadline::Kind, handler, topology},
+};
+use dope_net::{link::egress, tcp::Tcp};
+use dope_runtime::random;
+use dope_test::{
+    fibers::{self, Wait},
+    harness::{
+        observe::Trace,
+        peer::Peer,
+        signals::{Gate, Progress as _},
+    },
+    reclaim::Reports,
+};
+use o3::base::time::Positive;
 
 #[test]
 fn wait_keeps_deadlines() {
-    for draining in [false, true] {
-        script::deadline(draining, false);
+    for (draining, abandon) in [(false, false), (true, false), (false, true)] {
+        let faults = Trace::new();
+        let entered = Gate::new();
+        let release = Gate::new();
+        let received = Gate::new();
+        let closed = Gate::new();
+        let layout = topology::Layout::<KeyTag<0>, receive::Borrowed>::new(Capacity::fixed::<1>());
+        let settings = layout
+            .include_in(Needs::new())
+            .expect("listener resources")
+            .resolve::<Profile>()
+            .expect("listener settings");
+        let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+
+        ().run(
+            settings,
+            (),
+            (),
+            &mut reports,
+            |(), _, core| {
+                let config = config::Prepared {
+                    connections: Capacity::fixed::<1>(),
+                    per_ip: None,
+                    direct_flights: usize::from(!abandon).into(),
+                    bind: ([127, 0, 0, 1], 0).into(),
+                    backlog: socket::Backlog::fixed::<1>(),
+                    stream: Default::default(),
+                    transport: Default::default(),
+                    egress: egress::Config::shared(if abandon {
+                        egress::Credit::fixed::<2, 32768>()
+                    } else {
+                        egress::Credit::fixed::<0, 0>()
+                    }),
+                };
+                let hash = random::HashState::new(core.driver(), listener::Domain::DEFAULT);
+                let wire = Wire::waiting(entered.clone(), release.clone());
+                let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Profile>, _>::new(
+                    config, wire,
+                );
+                let install = if draining {
+                    install.with_life(handler::Lifetime::graceful(
+                        Positive::from_millis::<20>(),
+                        Positive::from_millis::<20>(),
+                    ))
+                } else {
+                    install
+                };
+                {
+                    let app = script::App {
+                        faults: &faults,
+                        payload: (!draining).then(|| b"R".to_vec()),
+                        close: closed.clone(),
+                        chunk: Some(received.clone()),
+                        timeout: Some(if draining { Kind::Drain } else { Kind::Send }),
+                        abandon,
+                    };
+                    let watch = listener::Watch::new();
+                    let prepared = install
+                        .prepare::<_, _, _>(hash, core.driver())
+                        .expect("listener installation");
+                    let server = prepared
+                        .build(app, &watch, core.driver())
+                        .expect("listener installation");
+
+                    let addr = server.local_addr();
+                    let start = core.driver().driver_ref().clock().now().into();
+                    let bounded =
+                        Session::run_at(core, server, start, Duration::from_secs(2), |app| {
+                            let peer = Peer::at(addr).try_connect().expect("connect peer");
+                            peer.write_all(b"REQ").expect("write request");
+                            app.drive_on(
+                                (start, Duration::from_secs(1)),
+                                until_hits(if abandon { &entered } else { &received }, 1),
+                            )
+                            .expect("initial listener progress");
+                            let begin = start
+                                .try_add(Duration::from_millis(if abandon {
+                                    50
+                                } else if draining {
+                                    21
+                                } else {
+                                    0
+                                }))
+                                .expect("close coordinate");
+                            app.drive_on(
+                                (begin, Duration::from_secs(1)),
+                                until_hits(
+                                    if abandon { &received } else { &entered },
+                                    if abandon { 2 } else { 1 },
+                                ),
+                            )
+                            .expect("close waits for wire storage");
+                            assert_eq!(closed.hits(), 0);
+                            let due = start
+                                .try_add(Duration::from_millis(if draining { 42 } else { 101 }))
+                                .expect("deadline coordinate");
+                            let bounded = app
+                                .drive_on((due, Duration::from_millis(200)), until_hits(&closed, 1))
+                                .is_ok();
+                            assert_eq!(release.hits(), 0);
+                            release.hit();
+                            bounded
+                        })
+                        .expect("listener teardown");
+                    assert!(bounded, "close wait lost its deadline; draining={draining}");
+                }
+            },
+            |native| native.expect("native lifecycle"),
+        );
+        assert!(reports.events().expect("reclaimed events").is_empty());
+        let observed = faults.values().expect("listener observations");
+        assert!(observed.is_empty(), "{observed:?}");
     }
 }
 
 #[test]
-fn abandoned_queued_output_keeps_deadline() {
-    script::deadline(false, true);
-}
-
-#[test]
 fn shutdown_keeps_deadline() {
-    use common::{manifold::listener::defer::Profile, scenario::case::listener::Listener};
-    use dope_test::fibers::Wait;
-
     let entered = Gate::new();
     let release = Gate::new();
     let received = Gate::new();
     let closed = Gate::new();
-    let scenario_listener = Listener::<dope_manifold::app::receive::Borrowed>::new::<1>(
-        Default::default(),
-    )
-    .direct(1);
-    let (scenario_application, scenario_wire) = (
+    let faults = Trace::new();
+    let setup = Listener::<receive::Borrowed>::new::<1>(Default::default()).direct(1);
+    let (logic, wire) = (
         script::App {
+            faults: &faults,
             payload: None,
             close: closed.clone(),
             chunk: Some(received.clone()),
@@ -44,61 +173,49 @@ fn shutdown_keeps_deadline() {
         },
         Wire::waiting(entered.clone(), release.clone()),
     );
-    let scenario_runtime = scenario_listener
+    let config = setup
         .settings::<KeyTag<0>, Bundle<Tcp, Wire, Profile>>()
         .expect("listener layout");
     let (result, _reports) = {
-        let mut scenario_reports = dope_test::reclaim::Reports::new(
-    scenario_runtime, [<dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE],
-);
-        let scenario_result = dope_test::run_with(
-            scenario_runtime,
+        let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        let result = ().run(
+            config,
             (),
             (),
-            &mut scenario_reports,
+            &mut reports,
             |(), _, session| {
-                let scenario_install = scenario_listener
-                    .into_install::<KeyTag<0>, Bundle<Tcp, Wire, Profile>, _>(scenario_wire);
-                let scenario_hash = dope_runtime::random::HashState::new(
-                    session.driver(),
-                    dope_manifold::network::listener::Domain::for_listener(
-                        <KeyTag<0> as dope_core::driver::route::App>::ID.raw(),
-                    ),
-                );
-                let scenario_watch = dope_manifold::network::listener::Watch::new();
-                let scenario_prepared = scenario_install
-                    .prepare::<_, _, _>(scenario_hash, session.driver())
-                    .map_err(crate::common::scenario::case::Failure::Install)?;
-                let scenario_native = scenario_prepared
-                    .build(scenario_application, &scenario_watch, session.driver())
-                    .map_err(crate::common::scenario::case::Failure::Install)?;
-                session
-                    .with_quiesce(
-                        scenario_native,
-                        std::time::Duration::from_secs(2),
-                        |scenario_app| {
-                            let case = scenario_app;
-
-                            let peer = Peer::at(case.inspect().local_addr())
-                                .try_connect()
-                                .expect("connect peer");
-                            peer.write_all(b"REQ").expect("write request");
-                            assert_eq!(
-                                dope_test::fibers::TEST
-                                    .try_wait(case, &received, 1)
-                                    .expect("receive request"),
-                                Wait::Reached,
-                            );
-                            peer
-                        },
+                let watch = listener::Watch::new();
+                let native = setup
+                    .try_build::<KeyTag<0>, _, Bundle<Tcp, Wire, Profile>, _>(
+                        logic,
+                        wire,
+                        &watch,
+                        session.driver(),
                     )
-                    .map_err(crate::common::scenario::case::Failure::Application)
+                    .map_err(Failure::Install)?;
+                Session::run_for(session, native, Duration::from_secs(2), |case| {
+                    let peer = Peer::at(case.inspect().local_addr())
+                        .try_connect()
+                        .expect("connect peer");
+                    peer.write_all(b"REQ").expect("write request");
+                    assert_eq!(
+                        fibers::TEST
+                            .try_wait(case, &received, 1)
+                            .expect("receive request"),
+                        Wait::Reached,
+                    );
+                    peer
+                })
+                .map_err(Failure::Application)
             },
+            |native| native.expect("native lifecycle"),
         );
-        (scenario_result, scenario_reports)
+        (result, reports)
     };
     assert_ne!(entered.hits(), 0, "shutdown reaches the held wire");
     assert_eq!(release.hits(), 0);
     let _peer = result.expect("shutdown keeps send deadline");
     assert_eq!(closed.hits(), 1);
+    let observed = faults.values().expect("listener observations");
+    assert!(observed.is_empty(), "{observed:?}");
 }

@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{net, num::NonZero, rc::Rc, time::Duration};
@@ -17,7 +18,7 @@ use crate::common::{
 };
 
 #[test]
-fn settles_queued_and_forced_owners() {
+fn settles_queue_and_flight() {
     for mode in [Mode::Queue, Mode::Flight] {
         let receiver =
             net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("receiver bind failed");
@@ -31,48 +32,55 @@ fn settles_queued_and_forced_owners() {
         let config = scenario::quic::<4096, 2048>();
         let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
-            let config =
-                Config::new(usize::from(PENDING), bytes, 1).expect("valid send bounds rejected");
-            let endpoint = {
-                let driver = session.driver();
-                handler::Handler::bind(
-                    plan::Plan::<KeyTag<0>>::new(config)
-                        .prepare(driver)
-                        .expect("endpoint preparation failed"),
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::State::Shutdown(State {
-                        addr,
-                        payloads: Some(payloads),
-                        mode,
-                        queued: queued.clone(),
-                        audit: Rc::clone(&audit),
-                    }),
-                    driver,
-                )
-                .expect("endpoint bind failed")
-            };
-            let timeout = match mode {
-                Mode::Queue => Duration::from_secs(2),
-                Mode::Flight => Duration::ZERO,
-            };
-            let result = session.with_quiesce(endpoint, timeout, |app| {
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &queued, 1)
-                        .expect("progress wait"),
-                    fibers::Wait::Reached
-                );
-            });
-            match mode {
-                Mode::Queue => assert!(result.is_ok(), "application teardown"),
-                Mode::Flight => assert!(
-                    matches!(result, Err(dope_core::executor::session::Error::Quiesce {
+        ().run(
+            config,
+            (),
+            (),
+            &mut reports,
+            |(), _, session| {
+                let config = Config::new(usize::from(PENDING), bytes, 1)
+                    .expect("valid send bounds rejected");
+                let endpoint = {
+                    let driver = session.driver();
+                    handler::Handler::bind(
+                        plan::Plan::<KeyTag<0>>::new(config)
+                            .prepare(driver)
+                            .expect("endpoint preparation failed"),
+                        (net::Ipv4Addr::LOCALHOST, 0).into(),
+                        handler::State::Shutdown(State {
+                            addr,
+                            payloads: Some(payloads),
+                            mode,
+                            queued: queued.clone(),
+                            audit: Rc::clone(&audit),
+                        }),
+                        driver,
+                    )
+                    .expect("endpoint bind failed")
+                };
+                let timeout = match mode {
+                    Mode::Queue => Duration::from_secs(2),
+                    Mode::Flight => Duration::ZERO,
+                };
+                let result = Session::run_for(session, endpoint, timeout, |app| {
+                    assert_eq!(
+                        fibers::TEST
+                            .try_wait(app, &queued, 1)
+                            .expect("progress wait"),
+                        fibers::Wait::Reached
+                    );
+                });
+                match mode {
+                    Mode::Queue => assert!(result.is_ok(), "application teardown"),
+                    Mode::Flight => assert!(
+                        matches!(result, Err(dope_core::executor::session::Error::Quiesce {
                             output: (), drive, disarm: None,
                         }) if matches!(drive, drive::Error::QuiescenceTimeout))
-                ),
-            }
-        });
+                    ),
+                }
+            },
+            |native| native.expect("native lifecycle"),
+        );
         match mode {
             Mode::Queue => assert!(
                 reports

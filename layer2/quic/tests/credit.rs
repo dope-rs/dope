@@ -1,5 +1,7 @@
 pub mod common;
 
+use dope_quic::conn::life::options::Options;
+
 use common::{
     peer::Config,
     runtime::{gso, relay},
@@ -10,28 +12,26 @@ use dope_quic::{
     proto::param,
     wire::{frame, frame::decode::Cursor, stream::Id, varint::VarInt},
 };
-use dope_test::harness::peer as native;
+use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
-fn zero_credit_still_delivers_fin() {
+fn zero_credit_fin() {
     let config = Config::new(0, 0, 1, 0);
-    gso::run(
+    gso::Pair::try_run(
         config.try_build().expect("server options"),
         config.try_build().expect("client options"),
         Duration::from_secs(5),
         |app, server, client, bound| {
             let stream = loop {
                 let mut turn = app.turn(bound).expect("FIN turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    let id = endpoints
-                        .client
-                        .with_conn(step.now(), client, |connection| {
-                            let mut conn = connection.expect("client access");
-                            let stream = conn.open_bidi().expect("configured stream");
-                            conn.finish(stream.send()).expect("zero-credit FIN");
-                            stream.id()
-                        });
+                if let Some((mut peers, step)) = turn.step() {
+                    let id = peers.client.with_conn(step.now(), client, |conn| {
+                        let mut conn = conn.expect("client access");
+                        let stream = conn.open_bidi().expect("configured stream");
+                        conn.finish(stream.send()).expect("zero-credit FIN");
+                        stream.id()
+                    });
                     let _ = turn.finish().expect("finish FIN");
                     break id;
                 }
@@ -40,27 +40,18 @@ fn zero_credit_still_delivers_fin() {
             };
             loop {
                 let mut turn = app.turn(bound).expect("FIN receive turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    assert!(endpoints.server.handler().transmitted.is_empty());
-                    assert!(endpoints.client.handler().transmitted.is_empty());
-                    if endpoints
-                        .server
-                        .handler()
-                        .streams
-                        .iter()
-                        .any(|(owner, event)| {
-                            *owner == server
-                                && matches!(event, Event::Readable { id } if *id == stream)
-                        })
-                    {
-                        endpoints
-                            .server
-                            .with_conn(step.now(), server, |connection| {
-                                let conn = connection.expect("server access");
-                                assert!(conn.is_recv_eof(
-                                    conn.resolve_recv(stream).expect("receive direction")
-                                ));
-                            });
+                if let Some((mut peers, step)) = turn.step() {
+                    assert!(peers.server.handler().transmitted.is_empty());
+                    assert!(peers.client.handler().transmitted.is_empty());
+                    if peers.server.handler().streams.iter().any(|(owner, event)| {
+                        *owner == server && matches!(event, Event::Readable { id } if *id == stream)
+                    }) {
+                        peers.server.with_conn(step.now(), server, |conn| {
+                            let conn = conn.expect("server access");
+                            assert!(conn.is_recv_eof(
+                                conn.resolve_recv(stream).expect("receive direction")
+                            ));
+                        });
                         let _ = turn.finish().expect("finish FIN observation");
                         break;
                     }
@@ -69,74 +60,76 @@ fn zero_credit_still_delivers_fin() {
                     .expect("FIN receive wait");
             }
         },
+        |native| {
+            native
+                .expect("native lifecycle")
+                .expect("endpoint setup")
+                .expect("session retirement")
+        },
     )
     .expect("native credit owner");
 }
 
 #[test]
-fn returned_receive_owners_admit_the_remaining_stream_bytes() {
+fn returned_credit_admits() {
     for owned in [false, true] {
         let config = Config::new(5, 1 << 20, 8, 8);
-        gso::run(
+        gso::Pair::try_run(
             config.try_build().expect("server options"),
             config.try_build().expect("client options"),
             Duration::from_secs(5),
             |app, server, client, bound| {
                 let stream = loop {
                     let mut turn = app.turn(bound).expect("credit send turn");
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let stream = endpoints
-                            .server
-                            .with_conn(step.now(), server, |connection| {
-                                let mut conn = connection.expect("server access");
-                                let stream = conn.open_bidi().expect("configured stream");
-                                conn.send(stream.send(), b"abcdefghij")
-                                    .expect("bytes beyond stream credit");
-                                stream.id()
-                            });
+                    if let Some((mut peers, step)) = turn.step() {
+                        let stream = peers.server.with_conn(step.now(), server, |conn| {
+                            let mut conn = conn.expect("server access");
+                            let stream = conn.open_bidi().expect("configured stream");
+                            conn.send(stream.send(), b"abcdefghij")
+                                .expect("bytes beyond stream credit");
+                            stream.id()
+                        });
                         let _ = turn.finish().expect("finish credit send");
                         break stream;
                     }
                     turn.wait(bound, Duration::from_millis(10))
                         .expect("credit send wait");
                 };
-                for (remaining, expected) in [(5, b"abcde"), (0, b"fghij")] {
+                for (remain, expected) in [(5, b"abcde"), (0, b"fghij")] {
                     loop {
                         let mut turn = app.turn(bound).expect("admitted credit prefix turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            assert!(endpoints.server.handler().transmitted.is_empty());
-                            assert!(endpoints.client.handler().transmitted.is_empty());
-                            let (_, _, view) = endpoints.server.inspect(server).expect("sender");
-                            if view.stream_wire_bytes() == remaining {
-                                endpoints
-                                    .client
-                                    .with_conn(step.now(), client, |connection| {
-                                        let mut conn = connection.expect("client access");
-                                        let recv =
-                                            conn.resolve_recv(stream).expect("receive direction");
-                                        if owned {
-                                            let mut at = 0;
-                                            while let Some(held) = conn.hold(recv) {
-                                                let bytes = held.release(&mut conn);
-                                                let end = at + bytes.len();
-                                                assert_eq!(
-                                                    bytes.as_slice(),
-                                                    expected.get(at..end).expect("admitted prefix")
-                                                );
-                                                at = end;
-                                            }
-                                            assert_eq!(at, 5);
-                                            assert!(conn.hold(recv).is_none());
-                                        } else {
-                                            let mut bytes = Vec::new();
+                        if let Some((mut peers, step)) = turn.step() {
+                            assert!(peers.server.handler().transmitted.is_empty());
+                            assert!(peers.client.handler().transmitted.is_empty());
+                            let (_, _, view) = peers.server.inspect(server).expect("sender");
+                            if view.charge().wire_bytes == remain {
+                                peers.client.with_conn(step.now(), client, |conn| {
+                                    let mut conn = conn.expect("client access");
+                                    let recv =
+                                        conn.resolve_recv(stream).expect("receive direction");
+                                    if owned {
+                                        let mut at = 0;
+                                        while let Some(held) = conn.hold(recv) {
+                                            let bytes = held.release(&mut conn);
+                                            let end = at + bytes.len();
                                             assert_eq!(
-                                                conn.recv(recv, &mut bytes)
-                                                    .expect("read admitted prefix"),
-                                                5
+                                                bytes.as_slice(),
+                                                expected.get(at..end).expect("admitted prefix")
                                             );
-                                            assert_eq!(&bytes, expected);
+                                            at = end;
                                         }
-                                    });
+                                        assert_eq!(at, 5);
+                                        assert!(conn.hold(recv).is_none());
+                                    } else {
+                                        let mut bytes = Vec::new();
+                                        assert_eq!(
+                                            conn.recv(recv, &mut bytes)
+                                                .expect("read admitted prefix"),
+                                            5
+                                        );
+                                        assert_eq!(&bytes, expected);
+                                    }
+                                });
                                 let _ = turn.finish().expect("finish credit return");
                                 break;
                             }
@@ -146,13 +139,19 @@ fn returned_receive_owners_admit_the_remaining_stream_bytes() {
                     }
                 }
             },
+            |native| {
+                native
+                    .expect("native lifecycle")
+                    .expect("endpoint setup")
+                    .expect("session retirement")
+            },
         )
         .expect("native credit owner");
     }
 }
 
 #[test]
-fn blocked_control_and_empty_fin_survive_unacknowledged_carriers() {
+fn blocked_control_and_fin() {
     for (data, stream) in [(0, 1024), (1024, 0), (0, 0)] {
         let params = param::Set::builder()
             .initial_data(data)
@@ -160,13 +159,13 @@ fn blocked_control_and_empty_fin_survive_unacknowledged_carriers() {
             .uni_count(3)
             .try_build()
             .expect("credit parameters");
-        let options = dope_quic::conn::life::options::Options::builder()
+        let options = Options::builder()
             .params(params)
             .recv_parts(1)
             .local_uni(3)
             .try_build()
             .expect("credit options");
-        relay::run(
+        relay::Events::try_run(
             options,
             Duration::from_secs(30),
             |app, peer, socket, remote, handle, buffer, bound| {
@@ -174,8 +173,8 @@ fn blocked_control_and_empty_fin_survive_unacknowledged_carriers() {
                     let expected = loop {
                         let mut turn = app.turn(bound).expect("blocked streams turn");
                         if let Some((mut endpoint, step)) = turn.step() {
-                            let ids = endpoint.with_conn(step.now(), handle, |connection| {
-                                let mut conn = connection.expect("server access");
+                            let ids = endpoint.with_conn(step.now(), handle, |conn| {
+                                let mut conn = conn.expect("server access");
                                 [0, 1].map(|_| {
                                     let id = conn.open_uni().expect("blocked stream");
                                     conn.send(id, b"blocked").expect("retain blocked bytes");
@@ -202,7 +201,7 @@ fn blocked_control_and_empty_fin_survive_unacknowledged_carriers() {
                             < 2
                     }) {
                         match socket.recv_from(buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("blocked carrier");
                                 assert_eq!(from, remote);
@@ -333,8 +332,8 @@ fn blocked_control_and_empty_fin_survive_unacknowledged_carriers() {
                 let fin = loop {
                     let mut turn = app.turn(bound).expect("independent FIN turn");
                     if let Some((mut endpoint, step)) = turn.step() {
-                        let id = endpoint.with_conn(step.now(), handle, |connection| {
-                            let mut conn = connection.expect("server access");
+                        let id = endpoint.with_conn(step.now(), handle, |conn| {
+                            let mut conn = conn.expect("server access");
                             let stream = conn.open_uni().expect("independent FIN stream");
                             conn.finish(stream).expect("empty FIN");
                             stream.id()
@@ -348,7 +347,7 @@ fn blocked_control_and_empty_fin_survive_unacknowledged_carriers() {
                 let mut packets = Vec::new();
                 while packets.len() < 2 {
                     match socket.recv_from(buffer) {
-                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
                         result => {
                             let (len, from) = result.expect("FIN carrier");
                             assert_eq!(from, remote);
@@ -488,27 +487,32 @@ fn blocked_control_and_empty_fin_survive_unacknowledged_carriers() {
                         .expect("FIN acknowledgment wait");
                 }
             },
-            |result| result.expect("native driver creation and retirement"),
+            |result| {
+                result
+                    .expect("native driver creation and retirement")
+                    .expect("endpoint setup")
+                    .expect("session retirement")
+            },
         )
         .expect("native credit owner");
     }
 }
 
 #[test]
-fn stopped_stream_keeps_its_advertised_limit() {
+fn stopped_limit() {
     let params = param::Set::builder()
         .initial_data(8)
         .stream_uni(8)
         .uni_count(2)
         .try_build()
         .expect("two bounded receive streams");
-    let options = dope_quic::conn::life::options::Options::builder()
+    let options = Options::builder()
         .params(params)
         .recv_parts(2)
         .local_uni(3)
         .try_build()
         .expect("receive options");
-    relay::run(
+    relay::Events::try_run(
         options,
         Duration::from_secs(5),
         |app, peer, socket, remote, handle, buffer, bound| {
@@ -525,8 +529,8 @@ fn stopped_stream_keeps_its_advertised_limit() {
                         "{:?}",
                         endpoint.handler().received
                     );
-                    let bytes = endpoint.with_conn(step.now(), handle, |connection| {
-                        let mut conn = connection.expect("server access");
+                    let bytes = endpoint.with_conn(step.now(), handle, |conn| {
+                        let mut conn = conn.expect("server access");
                         let recv = conn.resolve_recv(stopped).expect("receive direction");
                         let held = conn.hold(recv)?;
                         assert_eq!(held.as_ref(), b"abc");
@@ -556,8 +560,8 @@ fn stopped_stream_keeps_its_advertised_limit() {
                         "{:?}",
                         endpoint.handler().received
                     );
-                    let bytes = endpoint.with_conn(step.now(), handle, |connection| {
-                        let mut conn = connection.expect("server access");
+                    let bytes = endpoint.with_conn(step.now(), handle, |conn| {
+                        let mut conn = conn.expect("server access");
                         let recv = conn
                             .resolve_recv(stopped)
                             .expect("stopped receive direction");
@@ -577,7 +581,7 @@ fn stopped_stream_keeps_its_advertised_limit() {
             let mut maximum = None;
             while maximum != Some(16) {
                 match socket.recv_from(buffer) {
-                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                     result => {
                         let (len, from) = result.expect("returned connection credit");
                         assert_eq!(from, remote);
@@ -691,8 +695,8 @@ fn stopped_stream_keeps_its_advertised_limit() {
                         "{:?}",
                         endpoint.handler().received
                     );
-                    let bytes = endpoint.with_conn(step.now(), handle, |connection| {
-                        let mut conn = connection.expect("server access");
+                    let bytes = endpoint.with_conn(step.now(), handle, |conn| {
+                        let mut conn = conn.expect("server access");
                         let recv = conn
                             .resolve_recv(Id::new(6).expect("next stream"))
                             .expect("receive direction");
@@ -714,7 +718,7 @@ fn stopped_stream_keeps_its_advertised_limit() {
             let mut maximum = None;
             while maximum != Some(24) {
                 match socket.recv_from(buffer) {
-                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                     result => {
                         let (len, from) = result.expect("returned connection credit");
                         assert_eq!(from, remote);
@@ -844,7 +848,12 @@ fn stopped_stream_keeps_its_advertised_limit() {
                     .expect("flow-control rejection wait");
             }
         },
-        |result| result.expect("native driver creation and retirement"),
+        |result| {
+            result
+                .expect("native driver creation and retirement")
+                .expect("endpoint setup")
+                .expect("session retirement")
+        },
     )
     .expect("native credit owner");
 }

@@ -1,19 +1,8 @@
 use std::{mem, ops};
 
-use o3::mem::{Lease, Return, lease::Open};
-
 use crate::driver::route::indices;
 
-mod creation;
-mod raw;
-
-mod close {
-    pub trait Owner<'d> {}
-    impl<'d> Owner<'d> for super::Descriptor<'d> {}
-    impl<'d> Owner<'d> for o3::mem::slot::Occupied<'_, super::Descriptor<'d>> {}
-}
-
-pub use creation::Creation;
+pub mod raw;
 
 use crate::{
     driver,
@@ -116,20 +105,6 @@ impl Accepted {
     }
 }
 
-#[must_use = "created socket must be activated or reclaimed"]
-#[repr(C)]
-/// The successful kernel half of one driver-scoped socket creation.
-///
-/// Its invariant driver lifetime cannot be shortened into another scope.
-///
-pub struct CreatedSlot<'d> {
-    inner: Lease<Discard<'d>, Open>,
-}
-
-struct Discard<'d> {
-    driver: driver::Reference<'d>,
-}
-
 #[repr(transparent)]
 pub struct Descriptor<'d> {
     lease: lease::Lease<'d, lease::Active>,
@@ -168,31 +143,7 @@ impl<'d> ops::Deref for Datagram<'d> {
     }
 }
 
-impl<'d> CreatedSlot<'d> {
-    #[inline(always)]
-    pub(in crate::io) fn complete(
-        creation: domain::Creation,
-        driver: driver::Reference<'d>,
-    ) -> Admission<Self> {
-        let slot = *creation.as_ref();
-        match driver.descriptors().complete(creation) {
-            domain::Create::Deliver => Admission::Ready(Self {
-                inner: Lease::open(Discard { driver }, slot),
-            }),
-            domain::Create::Retired => Admission::Retired(()),
-        }
-    }
-}
-
 impl<'d> Descriptor<'d> {
-    pub fn close(
-        owner: impl close::Owner<'d>,
-        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
-    ) {
-        drop(owner);
-        driver.retire_descriptors();
-    }
-
     pub(crate) fn from_slot(
         slot: domain::Solo<identity::Identity<'d>>,
         driver: driver::Reference<'d>,
@@ -233,17 +184,9 @@ impl<'d> SocketSlot<'d> {
         self.lease.outbound()
     }
 
-    pub(crate) fn begin(self, flight: flight::Flight<'d, Socket>) -> Creation<'d> {
+    pub(crate) fn begin(self, flight: flight::Flight<'d, Socket>) -> raw::Creation<'d> {
         let lease = self.lease.begin();
-        Creation { lease, flight }
-    }
-}
-
-impl Return for Discard<'_> {
-    type Item = OutboundSlot;
-
-    fn return_item(self, slot: Self::Item) {
-        self.driver.descriptors().discard(slot);
+        raw::Creation { lease, flight }
     }
 }
 
@@ -266,15 +209,6 @@ const _: () = {
     assert!(mem::size_of::<Admission<Descriptor<'_>>>() == mem::size_of::<Descriptor<'_>>());
     assert!(mem::align_of::<Admission<Descriptor<'_>>>() == mem::align_of::<Descriptor<'_>>());
 };
-const _: () = {
-    assert!(mem::size_of::<CreatedSlot<'_>>() == mem::size_of::<Descriptor<'_>>());
-    assert!(mem::align_of::<CreatedSlot<'_>>() == mem::align_of::<Descriptor<'_>>());
-    assert!(
-        mem::size_of::<Admission<CreatedSlot<'_>>>() == mem::size_of::<Option<CreatedSlot<'_>>>()
-    );
-    assert!(mem::size_of::<Admission<CreatedSlot<'_>>>() == mem::size_of::<CreatedSlot<'_>>());
-    assert!(mem::align_of::<Admission<CreatedSlot<'_>>>() == mem::align_of::<CreatedSlot<'_>>());
-};
 const _: () = assert!(mem::size_of::<Descriptor<'_>>() <= mem::size_of::<recv::Lease<'_>>());
 const _: () =
     assert!(mem::size_of::<Descriptor<'_>>() == mem::size_of::<lease::Lease<'_, lease::Active>>());
@@ -283,17 +217,6 @@ const _: () = {
     assert!(mem::align_of::<Datagram<'_>>() == mem::align_of::<Descriptor<'_>>());
     assert!(mem::size_of::<Option<Datagram<'_>>>() == mem::size_of::<Option<Descriptor<'_>>>());
 };
-const _: () = {
-    assert!(
-        mem::size_of::<Creation<'_>>()
-            == mem::size_of::<lease::Lease<'_, lease::Creating>>()
-                + mem::size_of::<flight::Flight<'_, Socket>>()
-    );
-    assert!(mem::offset_of!(Creation<'_>, lease) == 0);
-    assert!(mem::align_of::<Creation<'_>>() == mem::align_of::<Descriptor<'_>>());
-    assert!(mem::size_of::<Creation<'_>>() >= mem::size_of::<Descriptor<'_>>());
-};
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 /// Descriptor-table identity observed after its operation has been reclaimed.

@@ -7,27 +7,26 @@ use dope_core::{
         io::{
             fd::Fd as _,
             poll,
-            socket::{self, Prepare as _, Socket as _, addr, raw::Source as _},
+            socket::{self, Prepare as _, Socket as _, addr, option::Source as _},
         },
     },
     io::socket::install::adopt,
+    platform::thread,
 };
 use dope_runtime::process::{
     failure::bus,
-    lifecycle::{Control, Main},
+    control::{Control, Main},
 };
 use fd::AsFd as _;
-use o3::{base::marker::ThreadBound, depot::array::init};
+use o3::{base::marker::ThreadBound, depot::array::{self, init}};
 use scripts::Script;
 
-mod connect;
 mod finish;
 mod half;
 mod scripts;
 mod stream;
 pub mod udp;
 
-pub type Client<'scope, T, const N: usize = 1> = TcpScript<'scope, T, N>;
 pub use finish::Finish;
 pub use half::Half;
 pub use stream::Stream;
@@ -42,7 +41,7 @@ pub enum Exchange {
 pub enum Spawn {
     Io(Error),
     Control(bus::Create),
-    Thread(dope_core::platform::thread::Error),
+    Thread(thread::Error),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,7 +51,7 @@ pub enum Error {
     Setup(socket::Setup),
     Adopt(adopt::Error),
     Listening(socket::ListeningError),
-    Vectors(o3::depot::array::Error),
+    Vectors(array::Error),
     Address(addr::Error),
     Local(addr::Local<Errno>),
     ConnectEvents(i16),
@@ -83,11 +82,11 @@ impl Peer {
         Self { addr }
     }
 
-    pub fn try_connect(self) -> Result<Stream<'static>, Error> {
-        connect::open(self.addr, None)
+    pub fn try_connect<'a>(self) -> Result<Stream<'a>, Error> {
+        Stream::connect(self.addr, None)
     }
 
-    pub fn try_read(self, timeout: time::Duration) -> Result<Stream<'static>, Error> {
+    pub fn try_read<'a>(self, timeout: time::Duration) -> Result<Stream<'a>, Error> {
         let stream = self.try_connect()?;
         stream.read_wait(Some(timeout))?;
         Ok(stream)
@@ -96,7 +95,7 @@ impl Peer {
     pub fn with<T: Send, R>(
         self,
         script: impl FnOnce(&mut &Stream<'_>) -> T + Send,
-        run: impl for<'scope> FnOnce(Client<'scope, T>) -> R,
+        run: impl for<'scope> FnOnce(TcpScript<'scope, T>) -> R,
     ) -> Result<R, Spawn> {
         self.with_many::<1, T, R>(move |[stream]| script(stream), run)
     }
@@ -104,13 +103,13 @@ impl Peer {
     pub fn with_many<const N: usize, T: Send, R>(
         self,
         script: impl FnOnce(&mut [&Stream<'_>; N]) -> T + Send,
-        run: impl for<'scope> FnOnce(Client<'scope, T, N>) -> R,
+        run: impl for<'scope> FnOnce(TcpScript<'scope, T, N>) -> R,
     ) -> Result<R, Spawn> {
         nonempty::<N>();
         let addr = self.addr;
         Script::with(
             addr,
-            move |control| fixed(|| connect::open(addr, Some(control)), script),
+            move |control| fixed(|| Stream::connect(addr, Some(control)), script),
             |inner| run(TcpScript { inner }),
         )
     }
@@ -118,7 +117,7 @@ impl Peer {
     pub fn exchange<R>(
         self,
         request: Vec<u8>,
-        run: impl for<'scope> FnOnce(Client<'scope, Result<Vec<u8>, Exchange>>) -> R,
+        run: impl for<'scope> FnOnce(TcpScript<'scope, Result<Vec<u8>, Exchange>>) -> R,
     ) -> Result<R, Spawn> {
         self.with(
             move |stream| {
@@ -133,10 +132,6 @@ impl Peer {
         let mut got = Vec::new();
         stream.read_to_end(&mut got)?;
         Ok(got)
-    }
-
-    pub fn try_reset(socket: impl fd::AsFd) -> Result<(), Error> {
-        Backend::reset_on_close(socket.as_fd())
     }
 }
 
@@ -247,7 +242,7 @@ pub struct TcpAcceptor<'a> {
     _thread: ThreadBound,
 }
 
-impl TcpAcceptor<'static> {
+impl<'a> TcpAcceptor<'a> {
     pub fn bind(address: net::SocketAddr) -> Result<Self, Error> {
         Ok(Self {
             listener: bind(address, socket::Kind::Stream)?,
@@ -264,9 +259,7 @@ impl TcpAcceptor<'static> {
             _thread: ThreadBound::NEW,
         })
     }
-}
 
-impl<'a> TcpAcceptor<'a> {
     pub fn local_addr(&self) -> Result<net::SocketAddr, Error> {
         local(self.listener.as_fd())
     }
@@ -301,7 +294,7 @@ impl<'a> TcpAcceptor<'a> {
                 return Err(Error::TimedOut);
             }
             let mut address = addr::Storage::empty();
-            match Backend::accept::<Errno>(self.listener.as_fd(), Some(&mut address)) {
+            match <Backend as socket::raw::Source>::accept::<Errno>(self.listener.as_fd(), Some(&mut address)) {
                 Ok(stream) => {
                     let peer = address.to_std().map_err(Error::Address)?;
                     if !peer.ip().is_loopback() {

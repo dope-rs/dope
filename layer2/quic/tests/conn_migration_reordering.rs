@@ -118,7 +118,7 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                     }
                                 }
                             };
-                            let mut turn = app.turn_wall().expect("native handshake turn");
+                            let mut turn = app.turn(()).expect("native handshake turn");
                             if let Some((_endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "handshake deadline");
                             }
@@ -126,7 +126,7 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                 let _ = turn.finish().expect("finish handshake turn");
                                 break finished;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native handshake wait");
                         };
                         assert_eq!(
@@ -151,7 +151,7 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                     }
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native establishment turn");
+                            let mut turn = app.turn(()).expect("native establishment turn");
                             let handle = if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "establishment deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -163,7 +163,7 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                 let _ = turn.finish().expect("finish establishment turn");
                                 break handle;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native establishment wait");
                         };
 
@@ -206,7 +206,7 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                     }
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native CID turn");
+                            let mut turn = app.turn(()).expect("native CID turn");
                             if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "CID admission deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -215,7 +215,7 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                 let _ = turn.finish().expect("finish CID turn");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native CID wait");
                         }
 
@@ -319,7 +319,7 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                         rest = cursor.rest();
                                     }
                                 }
-                                let mut turn = app.turn_wall().expect("ordered path turn");
+                                let mut turn = app.turn(()).expect("ordered path turn");
                                 if let Some((endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "ordered path deadline");
                                     assert!(endpoint.handler().errors.is_empty());
@@ -328,7 +328,7 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                     let _ = turn.finish().expect("finish ordered packet");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("ordered packet wait");
                             }
                         }
@@ -377,7 +377,7 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                     acknowledged |= largest.get() == 3;
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("validation settlement turn");
+                            let mut turn = app.turn(()).expect("validation settlement turn");
                             if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "validation deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -386,11 +386,11 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                 let _ = turn.finish().expect("finish validation");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("validation wait");
                         }
                         loop {
-                            let mut turn = app.turn_wall().expect("observed validation owner");
+                            let mut turn = app.turn(()).expect("observed validation owner");
                             if let Some((endpoint, step)) = turn.step() {
                                 assert!(
                                     !timeout.is_due(step.now()),
@@ -403,11 +403,11 @@ fn nonprobing_packet_order_keeps_the_latest_path_intent() {
                                 let _ = turn.finish().expect("finish owner observation");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("owner observation wait");
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native session retirement")
                     .expect("native migration application");
@@ -513,7 +513,7 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                                     }
                                 }
                             };
-                            let mut turn = app.turn_wall().expect("native handshake turn");
+                            let mut turn = app.turn(()).expect("native handshake turn");
                             if let Some((_endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "handshake deadline");
                             }
@@ -521,7 +521,7 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                                 let _ = turn.finish().expect("finish handshake turn");
                                 break finished;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native handshake wait");
                         };
                         assert_eq!(
@@ -544,7 +544,7 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                                     }
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native establishment turn");
+                            let mut turn = app.turn(()).expect("native establishment turn");
                             let handle = if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "establishment deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -557,7 +557,7 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                                 let _ = turn.finish().expect("finish establishment turn");
                                 break handle;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native establishment wait");
                         };
 
@@ -591,7 +591,7 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                                     }
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native CID turn");
+                            let mut turn = app.turn(()).expect("native CID turn");
                             if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "CID admission deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -600,7 +600,7 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                                 let _ = turn.finish().expect("finish CID turn");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10)).expect("native CID wait");
+                            turn.wait((), Duration::from_millis(10)).expect("native CID wait");
                         }
 
                         let mut ping = [frame::TYPE_PADDING; 1200];
@@ -630,7 +630,7 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                                     Some(token)
                                 }
                             };
-                            let mut turn = app.turn_wall().expect("candidate admission turn");
+                            let mut turn = app.turn(()).expect("candidate admission turn");
                             if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "candidate deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -639,7 +639,7 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                                 let _ = turn.finish().expect("finish candidate admission");
                                 break token;
                             }
-                            turn.wait_wall(Duration::from_millis(10)).expect("candidate wait");
+                            turn.wait((), Duration::from_millis(10)).expect("candidate wait");
                         };
 
                         let mut frames = [frame::TYPE_PADDING; 1200];
@@ -653,7 +653,7 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                             wire.len(),
                         );
                         loop {
-                            let mut turn = app.turn_wall().expect("third-path failure turn");
+                            let mut turn = app.turn(()).expect("third-path failure turn");
                             let failed = if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "third-path failure deadline");
                                 if endpoint.handler().errors.is_empty() {
@@ -684,10 +684,10 @@ fn third_path_challenge_cannot_borrow_another_paths_cid() {
                                 let _ = turn.finish().expect("finish failure observation");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10)).expect("third-path failure wait");
+                            turn.wait((), Duration::from_millis(10)).expect("third-path failure wait");
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
             }).expect("native session retirement").expect("native path application");
         },
         &mut teardown,
@@ -810,7 +810,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                     }
                                 }
                             };
-                            let mut turn = app.turn_wall().expect("native handshake turn");
+                            let mut turn = app.turn(()).expect("native handshake turn");
                             if let Some((_endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "handshake deadline");
                             }
@@ -818,7 +818,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                 let _ = turn.finish().expect("finish handshake turn");
                                 break finished;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native handshake wait");
                         };
                         assert_eq!(
@@ -847,7 +847,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                     }
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native establishment turn");
+                            let mut turn = app.turn(()).expect("native establishment turn");
                             let handle = if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "establishment deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -861,7 +861,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                 let _ = turn.finish().expect("finish establishment turn");
                                 break handle;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native establishment wait");
                         };
 
@@ -930,7 +930,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                     wire.len(),
                                 );
                             }
-                            let mut turn = app.turn_wall().expect("native CID turn");
+                            let mut turn = app.turn(()).expect("native CID turn");
                             if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "CID admission deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -939,7 +939,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                 let _ = turn.finish().expect("finish CID turn");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native CID wait");
                         }
 
@@ -971,7 +971,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                     );
                                 }
                             }
-                            let mut turn = app.turn_wall().expect("native setup settlement");
+                            let mut turn = app.turn(()).expect("native setup settlement");
                             let settled = if let Some((mut endpoint, step)) = turn.step() {
                                 let now = step.now();
                                 assert!(!timeout.is_due(now), "setup ACK deadline");
@@ -990,7 +990,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                 let _ = turn.finish().expect("finish setup settlement");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("native setup wait");
                         }
 
@@ -1028,7 +1028,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                     Some(token)
                                 }
                             };
-                            let mut turn = app.turn_wall().expect("candidate admission turn");
+                            let mut turn = app.turn(()).expect("candidate admission turn");
                             if let Some((endpoint, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "candidate deadline");
                                 assert!(endpoint.handler().errors.is_empty());
@@ -1042,7 +1042,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                 let _ = turn.finish().expect("finish candidate admission");
                                 break token;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("candidate wait");
                         };
 
@@ -1084,7 +1084,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                             response.len()
                         );
                         loop {
-                            let mut turn = app.turn_wall().expect("retirement turn");
+                            let mut turn = app.turn(()).expect("retirement turn");
                             let observed = if let Some((mut endpoint, step)) = turn.step() {
                                 let now = step.now();
                                 assert!(!timeout.is_due(now), "retirement deadline");
@@ -1143,7 +1143,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                 let _ = turn.finish().expect("finish retirement observation");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("retirement wait");
                         }
                         if response_first.is_some() {
@@ -1256,7 +1256,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                         terminal
                                     }
                                 };
-                                let mut turn = app.turn_wall().expect("native publication turn");
+                                let mut turn = app.turn(()).expect("native publication turn");
                                 if let Some((endpoint, step)) = turn.step() {
                                     assert!(
                                         !timeout.is_due(step.now()),
@@ -1270,7 +1270,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                     let _ = turn.finish().expect("finish native publication");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("native publication wait");
                             }
                         } else {
@@ -1334,7 +1334,7 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                         }
                                     }
                                 };
-                                let mut turn = app.turn_wall().expect("previous reply turn");
+                                let mut turn = app.turn(()).expect("previous reply turn");
                                 if let Some((endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "previous reply deadline");
                                     assert!(endpoint.handler().errors.is_empty());
@@ -1347,13 +1347,13 @@ fn candidate_retirement_keeps_only_validated_owners() {
                                     let _ = turn.finish().expect("finish previous reply");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("previous reply wait");
                             }
                         }
 
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native session retirement")
                     .expect("native migration application");

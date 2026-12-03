@@ -4,6 +4,7 @@ use crate::conn::id;
 use crate::conn::life;
 use crate::conn::life::tls::clients;
 use crate::conn::scope;
+use crate::conn::{output::transmit, wire::path::local::routes};
 use crate::errors;
 use crate::proto::datagram;
 use crate::proto::param;
@@ -11,18 +12,19 @@ use crate::runtime::endpoint::owner;
 use crate::runtime::endpoint::reactor::buffers;
 use crate::runtime::endpoint::{self, Native, Transport};
 use crate::runtime::mux::manage;
-use crate::runtime::mux::{handler, router};
+use crate::runtime::mux::{self, handler, router};
 use crate::runtime::receive::Storage;
 use crate::runtime::routing;
 use crate::stream;
 use crate::wire::packet::cid;
+use buffer::Residency as _;
 use dope::core::driver::schedule::clock;
 use dope::core::io::datagram::Residency;
 use life::options;
 use life::status;
 use o3::buffer;
 use o3::mem;
-use std::{net, pin, time};
+use std::{net, num, pin, time};
 
 #[repr(transparent)]
 pub struct Control<
@@ -207,13 +209,8 @@ where
         now: clock::Moment<'d>,
         handle: id::Handle<id::Driver<'d>, ID>,
     ) -> Result<router::Selected<'_, 'd, M::Mode, H::Connection, ID, B>, errors::Access> {
-        self.endpoint
-            .as_mut()
-            .project()
-            .mux
-            .project()
-            .state
-            .select_application(handle, now.into_raw())
+        let state = self.endpoint.as_mut().project().mux.project().state;
+        router::Set::new(state, now.into_raw()).select_application(handle)
     }
 
     pub fn try_datagram(
@@ -417,5 +414,57 @@ where
         sender
             .try_send(handle, packet)
             .map_err(mem::Rejected::discard)
+    }
+}
+
+impl<'d, 'pool, const DOMAIN: u8, H, B, A> Sender<'_, 'd, 'pool, DOMAIN, H, B, A>
+where
+    H: handler::Handler<'d, DOMAIN, B, id::Driver<'d>>,
+    B: stream::Recv,
+    A: mux::auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+{
+    pub fn try_send(
+        mut self,
+        handle: id::Handle<id::Driver<'d>, DOMAIN>,
+        packet: datagram::Packet<'pool>,
+    ) -> Result<(), mem::Rejected<Self, errors::SendFailure<datagram::Packet<'pool>>>> {
+        let state = self.mux.as_mut().project().state;
+        let maximum = state.outgoing.bytes_capacity;
+        if let Some(required) =
+            num::NonZero::new(packet.resident()).filter(|required| required.get() > maximum)
+        {
+            let cause = datagram::Error::Resident { required, maximum };
+            return Err(mem::Rejected::new(
+                self,
+                errors::SendFailure::Admission(packet, transmit::Admission::Datagram(cause)),
+            ));
+        }
+        let index = match state.select(handle) {
+            Ok(index) => index,
+            Err(errors::Access::Closed | errors::Access::InvalidHandle) => {
+                return Err(mem::Rejected::new(
+                    self,
+                    errors::SendFailure::Closed(packet),
+                ));
+            }
+        };
+        let peer;
+        let result = {
+            let storage = &mut unsafe { state.table.entries.get_unchecked_mut(index.get()) }.value;
+            let slot: &mut routes::Slot<'d, H::Connection, DOMAIN, B, A::Session> =
+                unsafe { mem::raw::Storage::project_mut(storage) };
+            peer = slot.peer_addr;
+            let mtu = slot.max_packet_bytes.get() as usize;
+            transmit::packet::try_pooled(&mut slot.conn, packet, self.now, mtu, peer)
+        };
+        state
+            .table
+            .settle(&mut state.binding, index, self.now, None);
+        let packet = match result {
+            Ok(sent) => sent,
+            Err(error) => return Err(mem::Rejected::new(self, error)),
+        };
+        self.slot.insert((peer.addr(), buffers::Entry { packet }));
+        Ok(())
     }
 }

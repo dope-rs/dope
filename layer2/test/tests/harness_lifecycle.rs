@@ -1,11 +1,11 @@
 use std::{
-    cell::Cell, convert::Infallible, os::unix::process::ExitStatusExt as _, thread::sleep, time,
+    cell::Cell, convert::Infallible, env, os::unix::process::ExitStatusExt as _, thread::sleep, time,
 };
 
 use dope_core::platform::thread;
-use dope_runtime::process::{STACK, lifecycle};
+use dope_runtime::process::{STACK, control};
 use dope_test::harness::{
-    scenario::{process::Test, run},
+    scenario::{process::{CHILD, Test}, run},
     server::Pair,
 };
 
@@ -14,7 +14,7 @@ use common::harness::{E2E_DEADLINE, LateFailure, STARTUP_TIMEOUT, harness, serve
 
 fn assert_startup_timeout<E>(error: run::Error<E>) {
     let (timeout, elapsed) = match error {
-        run::Error::Readiness(lifecycle::WaitError::Timeout { timeout, elapsed }) => {
+        run::Error::Readiness(control::WaitError::Timeout { timeout, elapsed }) => {
             Some((timeout, elapsed))
         }
         _ => None,
@@ -32,14 +32,14 @@ fn late_install_times_out() {
         |source| {
             source
                 .control()
-                .wait_stop_until(time::Instant::now() + E2E_DEADLINE)
+                .wait_until(time::Instant::now() + E2E_DEADLINE)
                 .expect("startup timeout requests shutdown");
             serve(source);
             Ok::<_, Infallible>(())
         },
         |_| started.set(true),
     );
-    assert_startup_timeout(error.expect_err("late startup must report its readiness deadline"));
+    assert_startup_timeout(error.err().expect("late startup must report its readiness deadline"));
     assert!(!started.get(), "late startup must not invoke the client");
 }
 
@@ -51,14 +51,14 @@ fn timeout_beats_failure() {
         |source| {
             source
                 .control()
-                .wait_stop_until(time::Instant::now() + E2E_DEADLINE)
+                .wait_until(time::Instant::now() + E2E_DEADLINE)
                 .expect("startup timeout requests shutdown");
             Err::<(), _>(LateFailure)
         },
         |_| started.set(true),
     );
     assert_startup_timeout(
-        error.expect_err("late server failure must retain the startup deadline"),
+        error.err().expect("late server failure must retain the startup deadline"),
     );
     assert!(!started.get(), "failed startup must not invoke the client");
 }
@@ -97,8 +97,8 @@ fn watchdog_kills_hang() {
         name: "watchdog_kills_hang",
     }
     .signal(
-        &std::env::current_exe().expect("current test executable"),
-        std::env::var_os(dope_test::harness::scenario::process::CHILD).as_deref(),
+        &env::current_exe().expect("current test executable"),
+        env::var_os(CHILD).as_deref(),
     );
     if let Some(mut command) = command {
         let output = command.output().expect("spawn watchdog child test");

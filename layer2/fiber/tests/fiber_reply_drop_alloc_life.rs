@@ -1,16 +1,18 @@
-use dope::core::{driver::life::creation, executor::session::Completion};
-use dope_fiber::reply::{recv::attach::Error, usage};
+use dope::core::driver::settings::Config;
+use dope::manifold::timing::Throughput;
+use dope::core::executor::Build as _;
+use dope_fiber::reply::{self, recv::attach::Error, usage};
 use dope_test::reclaim::Events;
 
 use crate::common::runtime;
 pub mod common;
 
 use dope_fiber::reply::{LaneIndex, recv};
-use o3::{base::cell::region, mem::credit::fair};
-use std::task::Poll;
+use o3::{base::cell::region, mem::{credit::fair, slot}};
+use std::{mem::MaybeUninit, task::Poll};
 
 use crate::common::storage::replies::support::{
-    self, Cause, Counted, Drops, Error as ReplyError, Maintenance,
+    self, Cause, Counted, Drops, Maintenance,
 };
 
 #[test]
@@ -24,7 +26,7 @@ fn deferral_holds_credit() {
         let layout =
             layout::Layout::single(layout::Entries::new(2), limit(1, 1, 1)).expect("reply layout");
         let arena =
-            dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, token.proof())
+            reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, token.proof())
                 .expect("reply storage")
                 .try_arena::<Counted<'_>, ()>()
                 .expect("reply arena");
@@ -66,7 +68,7 @@ fn attach_credit() {
     region::Token::scope(|mut token| {
         let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
         {
-            let arena = dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(
+            let arena = reply::Storage::<Counted<'_>, usage::Usage>::try_new(
                 layout,
                 token.proof(),
             )
@@ -100,20 +102,20 @@ fn attach_credit() {
 fn terminal_follows_values() {
     use crate::common::storage::replies::builds::{SCALAR, Scalar};
 
-    let mut finish = Completion::new();
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    creation::try_run(
-        dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>(),
+    ().run(
+        Config::for_profile::<Throughput>(),
         (),
         (),
+        &mut reports,
         |(), _, session| {
             let proof = session.driver().region_token().proof();
             let layout =
                 support::layout(1, 1, [[4, 2 * SCALAR.len() + 1, 4]; 2]).expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<_, usage::Bytes>::try_new(layout, proof)
+                let arena = reply::Storage::<_, usage::Bytes>::try_new(layout, proof)
                     .expect("reply storage")
                     .try_arena::<Counted<'_>, ()>()
                     .expect("reply arena");
@@ -166,7 +168,7 @@ fn terminal_follows_values() {
 
                 for expected in 1..=2 {
                     let Poll::Ready(Ok(Some(row))) =
-                        response.poll_stream::<ReplyError>(session.driver().region_token(), None)
+                        response.poll_stream::<support::Error>(session.driver().region_token(), None)
                     else {
                         panic!("queued row")
                     };
@@ -175,16 +177,16 @@ fn terminal_follows_values() {
                     assert_eq!(drops.count(), expected);
                 }
                 assert!(matches!(
-                    response.poll_stream::<ReplyError>(session.driver().region_token(), None),
-                    Poll::Ready(Err(ReplyError::Failed(Some(7))))
+                    response.poll_stream::<support::Error>(session.driver().region_token(), None),
+                    Poll::Ready(Err(support::Error::Failed(Some(7))))
                 ));
                 response.retire();
 
-                let mut maintenance = Maintenance::new(&arena, &drops);
-                maintenance
-                    .try_drain(session, &mut finish)
+                let mut drain = Maintenance::new(&arena, &drops);
+                drain
+                    .try_drain(session)
                     .expect("finalize failed reply maintenance");
-                let released = maintenance.released.drain(..);
+                let released = drain.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0]));
                 let next = lane
                     .register(
@@ -196,12 +198,8 @@ fn terminal_follows_values() {
                 next.retire();
             };
         },
-        &mut reports,
         |result| {
-            result
-                .as_ref()
-                .map_err(creation::Error::cause)
-                .expect("driver lifecycle");
+            result.expect("driver lifecycle");
         },
     );
     runtime::check_reclaimed(&reports.0);
@@ -211,20 +209,20 @@ fn terminal_follows_values() {
 
 #[test]
 fn reuse_waits_for_owner() {
-    let mut finish = Completion::new();
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    creation::try_run(
-        dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>(),
+    ().run(
+        Config::for_profile::<Throughput>(),
         (),
         (),
+        &mut reports,
         |(), _, session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(1, 1, [[4, 1, 4]; 2]).expect("reply layout");
             {
                 let arena =
-                    dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
+                    reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
                         .expect("reply storage")
                         .try_arena::<Counted<'_>, ()>()
                         .expect("reply arena");
@@ -244,13 +242,13 @@ fn reuse_waits_for_owner() {
                 );
                 lane.complete(session.driver().region_token());
 
-                let mut maintenance = Maintenance::new(&arena, &drops);
+                let mut drain = Maintenance::new(&arena, &drops);
                 {
-                    let mut retained_place = std::mem::MaybeUninit::uninit();
-                    let Poll::Ready(Ok(Some(retained))) = response.poll_retained::<ReplyError>(
+                    let mut place = MaybeUninit::uninit();
+                    let Poll::Ready(Ok(Some(retained))) = response.poll_retained::<support::Error>(
                         session.driver().region_token(),
                         None,
-                        o3::mem::slot::raw::Vacant::new(&mut retained_place),
+                        slot::raw::Vacant::new(&mut place),
                     ) else {
                         panic!("retained reply")
                     };
@@ -276,8 +274,8 @@ fn reuse_waits_for_owner() {
                     assert!(bytes.is_none());
                     assert!(values.is_some());
                 }
-                maintenance
-                    .try_drain(session, &mut finish)
+                drain
+                    .try_drain(session)
                     .expect("finalize retained owner maintenance");
                 assert!(lane.registration(session.driver().region_token()).is_ok());
                 let next = lane
@@ -287,7 +285,7 @@ fn reuse_waits_for_owner() {
                         (),
                     )
                     .expect("reply");
-                let released = maintenance.released.drain(..);
+                let released = drain.released.drain(..);
                 assert!(
                     released.map(|lane| lane.index().get()).eq([0]),
                     "retained-owner retirement reports its exact lane"
@@ -300,12 +298,8 @@ fn reuse_waits_for_owner() {
                 next.retire();
             };
         },
-        &mut reports,
         |result| {
-            result
-                .as_ref()
-                .map_err(creation::Error::cause)
-                .expect("driver lifecycle");
+            result.expect("driver lifecycle");
         },
     );
     runtime::check_reclaimed(&reports.0);
@@ -315,20 +309,20 @@ fn reuse_waits_for_owner() {
 
 #[test]
 fn releases_stay_distinct() {
-    let mut finish = Completion::new();
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    creation::try_run(
-        dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>(),
+    ().run(
+        Config::for_profile::<Throughput>(),
         (),
         (),
+        &mut reports,
         |(), _, session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
                 let arena =
-                    dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
+                    reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
                         .expect("reply storage")
                         .try_arena::<Counted<'_>, ()>()
                         .expect("reply arena");
@@ -355,20 +349,16 @@ fn releases_stay_distinct() {
                     right_rx.retire();
                 }
 
-                let mut maintenance = Maintenance::new(&arena, &drops);
-                maintenance
-                    .try_drain(session, &mut finish)
+                let mut drain = Maintenance::new(&arena, &drops);
+                drain
+                    .try_drain(session)
                     .expect("finalize multi-lane reply maintenance");
-                let released = maintenance.released.drain(..);
+                let released = drain.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0, 1]));
             };
         },
-        &mut reports,
         |result| {
-            result
-                .as_ref()
-                .map_err(creation::Error::cause)
-                .expect("driver lifecycle");
+            result.expect("driver lifecycle");
         },
     );
     runtime::check_reclaimed(&reports.0);

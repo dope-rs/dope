@@ -3,7 +3,6 @@ use std::mem;
 use crate::io::Event;
 
 pub mod modes;
-mod native;
 pub(crate) mod routes;
 pub mod scope;
 

@@ -1,11 +1,12 @@
 //! Runtime client integration coverage.
 
-use std::{cell::RefCell, pin::Pin, task::Poll, time::Duration};
+use std::{cell::RefCell, convert::Infallible, pin::Pin, task::Poll, time::Duration};
 
 use dope_core::driver::{
-    life,
+    life::{self, finish},
+    route::KeyTag,
     schedule::{self, clock, clock::timer},
-    settings,
+    settings::{self, claim, errors},
 };
 use dope_core::{
     client::{Bound, Context, Provider},
@@ -14,6 +15,8 @@ use dope_core::{
     topology::lending,
 };
 
+use dope_runtime::process::control;
+
 #[derive(dope_gen::Application)]
 #[dispatcher(core = ::dope_core)]
 pub struct App {
@@ -21,22 +24,22 @@ pub struct App {
     pub value: u8,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Lifecycle {
     Installed,
     Parked,
-    Stopped,
+    Stopped(Option<Result<(), control::WaitError>>),
     Finished,
     Dropped,
 }
 
 pub struct Rejected<'a, const PARK: bool>(
     pub &'a RefCell<Vec<Lifecycle>>,
-    pub Option<&'a dope_runtime::process::lifecycle::Main>,
+    pub Option<&'a control::Main>,
 );
 
 impl<'d, const PARK: bool> executor::raw::Layout<'d> for Rejected<'_, PARK> {
-    type Scope = std::convert::Infallible;
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 
@@ -49,18 +52,18 @@ unsafe impl<'d, const PARK: bool> executor::raw::App<'d> for Rejected<'_, PARK> 
 
     fn admit(
         _: Pin<&Self>,
-        needs: &mut settings::claim::Needs,
-    ) -> Result<(), settings::errors::Claim> {
+        needs: &mut claim::Needs,
+    ) -> Result<(), errors::Claim> {
         if !PARK {
-            let claim = settings::claim::Claim::new(settings::Routes::singleton::<
-                dope_core::driver::route::KeyTag<3>,
+            let claim = claim::Claim::new(settings::Routes::singleton::<
+                KeyTag<3>,
             >());
             *needs = needs.include(claim)?.include(claim)?;
         }
         Ok(())
     }
 
-    fn install(app: Pin<&mut Self>, _: dope_core::driver::life::Install<'_, 'd>) {
+    fn install(app: Pin<&mut Self>, _: life::Install<'_, 'd>) {
         app.0.borrow_mut().push(Lifecycle::Installed);
     }
 
@@ -82,17 +85,17 @@ unsafe impl<'d, const PARK: bool> executor::raw::App<'d> for Rejected<'_, PARK> 
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
-        if let Some(main) = app.1 {
-            main.wait_done(Duration::ZERO)
-                .expect("failure precedes cleanup");
-        }
-        app.0.borrow_mut().push(Lifecycle::Stopped);
+        let result = match app.1 {
+            Some(main) => Some(main.wait_done(Duration::ZERO)),
+            None => None,
+        };
+        app.0.borrow_mut().push(Lifecycle::Stopped(result));
     }
 
     fn finish(
         app: Pin<&mut Self>,
-        _: dope_core::driver::life::Install<'_, 'd>,
-        _: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        _: life::Install<'_, 'd>,
+        _: &mut finish::Finish<'_, 'd, impl io::Report>,
     ) {
         app.0.borrow_mut().push(Lifecycle::Finished);
     }

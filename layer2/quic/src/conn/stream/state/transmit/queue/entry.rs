@@ -33,6 +33,11 @@ pub(in crate::conn) struct Entry {
 }
 
 impl Entry {
+    pub(super) fn defer(&mut self, code: errors::Code) {
+        self.reset_stream = owner::Signal::pending(code);
+        self.reset_error = Some((*code.as_varint()).into());
+    }
+
     pub(super) fn work(
         &self,
         peer: &peer::Peer,
@@ -42,7 +47,7 @@ impl Entry {
         if self.is_deferred() {
             return if !can_control {
                 queue::Work::Blocked(0)
-            } else if control.available().raw() != 0 {
+            } else if control.storage.available().raw() != 0 {
                 queue::Work::Ready
             } else {
                 queue::Work::Control(queue::CONTROL)
@@ -71,8 +76,8 @@ impl Entry {
         if !can_control {
             return queue::Work::Blocked(global);
         }
-        if (budget == 0 && control.has_blocked(&peer.data_credit))
-            || (credit == 0 && control.has_blocked(&self.credit))
+        if (budget == 0 && control.storage.can_queue(peer.data_credit.blocked))
+            || (credit == 0 && control.storage.can_queue(self.credit.blocked))
         {
             queue::Work::Ready
         } else if (budget == 0 && peer.data_credit.blocked.is_none())

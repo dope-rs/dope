@@ -45,7 +45,7 @@ fn drains_after_client_drop() {
                         let complete = match cold.admit(None) {
                             Ok(session) => session.with_app::<_, Infallible, _>(
                                 stages::Borrowed(state.as_ref()),
-                                |app| (37_u8, app.run()),
+                                |app| (37_u8, app.run(())),
                             ),
                             Err(session) => session.complete(),
                         };

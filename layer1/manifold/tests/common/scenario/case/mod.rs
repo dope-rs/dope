@@ -21,7 +21,8 @@ use dope_runtime::random;
 use o3::base::time::Positive;
 
 pub mod attempt;
-pub mod listener;
+mod listener;
+pub use listener::Listener;
 
 #[derive(Debug)]
 pub enum Failure<R> {

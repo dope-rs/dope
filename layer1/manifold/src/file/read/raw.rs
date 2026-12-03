@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{cell, mem, ops, os::fd::AsFd as _, pin};
 
 use dope_core::{
@@ -9,7 +10,7 @@ use dope_core::{
         schedule::{self, ready::wake},
         settings,
     },
-    executor,
+    executor::{self, task::context},
     io::{self, fs, transfer},
 };
 use o3::{
@@ -408,7 +409,7 @@ impl<'d, O: Request<R>, R: Return<Item: Target>> executor::task::Fiber<'d>
 {
     type Output = Result<O::Output, Rejected<O, read::Admission>>;
 
-    fn poll(call: executor::task::PollCall<'_, '_, 'd, Self>) -> std::task::Poll<Self::Output> {
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> std::task::Poll<Self::Output> {
         let (this, context) = call.into_parts();
         let this = this.get_mut();
         if let read::Stage::Ticket(ticket) = &this.stage {
@@ -614,10 +615,10 @@ unsafe impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::App<'d>
 
     fn dispatch<'event>(
         app: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         use io::event::Selected;
 
         let this = app.get_mut();
@@ -628,7 +629,7 @@ unsafe impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::App<'d>
                     .slots
                     .get(member.get().token().slot().index().into_usize())
                 else {
-                    return ops::ControlFlow::Break(member.into_dispatch());
+                    return ops::ControlFlow::Break(member.dispatch());
                 };
                 let entry = slot.state();
                 match entry.phase.replace(Phase::Queued) {
@@ -682,7 +683,7 @@ unsafe impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::App<'d>
                     }
                     phase => {
                         entry.phase.set(phase);
-                        return ops::ControlFlow::Break(member.into_dispatch());
+                        return ops::ControlFlow::Break(member.dispatch());
                     }
                 }
             }
@@ -691,7 +692,7 @@ unsafe impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::App<'d>
                     .slots
                     .get(member.get().token().slot().index().into_usize())
                 else {
-                    return ops::ControlFlow::Break(member.into_dispatch());
+                    return ops::ControlFlow::Break(member.dispatch());
                 };
                 let entry = slot.state();
                 match entry.phase.replace(Phase::Queued) {
@@ -715,7 +716,7 @@ unsafe impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::App<'d>
                     }
                     phase => {
                         entry.phase.set(phase);
-                        return ops::ControlFlow::Break(member.into_dispatch());
+                        return ops::ControlFlow::Break(member.dispatch());
                     }
                 }
             }
@@ -724,7 +725,7 @@ unsafe impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::App<'d>
                     .slots
                     .get(member.get().token().slot().index().into_usize())
                 else {
-                    return ops::ControlFlow::Break(member.into_dispatch());
+                    return ops::ControlFlow::Break(member.dispatch());
                 };
                 let entry = slot.state();
                 match entry.phase.replace(Phase::Queued) {
@@ -756,11 +757,11 @@ unsafe impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::App<'d>
                     }
                     phase => {
                         entry.phase.set(phase);
-                        return ops::ControlFlow::Break(member.into_dispatch());
+                        return ops::ControlFlow::Break(member.dispatch());
                     }
                 }
             }
-            other => return ops::ControlFlow::Break(other.into_dispatch()),
+            other => return ops::ControlFlow::Break(other.dispatch()),
         }
         ops::ControlFlow::Continue(())
     }

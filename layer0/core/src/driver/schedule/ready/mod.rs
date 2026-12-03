@@ -1,6 +1,6 @@
 use std::{marker, mem, num};
 
-pub(crate) use arena::Arena;
+pub(crate) use arena::{Arena, set::activate};
 use arena::{
     cells::{Entry, Renewal, Resident, Slots, Table},
     layout, payload, pool, topology,

@@ -249,7 +249,7 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
                 .packet_journals
                 .requeue::<true, DOMAIN, B>(ctrl, self, streams);
             streams.transmit.reject_early(ctrl)?;
-            egress.try_update_timer(&self.keys, streams.local(), now)?;
+            egress.try_update(&self.keys, streams.local(), now)?;
         }
         if change.done {
             let keys = self.keys.try_pending()?;
@@ -285,18 +285,18 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
                 .ok_or(conn::Error::TransportParameterMismatch)?;
             egress.recovery.peer_max_ack_delay =
                 time::Duration::from_millis(u64::from(timing.ack_ms()));
-            let cids = path.local.issue_cids(id.cid_limit());
+            path.local.issue(id.cid_limit(), &mut egress.derived);
             *params = Some(remote);
             egress.lifecycle.state = conn::State::Established;
             egress.lifecycle.deadline = None;
             if matches!(local, Initiator::Server) {
                 egress.lifecycle.handshake_confirmed = true;
             }
-            egress.derived.establish(local, cids);
+            egress.derived.establish(local);
         }
         if change.keys_changed {
             pending.project(conn::DeadlineMode::Exact);
-            egress.try_update_timer(&self.keys, local, now)?;
+            egress.try_update(&self.keys, local, now)?;
         }
         Ok(())
     }

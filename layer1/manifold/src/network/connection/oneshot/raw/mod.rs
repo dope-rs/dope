@@ -1,22 +1,22 @@
 use std::{convert, mem::MaybeUninit, ptr};
 
 use dope_core::{
-    driver,
+    Errno, driver,
     driver::{
         life, result,
         retained::flight::{self, cancel},
         route,
-        route::{Identity, indices, table},
+        route::{Identity, indices, kind, table},
         schedule::clock,
     },
     io::{
         self,
         event::{
-            Member,
-            net::{connect, send, socket::Completion},
+            self, Member,
+            net::{connect, socket::Completion},
         },
         fd::{handles, outbound},
-        socket,
+        socket, transfer,
     },
 };
 use o3::{
@@ -467,9 +467,12 @@ where
 
     pub(super) fn send<'event, K: route::Selection>(
         mut self,
-        done: Member<'event, 'd, send::Completion<'d>, K>,
+        done: Member<'event, 'd, event::Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<Progress<A>, Member<'event, 'd, send::Completion<'d>, K>> {
+    ) -> Result<
+        Progress<A>,
+        Member<'event, 'd, event::Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>,
+    > {
         let cell = self.current.get_mut();
         let phase = &raw mut cell.phase.kind;
         if !matches!(cell.phase.kind, Phase::Sending) {
@@ -832,8 +835,11 @@ where
 
     pub fn send<'event, K: route::Selection>(
         &mut self,
-        done: Member<'event, 'd, send::Completion<'d>, K>,
-    ) -> Result<Progress<A>, Member<'event, 'd, send::Completion<'d>, K>> {
+        done: Member<'event, 'd, event::Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>,
+    ) -> Result<
+        Progress<A>,
+        Member<'event, 'd, event::Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>,
+    > {
         let Some(entry) = Entry::for_completion(self.pool, done.get().token()) else {
             return Err(done);
         };

@@ -366,7 +366,7 @@ fn native_protection_failures() {
                             }
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("endpoint retirement")
                     .expect("native application");

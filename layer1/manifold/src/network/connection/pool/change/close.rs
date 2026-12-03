@@ -100,13 +100,13 @@ where
                         control.recv_eof();
                     }
                 }
-                event::Completion::Exhausted(done) => driver.receive_result(
+                event::Completion::Exhausted(done) => driver.received(
                     done.token(),
                     done.flow(),
                     Err(dope_core::Errno::NO_BUFFER_SPACE),
                 ),
                 event::Completion::Starved(done) => {
-                    driver.receive_result(done.token(), done.flow(), Err((*done.value()).into()))
+                    driver.received(done.token(), done.flow(), Err((*done.value()).into()))
                 }
                 event::Completion::Failed(done) => {
                     control.discard();
@@ -190,24 +190,24 @@ pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M, C: 'a>(
     while let Some(front) = recv.storage.prepare_pop() {
         match front.pop() {
             event::Completion::Data(..) => {}
-            event::Completion::Eof(done) => finish.receive_result(
+            event::Completion::Eof(done) => finish.received(
                 done.token(),
                 done.flow(),
                 Ok(dope_core::io::transfer::Len::ZERO),
             ),
             event::Completion::Cancelled(done) => {
-                finish.receive_result(done.token(), done.flow(), Err(dope_core::Errno::CANCELED))
+                finish.received(done.token(), done.flow(), Err(dope_core::Errno::CANCELED))
             }
-            event::Completion::Exhausted(done) => finish.receive_result(
+            event::Completion::Exhausted(done) => finish.received(
                 done.token(),
                 done.flow(),
                 Err(dope_core::Errno::NO_BUFFER_SPACE),
             ),
             event::Completion::Starved(done) => {
-                finish.receive_result(done.token(), done.flow(), Err((*done.value()).into()))
+                finish.received(done.token(), done.flow(), Err((*done.value()).into()))
             }
             event::Completion::Failed(done) => {
-                finish.receive_result(done.token(), done.flow(), Err(*done.value()))
+                finish.received(done.token(), done.flow(), Err(*done.value()))
             }
         }
     }

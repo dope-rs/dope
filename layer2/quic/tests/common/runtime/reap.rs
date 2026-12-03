@@ -1,8 +1,12 @@
+use crate::common::runtime::Error;
 use dope::core::driver::schedule::clock;
 use dope_quic::{
-    conn::{id, scope::Access},
+    conn::{id, scope::Access, wire::ingress::events},
     errors,
-    runtime::{endpoint::Endpoint, mux::handler},
+    runtime::{
+        endpoint::Endpoint,
+        mux::handler::{self, writable},
+    },
     stream::{release, send::admit},
 };
 use o3::buffer::hold::{self, evidence};
@@ -10,6 +14,7 @@ use std::{net::SocketAddr, pin::Pin};
 
 #[derive(Default)]
 pub struct Events<'d, const ID: u8> {
+    pub failure: Option<Error>,
     pub established: Vec<id::Handle<id::Driver<'d>, ID>>,
     pub datagrams: Vec<(id::Handle<id::Driver<'d>, ID>, Vec<u8>)>,
     pub closed: Vec<id::Handle<id::Driver<'d>, ID>>,
@@ -19,9 +24,9 @@ pub struct Events<'d, const ID: u8> {
     )>,
 }
 
-impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Events<'d, ID> {
+impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mut Events<'d, ID> {
     type Connection = ();
-    type Writable = handler::writable::Off;
+    type Writable = writable::Off;
     const ESTABLISHED: bool = true;
     const DATAGRAMS: bool = true;
 
@@ -29,7 +34,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Eve
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<()> {
+    ) -> Option<Self::Connection> {
         Some(())
     }
 
@@ -69,17 +74,19 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Eve
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        panic!("unexpected native receive: {error:?}");
+        self.get_mut().failure.get_or_insert(Error::Receive(error));
     }
 }
 
-impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mut Events<'d, ID>> {
+impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
+    for Pin<&mut &mut Events<'d, ID>>
+{
     type Mode = evidence::On;
 
     fn release(
         &mut self,
         handle: id::Handle<id::Driver<'d>, ID>,
-        charge: hold::Charge,
+        [charge]: [hold::Charge; 1],
         source: admit::Source,
         cause: release::Cause,
     ) {
@@ -92,9 +99,8 @@ impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mu
     }
 }
 
-impl<'d, 'peer, const ID: u8>
-    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
-    for Pin<&mut Events<'d, ID>>
+impl<'d, 'peer, const ID: u8> events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
+    for Pin<&mut &mut Events<'d, ID>>
 {
     fn certificate(
         &mut self,
@@ -102,18 +108,21 @@ impl<'d, 'peer, const ID: u8>
         _: &'peer SocketAddr,
         error: &rustls::Error,
     ) {
-        panic!("unexpected certificate: {error:?}");
+        self.as_mut()
+            .get_mut()
+            .failure
+            .get_or_insert(Error::Certificate(error.clone()));
     }
 }
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-pub struct Pair<'d> {
+pub struct Pair<'a, 'd> {
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, 0, Events<'d, 0>>,
+    pub server: Endpoint<'d, 0, &'a mut Events<'d, 0>>,
     #[pin]
     #[app(control)]
-    pub client: Endpoint<'d, 1, Events<'d, 1>>,
+    pub client: Endpoint<'d, 1, &'a mut Events<'d, 1>>,
 }

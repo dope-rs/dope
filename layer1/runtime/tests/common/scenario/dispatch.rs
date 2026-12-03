@@ -1,5 +1,6 @@
 //! Statically dispatched runtime probes for integration tests.
 
+use dope_core::io::event::Dispatch;
 use std::{marker, ops, pin};
 
 use dope_core::driver::{
@@ -22,8 +23,8 @@ pub trait Hooks<'d, R>: Unpin {
     fn dispatch<'event, S: route::Selection>(
         &mut self,
         _: &mut R,
-        _: executor::raw::Dispatch<'event, 'd, S>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, S>> {
+        _: Dispatch<'event, 'd, S>,
+    ) -> ops::ControlFlow<Dispatch<'event, 'd, S>> {
         ops::ControlFlow::Continue(())
     }
 
@@ -217,10 +218,10 @@ where
 
     fn dispatch<'event>(
         app: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl io::Report>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = app.get_mut();
         this.hooks.dispatch(&mut this.ready, event)
     }

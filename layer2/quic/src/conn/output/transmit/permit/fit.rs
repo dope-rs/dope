@@ -1,3 +1,5 @@
+use crate::conn::output::control::encode;
+use crate::conn::output::transmit::permit;
 use std::{num::NonZero, time};
 
 use crate::conn::output::transmit::builder::ack;
@@ -72,7 +74,20 @@ pub(in crate::conn::output::transmit) fn crypto<
     if !elicits && matches!(conn.peer.local, Initiator::Client) {
         return None;
     }
-    if K::TYPE == packet::LONG_ZERO_RTT && !PTO && !conn.output_can_track() {
+    if K::TYPE == packet::LONG_ZERO_RTT
+        && !PTO
+        && (!permit::can_track(&conn.egress)
+            || !conn.streams.state.transmit.deliveries.has_room(1)
+            || conn
+                .egress
+                .recovery
+                .packet_journals
+                .pools
+                .budget()
+                .streams
+                .get()
+                == 0)
+    {
         return None;
     }
     let number = K::SPACE.bind(&conn.egress.recovery.spaces).next()?;
@@ -98,14 +113,20 @@ pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv, const TR
     let journals = &conn.egress.recovery.packet_journals;
     if !journals.has_room_for(epoch, pn, 1)
         || (epoch == conn::Epoch::Application
-            && !journals.has_carriers(conn::PACKET_CONTROL_CAPACITY, conn::PACKET_STREAM_CAPACITY))
+            && !journals
+                .pools
+                .has_room(conn::PACKET_CONTROL_CAPACITY, conn::PACKET_STREAM_CAPACITY))
     {
         return false;
     }
     if conn.egress.activity.peer_address_validated && epoch != conn::Epoch::Initial {
         return true;
     }
-    let Some(max) = conn.output_send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
+    let Some(max) = permit::limit(
+        &conn.egress.activity,
+        conn.path.address.overhead(),
+        conn.egress.cc.metrics().current_mtu() as usize,
+    ) else {
         return false;
     };
     match epoch {
@@ -154,7 +175,11 @@ pub(super) fn can_crypto<
     {
         return true;
     }
-    let Some(max) = conn.output_send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
+    let Some(max) = permit::limit(
+        &conn.egress.activity,
+        conn.path.address.overhead(),
+        conn.egress.cc.metrics().current_mtu() as usize,
+    ) else {
         return false;
     };
     if K::write_key(&conn.handshake.keys).is_none() {
@@ -175,7 +200,7 @@ pub(super) fn can_crypto<
     {
         return !client
             || needed == limit
-            || ((intent != CryptoIntent::AckOnly || conn.output_can_send(now))
+            || ((intent != CryptoIntent::AckOnly || permit::can_send(conn, now))
                 && conn
                     .egress
                     .recovery
@@ -203,11 +228,29 @@ pub(super) fn can_app<
     now: time::Instant,
     intent: AppIntent,
 ) -> bool {
-    if conn.egress.activity.peer_address_validated
-        && (intent != AppIntent::CongestionControlledPacket || !conn.control.has_probe_output())
-        && (intent == AppIntent::AckOnly || conn.output_can_track())
-    {
+    let valid = conn.egress.activity.peer_address_validated;
+    if valid && intent == AppIntent::AckOnly {
         return true;
+    }
+    let track = permit::can_track(&conn.egress);
+    if valid && intent == AppIntent::CongestionControlledDatagram {
+        return track;
+    }
+    let capacity = conn.egress.recovery.packet_journals.pools.budget();
+    let controls = capacity.controls.get() != 0;
+    let streams = capacity.streams.get() != 0
+        && (conn.streams.state.transmit.deliveries.has_retry()
+            || (conn.streams.state.transmit.deliveries.has_room(1)
+                && conn
+                    .streams
+                    .state
+                    .transmit
+                    .has_work(&conn.control, permit::can_control(conn))));
+    if valid && !conn.control.has_output() {
+        return track
+            && ((controls && conn.control.storage.has_sendable())
+                || conn.handshake.crypto.has_sendable(conn::Epoch::Application)
+                || streams);
     }
     let Some(number) = conn::Epoch::Application
         .bind(&conn.egress.recovery.spaces)
@@ -215,7 +258,11 @@ pub(super) fn can_app<
     else {
         return false;
     };
-    let Some(max) = conn.output_send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
+    let Some(max) = permit::limit(
+        &conn.egress.activity,
+        conn.path.address.overhead(),
+        conn.egress.cc.metrics().current_mtu() as usize,
+    ) else {
         return false;
     };
     let (route, cid, max, _) = if intent == AppIntent::CongestionControlledPacket {
@@ -233,7 +280,7 @@ pub(super) fn can_app<
             .is_some_and(|needed| needed <= limit);
     }
     if intent == AppIntent::CongestionControlledDatagram {
-        return conn.output_can_track()
+        return track
             && conn
                 .egress
                 .datagrams
@@ -242,47 +289,62 @@ pub(super) fn can_app<
                 .is_some_and(|data| data.len() < limit);
     }
     if route.path().is_some() {
-        return conn.output_can_track()
-            && conn
-                .control
-                .can_write_control::<{ control::PATH_RESPONSE }, false>(&conn.path, route, limit)
-                .or_else(|| {
-                    conn.control
-                        .can_write_control::<{ control::PATH_CHALLENGE }, false>(
-                            &conn.path, route, limit,
-                        )
-                })
-                .unwrap_or(false);
+        return track
+            && controls
+            && encode::fit::<{ control::PATH_RESPONSE }, false>(
+                &conn.control,
+                &conn.path,
+                route,
+                limit,
+            )
+            .or_else(|| {
+                encode::fit::<{ control::PATH_CHALLENGE }, false>(
+                    &conn.control,
+                    &conn.path,
+                    route,
+                    limit,
+                )
+            })
+            .unwrap_or(false);
     }
     if ack::minimum::<kind::OneRtt, false>(&conn.receive.packet_numbers, now)
         .is_some_and(|needed| needed <= limit)
     {
         return true;
     }
-    conn.output_can_track()
-        && (conn
-            .control
-            .can_write_control::<{ control::PREFIX }, false>(&conn.path, route, limit)
-            .unwrap_or(false)
+    track
+        && ((controls
+            && encode::fit::<{ control::PREFIX }, false>(&conn.control, &conn.path, route, limit)
+                .unwrap_or(false))
             || conn
                 .handshake
                 .crypto
                 .can_write(conn::Epoch::Application, limit)
-            || conn
-                .control
-                .can_write_control::<{ control::PATH_RESPONSE }, true>(&conn.path, route, limit)
+            || (controls
+                && encode::fit::<{ control::PATH_RESPONSE }, true>(
+                    &conn.control,
+                    &conn.path,
+                    route,
+                    limit,
+                )
                 .or_else(|| {
-                    conn.control
-                        .can_write_control::<{ control::PATH_CHALLENGE }, true>(
-                            &conn.path, route, limit,
-                        )
+                    encode::fit::<{ control::PATH_CHALLENGE }, true>(
+                        &conn.control,
+                        &conn.path,
+                        route,
+                        limit,
+                    )
                 })
                 .or_else(|| {
-                    conn.control
-                        .can_write_control::<{ control::SUFFIX }, false>(&conn.path, route, limit)
+                    encode::fit::<{ control::SUFFIX }, false>(
+                        &conn.control,
+                        &conn.path,
+                        route,
+                        limit,
+                    )
                 })
-                .unwrap_or(false)
-            || (conn.egress.activity.peer_address_validated && conn.output_has_stream()))
+                .unwrap_or(false))
+            || (valid && streams))
 }
 
 /// A batch materializes finite dirty work before encoding; runtime output
@@ -292,14 +354,10 @@ pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
     now: time::Instant,
 ) -> bool {
     let valid = conn.egress.activity.peer_address_validated;
-    let routed = conn.control.has_probe_output();
-    if valid && !routed && conn.output_can_track() {
-        return true;
-    }
     if conn.egress.derived.is_sendable(&conn.path, &conn.control)
         || conn.control.can_probe()
         || conn.streams.state.receive.can_ctrl(&conn.control)
-        || (!valid && conn.output_has_stream())
+        || (!valid && permit::has_stream(conn))
     {
         return true;
     }
@@ -308,9 +366,9 @@ pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
         .packet_numbers
         .is_ack_ready::<kind::OneRtt>(now)
         && can_app::<true, DOMAIN, B, TRACKED>(conn, now, AppIntent::AckOnly))
-        || ((conn.control.has_sendable()
+        || ((conn.control.storage.has_sendable()
             || conn.handshake.crypto.has_sendable(conn::Epoch::Application)
-            || (valid && conn.output_has_stream()))
+            || (valid && permit::has_stream(conn)))
             && can_app::<false, DOMAIN, B, TRACKED>(
                 conn,
                 now,
@@ -322,9 +380,13 @@ pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
                 now,
                 AppIntent::CongestionControlledDatagram,
             ))
-        || (conn.output_can_track()
-            && conn.output_next_probe().is_some_and(|probe| {
-                conn.output_send_limit(probe.get())
-                    .is_some_and(|max| probe.get() <= max)
-            }))
+        || permit::next_probe(conn).is_some_and(|probe| {
+            permit::can_track(&conn.egress)
+                && permit::limit(
+                    &conn.egress.activity,
+                    conn.path.address.overhead(),
+                    probe.get(),
+                )
+                .is_some_and(|max| probe.get() <= max)
+        })
 }

@@ -1,6 +1,9 @@
 use std::task::Poll;
 
-use dope_core::executor::task::{Fiber, PollCall, context::raw};
+use dope_core::executor::task::{
+    Fiber,
+    context::{PollCall, raw},
+};
 
 pub(in crate::fibers) struct Once<F> {
     fiber: Option<F>,

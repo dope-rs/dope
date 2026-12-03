@@ -5,17 +5,21 @@ use std::{
 };
 
 use dope::{
-    core::driver::life::{creation::Attempt, domain},
+    core::executor::{Build as _, session::Session},
     manifold::service::discover::{self, RefreshAt as _},
-    runtime::executor::{self, Build as _, session::Completion},
 };
 use dope_dns::config;
-use dope_dns::{Target, lookup::refresh};
+use dope_dns::{Target, lookup::refresh::Transport};
 use dope_test::harness::peer::{self, TcpAcceptor, udp};
-use dope_test::harness::{observe::VecCellExt as _, scenario::TIMEOUT};
+use dope_test::{
+    harness::{observe::VecCellExt as _, scenario::TIMEOUT},
+    reclaim::Events,
+};
 use std::cell::Cell;
 
-use super::{ADDRESSES, Advance, LANES, OUTBOUND, Resolution, Run, Until, try_configure};
+use crate::common::refresh::{
+    self, ADDRESSES, Advance, LANES, OUTBOUND, Resolution, Run, Until, try_configure,
+};
 use crate::common::{
     cookies::Client,
     fixture,
@@ -114,29 +118,27 @@ impl Stub {
         let (storage, plan, layout) =
             fixture::try_prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
                 .expect("refresh layout");
-        let mut finish = Completion::new();
-        let mut attempt = Attempt::new();
-        let generation = ().try_build(&mut attempt, layout).ok().expect("refresh driver");
-        let mut teardown = domain::Teardown::default();
-        let outcome = executor::try_enter(
-            generation,
-            &mut teardown,
+        let mut reports = Events::default();
+        let outcome = ().run(
+            layout,
             storage,
-            dope_test::scope::Run::new(|storage, mut session| {
+            plan,
+            &mut reports,
+            |plan, storage, core| {
                 let owner = plan
-                    .bind(storage.pinned().get_ref(), &mut session.driver())
-                    .map_err(super::Failure::Install)?;
+                    .bind(storage.pinned().get_ref(), core.driver())
+                    .map_err(refresh::Failure::Install)?;
                 let target =
-                    Target::parse("service.example:443").map_err(super::Failure::Target)?;
-                let now = session.driver().driver_ref().clock().now();
-                let (result, ()) = session.with_provider(&mut finish, owner, |cold| {
-                    let resolver = cold.root_client();
-                    let mut session = match cold.admit(Some(now.into())) {
+                    Target::parse("service.example:443").map_err(refresh::Failure::Target)?;
+                let now = core.driver().driver_ref().clock().now();
+                let (result, ()) = Session::lend(core, owner, |core, head| {
+                    let resolver = head.root_client();
+                    let mut session = match Session::admit(core, head, Some(now.into())) {
                         Ok(session) => session,
-                        Err(session) => return (session.complete(), ()),
+                        Err(done) => return (done, ()),
                     };
                     let mut query = match resolver
-                        .discovery::<refresh::Transport>(session.driver().state_token(), target)
+                        .discovery::<Transport>(session.driver().state_token(), target)
                     {
                         Ok(query) => query,
                         Err(error) => return (session.reject(error), ()),
@@ -148,20 +150,18 @@ impl Stub {
                         run: &run,
                         next: &next,
                     };
-                    let completed = session.with_at_for(app, TIMEOUT, |mut app| {
+                    let done = session.with_at_for(app, TIMEOUT, |app| {
                         let mut server = server;
                         let mut delay = delay;
                         let mut now = dope::core::driver::schedule::clock::Deadline::from(now);
                         while run.resolved.len() < run.stop_after {
                             let fixed = app
-                                .drive_for(now, TIMEOUT, Until::new(&run.changes, &mut server))
+                                .drive_on((now, TIMEOUT), Until::new(&run.changes, &mut server))
                                 .map_err(Advance::Drive)?;
                             if let Some(error) = run.fault.take() {
                                 return Err(error);
                             }
-                            if let Some((reply, peer)) =
-                                fixed.into_output().map_err(Advance::Signal)?
-                            {
+                            if let Some((reply, peer)) = fixed.map_err(Advance::Signal)? {
                                 let delay = delay.take().ok_or(Advance::Signal(Failure::Alias))?;
                                 now = now.try_add(delay).map_err(Advance::Clock)?;
                                 server.send(&reply, peer).map_err(Advance::Signal)?;
@@ -177,16 +177,17 @@ impl Stub {
                         }
                         Ok(())
                     });
-                    (completed, ())
+                    (done, ())
                 });
                 result
-                    .map_err(super::Failure::from)?
-                    .map_err(super::Failure::Advance)
-            }),
-            |report| fixture::reclaim(report).expect("refresh reclaim"),
-        )
-        .ok()
-        .expect("refresh scope");
+                    .map_err(refresh::Failure::from)?
+                    .map_err(refresh::Failure::Advance)
+            },
+            |result| result.expect("refresh scope"),
+        );
+        for report in reports.0 {
+            fixture::reclaim(report).expect("refresh reclaim");
+        }
         outcome.expect("refresh application");
         assert!(
             received.is_empty(),
@@ -388,15 +389,15 @@ impl Stub {
     }
 }
 
-pub struct Server {
+pub struct Server<'peer> {
     addr: SocketAddr,
-    tcp: TcpAcceptor<'static>,
-    udp: udp::Socket<'static>,
-    stream: Option<Connection>,
+    tcp: TcpAcceptor<'peer>,
+    udp: udp::Socket<'peer>,
+    stream: Option<Connection<'peer>>,
     stub: Stub,
 }
 
-impl Server {
+impl<'peer> Server<'peer> {
     fn new(stub: Stub) -> Result<Self, Failure> {
         let (addr, tcp, udp) = crate::common::socket::bind().map_err(Failure::Io)?;
         let tcp = TcpAcceptor::try_adopt(tcp).map_err(Failure::Io)?;

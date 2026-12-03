@@ -1,16 +1,15 @@
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::connection::egress::{self, exec::Fallible};
 use o3::buffer::write::Sink as _;
-use std::{cell::Cell, convert, pin::Pin, rc::Rc, time::Duration};
+use std::{cell::Cell, convert, mem::MaybeUninit, pin::Pin, rc::Rc, time::Duration};
 
 use dope_core::{
-    driver::{
-        self,
-        route::Identity,
-        schedule::ready::task::owner::Identity as _,
-    },
+    driver::{self, route::Identity, schedule::ready::task::owner::Identity as _},
     io::socket,
     random::Seed,
 };
+use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_manifold::network::wire::receive::scoped;
+use dope_manifold::network::wire::{open, terminal};
 use dope_manifold::{
     app::receive::{self, Outcome, limits::Budget},
     network::listener::{
@@ -18,18 +17,17 @@ use dope_manifold::{
         handler::{self, Application, failures},
     },
 };
-use dope_manifold::network::connection::slot::types::CloseGate;
-use dope_manifold::network::wire::{open, terminal};
-use dope_manifold::network::wire::receive::scoped;
 use dope_test::harness::{
     observe::VecCellExt as _,
     signals::{Gate, Progress as _},
 };
+use o3::buffer::bytes::TryRetain;
 use o3::buffer::hold::limits;
 use o3::buffer::storage::Shared;
 
 use crate::common::manifold::listener::terminal::{
-    Failure, Observation, wire::{Event, Wire},
+    Failure, Observation,
+    wire::{Event, Wire},
 };
 
 pub struct Probe<F, const CONTROL: bool = false> {
@@ -64,7 +62,6 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Scoped<true>;
-    const DRAIN_NOTIFY: bool = true;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(State::First)
@@ -75,7 +72,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     }
 
     fn timing(&self) -> handler::Timing {
-        handler::Timing::timeout(Duration::from_millis(10))
+        handler::Timing::Timeout(Duration::from_millis(10))
     }
 
     fn timeout(
@@ -99,8 +96,9 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         self: Pin<&Self>,
         state: &State,
         _: conn::Ref<'_, 'w, 'd, ID, Wire>,
+        pending: egress::Pending,
     ) -> bool {
-        matches!(*state, State::Pending)
+        matches!(*state, State::Pending) || matches!(pending, egress::Pending::Present)
     }
 
     fn eof(
@@ -117,10 +115,13 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         this.eof.hit();
         *state = State::Eof;
         if !CONTROL {
-            let mut output_slot = std::mem::MaybeUninit::uninit();
-            let result = match conn.try_prefix(driver, &mut output_slot) {
+            let mut slot = MaybeUninit::uninit();
+            let result = match conn.try_prefix(driver, &mut slot) {
                 Ok(mut output) => {
-                    output.get_mut().header().write_slice(b"after").unwrap();
+                    if let Err(cause) = output.get_mut().header().write_slice(b"after") {
+                        (this.observe)(Observation::Prefix(cause));
+                        return;
+                    }
                     write::Output::finish(output, write::End::Open);
                     Ok(())
                 }
@@ -142,11 +143,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         }
     }
 
-    fn close(
-        self: Pin<&mut Self>,
-        _: &mut State,
-        id: conn::Id<'d, ID>,
-    ) {
+    fn close(self: Pin<&mut Self>, _: &mut State, id: conn::Id<'d, ID>) {
         let this = self.get_mut();
         let (lane, epoch) = id.parts();
         this.events.push(Event::Generation(lane, epoch));
@@ -154,11 +151,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         this.close.hit();
     }
 
-    fn retired(
-        self: Pin<&mut Self>,
-        _: &mut State,
-        _: conn::Retired<'_, 'd, ID>,
-    ) {
+    fn retired(self: Pin<&mut Self>, _: &mut State, _: conn::Retired<'_, 'd, ID>) {
         let this = self.get_mut();
         this.events.push(Event::Retired);
         this.retired.hit();
@@ -168,16 +161,21 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         Budget::new(limits::Bound::new(0), 4096)
     }
 
-    fn receive<'s, R: o3::buffer::bytes::TryRetain>(
+    fn receive<'s, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut State,
         mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
         chunk: scoped::Input<'s, 'w, 'd, Wire>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
-    where 'w: 's {
-        let head = chunk.head().expect("scoped data");
+    where
+        'w: 's,
+    {
         let this = self.get_mut();
+        let Some(head) = chunk.head() else {
+            (this.observe)(Observation::Empty);
+            return Ok(Outcome::Failed(receive::Failure::Contract));
+        };
         this.ready.hit();
         if matches!(*state, State::First) {
             *state = State::Pending;
@@ -187,11 +185,15 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
             let (lane, epoch) = conn.id().parts();
             this.events.push(Event::Generation(lane, epoch));
             if !CONTROL {
-                this.events.push(Event::Deferred(head.input().as_ref().to_vec()));
-                let mut output_slot = std::mem::MaybeUninit::uninit();
-                let result = match conn.try_prefix(driver, &mut output_slot) {
+                this.events
+                    .push(Event::Deferred(head.input().as_ref().to_vec()));
+                let mut slot = MaybeUninit::uninit();
+                let result = match conn.try_prefix(driver, &mut slot) {
                     Ok(mut output) => {
-                        output.get_mut().header().write_slice(b"before").unwrap();
+                        if let Err(cause) = output.get_mut().header().write_slice(b"before") {
+                            (this.observe)(Observation::Prefix(cause));
+                            return Ok(Outcome::Failed(receive::Failure::Contract));
+                        }
                         write::Output::finish(output, write::End::Open);
                         Ok(())
                     }
@@ -204,8 +206,16 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         if !CONTROL && this.release.hits() == 0 {
             return Err(head.defer());
         }
-        this.events.push(Event::Chunk(head.input().as_ref().to_vec()));
-        head.finish().expect("finish replay").settle()?;
+        this.events
+            .push(Event::Chunk(head.input().as_ref().to_vec()));
+        let next = match head.finish() {
+            Ok(next) => next,
+            Err(cause) => {
+                (this.observe)(Observation::Finish(cause));
+                return Ok(Outcome::Failed(receive::Failure::Contract));
+            }
+        };
+        next.settle()?;
         (this.observe)(Observation::Replay);
         *state = State::Consumed;
         Ok(Outcome::Continue)

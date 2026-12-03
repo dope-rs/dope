@@ -120,13 +120,13 @@ impl<'a> Dispatch<'a> {
                         }
                     });
                     present.extend(quote::quote!(if #contains { #installed }));
-                    let send = project.map(quote::quote!(#event.into_dispatch()), |recv| {
+                    let send = project.map(quote::quote!(#event.dispatch()), |recv| {
                         let deliver = quote::quote! {
                             return match #child::dispatch(#recv, #event, #turn, #driver) {
                                 ::core::ops::ControlFlow::Continue(()) =>
                                     ::core::ops::ControlFlow::Continue(()),
                                 ::core::ops::ControlFlow::Break(#event) =>
-                                    ::core::ops::ControlFlow::Break(#event.into_dispatch()),
+                                    ::core::ops::ControlFlow::Break(#event.dispatch()),
                             };
                         };
                         let Some(next) = later else { return deliver };
@@ -138,7 +138,7 @@ impl<'a> Dispatch<'a> {
                             {
                                 #deliver
                             }
-                            #event.into_dispatch()
+                            #event.dispatch()
                         }
                     });
                     calls.extend(quote::quote! {
@@ -177,10 +177,10 @@ impl<'a> Dispatch<'a> {
 
             fn dispatch<#event_life>(
                 mut #root: ::core::pin::Pin<&mut Self>,
-                #mutable #event: #core::executor::raw::Dispatch<#event_life, #life, Self::Scope>,
+                #mutable #event: #core::io::event::Dispatch<#event_life, #life, Self::Scope>,
                 #turn: #core::driver::schedule::Turn<'_, #life>,
                 #driver: &mut #core::driver::life::Lifecycle<#life, impl #core::io::Report>,
-            ) -> ::core::ops::ControlFlow<#core::executor::raw::Dispatch<#event_life, #life, Self::Scope>> {
+            ) -> ::core::ops::ControlFlow<#core::io::event::Dispatch<#event_life, #life, Self::Scope>> {
                 #calls
             }
         };

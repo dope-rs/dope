@@ -1,7 +1,10 @@
 use std::{convert, net, time};
 
-use dope_core::io::{socket, socket::Listener};
-use dope_runtime::process::{self, lifecycle};
+use dope_core::{
+    io::{socket, socket::Listener},
+    platform::thread,
+};
+use dope_runtime::process::{self, control};
 
 use crate::harness::scenario::run;
 
@@ -75,16 +78,16 @@ impl Pair {
     }
 
     /// Consumes the exact server outcome in its owning thread's final assertion.
-    pub fn check<S, C, F, R, T, E>(
+    pub fn check<S, C, F, R, E>(
         self,
         server: S,
         client: C,
         check: F,
     ) -> Result<R, run::Error<convert::Infallible>>
     where
-        S: for<'run> FnOnce(process::Shutdown<'run>, Listener) -> Result<T, E> + Send,
+        S: for<'run> FnOnce(process::Shutdown<'run>, Listener) -> Result<(), E> + Send,
         C: FnOnce(net::SocketAddr) -> R,
-        F: FnOnce(Result<T, E>) + Send,
+        F: FnOnce(Result<(), E>) + Send,
     {
         self.run(
             move |source, listener| {
@@ -148,16 +151,20 @@ impl Pair {
         use crate::harness::scenario::process::Deadline;
 
         Deadline::with(deadline, |_| {
-            let (main, worker) = lifecycle::Main::try_pair().map_err(run::Error::ShutdownCreate)?;
-            let ((outcome, stopped), served) = dope_core::platform::thread::raw::scope(move || worker.run(server), dope_runtime::process::STACK, |join| {
-                let result = (move || main.run(startup, || client(bind)))();
-                (result, join.finish())
-            })
-                .map_err(run::Error::Start)?;
+            let (main, worker) = control::Main::try_pair().map_err(run::Error::ShutdownCreate)?;
+            let ((outcome, stopped), served) = thread::raw::scope(
+                move || worker.run(server),
+                process::STACK,
+                |join| {
+                    let result = (move || main.run(startup, || client(bind)))();
+                    (result, join.finish())
+                },
+            )
+            .map_err(run::Error::Start)?;
             let outcome = outcome.map_err(run::Error::Readiness)?;
             match served {
-                lifecycle::Outcome::Done(()) => {}
-                lifecycle::Outcome::Failed { output, report } => {
+                control::Outcome::Done(()) => {}
+                control::Outcome::Failed { output, report } => {
                     return Err(run::Error::Server { output, report });
                 }
             }

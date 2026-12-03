@@ -1,3 +1,4 @@
+use crate::conn::output::delivery;
 use std::mem;
 
 use crate::conn::output::control::{self, journal::storage::changes};
@@ -18,23 +19,20 @@ impl Derived {
     }
 
     pub(super) fn is_sendable(&self, path: &path::State, control: &control::Pending) -> bool {
-        let room = control.available();
-        self.0 & HANDSHAKE_DONE != 0 && room.raw() != 0 && control.done_slots().raw() != 0
+        let room = control.storage.available();
+        self.0 & HANDSHAKE_DONE != 0 && room.raw() != 0
             || self.0 & NEW_CONNECTION_IDS != 0
                 && changes::admission(control, &path.local).is_some_and(|needed| needed <= room)
     }
 
-    pub(in crate::conn) fn establish(&mut self, local: Initiator, cids: bool) {
+    pub(in crate::conn) fn establish(&mut self, local: Initiator) {
         if matches!(local, Initiator::Server) {
             self.0 |= HANDSHAKE_DONE;
         }
-        self.advertise(cids);
     }
 
-    pub(in crate::conn) fn advertise(&mut self, cids: bool) {
-        if cids {
-            self.0 |= NEW_CONNECTION_IDS;
-        }
+    pub(in crate::conn) fn advertise(&mut self) {
+        self.0 |= NEW_CONNECTION_IDS;
     }
 
     pub(super) fn reconcile(
@@ -46,7 +44,9 @@ impl Derived {
             return Ok(());
         }
         if self.0 & HANDSHAKE_DONE != 0 {
-            control.try_done()?;
+            control
+                .storage
+                .try_insert::<()>(delivery::Control::HandshakeDone)?;
             self.0 &= !HANDSHAKE_DONE;
         }
         if self.0 & NEW_CONNECTION_IDS != 0 {

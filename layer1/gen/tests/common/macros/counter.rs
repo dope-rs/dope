@@ -1,3 +1,4 @@
+use engine::core::io::event::Dispatch;
 use std::{
     cell::Cell,
     marker::{PhantomData, PhantomPinned},
@@ -84,10 +85,10 @@ unsafe impl<'d, ID: Identity, M> executor::raw::App<'d> for Counter<ID, M> {
 
     fn dispatch<'event>(
         _: Pin<&mut Self>,
-        _: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        _: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         ops::ControlFlow::Continue(())
     }
 

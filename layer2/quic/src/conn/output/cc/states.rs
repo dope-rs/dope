@@ -156,10 +156,6 @@ impl Metrics<'_> {
     pub(in crate::conn) const fn window(&self) -> u64 {
         self.state.cc.window()
     }
-
-    pub(in crate::conn) const fn slow_limit(&self) -> u64 {
-        self.state.cc.threshold()
-    }
 }
 
 const _: () = assert!(std::mem::size_of::<Option<Packet>>() == 8);

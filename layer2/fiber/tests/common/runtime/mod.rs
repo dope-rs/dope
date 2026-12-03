@@ -28,7 +28,7 @@ pub struct TimerChild;
 impl<'d> dope::core::executor::task::Fiber<'d> for TimerChild {
     type Output = u8;
 
-    fn poll(_: dope::core::executor::task::PollCall<'_, '_, 'd, Self>) -> std::task::Poll<u8> {
+    fn poll(_: dope::core::executor::task::context::PollCall<'_, '_, 'd, Self>) -> std::task::Poll<u8> {
         std::task::Poll::Pending
     }
 }

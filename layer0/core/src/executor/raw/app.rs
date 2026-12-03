@@ -1,3 +1,4 @@
+use crate::io::event::Dispatch;
 use std::{ops, pin};
 
 use crate::driver::{self, life, schedule, settings};
@@ -42,7 +43,7 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
     /// Traverse the same admitted pinned owners in their census order.
     unsafe fn sweep<'app, 'driver, 'turn>(
         app: pin::Pin<&'app mut Self>,
-        sweep: &mut executor::raw::Sweep<'driver, 'turn, 'd, impl crate::io::Report>,
+        sweep: &mut schedule::raw::Sweep<'driver, 'turn, 'd, impl crate::io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -105,10 +106,10 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
     /// A selected receiver consumes the completion or returns it to the driver.
     fn dispatch<'event>(
         _: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         _: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         ops::ControlFlow::Break(event)
     }
 

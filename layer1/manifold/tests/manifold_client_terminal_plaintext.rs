@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{net::Shutdown, rc::Rc, time::Duration};
@@ -54,8 +55,12 @@ fn plaintext_precedes_failure() {
                 scenario_runtime,
                 [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
             );
-            let output =
-                dope_test::run_with(scenario_runtime, (), (), &mut reports, |(), _, session| {
+            let output = ().run(
+                scenario_runtime,
+                (),
+                (),
+                &mut reports,
+                |(), _, session| {
                     let scenario_host =
                         Connector::build::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>>(
                             scenario_plan,
@@ -64,8 +69,11 @@ fn plaintext_precedes_failure() {
                             session.driver(),
                         )
                         .expect("native preparation");
-                    session
-                        .with_quiesce(scenario_host, std::time::Duration::from_secs(2), |case| {
+                    Session::run_for(
+                        session,
+                        scenario_host,
+                        std::time::Duration::from_secs(2),
+                        |case| {
                             assert!(matches!(
                                 dope_test::fibers::TEST.try_wait(case, &conn, 1),
                                 Ok(Wait::Reached)
@@ -91,9 +99,12 @@ fn plaintext_precedes_failure() {
                                 events.values().expect("terminal events")
                             );
                             stream
-                        })
-                        .expect("application lifecycle")
-                });
+                        },
+                    )
+                    .expect("application lifecycle")
+                },
+                |native| native.expect("native lifecycle"),
+            );
             crate::common::manifold::client::assert_reclaimed(&reports);
             output
         };
@@ -169,8 +180,12 @@ fn plain_parse_preserves_partial_and_retry() {
             scenario_runtime,
             [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
         );
-        let output =
-            dope_test::run_with(scenario_runtime, (), (), &mut reports, |(), _, session| {
+        let output = ().run(
+            scenario_runtime,
+            (),
+            (),
+            &mut reports,
+            |(), _, session| {
                 let scenario_host =
                     Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                         scenario_plan,
@@ -179,8 +194,11 @@ fn plain_parse_preserves_partial_and_retry() {
                         session.driver(),
                     )
                     .expect("native preparation");
-                session
-                    .with_quiesce(scenario_host, std::time::Duration::from_secs(2), |case| {
+                Session::run_for(
+                    session,
+                    scenario_host,
+                    std::time::Duration::from_secs(2),
+                    |case| {
                         assert!(matches!(
                             dope_test::fibers::TEST.try_wait(case, &conn, 1),
                             Ok(Wait::Reached)
@@ -214,9 +232,12 @@ fn plain_parse_preserves_partial_and_retry() {
                             Ok(Wait::Reached)
                         ));
                         stream
-                    })
-                    .expect("application lifecycle")
-            });
+                    },
+                )
+                .expect("application lifecycle")
+            },
+            |native| native.expect("native lifecycle"),
+        );
         crate::common::manifold::client::assert_reclaimed(&reports);
         output
     };

@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -37,7 +38,7 @@ fn wire_failure_wins() {
         config,
         [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
     );
-    let stream = dope_test::run_with(
+    let stream = ().run(
         config,
         Mailbox::<(), ()>::new(capacity::Count::new(1)),
         (),
@@ -58,7 +59,7 @@ fn wire_failure_wins() {
                         core.driver(),
                     )
                     .expect("native preparation");
-            let result = core.with_quiesce(
+            let result = Session::run_for(core,
                 engine,
                 Duration::from_secs(2),
                 |case| {
@@ -98,6 +99,7 @@ fn wire_failure_wins() {
             let _ = attempt.cancel();
             result.expect("application lifecycle")
         },
+        |native| native.expect("native lifecycle"),
     );
     assert_reclaimed(&reports);
     let events = events.values().expect("terminal observations");
@@ -142,7 +144,7 @@ fn outgoing<const LATE: bool>() {
                 config,
                 [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
             );
-            dope_test::run_with(
+            ().run(
                 config,
                 Mailbox::<(), ()>::new(capacity::Count::new(1)),
                 (),
@@ -162,7 +164,7 @@ fn outgoing<const LATE: bool>() {
                             core.driver(),
                         )
                         .expect("native preparation");
-                    let result = core.with_quiesce(engine, Duration::from_secs(2), |case| {
+                    let result = Session::run_for(core, engine, Duration::from_secs(2), |case| {
                         assert_eq!(
                             dope_test::fibers::TEST
                                 .try_wait(case, &closed, 1)
@@ -173,6 +175,7 @@ fn outgoing<const LATE: bool>() {
                     let _ = attempt.cancel();
                     result.expect("application lifecycle");
                 },
+                |native| native.expect("native lifecycle"),
             );
             assert_reclaimed(&reports);
             let events = events.values().expect("terminal observations");

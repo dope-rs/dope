@@ -151,7 +151,7 @@ fn lending_disarm_drop() {
                         Child {
                             client: state.as_ref(),
                         },
-                        |app| app.run(),
+                        |app| app.run(()),
                     ),
                     Err(session) => session.complete(),
                 };

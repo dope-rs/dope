@@ -186,7 +186,7 @@ fn sync_completes() {
                         count: &count,
                     },
                     |mut app| {
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &count,
@@ -271,7 +271,7 @@ fn read_at_completes() {
                             count: &count,
                         },
                         |mut app| {
-                            app.drive_for(
+                            app.drive_on(
                                 Duration::from_secs(1),
                                 Seen {
                                     count: &count,
@@ -405,7 +405,7 @@ fn creates_component() {
                             count: &count,
                         },
                         |mut app| {
-                            app.drive_for(
+                            app.drive_on(
                                 Duration::from_secs(1),
                                 Seen {
                                     count: &count,

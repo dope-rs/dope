@@ -8,7 +8,7 @@ pub(in crate::runtime) struct Entry<Q> {
     pub(in crate::runtime) packet: Q,
 }
 
-pub(in crate::runtime::endpoint) type Queued<Q> = (SocketAddr, Entry<Q>);
+type Queued<Q> = (SocketAddr, Entry<Q>);
 
 pub(in crate::runtime::endpoint) struct Pending<Q, W: writable::Interest> {
     entry: Option<Queued<Q>>,
@@ -39,12 +39,12 @@ impl<Q, W: writable::Interest> Pending<Q, W> {
         Some(Vacant { pending: self })
     }
 
-    pub(super) fn take(&mut self) -> Option<(Queued<Q>, Vacant<'_, Q, W>)> {
+    pub(in crate::runtime::endpoint) fn take(&mut self) -> Option<(Queued<Q>, Vacant<'_, Q, W>)> {
         let entry = self.entry.take()?;
         Some((entry, Vacant { pending: self }))
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(in crate::runtime::endpoint) fn clear(&mut self) {
         self.entry = None;
         W::exchange(&mut self.interest, writable::Receipt::Idle);
     }
@@ -55,12 +55,12 @@ impl<Q, W: writable::Interest> Vacant<'_, Q, W> {
         self.pending.entry = Some(entry);
     }
 
-    pub(super) fn restore(self, entry: Queued<Q>) {
+    pub(in crate::runtime::endpoint) fn restore(self, entry: Queued<Q>) {
         W::exchange(&mut self.pending.interest, writable::Receipt::Ready);
         self.insert(entry);
     }
 
-    pub(super) fn accepted(self) -> writable::Receipt {
+    pub(in crate::runtime::endpoint) fn accepted(self) -> writable::Receipt {
         W::exchange(&mut self.pending.interest, writable::Receipt::Idle)
     }
 }

@@ -1,14 +1,17 @@
+use dope_quic::conn::stream::Event;
+use dope_quic::wire::frame::decode::Cursor;
+use dope_quic::wire::stream;
 pub mod common;
 
 use common::{
     recovery,
-    retry::{BIND, ENDPOINT, Events as DriverEvents},
+    retry::{self, BIND, ENDPOINT},
     runtime::gso::Events,
     suite::peers::packet::{Session, params},
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -33,12 +36,12 @@ use dope_quic::{
         varint::VarInt,
     },
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{peer, peer::udp::Socket, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
 #[test]
-fn native_gso_keeps_destinations_padding_and_loss_shapes() {
-    for (widths, destinations, lengths, lost) in [
+fn gso_keeps_route_and_loss() {
+    for (widths, targets, lengths, lost) in [
         (
             &[8usize, 7, 6, 5][..],
             1usize,
@@ -60,14 +63,14 @@ fn native_gso_keeps_destinations_padding_and_loss_shapes() {
             .uni_count(4)
             .try_build()
             .expect("transport parameters");
-        let sockets: Vec<_> = (0..destinations)
+        let sockets: Vec<_> = (0..targets)
             .map(|_| {
                 let socket = Socket::bind(BIND).expect("peer socket");
                 socket.nonblock(true);
                 socket
             })
             .collect();
-        let addresses: Vec<_> = sockets
+        let addrs: Vec<_> = sockets
             .iter()
             .map(|socket| socket.local_addr().expect("peer address"))
             .collect();
@@ -108,14 +111,13 @@ fn native_gso_keeps_destinations_padding_and_loss_shapes() {
         )
         .expect("server plan");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(
+        let executor = recovery::executor(
             source,
-            DriverEvents::settings(32, plan.as_ref()).expect("native claims"),
+            retry::Events::settings(32, plan.as_ref()).expect("native claims"),
         );
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation.run(
-            &mut native, (), (),
+        executor.run(
+            (), (),
             |(), _, core| {
 let mut events = Events::default();
                 let (endpoint, bound) = {
@@ -124,26 +126,25 @@ let mut events = Events::default();
                     (plan.bind(&mut events, driver).expect("server endpoint"), bound)
                 };
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     for (index, initial) in initial.iter().enumerate() {
-                        assert_eq!(sockets[index % destinations].send_to(initial, remote)
+                        assert_eq!(sockets[index % targets].send_to(initial, remote)
                             .expect("Initial send"), initial.len());
                     }
-                    let mut handshake_acks = Some(Vec::<(usize, u64)>::new());
+                    let mut hs_acks = Some(Vec::<(usize, u64)>::new());
                     let mut input = Some(lengths.iter().enumerate().map(|(index, &len)|
                         vec![if lost == 0 { 0xa0 + index as u8 } else { 0x80 | lost as u8 }; len])
                         .collect::<Vec<_>>());
                     let mut seen = Vec::new();
-                    let mut original_numbers = Some(Vec::<u64>::new());
+                    let mut initials = Some(Vec::<u64>::new());
                     let mut loss_ack = None::<(Vec<u8>, usize)>;
-                    let mut received_stream = Vec::<(usize, Vec<u8>)>::new();
+                    let mut recv_buf = Vec::<(usize, Vec<u8>)>::new();
                     let handle = loop {
-                        for (socket_index, socket) in sockets.iter().enumerate() {
+                        for (slot, socket) in sockets.iter().enumerate() {
                             for _ in 0..16 {
                                 let mut buffer = [0; 2048];
                                 let (len, from) = match socket.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    Err(peer::Error::Syscall(error)) if error.is_block() => break,
                                     result => result.expect("native server datagram"),
                                 };
                                 assert_eq!(from, remote);
@@ -153,14 +154,13 @@ let mut events = Events::default();
                                     if first & 0x80 != 0 {
                                         if first & 0x30 == 0 {
                                             let packet = long::Admission::try_new(wire)
-                                                .map_err(o3::mem::Rejected::discard)
                                                 .expect("native Initial admission");
                                             let index = peers.iter().position(|peer|
-                                                peer.local.as_slice() == packet.dcid().as_slice())
+                                                peer.local.as_slice() == packet.dcid().into_slice())
                                                 .expect("Initial destination");
-                                            assert_eq!(index % destinations, socket_index);
+                                            assert_eq!(index % targets, slot);
                                             let before = peers[index].tls.is_handshaking();
-                                            let remaining = peers[index].receive_initial(
+                                            let remain = peers[index].receive_initial(
                                                 packet, socket, remote, None,
                                             ).expect("Initial receive");
                                             if before && !peers[index].tls.is_handshaking() {
@@ -168,13 +168,13 @@ let mut events = Events::default();
                                                 assert_eq!(socket.send_to(&finished, remote)
                                                     .expect("Finished send"), finished.len());
                                             }
-                                            wire = remaining.unwrap_or(&mut []);
+                                            wire = remain.unwrap_or(&mut []);
                                         } else {
                                             let packet = (&mut wire).first().expect("native long header");
                                             let source = packet.scid();
                                             let index = peers.iter().position(|peer| peer.target == source)
                                                 .expect("Handshake source");
-                                            assert_eq!(index % destinations, socket_index);
+                                            assert_eq!(index % targets, slot);
                                             let before = peers[index].tls.is_handshaking();
                                             peers[index].receive_long(
                                                 packet, first, source, socket, remote, None,
@@ -190,7 +190,7 @@ let mut events = Events::default();
                                     let index = peers.iter().position(|peer|
                                         wire[1..].starts_with(peer.local.as_slice()))
                                         .expect("admitted short destination");
-                                    assert_eq!(index % destinations, socket_index);
+                                    assert_eq!(index % targets, slot);
                                     let start = len - wire.len();
                                     let wire_len = wire.len();
                                     let mut datagram = false;
@@ -199,11 +199,11 @@ let mut events = Events::default();
                                         let number = packet.number().get();
                                         let mut rest = packet.body();
                                         let mut elicits = false;
-                                        let mut handshake_done = false;
-                                        let mut fragments = Vec::new();
+                                        let mut hs_done = false;
+                                        let mut frags = Vec::new();
                                         let mut fin = false;
                                         while let Some((&tag, tail)) = rest.split_first() {
-                                            let mut cursor = frame::decode::Cursor::new(tail);
+                                            let mut cursor = Cursor::new(tail);
                                             match tag {
                                                 frame::TYPE_PADDING => {}
                                                 frame::TYPE_PING => elicits = true,
@@ -224,7 +224,7 @@ let mut events = Events::default();
                                                 }
                                                 frame::TYPE_HANDSHAKE_DONE => {
                                                     elicits = true;
-                                                    handshake_done = true;
+                                                    hs_done = true;
                                                     assert!(!peers[index].tls.is_handshaking());
                                                 }
                                                 frame::TYPE_NEW_CONNECTION_ID => {
@@ -263,7 +263,7 @@ let mut events = Events::default();
                                                         assert_eq!(end, lengths[0]);
                                                         fin = true;
                                                     }
-                                                    fragments.push((offset, data.to_vec()));
+                                                    frags.push((offset, data.to_vec()));
                                                 }
                                                 0x30 | 0x31 => {
                                                     elicits = true;
@@ -281,19 +281,19 @@ let mut events = Events::default();
                                             }
                                             rest = cursor.rest();
                                         }
-                                        let acknowledge = if handshake_done && handshake_acks.is_some() {
-                                            handshake_acks.as_mut().expect("handshake ACK inputs")
+                                        let ack_now = if hs_done && hs_acks.is_some() {
+                                            hs_acks.as_mut().expect("handshake ACK inputs")
                                                 .push((index, number));
                                             None
-                                        } else if !fragments.is_empty() {
-                                            if let Some(numbers) = original_numbers.as_mut() {
+                                        } else if !frags.is_empty() {
+                                            if let Some(numbers) = initials.as_mut() {
                                                 let discard = numbers.len() < lost;
                                                 numbers.push(number);
                                                 if !discard {
-                                                    received_stream.extend(fragments);
+                                                    recv_buf.extend(frags);
                                                 }
                                                 if fin {
-                                                    let numbers = original_numbers.take().expect("original stream packet numbers");
+                                                    let numbers = initials.take().expect("original stream packet numbers");
                                                     assert!(numbers.len() >= lost + 3,
                                                         "the received suffix crosses the original packet-loss threshold");
                                                     assert!(numbers.windows(2).all(|pair| pair[0] + 1 == pair[1]));
@@ -310,13 +310,13 @@ let mut events = Events::default();
                                                 }
                                                 None
                                             } else {
-                                                received_stream.extend(fragments);
+                                                recv_buf.extend(frags);
                                                 Some(number)
                                             }
                                         } else {
                                             elicits.then_some(number)
                                         };
-                                        if let Some(number) = acknowledge {
+                                        if let Some(number) = ack_now {
                                             let mut ack = vec![frame::TYPE_ACK];
                                             VarInt::try_from(number).expect("packet number")
                                                 .encode(&mut ack).expect("ACK largest");
@@ -325,7 +325,7 @@ let mut events = Events::default();
                                             assert_eq!(socket.send_to(&ack, remote).expect("ACK send"), ack.len());
                                         }
                                     }
-                                    if datagram && destinations == 1 {
+                                    if datagram && targets == 1 {
                                         assert_eq!(wire_len, 29);
                                         assert_eq!(buffer[start] & 3, 0, "one-byte packet number");
                                     }
@@ -333,22 +333,22 @@ let mut events = Events::default();
                                 }
                             }
                         }
-                        if handshake_acks.as_ref().is_some_and(|acks|
+                        if hs_acks.as_ref().is_some_and(|acks|
                             (0..peers.len()).all(|index| acks.iter().any(|&(owner, _)| owner == index)))
                         {
-                            for (index, number) in handshake_acks.take().expect("handshake ACK inputs") {
+                            for (index, number) in hs_acks.take().expect("handshake ACK inputs") {
                                 let mut ack = vec![frame::TYPE_ACK];
                                 VarInt::try_from(number).expect("packet number")
                                     .encode(&mut ack).expect("ACK largest");
                                 ack.extend([0, 0, 0]);
                                 let ack = peers[index].packet(&ack).expect("ACK packet");
-                                assert_eq!(sockets[index % destinations].send_to(&ack, remote)
+                                assert_eq!(sockets[index % targets].send_to(&ack, remote)
                                     .expect("handshake ACK send"), ack.len());
                             }
                         }
                         let mut turn = app.turn(bound).expect("native group turn");
                         let done = if let Some((mut endpoint, step)) = turn.step() {
-                            let ready = handshake_acks.is_none()
+                            let ready = hs_acks.is_none()
                                 && endpoint.handler().established.len() == peers.len()
                                 && endpoint.handler().settled.len() == endpoint.handler().accepted.len()
                                 && endpoint.handler().established.iter().all(|handle| {
@@ -360,14 +360,14 @@ let mut events = Events::default();
                                 && endpoint.handler().settled.len() == endpoint.handler().accepted.len()
                             {
                                 let handle = endpoint.handler().established[0];
-                                let (_, _, connection) = endpoint.inspect(handle).expect("original stream sender");
+                                let (_, _, conn) = endpoint.inspect(handle).expect("original stream sender");
                                 let expected = loss_ack.as_ref().expect("owned ACK input").1;
-                                assert_eq!(connection.unacked(Epoch::Application), expected,
+                                assert_eq!(conn.unacked(Epoch::Application), expected,
                                     "the ACK input follows the original flight before any PTO publication");
                                 let count: usize = endpoint.handler().accepted.iter().map(|(_, _, shape)| {
                                     match shape {
                                         Shape::Plain => 1,
-                                        Shape::Segmented { datagrams, .. } => datagrams.get(),
+                                        Shape::Segmented { datagrams: messages, .. } => messages.get(),
                                     }
                                 }).sum();
                                 assert_eq!(count, expected);
@@ -387,14 +387,14 @@ let mut events = Events::default();
                                                 .expect("established native owner");
                                             view.local_cid_entries().any(|(_, bytes)| bytes == peers[index].target.as_slice())
                                         }).expect("original server CID owner");
-                                    endpoint.with_conn(step.now(), handle, |connection| {
-                                        let mut connection = connection.expect("sending connection");
+                                    endpoint.with_conn(step.now(), handle, |conn| {
+                                        let mut conn = conn.expect("sending connection");
                                         if lost == 0 {
-                                            connection.try_datagram(payload).expect("datagram admission");
+                                            conn.try_datagram(payload).expect("datagram admission");
                                         } else {
-                                            let stream = connection.open_uni().expect("original stream credit");
-                                            connection.send(stream, &payload).expect("original retry body");
-                                            connection.finish(stream).expect("original FIN");
+                                            let stream = conn.open_uni().expect("original stream credit");
+                                            conn.send(stream, &payload).expect("original retry body");
+                                            conn.finish(stream).expect("original FIN");
                                         }
                                     });
                                 }
@@ -402,16 +402,12 @@ let mut events = Events::default();
                             } else if ready && input.is_none() && (if lost == 0 {
                                 seen.len() == peers.len()
                             } else {
-                                original_numbers.is_none() && loss_ack.is_none()
-                                    && received_stream.iter().map(|(_, data)| data.len()).sum::<usize>() == lengths[0]
+                                initials.is_none() && loss_ack.is_none()
+                                    && recv_buf.iter().map(|(_, data)| data.len()).sum::<usize>() == lengths[0]
                             }) {
                                 let events = endpoint.handler();
                                 assert!(events.transmitted.is_empty());
-                                assert_eq!(events.certificates, 0);
-                                assert!(events.received.is_none(), "{:?}", events.received);
-assert!(events.receive_error.is_none(), "{:?}", events.receive_error);
-assert!(events.rejected.is_none(), "{:?}", events.rejected);
-assert!(events.failed.is_none());
+                                assert!(events.error.is_none(), "{:?}", events.error);
                                 if lost != 0 {
                                     if lost == 1 {
                                         assert!(events.accepted.iter().any(|(_, bytes, shape)|
@@ -420,31 +416,31 @@ assert!(events.failed.is_none());
                                             matches!(shape, Shape::Plain)));
                                     } else {
                                         assert!(events.accepted.iter().any(|(_, _, shape)| matches!(
-                                            shape, Shape::Segmented { datagrams, .. } if datagrams.get() >= 2
+                                            shape, Shape::Segmented { datagrams: messages, .. } if messages.get() >= 2
                                         )));
                                     }
                                     assert_eq!(events.accepted.len(), events.settled.len());
-                                    assert!(events.accepted.iter().all(|(to, _, _)| *to == addresses[0]));
-                                    received_stream.sort_unstable_by_key(|(offset, _)| *offset);
+                                    assert!(events.accepted.iter().all(|(to, _, _)| *to == addrs[0]));
+                                    recv_buf.sort_unstable_by_key(|(offset, _)| *offset);
                                     let mut end = 0;
-                                    for (offset, data) in &received_stream {
+                                    for (offset, data) in &recv_buf {
                                         assert_eq!(*offset, end);
                                         assert!(data.iter().all(|byte| *byte == (0x80 | lost as u8)));
                                         end += data.len();
                                     }
                                     assert_eq!(end, lengths[0]);
                                 } else {
-                                    assert_eq!(events.accepted.len(), destinations);
-                                    assert_eq!(events.settled.len(), destinations);
-                                    for address in &addresses {
+                                    assert_eq!(events.accepted.len(), targets);
+                                    assert_eq!(events.settled.len(), targets);
+                                    for address in &addrs {
                                         let (_, bytes, shape) = events.accepted.iter()
                                             .find(|(to, _, _)| to == address).expect("one native destination");
-                                        let Shape::Segmented { segment_size, datagrams } = shape else {
+                                        let Shape::Segmented { segment_size: stride, datagrams: messages } = shape else {
                                             panic!("four peers share one native GSO train");
                                         };
-                                        assert_eq!(datagrams.get(), 4);
-                                        assert_eq!(*bytes, usize::from(segment_size.get()) * 4);
-                                        if destinations == 1 { assert_eq!(segment_size.get(), 29); }
+                                        assert_eq!(messages.get(), 4);
+                                        assert_eq!(*bytes, usize::from(stride.get()) * 4);
+                                        if targets == 1 { assert_eq!(stride.get(), 29); }
                                         assert!(events.settled.iter().any(|(to, _, len)|
                                             to == address && len == bytes));
                                     }
@@ -478,7 +474,7 @@ assert!(events.failed.is_none());
                         }
                         turn.wait(bound, Duration::from_millis(1)).expect("native group wait");
                     };
-                    if destinations == 1 && peers.len() == 4 {
+                    if targets == 1 && peers.len() == 4 {
                         assert!(app.inspect().get_ref().handler().streams.is_empty());
                         let mut frames = b"\x0b\x02\x08accepted".to_vec();
                         for token in 1u64..=65 {
@@ -493,7 +489,7 @@ assert!(events.failed.is_none());
                         loop {
                             let mut buffer = [0; 2048];
                             match sockets[0].recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(peer::Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("partial receive replies");
                                     assert_eq!(from, remote);
@@ -501,7 +497,7 @@ assert!(events.failed.is_none());
                                         .expect("authenticated reply prefix");
                                     let mut rest = packet.body();
                                     while let Some((&tag, tail)) = rest.split_first() {
-                                        let mut cursor = frame::decode::Cursor::new(tail);
+                                        let mut cursor = Cursor::new(tail);
                                         match tag {
                                             frame::TYPE_PADDING | frame::TYPE_PING => {}
                                             frame::TYPE_PATH_RESPONSE => {
@@ -531,22 +527,19 @@ assert!(events.failed.is_none());
                             if let Some((mut endpoint, step)) = turn.step() {
                                 let events = endpoint.handler();
                                 assert!(events.transmitted.is_empty());
-                                assert!(events.received.is_none(), "{:?}", events.received);
-assert!(events.receive_error.is_none(), "{:?}", events.receive_error);
-assert!(events.rejected.is_none(), "{:?}", events.rejected);
-assert!(events.failed.is_none());
+                                assert!(events.error.is_none(), "{:?}", events.error);
                                 if replies.len() == 64 && !events.streams.is_empty() {
                                     assert!(matches!(events.streams.as_slice(),
-                                        [(owner, dope_quic::conn::stream::Event::Readable { id })]
+                                        [(owner, Event::Readable { id })]
                                         if *owner == handle && id.get() == 2));
                                     replies.sort_unstable();
                                     for (index, token) in replies.iter().enumerate() {
                                         assert_eq!(*token, (index as u64 + 1).to_ne_bytes());
                                     }
-                                    endpoint.with_conn(step.now(), handle, |connection| {
-                                        let mut conn = connection.expect("same partial receive owner");
+                                    endpoint.with_conn(step.now(), handle, |conn| {
+                                        let mut conn = conn.expect("same partial receive owner");
                                         let id = conn.resolve_recv(
-                                            dope_quic::wire::stream::Id::new(2).expect("peer uni stream"),
+                                            stream::Id::new(2).expect("peer uni stream"),
                                         ).expect("received stream direction");
                                         let mut bytes = Vec::new();
                                         assert_eq!(conn.recv(id, &mut bytes), Ok(8));
@@ -561,13 +554,10 @@ assert!(events.failed.is_none());
                         }
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 }).expect("session retirement").expect("native application");
-assert!(events.received.is_none(), "{:?}", events.received);
-assert!(events.receive_error.is_none(), "{:?}", events.receive_error);
-assert!(events.rejected.is_none(), "{:?}", events.rejected);
+assert!(events.error.is_none(), "{:?}", events.error);
 assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
-assert!(events.failed.is_none());
             },
             &mut teardown,
         ).as_ref().map_err(|error| error.cause()).expect("driver retirement");

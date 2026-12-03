@@ -1,23 +1,24 @@
-use dope_core::executor::{self, create};
+use dope_core::executor;
 use std::{mem, os::fd};
 
 use dope_core::driver::{
-    life::{creation, domain},
+    Driver,
+    life::domain,
     settings,
 };
 
-use crate::process::{gate, lifecycle, runtime::bus};
+use crate::process::{control, failure::bus, gate};
 
 /// Shutdown source borrowed from the exact process run that owns this worker.
 ///
 /// A proof issued by the standalone shutdown API cannot be retagged as a
 /// production process proof.
 pub struct Shutdown<'run> {
-    pub(in crate::process) source: bus::Tx<'run>,
+    pub(in crate::process) source: control::Tx<'run>,
 }
 
 impl<'run> Shutdown<'run> {
-    pub(super) const fn new(tx: bus::Tx<'run>) -> Self {
+    pub(super) const fn new(tx: control::Tx<'run>) -> Self {
         Self { source: tx }
     }
 
@@ -25,8 +26,8 @@ impl<'run> Shutdown<'run> {
         gate::Closed::new(self.source)
     }
 
-    pub fn control(&self) -> lifecycle::Control<'_> {
-        lifecycle::Control::new(self.source.as_fd())
+    pub fn control(&self) -> control::Control<'_> {
+        control::Control::new(self.source.as_fd())
     }
 
     pub fn terminal(&self) -> crate::process::Terminal<'run> {
@@ -37,14 +38,14 @@ impl<'run> Shutdown<'run> {
 
     pub(super) fn attach(
         self,
-        generation: Result<domain::Generation, create::Error>,
-    ) -> Result<domain::Generation<Self>, create::Error> {
+        next: Result<domain::Generation, executor::Error>,
+    ) -> Result<domain::Generation<Self>, executor::Error> {
         let terminal = self.terminal();
-        generation
-            .and_then(|generation| {
-                generation
+        next
+            .and_then(|next| {
+                next
                     .poll(self, <Self as executor::Startup>::INTEREST)
-                    .map_err(create::Error::from)
+                    .map_err(executor::Error::from)
             })
             .inspect_err(|_| {
                 let _ = terminal.fail();
@@ -58,11 +59,11 @@ impl executor::Build for Shutdown<'_> {
     fn try_build(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self>, create::Error> {
+    ) -> Result<domain::Generation<Self>, executor::Error> {
         self.attach(
-            creation::try_driver(config)
+            Driver::try_new(config)
                 .map(domain::Generation::new)
-                .map_err(create::Error::from),
+                .map_err(executor::Error::from),
         )
     }
 }
@@ -73,19 +74,24 @@ impl fd::AsFd for Shutdown<'_> {
     }
 }
 
-impl dope_core::executor::Startup for Shutdown<'_> {
-    type Error = crate::process::failure::bus::Fault;
+impl executor::Startup for Shutdown<'_> {
+    type Error = bus::Fault;
+    type Target = Self;
+
+    fn target(&self) -> Option<&Self::Target> {
+        Some(self)
+    }
 
     fn installed(&self) -> Result<(), Self::Error> {
         self.source.installed()
     }
 
-    fn failed(&self) {
-        let _ = self.terminal().fail();
+    fn failed(target: &Self::Target) {
+        let _ = target.terminal().fail();
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Shutdown<'static>>() == mem::size_of::<bus::Tx<'static>>());
-    assert!(mem::align_of::<Shutdown<'static>>() == mem::align_of::<bus::Tx<'static>>());
+    assert!(mem::size_of::<Shutdown<'static>>() == mem::size_of::<control::Tx<'static>>());
+    assert!(mem::align_of::<Shutdown<'static>>() == mem::align_of::<control::Tx<'static>>());
 };

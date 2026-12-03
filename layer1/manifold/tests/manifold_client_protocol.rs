@@ -1,3 +1,9 @@
+use dope_core::executor::Build as _;
+use dope_core::{
+    driver::{life::creation, schedule::clock::Deadline},
+    executor::session::Session,
+};
+use std::convert::Infallible;
 pub mod common;
 
 use crate::common::manifold::client::assert_reclaimed;
@@ -38,42 +44,52 @@ use crate::common::{
         Report,
         codec::{self, errors},
     },
-    manifold::client::{
-        Configure as _,
-        finish::{
-            close::{
-                observe::{Events, Session},
-                run::{Exhausted, Run},
+    manifold::{
+        client::{
+            Configure as _,
+            finish::{
+                close::{
+                    observe::{self, Events},
+                    run::{Exhausted, Run},
+                },
+                half::{AFTER_EOF, Action, Half, Progress, RESPONSE},
             },
-            half::{AFTER_EOF, Action, Half, Progress, RESPONSE},
+            switch::terminal::clean::Clean,
         },
-        switch::terminal::clean::Clean,
+        root::Until,
     },
-    manifold::root::Until,
     scenario::case::Connector,
 };
 
 #[test]
 fn parser_error_redials() {
-    run(Run {
-        codec: codec::Outbound,
-        error: Some(errors::Inbound),
-        reason: Reason::Protocol,
-    });
+    run(
+        Run {
+            codec: codec::Outbound,
+            error: Some(errors::Inbound),
+            reason: Reason::Protocol,
+        },
+        |native| native.expect("native lifecycle"),
+    );
 }
 
 #[test]
 fn capacity_is_typed() {
-    run(Run {
-        codec: Exhausted,
-        error: None::<std::convert::Infallible>,
-        reason: Reason::Ingress(receive::Failure::ParseCapacity),
-    });
+    run(
+        Run {
+            codec: Exhausted,
+            error: None::<std::convert::Infallible>,
+            reason: Reason::Ingress(receive::Failure::ParseCapacity),
+        },
+        |native| native.expect("native lifecycle"),
+    );
 }
 
-fn run<C: Codec, E: PartialEq>(case: Run<C, E>)
-where
-    for<'d> Session<'d, C, E>: session::Parser<
+fn run<C: Codec, E: PartialEq>(
+    case: Run<C, E>,
+    finish: impl for<'error> FnOnce(Result<(), creation::Cause<'error, &'error Infallible>>),
+) where
+    for<'d> observe::Session<'d, C, E>: session::Parser<
             'd,
             'd,
             Identity,
@@ -97,65 +113,72 @@ where
     let config = (plan.configured()).expect("configure executor");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    dope_test::run_with(config, (), (), &mut reclaim1, |(), _, runtime| {
-        let target = Session::<C, E>::new(case.codec);
-        let events = target.events.clone();
-        let errors = target.errors.clone();
-        let audit = target.audit.clone();
-        let gate = target.gate.clone();
-        let backoff =
-            dope_runtime::random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
-        let set = Snapshot::from_one(Revision::new(1), Endpoint::new(addr, addr));
-        {
-            let host = plan
-                .bind(Identity, backoff)
-                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
-                    ingress::Plan::none(),
-                    dope_manifold::service::bindings::failures::Root,
-                    target,
-                    set,
-                    runtime.driver(),
-                )
-                .expect("create connector");
+    ().run(
+        config,
+        (),
+        (),
+        &mut reclaim1,
+        |(), _, runtime| {
+            let target = observe::Session::<C, E>::new(case.codec);
+            let events = target.events.clone();
+            let errors = target.errors.clone();
+            let audit = target.audit.clone();
+            let gate = target.gate.clone();
+            let backoff =
+                dope_runtime::random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
+            let set = Snapshot::from_one(Revision::new(1), Endpoint::new(addr, addr));
+            {
+                let host = plan
+                    .bind(Identity, backoff)
+                    .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
+                        ingress::Plan::none(),
+                        dope_manifold::service::bindings::failures::Root,
+                        target,
+                        set,
+                        runtime.driver(),
+                    )
+                    .expect("create connector");
 
-            let result = runtime.with_quiesce(host, Duration::from_secs(2), |app| {
-                assert_eq!(
-                    fibers::TEST.try_wait(app, &gate, 1).expect("connect"),
-                    fibers::Wait::Reached
-                );
-                let first = listener
-                    .accept_for(GUARD)
-                    .expect("accept")
-                    .expect("connected peer");
-                first.set_nodelay(true).expect("TCP_NODELAY");
-                first.write_wait(Some(GUARD)).expect("write deadline");
-                first.write_all(&[0xff]).expect("protocol-error byte");
-                assert_eq!(
-                    fibers::TEST.try_wait(app, &gate, 2).expect("driver wait"),
-                    fibers::Wait::Reached
-                );
-                let events = Events::snapshot(&events);
-                assert_eq!(events.closed.len(), 1);
-                assert!((events.closed[0].1) == (case.reason));
-                let old = events.conn[0];
-                let new = events.conn[1];
-                assert!((old.index()) == (new.index()));
-                assert!(old != new);
-                assert_eq!(events.replies, Some(0));
-            });
-            assert!(result.is_ok(), "application teardown");
-        }
-        audit.checked((0, 0));
-        assert!(&*errors.values().expect("codec observations") == case.error.as_slice());
-        let observed = Events::snapshot(&events);
-        assert_eq!(gate.hits() as usize, observed.conn.len());
-        assert!(observed.replies.is_some(), "reply count overflowed");
-        assert!(
-            observed.is_ordered(),
-            "{:?}",
-            (&observed.conn, &observed.closed, &observed.quarantined)
-        );
-    });
+                let result = Session::run_for(runtime, host, Duration::from_secs(2), |app| {
+                    assert_eq!(
+                        fibers::TEST.try_wait(app, &gate, 1).expect("connect"),
+                        fibers::Wait::Reached
+                    );
+                    let first = listener
+                        .accept_for(GUARD)
+                        .expect("accept")
+                        .expect("connected peer");
+                    first.set_nodelay(true).expect("TCP_NODELAY");
+                    first.write_wait(Some(GUARD)).expect("write deadline");
+                    first.write_all(&[0xff]).expect("protocol-error byte");
+                    assert_eq!(
+                        fibers::TEST.try_wait(app, &gate, 2).expect("driver wait"),
+                        fibers::Wait::Reached
+                    );
+                    let events = Events::snapshot(&events);
+                    assert_eq!(events.closed.len(), 1);
+                    assert!((events.closed[0].1) == (case.reason));
+                    let old = events.conn[0];
+                    let new = events.conn[1];
+                    assert!((old.index()) == (new.index()));
+                    assert!(old != new);
+                    assert_eq!(events.replies, Some(0));
+                });
+                assert!(result.is_ok(), "application teardown");
+            }
+            audit.checked((0, 0));
+            assert!(&*errors.values().expect("codec observations") == case.error.as_slice());
+            let observed = Events::snapshot(&events);
+            assert_eq!(gate.hits() as usize, observed.conn.len());
+            assert!(observed.replies.is_some(), "reply count overflowed");
+            assert!(
+                observed.is_ordered(),
+                "{:?}",
+                (&observed.conn, &observed.closed, &observed.quarantined)
+            );
+        },
+        finish,
+    );
     assert_reclaimed(&reclaim1);
 }
 
@@ -213,7 +236,7 @@ fn retained_eof_send_close() {
                         scenario_runtime,
                         [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
                     );
-                    let output = dope_test::run_with(
+                    let output = ().run(
                         scenario_runtime,
                         (),
                         (),
@@ -230,35 +253,36 @@ fn retained_eof_send_close() {
                                 session.driver(),
                             )
                             .expect("native preparation");
-                            session
-                                .with_quiesce(
-                                    scenario_host,
-                                    std::time::Duration::from_secs(2),
-                                    |case| {
-                                        assert_eq!(
-                                            dope_test::fibers::TEST
-                                                .try_wait(case, &conn, 1)
-                                                .expect("progress wait"),
-                                            fibers::Wait::Reached
-                                        );
-                                        assert_eq!(
-                                            dope_test::fibers::TEST
-                                                .try_wait(case, &parked, 2)
-                                                .expect("progress wait"),
-                                            fibers::Wait::Reached
-                                        );
-                                        assert_eq!(closed.hits(), 0);
-                                        release.hit();
-                                        assert_eq!(
-                                            dope_test::fibers::TEST
-                                                .try_wait(case, &closed, 1)
-                                                .expect("progress wait"),
-                                            fibers::Wait::Reached
-                                        );
-                                    },
-                                )
-                                .expect("application lifecycle")
+                            Session::run_for(
+                                session,
+                                scenario_host,
+                                std::time::Duration::from_secs(2),
+                                |case| {
+                                    assert_eq!(
+                                        dope_test::fibers::TEST
+                                            .try_wait(case, &conn, 1)
+                                            .expect("progress wait"),
+                                        fibers::Wait::Reached
+                                    );
+                                    assert_eq!(
+                                        dope_test::fibers::TEST
+                                            .try_wait(case, &parked, 2)
+                                            .expect("progress wait"),
+                                        fibers::Wait::Reached
+                                    );
+                                    assert_eq!(closed.hits(), 0);
+                                    release.hit();
+                                    assert_eq!(
+                                        dope_test::fibers::TEST
+                                            .try_wait(case, &closed, 1)
+                                            .expect("progress wait"),
+                                        fibers::Wait::Reached
+                                    );
+                                },
+                            )
+                            .expect("application lifecycle")
                         },
+                        |native| native.expect("native lifecycle"),
                     );
                     crate::common::manifold::client::assert_reclaimed(&reports);
                     output
@@ -309,7 +333,7 @@ fn held_eof_timeout_closes() {
             let config = plan.configured().expect("configure executor");
             let mut reclaim = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-            dope_test::run_with(
+            ().run(
 config,
 (),
 (),
@@ -342,14 +366,12 @@ runtime.driver(),
 ).expect("install EOF connector");
 
                             let now = runtime.driver().driver_ref().clock().now();
-                            let result = runtime.with_at_for(
+                            let result = Session::run_at(runtime,
                                 host,
                                 now.into(),
                                 Duration::from_secs(2),
                                 |app| {
-                                    let progress = app.drive_at_for(
-                                        now.into(),
-                                        Duration::from_secs(2),
+                                    let progress = app.drive_on((Deadline::from(now), Duration::from_secs(2)),
                                         Until(|| held.hits() != 0),
                                     )
                                     ;
@@ -359,9 +381,7 @@ runtime.driver(),
                                         [conn.hits(), held.hits(), closed.hits()],
                                     );
                                     assert_eq!(closed.hits(), 0);
-                                    app.drive_at_for(
-                                        now.clamp_add(lifetime.get()),
-                                        Duration::from_secs(2),
+                                    app.drive_on((now.clamp_add(lifetime.get()), Duration::from_secs(2)),
                                         Until(|| closed.hits() == 1),
                                     )
                                     .expect("timeout retires held EOF");
@@ -371,7 +391,8 @@ runtime.driver(),
 
 }
                 },
-);
+                |native| native.expect("native lifecycle"),
+            );
 
             assert_reclaimed(&reclaim);
             assert_eq!([conn.hits(), closed.hits()], [1; 2]);

@@ -6,6 +6,7 @@ use dope_quic::{
     },
     errors,
     runtime::mux::{self, handler},
+    wire::stream::Id,
 };
 use dope_test::harness::observe::VecCellExt as _;
 use std::{
@@ -163,7 +164,7 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
     fn stream<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut (),
-        _: Access<'scope, 'd, 0, Vec<u8>>,
+        mut conn: Access<'scope, 'd, 0, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, 0>,
         event: dope_quic::conn::stream::BoundEvent<'scope>,
         _: dope::core::driver::schedule::clock::Moment<'d>,
@@ -171,6 +172,16 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
         let key = event.key();
         let event = event.event();
         self.state.attempts.push((handle, event, key));
+        if let Event::Readable { id } = event
+            && id != Id::ZERO
+        {
+            let receive = conn.resolve_recv(id).expect("reply receive stream");
+            let send = conn.resolve_send(id).expect("reply send stream");
+            let bytes = conn.recv_buffer(receive).expect("reply input");
+            assert!(conn.is_recv_eof(receive), "complete request");
+            conn.send(send, &bytes).expect("reply admission");
+            conn.finish(send).expect("reply FIN");
+        }
         if matches!(event, Event::Reset { .. }) && !self.state.reset_deferred.get() {
             self.state.reset_deferred.set(true);
             mux::Disposition::Defer

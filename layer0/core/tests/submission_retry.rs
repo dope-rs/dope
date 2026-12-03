@@ -139,7 +139,7 @@ fn full_queue_retries_once() {
                 let mut completion = session::Completion::new();
                 session
                     .with_app(&mut completion, owner, |mut app| {
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &events,
@@ -233,7 +233,7 @@ fn cancel_retries_once() {
             let mut completion = session::Completion::new();
             session
                 .with_app(&mut completion, owner, |mut app| {
-                    app.drive_for(
+                    app.drive_on(
                         Duration::from_secs(1),
                         Seen {
                             count: &events,
@@ -398,7 +398,7 @@ fn socket_retries_once() {
                             events: &events,
                         },
                         |mut app| {
-                            app.drive_for(
+                            app.drive_on(
                                 Duration::from_secs(1),
                                 Seen {
                                     count: &events,

@@ -8,14 +8,14 @@ use std::{mem, net, os::fd};
 
 use dope_sys::{
     Errno, engine,
-    io::socket::{Domain, Kind, Prepare, Socket as _, addr},
+    io::socket::{Domain, Kind, Prepare, Socket as _, addr, option::Source as _},
     kernel,
 };
 pub use error::Error;
 use fd::AsFd as _;
 
 use crate::{
-    driver,
+    driver::{self, route::indices::SlotIndex},
     io::{
         datagram,
         fd::handles::{Datagram, Descriptor, OwnedSlot},
@@ -121,7 +121,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
     fn install<H, E>(self, handle: H) -> Result<Descriptor<'d>, Error>
     where
         crate::Engine: engine::Install<OwnedSlot, H, Error = E>,
-        E: Into<<crate::Backend as kernel::Source>::Failure<driver::route::indices::SlotIndex>>,
+        E: Into<<crate::Backend as kernel::Source>::Failure<SlotIndex>>,
     {
         match self.driver.native().install(self.reservation, handle) {
             Ok(fd) => Ok(fd),
@@ -180,7 +180,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
     }
 
     /// Installs an owned connected Internet stream.
-    pub fn adopt_connected(
+    pub fn adopt_peer(
         driver: &mut driver::Local<'d>,
         fd: fd::OwnedFd,
     ) -> Result<Descriptor<'d>, Error> {

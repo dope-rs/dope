@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{cell, mem};
 
 pub struct Forgotten<'a, 'd> {
@@ -19,16 +20,16 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Forgotten<'_, 'd> {
 
     fn dispatch<'event>(
         this: std::pin::Pin<&mut Self>,
-        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         _: dope_core::driver::schedule::Turn<'_, 'd>,
         driver: &mut dope_core::driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> std::ops::ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> std::ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         use dope_core::io::transfer::Length as _;
         use o3::buffer::Residency as _;
 
         let member = match event.select() {
             dope_core::io::event::Selected::RecvData(member) => member,
-            other => return std::ops::ControlFlow::Break(other.into_dispatch()),
+            other => return std::ops::ControlFlow::Break(other.dispatch()),
         };
         let (done, _) = member.take();
         let (_, _, owner) = done.into_parts();

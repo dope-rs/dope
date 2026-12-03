@@ -1,27 +1,20 @@
-use dope_quic::conn::wire::ingress::events;
-use dope_quic::conn::{State, id, life::status::phase::Close, scope::Access};
-use dope_quic::errors::Code;
-use dope_quic::errors::SendFailure;
-use dope_quic::proto::datagram::Packet;
-use dope_quic::runtime::mux::handler::Handler;
-use dope_quic::stream::{release, send::admit};
-use o3::buffer::hold::{self, evidence};
+use crate::common::runtime::Error;
+use dope_quic::{
+    conn::{
+        self, State, id,
+        life::status::phase::Close,
+        scope::Access,
+        stream::recv::{credit, hold},
+        wire::ingress::events,
+    },
+    errors::{self, Code},
+    runtime::mux::handler::{Handler, writable},
+    stream::{self, release, send::admit},
+};
+use o3::buffer::hold::{Charge, evidence};
 use std::{net::SocketAddr, pin::Pin};
 
-pub fn rejection<'a>(failure: &'a SendFailure<Packet<'_>>) -> SendFailure<&'a [u8]> {
-    match failure {
-        SendFailure::Admission(packet, cause) => {
-            SendFailure::Admission(packet.payload(), cause.clone())
-        }
-        SendFailure::Closed(packet) => SendFailure::Closed(packet.payload()),
-        SendFailure::Full(packet) => SendFailure::Full(packet.payload()),
-        SendFailure::TooLarge(packet) => SendFailure::TooLarge(packet.payload()),
-        SendFailure::Unsupported(packet) => SendFailure::Unsupported(packet.payload()),
-        SendFailure::Crypto(cause) => SendFailure::Crypto(cause.clone()),
-    }
-}
-
-pub struct Capture<'a>(pub &'a mut Vec<(admit::Source, hold::Charge, release::Cause)>);
+pub struct Capture<'a>(pub &'a mut Vec<(admit::Source, Charge, release::Cause)>);
 
 impl release::Sink for Capture<'_> {
     type Mode = evidence::On;
@@ -29,7 +22,7 @@ impl release::Sink for Capture<'_> {
     fn release(
         &mut self,
         _: (),
-        charge: hold::Charge,
+        [charge]: [Charge; 1],
         source: admit::Source,
         cause: release::Cause,
     ) {
@@ -39,48 +32,44 @@ impl release::Sink for Capture<'_> {
 
 impl events::Sink for Capture<'_> {}
 
-impl<'case: 'd, 'd>
-    dope_quic::runtime::mux::handler::Handler<'d, 1, Vec<u8>, dope_quic::conn::id::Driver<'d>>
-    for Capture<'case>
-{
+impl<'case: 'd, 'd> Handler<'d, 1, Vec<u8>, id::Driver<'d>> for Capture<'case> {
     type Connection = ();
-    type Writable = dope_quic::runtime::mux::handler::writable::Off;
+    type Writable = writable::Off;
     const PULL_STREAMS: bool = true;
     const CLOSING: bool = true;
 
     fn create<'scope>(
-        self: std::pin::Pin<&'scope mut Self>,
-        _connection: dope_quic::conn::scope::Access<'scope, 'd, 1, Vec<u8>>,
-        _handle: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 1>,
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, 1, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, 1>,
     ) -> Option<Self::Connection> {
         Some(())
     }
 
     fn closing<'scope>(
-        self: std::pin::Pin<&'scope mut Self>,
+        self: Pin<&'scope mut Self>,
         _: &'scope mut Self::Connection,
-        connection: dope_quic::conn::scope::Access<'scope, 'd, 1, Vec<u8>>,
-        _: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 1>,
+        conn: Access<'scope, 'd, 1, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, 1>,
     ) {
         assert!(matches!(
-            connection.view().close_reason(),
-            Some(dope_quic::conn::life::status::phase::Close::LocalApplication {
-                error_code, reason,
-            }) if error_code.get() == 401 && reason == b"expired"
+            conn.view().close_reason(),
+            Some(Close::LocalApplication {
+                error_code: code, reason,
+            }) if code.get() == 401 && reason == b"expired"
         ));
     }
 }
 
-impl<'h, 'case: 'd, 'd>
-    release::Sink<dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 1>>
-    for std::pin::Pin<&'h mut Capture<'case>>
+impl<'h, 'case: 'd, 'd> release::Sink<id::Handle<id::Driver<'d>, 1>>
+    for Pin<&'h mut Capture<'case>>
 {
     type Mode = evidence::On;
 
     fn release(
         &mut self,
-        _: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 1>,
-        charge: hold::Charge,
+        _: id::Handle<id::Driver<'d>, 1>,
+        [charge]: [Charge; 1],
         source: admit::Source,
         cause: release::Cause,
     ) {
@@ -88,36 +77,28 @@ impl<'h, 'case: 'd, 'd>
     }
 }
 
-impl<'h, 'peer, 'case: 'd, 'd>
-    events::Sink<
-        dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 1>,
-        &'peer std::net::SocketAddr,
-    > for std::pin::Pin<&'h mut Capture<'case>>
+impl<'h, 'peer, 'case: 'd, 'd> events::Sink<id::Handle<id::Driver<'d>, 1>, &'peer SocketAddr>
+    for Pin<&'h mut Capture<'case>>
 {
 }
 
-pub struct QueuedClose(pub Result<(), dope_quic::errors::Receive>);
+pub struct QueuedClose(pub Result<(), errors::Receive>);
 
-impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut QueuedClose {
+impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for &mut QueuedClose {
     type Connection = ();
-    type Writable = dope_quic::runtime::mux::handler::writable::Off;
+    type Writable = writable::Off;
     const PULL_STREAMS: bool = true;
     const PULL_DATAGRAMS: bool = true;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
-        _: Access<'scope, 'd, 0, Vec<u8>>,
+        _: Access<'scope, 'd, 0, B>,
         _: id::Handle<id::Driver<'d>, 0>,
     ) -> Option<Self::Connection> {
         Some(())
     }
 
-    fn packet_error(
-        self: Pin<&mut Self>,
-        _: SocketAddr,
-        error: dope_quic::errors::Receive,
-        _: usize,
-    ) {
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
         let outcome = &mut self.get_mut().0;
         if outcome.is_ok() {
             *outcome = Err(error);
@@ -136,58 +117,47 @@ impl<'h, 'events, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer 
 {
 }
 
-pub struct InitialClosing;
+pub struct Initial;
 
-impl<'d> dope_quic::runtime::mux::handler::Handler<'d, 0, Vec<u8>, dope_quic::conn::id::Driver<'d>>
-    for InitialClosing
-{
+impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Initial {
     type Connection = ();
-    type Writable = dope_quic::runtime::mux::handler::writable::Off;
+    type Writable = writable::Off;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
-        mut connection: dope_quic::conn::scope::Access<'scope, 'd, 0, Vec<u8>>,
-        _: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+        mut conn: Access<'scope, 'd, 0, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, 0>,
     ) -> Option<Self::Connection> {
-        connection.close(Code::ZERO, b"application detail".to_vec());
-        assert_eq!(connection.view().state(), State::Closing);
+        conn.close(Code::ZERO, b"application detail".to_vec());
+        assert_eq!(conn.view().state(), State::Closing);
         Some(())
     }
 }
 
-impl<'h, 'd>
-    dope_quic::stream::release::Sink<
-        dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
-    > for Pin<&'h mut InitialClosing>
-{
-    type Mode = o3::buffer::hold::evidence::Off;
+impl<'h, 'd> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&'h mut Initial> {
+    type Mode = evidence::Off;
 }
 
-impl<'h, 'peer, 'd>
-    dope_quic::conn::wire::ingress::events::Sink<
-        dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
-        &'peer std::net::SocketAddr,
-    > for Pin<&'h mut InitialClosing>
+impl<'h, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+    for Pin<&'h mut Initial>
 {
 }
 
 pub struct PeerClosing<'d> {
-    pub handle: Option<dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>>,
+    pub handle: Option<id::Handle<id::Driver<'d>, 0>>,
     pub malformed: bool,
-    pub errors: Vec<dope_quic::errors::Receive>,
+    pub errors: Vec<errors::Receive>,
 }
 
-impl<'d> dope_quic::runtime::mux::handler::Handler<'d, 0, Vec<u8>, dope_quic::conn::id::Driver<'d>>
-    for PeerClosing<'d>
-{
+impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for PeerClosing<'d> {
     type Connection = ();
-    type Writable = dope_quic::runtime::mux::handler::writable::Off;
+    type Writable = writable::Off;
     const CLOSING: bool = true;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
-        _: dope_quic::conn::scope::Access<'scope, 'd, 0, Vec<u8>>,
-        handle: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+        _: Access<'scope, 'd, 0, B>,
+        handle: id::Handle<id::Driver<'d>, 0>,
     ) -> Option<Self::Connection> {
         self.get_mut().handle = Some(handle);
         Some(())
@@ -196,10 +166,10 @@ impl<'d> dope_quic::runtime::mux::handler::Handler<'d, 0, Vec<u8>, dope_quic::co
     fn closing<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut Self::Connection,
-        connection: dope_quic::conn::scope::Access<'scope, 'd, 0, Vec<u8>>,
-        _: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+        conn: Access<'scope, 'd, 0, B>,
+        _: id::Handle<id::Driver<'d>, 0>,
     ) {
-        let view = connection.view();
+        let view = conn.view();
         if self.malformed {
             assert!(matches!(
                 view.close_reason(),
@@ -208,53 +178,36 @@ impl<'d> dope_quic::runtime::mux::handler::Handler<'d, 0, Vec<u8>, dope_quic::co
         } else {
             assert!(matches!(
                 view.close_reason(),
-                Some(Close::PeerTransport { error_code, frame_type, reason: Ok(reason) })
-                    if error_code.get() == 7 && frame_type.get() == 6
+                Some(Close::PeerTransport { error_code: code, frame_type, reason: Ok(reason) })
+                    if code.get() == 7 && frame_type.get() == 6
                         && reason.as_slice() == [0x61; 4096]
             ));
             assert!(matches!(view.state(), State::Draining | State::Closed));
         }
     }
 
-    fn packet_error(
-        self: Pin<&mut Self>,
-        _: std::net::SocketAddr,
-        error: dope_quic::errors::Receive,
-        _: usize,
-    ) {
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
         self.get_mut().errors.push(error);
     }
 }
 
-impl<'h, 'd>
-    dope_quic::stream::release::Sink<
-        dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
-    > for Pin<&'h mut PeerClosing<'d>>
-{
-    type Mode = o3::buffer::hold::evidence::Off;
+impl<'h, 'd> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&'h mut PeerClosing<'d>> {
+    type Mode = evidence::Off;
 }
 
-impl<'h, 'peer, 'd>
-    dope_quic::conn::wire::ingress::events::Sink<
-        dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
-        &'peer std::net::SocketAddr,
-    > for Pin<&'h mut PeerClosing<'d>>
+impl<'h, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+    for Pin<&'h mut PeerClosing<'d>>
 {
 }
 
-pub struct Events(pub Result<Option<()>, crate::common::runtime::Error>);
+pub struct Events(pub Option<Result<(), Error>>);
 
 impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
     type Connection = (
-        Vec<dope_quic::conn::stream::recv::hold::Detached<Vec<u8>>>,
-        Vec<(
-            Vec<u8>,
-            dope_quic::conn::stream::recv::credit::Detached<
-                dope_quic::conn::stream::recv::credit::Local,
-            >,
-        )>,
+        Vec<hold::Detached<Vec<u8>>>,
+        Vec<(Vec<u8>, credit::Detached<credit::Local>)>,
     );
-    type Writable = dope_quic::runtime::mux::handler::writable::Off;
+    type Writable = writable::Off;
     const PULL_STREAMS: bool = true;
     const CLOSING: bool = true;
 
@@ -269,22 +222,21 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
     fn closing<'scope>(
         self: Pin<&'scope mut Self>,
         terminal: &'scope mut Self::Connection,
-        mut connection: Access<'scope, 'd, 0, Vec<u8>>,
+        mut conn: Access<'scope, 'd, 0, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, 0>,
     ) {
-        use crate::common::runtime::Error;
-        connection.close(Code::ZERO, Vec::new());
-        let mut result: Result<(&[u8], &[u8]), Error> = match connection.view().close_reason() {
+        conn.close(Code::ZERO, Vec::new());
+        let mut result: Result<(&[u8], &[u8]), Error> = match conn.view().close_reason() {
             Some(Close::PeerApplication {
-                error_code,
+                error_code: code,
                 reason: Ok(reason),
-            }) if error_code.get() == 401 && reason == b"expired" => Ok((b"held", b"credit")),
+            }) if code.get() == 401 && reason == b"expired" => Ok((b"held", b"credit")),
             Some(Close::LocalTransport(code)) if code.get() == 0x6 => Ok((b"held!", b"")),
             _ => Err(Error::TerminalClose),
         };
         let mut read = 0;
         for held in terminal.0.drain(..) {
-            let data = match held.release(&mut connection) {
+            let data = match held.release(&mut conn) {
                 Ok(data) => data,
                 Err(error) => {
                     if result.is_ok() {
@@ -315,7 +267,7 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
             {
                 result = Err(Error::TerminalClose);
             }
-            if let Err(error) = credit.release(&mut connection) {
+            if let Err(error) = credit.release(&mut conn) {
                 if result.is_ok() {
                     result = Err(Error::Release(error.kind()));
                 }
@@ -329,24 +281,16 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
             result = Err(Error::TerminalClose);
         }
         let outcome = &mut self.get_mut().0;
-        if outcome.is_ok() {
-            *outcome = result.map(|_| Some(()));
+        if !matches!(outcome, Some(Err(_))) {
+            *outcome = Some(result.map(|_| ()));
         }
     }
 
-    fn packet_error(
-        self: Pin<&mut Self>,
-        _: SocketAddr,
-        error: dope_quic::errors::Receive,
-        _: usize,
-    ) {
-        if !matches!(
-            error,
-            dope_quic::errors::Receive::Packet(dope_quic::conn::Error::FinalSize)
-        ) {
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        if !matches!(error, errors::Receive::Packet(conn::Error::FinalSize)) {
             let outcome = &mut self.get_mut().0;
-            if outcome.is_ok() {
-                *outcome = Err(crate::common::runtime::Error::Receive(error));
+            if !matches!(outcome, Some(Err(_))) {
+                *outcome = Some(Err(Error::Receive(error)));
             }
         }
     }

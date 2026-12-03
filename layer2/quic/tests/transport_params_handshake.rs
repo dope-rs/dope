@@ -167,7 +167,7 @@ fn preferred_server_only() {
                             .expect("parameter wait");
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -842,7 +842,7 @@ fn preferred_server_id() {
                             }
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native retirement")
                     .expect("application");
@@ -1495,7 +1495,7 @@ fn early_parameters_and_emission() {
                             turn.wait(bound, Duration::from_millis(10)).expect("resumption wait");
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     }).expect("native retirement").expect("application");
                 },
                 &mut teardown,

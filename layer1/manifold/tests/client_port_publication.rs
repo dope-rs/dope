@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -27,7 +28,7 @@ use crate::common::{
 };
 
 #[test]
-fn deadline_cuts_retiring_queue() {
+fn deadline_retires_queue() {
     let peer = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer");
     let address = peer.local_addr().expect("address");
     let config = settings::Config::for_profile::<Throughput>();
@@ -36,7 +37,7 @@ fn deadline_cuts_retiring_queue() {
     let closed = Gate::new();
     let reason = Rc::new(Cell::new(None));
 
-    dope_test::run_with(
+    ().run(
         config,
         Mailbox::<(), ()>::new(capacity::Count::new(1)),
         (),
@@ -61,7 +62,7 @@ fn deadline_cuts_retiring_queue() {
                     core.driver(),
                 )
                 .expect("attempt admission");
-            core.with_quiesce(engine, Duration::from_secs(2), |running| {
+            Session::run_for(core, engine, Duration::from_secs(2), |running| {
                 assert_eq!(
                     fibers::TEST
                         .try_wait(running, &closed, 1)
@@ -76,6 +77,7 @@ fn deadline_cuts_retiring_queue() {
             .expect("engine lifecycle");
             let _ = attempt.cancel();
         },
+        |native| native.expect("native lifecycle"),
     );
     assert!(
         reports.0.is_empty(),

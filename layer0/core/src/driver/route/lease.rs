@@ -6,7 +6,7 @@ use o3::mem::{Lease, Return, lease::Open};
 use crate::{
     driver,
     driver::{
-        life, route,
+        route,
         route::{lease, queues},
     },
 };
@@ -36,7 +36,7 @@ impl Registry {
     }
 
     pub(in crate::driver) fn release<'d>(
-        local: &mut life::Local<'d>,
+        local: &mut driver::Local<'d>,
         retired: queues::Retired<'d>,
     ) {
         let id = retired.into_id();
@@ -45,7 +45,7 @@ impl Registry {
 }
 
 impl<'d, B: route::App> Reserved<'d, B> {
-    pub(super) fn try_new(local: &mut life::Local<'d>) -> Result<Self, lease::Error> {
+    pub(super) fn try_new(local: &mut driver::Local<'d>) -> Result<Self, lease::Error> {
         let id = <B as route::App>::ID;
         let word = id.raw() as usize / 64;
         let mask = 1u64 << (id.raw() % 64);
@@ -84,7 +84,7 @@ pub struct Claim<'d, B: route::App> {
 }
 
 impl<'d, B: route::App> Claim<'d, B> {
-    pub(in crate::driver) fn try_new(local: &mut life::Local<'d>) -> Result<Self, Error> {
+    pub(in crate::driver) fn try_new(local: &mut driver::Local<'d>) -> Result<Self, Error> {
         Ok(Self {
             driver: Lease::open(Reserved::try_new(local)?, ()),
         })
@@ -103,7 +103,7 @@ impl<'d, B: route::App> Claim<'d, B> {
     }
 
     /// Returns this route's issuance floor across prior installations.
-    pub fn next_generation(&self) -> Option<route::Epoch> {
+    pub fn next_epoch(&self) -> Option<route::Epoch> {
         self.driver().shared.context().generations[<B as route::App>::ID.raw() as usize].get()
     }
 

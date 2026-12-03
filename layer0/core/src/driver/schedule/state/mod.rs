@@ -1,17 +1,24 @@
-use std::cell;
+use std::{cell, mem};
 
-use o3::mem::quota;
+use o3::mem::{quota, raw};
 
 use crate::{
     driver,
     driver::{
+        life::{
+            self,
+            native::{Access, drain},
+        },
         schedule,
-        schedule::{clock::timer, ready},
+        schedule::{
+            clock::{self, timer},
+            ready,
+        },
     },
+    io,
 };
 
 pub(crate) mod lanes;
-pub mod scope;
 
 pub(super) enum ReactorLane {}
 pub(super) enum CoordLane {}
@@ -40,11 +47,6 @@ impl Cursor {
     }
 }
 
-pub(super) struct Reactor {
-    pub(super) ledger: quota::Ledger<ReactorLane>,
-    pub(super) cursor: cell::Cell<Cursor>,
-}
-
 pub(super) struct Lanes {
     pub(super) ready: quota::Ledger<ready::Lane>,
     pub(super) coord: quota::Ledger<CoordLane>,
@@ -55,7 +57,8 @@ pub(super) struct Lanes {
 
 pub struct Core<'d> {
     pub(super) driver: driver::Reference<'d>,
-    pub(super) reactor: Reactor,
+    pub(super) reactor: quota::Ledger<ReactorLane>,
+    cursor: cell::Cell<Cursor>,
     pub(super) lanes: Lanes,
     pub(super) deferred: cell::Cell<bool>,
 }
@@ -64,10 +67,8 @@ impl<'d> Core<'d> {
     pub(in crate::driver) fn new(driver: driver::Reference<'d>) -> Self {
         Self {
             driver,
-            reactor: Reactor {
-                ledger: quota::Ledger::new(schedule::LIMIT),
-                cursor: cell::Cell::new(Cursor::First),
-            },
+            reactor: quota::Ledger::new(schedule::LIMIT),
+            cursor: cell::Cell::new(Cursor::First),
             lanes: Lanes {
                 ready: quota::Ledger::new(schedule::LIMIT),
                 coord: quota::Ledger::new(schedule::LIMIT),
@@ -81,7 +82,7 @@ impl<'d> Core<'d> {
 
     pub(super) fn reset(&mut self) {
         self.deferred.set(false);
-        self.reactor.ledger.reset(schedule::LIMIT);
+        self.reactor.reset(schedule::LIMIT);
         self.lanes.ready.reset(schedule::LIMIT);
         self.lanes.coord.reset(schedule::LIMIT);
         self.lanes.app.reset(schedule::LIMIT);
@@ -91,10 +92,134 @@ impl<'d> Core<'d> {
 
     pub(super) fn is_exhausted(&self) -> bool {
         self.deferred.get()
-            || self.reactor.ledger.remaining() == 0
+            || self.reactor.remaining() == 0
             || self.lanes.ready.remaining() == 0
             || self.lanes.app.remaining() == 0
             || self.lanes.timers.remaining() == 0
             || self.lanes.maint.remaining() == 0
     }
 }
+
+pub(in crate::driver) const REACTORS: usize = 2;
+
+#[must_use = "the active turn must remain live for the complete driver cycle"]
+pub struct Guard<'turn, 'd> {
+    state: &'turn Core<'d>,
+}
+
+#[must_use = "reactor authority must be consumed by Poll or Source"]
+pub struct Reactor<'turn, 'd> {
+    pub(crate) quota: raw::Shared<'turn, lanes::Domain<'d>>,
+    pub(in crate::driver::schedule) cursor: Cursor,
+}
+
+pub struct Coord<'turn, 'd> {
+    state: &'turn Core<'d>,
+}
+
+impl<'d> Core<'d> {
+    pub fn begin_at(&mut self, sample: clock::Sample) -> Guard<'_, 'd> {
+        self.sample(sample);
+        self.begin()
+    }
+
+    /// Installs the clock sample for work that opens no driver cycle.
+    pub fn sample(&mut self, sample: clock::Sample) {
+        self.driver.scheduler().set_turn_now(sample.into_raw());
+    }
+
+    pub fn begin(&mut self) -> Guard<'_, 'd> {
+        self.reset();
+        Guard { state: self }
+    }
+}
+
+impl<'turn, 'd> Guard<'turn, 'd> {
+    pub fn turn(&self) -> schedule::Turn<'turn, 'd> {
+        schedule::Turn::new(self.state)
+    }
+
+    pub fn reactor(&mut self) -> Reactor<'_, 'd> {
+        self.split().0
+    }
+
+    pub fn split(&mut self) -> (Reactor<'_, 'd>, schedule::Turn<'_, 'd>) {
+        let state = self.state;
+        let cursor = state.cursor.get();
+        state.cursor.set(cursor.next());
+        (
+            Reactor {
+                quota: raw::Shared::reserve_all(&state.reactor),
+                cursor,
+            },
+            schedule::Turn::new(state),
+        )
+    }
+
+    /// Runs every timer that has expired at the current turn sample.
+    pub fn expire(&mut self) {
+        let state = self.state;
+        state.driver.timer().expire(&state.lanes.timers);
+    }
+
+    pub fn is_exhausted(&self) -> bool {
+        self.state.is_exhausted()
+    }
+
+    pub(in crate::driver::schedule) fn ready_budget(&self) -> lanes::Budget<'_, 'd, ready::Lane> {
+        lanes::Budget::reserve_all(&self.state.lanes.ready)
+    }
+}
+
+impl<'turn, 'd> Reactor<'turn, 'd> {
+    /// Returns native buffers and notifies current receive waiters.
+    pub(crate) fn reclaim(&self, ctx: &mut life::Lifecycle<'d, impl io::Report>) {
+        const {
+            assert!(REACTORS != 0);
+            assert!(1 < REACTORS);
+            assert!(REACTORS < usize::MAX);
+        }
+        Access::new(&mut ctx.local).reclaim(schedule::LIMIT);
+        let total = self.quota.remaining();
+        let base = total / REACTORS;
+        let extra = total % REACTORS;
+        let span = (1 + REACTORS - (self.cursor() % REACTORS)) % REACTORS;
+        let keep = base + usize::from(span < extra);
+        let mut budget = self.budget::<drain::Lane>(total.saturating_sub(keep));
+        drain::Drain::reclaim(ctx, &mut budget);
+    }
+
+    pub(crate) const fn cursor(&self) -> usize {
+        self.cursor.index()
+    }
+
+    pub(crate) fn budget<'budget, Lane>(
+        &'budget self,
+        limit: usize,
+    ) -> lanes::Budget<'budget, 'd, Lane> {
+        lanes::Budget::lease(&self.quota, limit)
+    }
+}
+
+impl<'turn, 'd> Coord<'turn, 'd> {
+    pub(in crate::driver::schedule) fn new(state: &'turn Core<'d>) -> Self {
+        Self { state }
+    }
+
+    pub fn take(&mut self) -> Result<(), quota::Exhausted> {
+        let taken = self.state.lanes.coord.take();
+        if taken.is_err() {
+            self.state.deferred.set(true);
+        }
+        taken
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.state.lanes.coord.remaining()
+    }
+}
+
+const _: () = {
+    let word = mem::size_of::<usize>();
+    assert!(mem::size_of::<Guard<'static, 'static>>() == word);
+};

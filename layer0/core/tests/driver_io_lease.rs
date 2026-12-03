@@ -29,12 +29,12 @@ use dope_core::{
     io::event::{batch::Flow, net::accept},
 };
 use dope_test::{alloc::Tracker, reclaim::Reports};
+use o3::buffer::raw::Policy as _;
+use o3::buffer::storage::alloc as copy;
 use o3::{
     alloc, buffer,
     buffer::{Residency as _, hold, hold::scope::Deferred, resident},
 };
-use o3::buffer::raw::Policy as _;
-use o3::buffer::storage::alloc as copy;
 
 use crate::common::rt::Runtime;
 
@@ -113,7 +113,7 @@ fn receive_binds_lease() {
                     },
                     |app| {
                         assert_eq!(peer.send_to(b"typed", address).expect("send"), 5);
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &count,
@@ -191,7 +191,7 @@ fn account_recycles_owner() {
                     },
                     |app| {
                         assert_eq!(peer.send_to(b"shared", addr1).expect("send first"), 6);
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &count,
@@ -223,7 +223,7 @@ fn account_recycles_owner() {
                         drop(shared);
                         assert_eq!(budget.resident(), bytes);
                         assert_eq!(peer.send_to(b"second", addr2).expect("send second"), 6);
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &count,
@@ -236,7 +236,7 @@ fn account_recycles_owner() {
                         assert_eq!(held.as_ref(), b"are");
                         drop(held);
                         assert_eq!(budget.resident(), 0);
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &count,
@@ -246,7 +246,7 @@ fn account_recycles_owner() {
                         )
                         .expect("return terminal receive buffer");
                         assert_eq!(peer.send_to(b"third", addr3).expect("send third"), 5);
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &count,
@@ -351,7 +351,7 @@ fn retained_receive_buffers_allow_accept() {
                                 peer.send_to(payload, address).expect("send"),
                                 payload.len()
                             );
-                            app.drive_for(
+                            app.drive_on(
                                 Duration::from_secs(1),
                                 Seen {
                                     count: &count,
@@ -365,7 +365,7 @@ fn retained_receive_buffers_allow_accept() {
                             held[index] = Some(buffer);
                         }
                         let peer = TcpStream::connect(listen).expect("connect peer");
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &accepts,
@@ -435,7 +435,7 @@ fn dispatch_retains_blocker() {
                         count: &count,
                     },
                     |app| {
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &count,

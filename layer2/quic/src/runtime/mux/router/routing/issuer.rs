@@ -10,8 +10,6 @@ const ROOT_DOMAIN: Domain = Namespace::new(*b"quic\0mux").fixed();
 const CID_LANE: u64 = u64::from_be_bytes(*b"quic-cid");
 const PATH_LANE: u64 = u64::from_be_bytes(*b"quic-pth");
 const RESET_LANE: u64 = u64::from_be_bytes(*b"resetpkt");
-pub(in crate::runtime) const CID_HASH_LANE: u64 = u64::from_be_bytes(*b"cidhash\0");
-pub(in crate::runtime) const RESET_HASH_LANE: u64 = u64::from_be_bytes(*b"rsthash\0");
 
 pub struct Quic;
 

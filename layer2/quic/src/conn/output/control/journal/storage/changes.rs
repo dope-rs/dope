@@ -145,7 +145,7 @@ pub(in crate::conn) fn admission(
     local: &local::State,
 ) -> Option<Count> {
     let mut carrier = Carrier::Empty;
-    for (record, phase, owner) in local.announcements() {
+    for (record, phase, owner) in local.iter() {
         let action = Action::classify(
             &pending.storage,
             owner,
@@ -163,7 +163,7 @@ pub(in crate::conn) fn queue_cids(
     let mut changes = [const { None }; conn::MAX_ACTIVE_CONNECTION_IDS];
     let mut carrier = Carrier::Empty;
     let mut fallback = None;
-    for (slot, (record, phase, owner)) in changes.iter_mut().zip(local.announcements_mut()) {
+    for (slot, (record, phase, owner)) in changes.iter_mut().zip(local.iter_mut()) {
         let action = Action::classify(
             &pending.storage,
             *owner,

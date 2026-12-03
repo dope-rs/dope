@@ -1,4 +1,4 @@
-use std::num;
+use std::{net, num};
 
 use dope_core::{
     driver::{result, route::indices},
@@ -13,9 +13,14 @@ mod prepared;
 pub mod send;
 mod socket;
 
-pub use prepared::{Prepared, Source};
+pub use prepared::Prepared;
 pub use socket::{Drain, Receive, Socket, Step};
 pub const GSO_LIMITS: Option<datagram::GsoLimits> = datagram::GSO_LIMITS;
+
+pub enum Source<'g> {
+    Bind(net::SocketAddr),
+    Adopt(datagram::Lease<'g>),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RejectCause {

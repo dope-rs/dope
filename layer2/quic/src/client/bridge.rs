@@ -7,12 +7,14 @@ use dope::core::{driver::result::SubmitCause, io::datagram::ReceiveError};
 use crate::client;
 use crate::client::life;
 use crate::client::protocol;
-use crate::conn::{id, scope, stream::Event};
-use crate::runtime::mux;
+use crate::conn::{self, id, scope, stream::Event, wire::path::local::routes};
+use crate::errors;
+use crate::runtime::mux::{self, router};
 use dope::core::driver::schedule::clock;
 use dope::manifold::network::datagram::{RejectCause, send};
 use mux::handler::{self, writable};
 use o3::buffer::hold::evidence;
+use o3::mem;
 use std::{net::SocketAddr, time};
 use writable::Interest as _;
 
@@ -142,7 +144,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
 
     pub(super) fn drain_ready<A>(
         mut self: pin::Pin<&mut Self>,
-        state: &mut mux::router::State<'d, A, (), DOMAIN, P::Receive>,
+        state: &mut router::State<'d, A, (), DOMAIN, P::Receive>,
         now: time::Instant,
         budget: usize,
     ) -> usize
@@ -158,13 +160,23 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
                 };
                 left -= 1;
                 protocol::Protocol::connect(this.protocol, slot);
-                match state.resume(handle, now) {
-                    Ok(()) | Err(crate::errors::Access::Closed) => {}
-                    Err(cause @ crate::errors::Access::InvalidHandle) => {
+                let index = match state.select(handle) {
+                    Ok(index) => index,
+                    Err(errors::Access::Closed) => continue,
+                    Err(cause @ errors::Access::InvalidHandle) => {
                         this.lifecycle.fail(protocol::Failure::Access(cause));
                         break;
                     }
+                };
+                {
+                    let storage =
+                        &mut unsafe { state.table.entries.get_unchecked_mut(index.get()) }.value;
+                    let slot: &mut routes::Slot<'d, (), DOMAIN, P::Receive, A::Session> =
+                        unsafe { mem::raw::Storage::project_mut(storage) };
+                    slot.flags.notification = routes::Notification::Ready;
+                    slot.conn.mark(conn::Effects::NOTIFY);
                 }
+                state.table.settle(&mut state.binding, index, now, None);
             }
             budget - left
         })
@@ -284,9 +296,7 @@ where
             .lifecycle
             .reconnect(connection.brand().reborrow(), handle, again)
         {
-            this.protocol
-                .as_mut()
-                .closing(bound, connection.view().untimed());
+            this.protocol.as_mut().closing(bound, connection.view());
         }
     }
 

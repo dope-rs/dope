@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{cell::Cell, net, rc::Rc, time::Duration};
@@ -31,7 +32,8 @@ fn settles_exact_owner() {
     let source = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("shutdown socket");
     let error = source
         .send_to(&expected[0], addr)
-        .expect_err("incompatible native destination");
+        .err()
+        .expect("incompatible native destination");
     let error = dope_core::Errno::try_from(error.raw_os_error().expect("native send error"))
         .expect("errno");
     let settled = Gate::new();
@@ -42,84 +44,92 @@ fn settles_exact_owner() {
     let config = scenario::quic::<64, 2048>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::run_with(config, (), (), &mut reports, |(), _, core| {
-        let config = Config::new(1, 4096, 1).expect("single-slot send bounds rejected");
-        let endpoint = {
-            let driver = core.driver();
-            let plan = plan::Plan::<KeyTag<0>>::new(config)
-                .prepare(driver)
-                .expect("IPv4 sender preparation failed");
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, core| {
+            let config = Config::new(1, 4096, 1).expect("single-slot send bounds rejected");
+            let endpoint = {
+                let driver = core.driver();
+                let plan = plan::Plan::<KeyTag<0>>::new(config)
+                    .prepare(driver)
+                    .expect("IPv4 sender preparation failed");
 
-            handler::Handler::bind(
-                plan,
-                (net::Ipv4Addr::LOCALHOST, 0).into(),
-                handler::State::Failing(FailingSend {
-                    addr,
-                    pending: expected.clone().into(),
-                    active: Owners {
-                        queued: None,
-                        flight: None,
-                    },
-                    prior: Owners {
-                        queued: None,
-                        flight: None,
-                    },
-                    accepted: None,
-                    settled: settled.clone(),
-                    received: received.clone(),
-                    events: Rc::clone(&events),
-                }),
-                driver,
-            )
-            .expect("IPv4 sender bind failed")
-        };
-        let (socket, flights, retained) = {
-            let driver = core.driver();
-            let (socket, _) =
-                Install::adopt_udp(driver, source.into()).expect("shutdown descriptor");
-            let (flights, retained) = driver
-                .storage()
-                .reborrow()
-                .try_flights(
-                    flight::Need::<KeyTag<0, kind::Send>>::new(flight::Capacity::fixed::<1>())
-                        .pair(
-                            flight::Need::<KeyTag<0, kind::Send>>::new(
-                                flight::Capacity::fixed::<1>(),
-                            )
-                            .with_tail::<completion::Backing<'_>>(),
-                        ),
+                handler::Handler::bind(
+                    plan,
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    handler::State::Failing(FailingSend {
+                        addr,
+                        pending: expected.clone().into(),
+                        active: Owners {
+                            queued: None,
+                            flight: None,
+                        },
+                        prior: Owners {
+                            queued: None,
+                            flight: None,
+                        },
+                        accepted: None,
+                        settled: settled.clone(),
+                        received: received.clone(),
+                        events: Rc::clone(&events),
+                    }),
+                    driver,
                 )
-                .expect("shutdown flights")
-                .retained_pair();
-            (socket, flights, retained)
-        };
+                .expect("IPv4 sender bind failed")
+            };
+            let (socket, flights, retained) = {
+                let driver = core.driver();
+                let (socket, _) =
+                    Install::adopt_udp(driver, source.into()).expect("shutdown descriptor");
+                let (flights, retained) = driver
+                    .storage()
+                    .reborrow()
+                    .try_flights(
+                        flight::Need::<KeyTag<0, kind::Send>>::new(flight::Capacity::fixed::<1>())
+                            .pair(
+                                flight::Need::<KeyTag<0, kind::Send>>::new(
+                                    flight::Capacity::fixed::<1>(),
+                                )
+                                .with_tail::<completion::Backing<'_>>(),
+                            ),
+                    )
+                    .expect("shutdown flights")
+                    .retained_pair();
+                (socket, flights, retained)
+            };
 
-        let outcome = core.with_quiesce(
-            completion::Observed {
-                endpoint,
-                socket,
-                flights,
-                retained,
-                addr,
-                drops: &drops,
-                settled: &settled,
-                held: None,
-                shutdown: None,
-                completed: None,
-                rejected: &rejected,
-            },
-            Duration::from_secs(2),
-            |app| {
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &settled, 3)
-                        .expect("progress wait"),
-                    fibers::Wait::Reached
-                );
-            },
-        );
-        assert!(outcome.is_ok(), "application teardown");
-    });
+            let outcome = Session::run_for(
+                core,
+                completion::Observed {
+                    endpoint,
+                    socket,
+                    flights,
+                    retained,
+                    addr,
+                    drops: &drops,
+                    settled: &settled,
+                    held: None,
+                    shutdown: None,
+                    completed: None,
+                    rejected: &rejected,
+                },
+                Duration::from_secs(2),
+                |app| {
+                    assert_eq!(
+                        fibers::TEST
+                            .try_wait(app, &settled, 3)
+                            .expect("progress wait"),
+                        fibers::Wait::Reached
+                    );
+                },
+            );
+            assert!(outcome.is_ok(), "application teardown");
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert_eq!(
         rejected.get(),
         Some(true),

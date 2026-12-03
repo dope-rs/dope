@@ -1,4 +1,4 @@
-use std::{mem, pin};
+use std::{convert::Infallible, mem, pin};
 
 use o3::{
     alloc,
@@ -12,7 +12,6 @@ use o3::{
 use crate::{
     BranchError, driver,
     driver::{
-        life,
         retained::flight,
         route::{App, lease, queues},
         schedule::{clock, clock::timer},
@@ -114,10 +113,10 @@ where
 /// A build cannot publish into its output before the runtime pins that output.
 ///
 #[repr(transparent)]
-pub struct Context<'a, 'd>(pub(crate) &'a mut life::Local<'d>);
+pub struct Context<'a, 'd>(pub(crate) &'a mut driver::Local<'d>);
 
 impl<'a, 'd> Context<'a, 'd> {
-    pub(super) fn new(local: &'a mut life::Local<'d>) -> Self {
+    pub(super) fn new(local: &'a mut driver::Local<'d>) -> Self {
         Self(local)
     }
 
@@ -308,7 +307,7 @@ impl<T> Plan for Value<T> {
 impl<T> Claimless for Value<T> {}
 
 impl<T> Create for Value<T> {
-    type Error = std::convert::Infallible;
+    type Error = Infallible;
 
     fn try_build<'p, 'd>(self, _: Context<'_, 'd>) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
@@ -330,7 +329,7 @@ impl Plan for () {
 impl Claimless for () {}
 
 impl Create for () {
-    type Error = std::convert::Infallible;
+    type Error = Infallible;
 
     fn try_build<'p, 'd>(self, _: Context<'_, 'd>) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
@@ -364,9 +363,9 @@ impl<A: Build, B: Build> Build for (A, B) {
     where
         Self: 'd,
     {
-        let (first, first_owned) = self.0.try_store().map_err(BranchError::First)?;
-        let (second, second_owned) = self.1.try_store().map_err(BranchError::Second)?;
-        Ok(((first, second), (first_owned, second_owned)))
+        let (first, owned_a) = self.0.try_store().map_err(BranchError::First)?;
+        let (second, owned_b) = self.1.try_store().map_err(BranchError::Second)?;
+        Ok(((first, second), (owned_a, owned_b)))
     }
 
     fn try_build<'p, 'd>(
@@ -380,12 +379,12 @@ impl<A: Build, B: Build> Build for (A, B) {
         Self: 'd,
     {
         let (first, second) = self;
-        let (first_owned, second_owned) = owned;
+        let (owned_a, owned_b) = owned;
         let first = first
-            .try_build(first_owned, &mut store.0, ctx.reborrow())
+            .try_build(owned_a, &mut store.0, ctx.reborrow())
             .map_err(BranchError::First)?;
         let second = second
-            .try_build(second_owned, &mut store.1, ctx)
+            .try_build(owned_b, &mut store.1, ctx)
             .map_err(BranchError::Second)?;
         Ok((first, second))
     }

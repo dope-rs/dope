@@ -1,15 +1,15 @@
 use crate::proto::datagram;
 use crate::runtime::endpoint::owner;
-use std::net;
+use std::{net, pin};
 
 use dope::core::driver;
 use dope::manifold::network::datagram::Source;
 
-use crate::conn::id;
 use crate::conn::life::{accept, options};
+use crate::conn::{id, wire::ingress::events};
 use crate::errors;
 use crate::runtime::endpoint::{self, config};
-use crate::runtime::mux::handler;
+use crate::runtime::mux::{handler, manage};
 use crate::runtime::receive;
 use crate::{
     proto::{early, param},
@@ -32,7 +32,7 @@ pub struct Plan<
     endpoint: endpoint::Plan<ID, R>,
 }
 
-impl<const ID: u8, R: receive::Policy> Plan<'static, ID, R> {
+impl<'g, const ID: u8, R: receive::Policy> Plan<'g, ID, R> {
     pub fn new(
         bind: net::SocketAddr,
         source: rustls::ServerConfig,
@@ -78,7 +78,7 @@ impl<const ID: u8, R: receive::Policy> Plan<'static, ID, R> {
         source: rustls::ServerConfig,
         opts: options::Options,
         config: config::Config,
-    ) -> Result<Plan<'static, ID, R, routing::SingleRoute>, endpoint::PlanError> {
+    ) -> Result<Plan<'g, ID, R, routing::SingleRoute>, endpoint::PlanError> {
         let ep = endpoint::Plan::single(config, &bind).map_err(endpoint::PlanError::Config)?;
         let (address, route) = bind.into_parts();
         Ok(Plan::from_parts(
@@ -91,7 +91,7 @@ impl<const ID: u8, R: receive::Policy> Plan<'static, ID, R> {
     }
 
     /// Consumes one routed socket and owns its TLS authority through endpoint retirement.
-    pub fn routed<'g>(
+    pub fn routed(
         bind: routing::Binding<'g>,
         source: rustls::ServerConfig,
         opts: options::Options,
@@ -111,8 +111,8 @@ impl<const ID: u8, R: receive::Policy> Plan<'static, ID, R> {
 
 impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, R, L> {
     /// Enables segmentation before this server admits traffic; the default is off.
-    pub fn enable_gso(mut self) -> Result<Self, crate::runtime::mux::manage::GsoError> {
-        self.endpoint.config.capacity.gso = Some(crate::runtime::mux::manage::gso_limits()?);
+    pub fn enable_gso(mut self) -> Result<Self, manage::GsoError> {
+        self.endpoint.config.capacity.gso = Some(manage::gso_limits()?);
         Ok(self)
     }
 
@@ -142,10 +142,8 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
     where
         'g: 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
-                id::Handle<id::Driver<'d>, ID>,
-                &'peer std::net::SocketAddr,
-            >,
+        for<'h, 'peer> pin::Pin<&'h mut H>:
+            events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer net::SocketAddr>,
     {
         let socket = self.prepare(driver)?;
         Ok(endpoint::Endpoint::new(

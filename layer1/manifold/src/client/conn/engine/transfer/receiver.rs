@@ -217,7 +217,9 @@ pub(in crate::client::conn::engine) fn read<
                         if arm {
                             recv.rearm.queue();
                         }
-                        break 'receive Err(event::Disposition::Control(event::ControlRecv::NoChunk));
+                        break 'receive Err(event::Disposition::Control(
+                            event::ControlRecv::NoChunk,
+                        ));
                     }
                 }
             };
@@ -386,12 +388,12 @@ pub(in crate::client::conn::engine) fn control<
             Ok(Some(admitted)) => admitted,
             Ok(None) => {
                 if T::REPORT_STOP {
-                    driver.receive_result(token, flow, T::result(value.value()));
+                    driver.received(token, flow, T::result(value.value()));
                 }
                 return;
             }
             Err(cause) => {
-                driver.receive_result(token, flow, T::result(value.value()));
+                driver.received(token, flow, T::result(value.value()));
                 drop(value);
                 break 'receive Err(cause);
             }
@@ -408,7 +410,7 @@ pub(in crate::client::conn::engine) fn control<
                         event::ParkRecv::Deferred
                     }
                     Err(error) => {
-                        driver.receive_result(token, flow, T::result(value.value()));
+                        driver.received(token, flow, T::result(value.value()));
                         drop(value);
                         event::ParkRecv::Failed(error)
                     }

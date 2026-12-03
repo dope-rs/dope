@@ -1,7 +1,13 @@
 use std::cell;
 
-use dope_core::driver::{life, route, route::kind};
 use dope_core::executor::session;
+use dope_core::{
+    driver::{
+        life,
+        route::{self, kind},
+    },
+    executor::session::Session,
+};
 use o3::depot::array;
 
 use crate::harness::scenario::TIMEOUT;
@@ -97,7 +103,7 @@ impl<'d, const N: usize> Trace<route::Erased<'d, kind::Any>, N> {
         core: &mut life::Core<'env, 'd, (), impl dope_core::io::Report>,
     ) -> Result<Self, session::Error<()>> {
         let values = Self::new();
-        core.with_quiesce(&values, TIMEOUT, |_| ())?;
+        Session::run_for(core, &values, TIMEOUT, |_| ())?;
         Ok(values)
     }
 

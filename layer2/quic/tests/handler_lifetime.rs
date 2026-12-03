@@ -191,7 +191,7 @@ fn pin_keeps_address() {
                                 .expect("local terminal wait");
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     },
                 )
                 .expect("native retirement")

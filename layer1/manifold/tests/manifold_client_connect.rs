@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use crate::common::manifold::client::{assert_reclaimed, reached};
@@ -54,7 +55,7 @@ fn reject_skips_callbacks() {
     let config = dope_core::driver::settings::Config::for_profile::<Throughput>();
     let mut reports = Reports::new(config, [Id::fixed::<3>()]);
 
-    dope_test::run_with(
+    ().run(
         config,
         Mailbox::<(), (), KeyTag<3>>::new(capacity::Count::new(1)),
         (),
@@ -73,7 +74,7 @@ fn reject_skips_callbacks() {
                     core.driver(),
                 )
                 .expect("attempt admission");
-            let output = core.with_quiesce(engine, Duration::from_secs(2), |case| {
+            let output = Session::run_for(core, engine, Duration::from_secs(2), |case| {
                 reached(dope_test::fibers::TEST.try_wait(case, &gate, 1), &audit)
             });
             let held = !source.has_room();
@@ -81,6 +82,7 @@ fn reject_skips_callbacks() {
             assert!(held, "terminal attempt lease: {output:?}");
             output.expect("application lifecycle");
         },
+        |native| native.expect("native lifecycle"),
     );
     assert_reclaimed(&reports);
     assert_eq!(scoped.get(), 0);
@@ -97,7 +99,7 @@ fn fatal_opens_report_once_and_preserve_progress() {
         let audit = Rc::new(Report::default());
         let counts = Rc::new(Counts::default());
 
-        dope_test::run_with(
+        ().run(
             runtime,
             Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(count)),
             (),
@@ -137,21 +139,21 @@ fn fatal_opens_report_once_and_preserve_progress() {
                         )
                         .expect("connector installation");
 
-                    session
-                        .with_quiesce(engine, Duration::from_secs(2), |app| {
-                            assert!(matches!(
-                                app.run_for(Duration::from_millis(100)),
-                                Err(drive::Error::Timeout)
-                            ));
-                            assert_eq!(gate.hits(), count, "all queued opens complete");
-                        })
-                        .expect("application teardown");
+                    Session::run_for(session, engine, Duration::from_secs(2), |app| {
+                        assert!(matches!(
+                            app.run(Duration::from_millis(100)),
+                            Err(drive::Error::Timeout)
+                        ));
+                        assert_eq!(gate.hits(), count, "all queued opens complete");
+                    })
+                    .expect("application teardown");
                 };
                 assert!(!source.has_room(), "failed attempts retain their leases");
                 for attempt in attempts {
                     let _ = attempt.cancel();
                 }
             },
+            |native| native.expect("native lifecycle"),
         );
         assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
         assert_eq!(gate.hits(), count, "each failed open reports once");
@@ -177,7 +179,7 @@ fn fresh_open_after_idle() {
     let gate = Gate::new();
     let audit = Rc::new(Report::default());
 
-    dope_test::run_with(
+    ().run(
         runtime,
         Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(1)),
         (),
@@ -203,28 +205,28 @@ fn fresh_open_after_idle() {
                 )
                 .expect("connector installation");
 
-                session
-                    .with_quiesce(engine, Duration::from_secs(2), |app| {
-                        fibers::TEST
-                            .try_pause(app, Duration::from_millis(100))
-                            .expect("quiet empty engine");
-                        let attempt = source.try_reserve().expect("fresh attempt").start(
-                            (),
-                            StreamTarget::new(
-                                &SocketAddr::from(([127, 0, 0, 1], 9)),
-                                Default::default(),
-                            ),
-                        );
-                        assert!(matches!(
-                            app.run_for(Duration::from_millis(100)),
-                            Err(drive::Error::Timeout)
-                        ));
-                        assert_eq!(gate.hits(), 1, "fresh opening must run");
-                        let _ = attempt.cancel();
-                    })
-                    .expect("application teardown");
+                Session::run_for(session, engine, Duration::from_secs(2), |app| {
+                    fibers::TEST
+                        .try_pause(app, Duration::from_millis(100))
+                        .expect("quiet empty engine");
+                    let attempt = source.try_reserve().expect("fresh attempt").start(
+                        (),
+                        StreamTarget::new(
+                            &SocketAddr::from(([127, 0, 0, 1], 9)),
+                            Default::default(),
+                        ),
+                    );
+                    assert!(matches!(
+                        app.run(Duration::from_millis(100)),
+                        Err(drive::Error::Timeout)
+                    ));
+                    assert_eq!(gate.hits(), 1, "fresh opening must run");
+                    let _ = attempt.cancel();
+                })
+                .expect("application teardown");
             };
         },
+        |native| native.expect("native lifecycle"),
     );
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
     audit.checked((0, 0));
@@ -239,7 +241,7 @@ fn deferred_open_retries() {
     let config = dope_core::driver::settings::Config::for_profile::<Throughput>();
     let mut reports = Reports::new(config, [Id::fixed::<1>()]);
 
-    dope_test::run_with(
+    ().run(
         config,
         Mailbox::<(), (), KeyTag<1>>::new(capacity::Count::new(1)),
         (),
@@ -257,7 +259,7 @@ fn deferred_open_retries() {
                     core.driver(),
                 )
                 .expect("attempt admission");
-            let output = core.with_quiesce(engine, Duration::from_secs(2), |case| {
+            let output = Session::run_for(core, engine, Duration::from_secs(2), |case| {
                 reached(dope_test::fibers::TEST.try_wait(case, &gate, 1), &audit)
             });
             let held = !source.has_room();
@@ -265,6 +267,7 @@ fn deferred_open_retries() {
             assert!(held, "terminal attempt lease: {output:?}");
             output.expect("application lifecycle");
         },
+        |native| native.expect("native lifecycle"),
     );
     assert_reclaimed(&reports);
     assert_eq!(gate.hits(), 1);
@@ -290,7 +293,7 @@ fn rejected_credit_closes() {
             let config = dope_core::driver::settings::Config::for_profile::<Throughput>();
             let mut reports = Reports::new(config, [Id::fixed::<2>()]);
 
-            dope_test::run_with(
+            ().run(
                 config,
                 Mailbox::<(), (), KeyTag<2>>::new(capacity::Count::new(1)),
                 (),
@@ -312,7 +315,7 @@ fn rejected_credit_closes() {
                             core.driver(),
                         )
                         .expect("attempt admission");
-                    let output = core.with_quiesce(engine, Duration::from_secs(2), |case| {
+                    let output = Session::run_for(core, engine, Duration::from_secs(2), |case| {
                         reached(dope_test::fibers::TEST.try_wait(case, &closed, 1), &audit)
                     });
                     let held = !source.has_room();
@@ -320,6 +323,7 @@ fn rejected_credit_closes() {
                     assert!(held, "terminal attempt lease: {output:?}");
                     output.expect("application lifecycle");
                 },
+                |native| native.expect("native lifecycle"),
             );
             assert_reclaimed(&reports);
             let finish = server.finish();
@@ -371,28 +375,34 @@ fn owned_plan_reused() {
         .and_then(|needs| needs.resolve::<Throughput>())
         .expect("prepare service connector layout");
     let mut reclaim1 = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    let result = dope_test::run_with(runtime, (), (), &mut reclaim1, |(), _, session| {
-        let wire = binding;
-        let hash = dope_runtime::random::HashState::new(
-            session.driver(),
-            dope_manifold::service::health::Domain::for_id(0),
-        );
-        let native = plan
-            .bind(wire, hash)
-            .prepare::<_, _, _, sync::Preserve, _, Bundle<Net, DeferredWire, Throughput>, 1>(
-                dope_manifold::client::session::ingress::Plan::none(),
-                dope_manifold::service::bindings::failures::Root,
-                node,
-                set,
+    let result = ().run(
+        runtime,
+        (),
+        (),
+        &mut reclaim1,
+        |(), _, session| {
+            let wire = binding;
+            let hash = dope_runtime::random::HashState::new(
                 session.driver(),
-            )
-            .expect("native preparation");
-        session
-            .with_quiesce(native, Duration::from_secs(2), |app| {
+                dope_manifold::service::health::Domain::for_id(0),
+            );
+            let native = plan
+                .bind(wire, hash)
+                .prepare::<_, _, _, sync::Preserve, _, Bundle<Net, DeferredWire, Throughput>, 1>(
+                    dope_manifold::client::session::ingress::Plan::none(),
+                    dope_manifold::service::bindings::failures::Root,
+                    node,
+                    set,
+                    session.driver(),
+                )
+                .expect("native preparation");
+            Session::run_for(session, native, Duration::from_secs(2), |app| {
                 fibers::TEST.try_wait(app, &ready, 1)
             })
             .expect("service connector application teardown")
-    });
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert_eq!(
         result.expect("service connector progress"),
         fibers::Wait::Reached,

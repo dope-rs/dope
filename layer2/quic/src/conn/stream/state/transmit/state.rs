@@ -1,10 +1,11 @@
+use crate::conn::output::delivery;
 use crate::conn::stream::state::transmit::{log, peer, queue};
 use crate::conn::{
     self,
     machine::storage::capacity,
     output::{
         control::{self, encode},
-        transmit,
+        journals, transmit,
     },
     stream::{
         Local,
@@ -52,7 +53,7 @@ impl<'d> State<'d> {
         }
     }
 
-    pub(in crate::conn) unsafe fn write_streams<
+    pub(in crate::conn) unsafe fn write<
         const EARLY: bool,
         W: encode::Transaction,
         const C: usize,
@@ -64,6 +65,7 @@ impl<'d> State<'d> {
         unbound: bool,
         controls: &mut array::Vec<encode::Written, C>,
         streams: &mut array::Vec<journal::Entry, S>,
+        capacity: journals::Demand,
         frames: &mut W,
         limit: usize,
         elicit: &mut bool,
@@ -79,6 +81,9 @@ impl<'d> State<'d> {
                 if count == 0 {
                     self.scratch_consumed = true;
                 }
+                break;
+            }
+            if streams.len() >= usize::from(capacity.streams.get()) {
                 break;
             }
             let Some(vacancy) = streams.vacancy() else {
@@ -116,27 +121,37 @@ impl<'d> State<'d> {
                 if !EARLY {
                     let pending = occupied.state().has_pending();
                     if budget == 0
+                        && controls.len() < usize::from(capacity.controls.get())
                         && let Some(slot) = controls.vacancy()
                         && !slot
                             .as_slice()
                             .iter()
                             .any(|item| item.kind() == frame::TYPE_DATA_BLOCKED)
-                        && control.try_blocked_data(
+                    {
+                        let record = delivery::Control::DataBlocked(self.peer.data_credit.limit());
+                        if encode::blocked(
+                            control,
                             &mut self.peer.data_credit,
+                            record,
                             path,
                             frames,
                             limit,
                             slot,
-                        )?
-                    {
-                        *elicit = true;
+                        )? {
+                            *elicit = true;
+                        }
                     }
                     if credit == 0
                         && pending
+                        && controls.len() < usize::from(capacity.controls.get())
                         && let Some(slot) = controls.vacancy()
-                        && control.try_blocked_stream(&mut occupied, path, frames, limit, slot)?
                     {
-                        *elicit = true;
+                        let id = occupied.id();
+                        let credit = occupied.credit_mut();
+                        let record = delivery::Control::StreamDataBlocked(id, credit.limit());
+                        if encode::blocked(control, credit, record, path, frames, limit, slot)? {
+                            *elicit = true;
+                        }
                     }
                 }
                 continue;
@@ -201,12 +216,12 @@ impl<'d> State<'d> {
     }
 
     pub(in crate::conn) fn wake_streams(&mut self, dir: Direction) {
-        self.map.wake(queue::stream_wait(dir));
+        self.map.wake(queue::mask(dir));
     }
 
     pub(in crate::conn) fn wake_stream(&mut self, id: Id, registry: &Table) {
         if let Some((_, mut occupied)) = self.map.bind(id, registry) {
-            occupied.entry.refresh(&mut occupied.data.dirty, true);
+            occupied.refresh(true);
         }
     }
 
@@ -273,7 +288,7 @@ impl<'d> State<'d> {
             } else {
                 credit.replace(limit, control);
             }
-            occupied.entry.refresh(&mut occupied.data.dirty, true);
+            occupied.refresh(true);
         }
     }
 
@@ -290,7 +305,7 @@ impl<'d> State<'d> {
                 data: &mut self.map.data,
             };
             occupied.reject_early(&mut self.deliveries, control)?;
-            occupied.entry.refresh(&mut occupied.data.dirty, true);
+            occupied.refresh(true);
         }
         self.peer.reject_early();
         Ok(())

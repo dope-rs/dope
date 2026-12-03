@@ -1,4 +1,3 @@
-pub(in crate::conn) struct Handshake;
 pub(in crate::conn) struct NewCid;
 pub(in crate::conn) struct RetireCid;
 pub(in crate::conn) struct StopSending;

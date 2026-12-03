@@ -214,7 +214,7 @@ fn reuses_sender_vacancy() {
                         turn.wait(bound, Duration::from_millis(1))?;
                     }
                     stop.fire().expect("one successful shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 });
             assert!(
                 authentication.failed.is_none(),

@@ -1,6 +1,6 @@
 use o3::depot::{self, array, index::Initialized};
 
-use crate::conn::output::control::{self, encode::Written, probe};
+use crate::conn::output::control::{encode::Written, probe};
 use crate::conn::wire::path::local;
 
 #[derive(Clone, Copy)]
@@ -17,7 +17,7 @@ impl Sent {
     /// `rest` is the same packet's complete unread suffix of distinct selected controls.
     pub(in crate::conn) unsafe fn into(
         self,
-        control: &mut control::Pending,
+        probes: &mut probe::State,
         local: &mut local::State,
         rest: &mut [Written],
         bytes: usize,
@@ -27,11 +27,9 @@ impl Sent {
             Sent::Local(index) => {
                 unsafe { depot::raw::Proof::<_, Initialized<()>>::new((local, index)) }.into()
             }
-            Sent::Challenge(index) => unsafe {
-                probe::raw::challenge(&mut control.probe, index, bytes)
-            },
+            Sent::Challenge(index) => unsafe { probe::raw::challenge(probes, index, bytes) },
             Sent::Response(index) => {
-                let moved = unsafe { probe::raw::response(&mut control.probe, index) };
+                let moved = unsafe { probe::raw::response(probes, index) };
                 if let Some(moved) = moved {
                     for next in rest {
                         if let Sent::Response(index) = &mut next.sent {

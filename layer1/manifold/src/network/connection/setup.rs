@@ -1,6 +1,16 @@
-use std::mem;
+use std::{
+    mem::{self, ManuallyDrop},
+    ptr,
+};
 
-use dope_core::io::{fd::handles, socket::pending};
+use crate::network::connection::{
+    duplex::state,
+    pool::change::{self, close},
+};
+use dope_core::{
+    driver::{self, retained::flight::cancel, schedule::ready},
+    io::{fd::handles, socket::pending},
+};
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -43,7 +53,164 @@ pub(crate) enum Cancellation {
     Pending,
     Retry,
     #[cfg(target_os = "macos")]
-    Rejected(dope_core::driver::retained::flight::cancel::Failure),
+    Rejected(cancel::Failure),
+}
+
+impl<'d> Setup<'d> {
+    pub(crate) fn creating(value: handles::Creation<'d>) -> Self {
+        Self {
+            phase: Phase::Creating,
+            payload: Payload {
+                creating: ManuallyDrop::new(value),
+            },
+        }
+    }
+
+    pub(crate) fn idle(value: handles::Descriptor<'d>) -> Self {
+        Self {
+            phase: Phase::Idle,
+            payload: Payload {
+                descriptor: ManuallyDrop::new(value),
+            },
+        }
+    }
+
+    pub(crate) fn tuning(value: pending::Tuning<'d>) -> Self {
+        Self {
+            phase: Phase::Tuning,
+            payload: Payload {
+                tuning: ManuallyDrop::new(value),
+            },
+        }
+    }
+
+    pub(crate) fn connected(value: handles::Descriptor<'d>) -> Self {
+        Self {
+            phase: Phase::Connected,
+            payload: Payload {
+                descriptor: ManuallyDrop::new(value),
+            },
+        }
+    }
+
+    pub(crate) fn fd(&self) -> Option<&handles::Descriptor<'d>> {
+        // SAFETY: the owning phase names exactly one initialized native field.
+        unsafe {
+            match self.phase {
+                Phase::Creating => None,
+                Phase::Idle | Phase::Connected => Some(&self.payload.descriptor),
+                Phase::Tuning => Some(self.payload.tuning.fd()),
+                Phase::Connecting => Some(self.payload.connecting.fd()),
+            }
+        }
+    }
+
+    pub(crate) fn ready_handle(&self) -> ready::Handle<'d> {
+        // SAFETY: every phase retains its native lease until its consuming transition.
+        unsafe {
+            match self.phase {
+                Phase::Creating => self.payload.creating.ready_handle(),
+                Phase::Idle | Phase::Connected => self.payload.descriptor.ready_handle(),
+                Phase::Tuning => self.payload.tuning.fd().ready_handle(),
+                Phase::Connecting => self.payload.connecting.fd().ready_handle(),
+            }
+        }
+    }
+
+    pub(crate) fn terminal(
+        &mut self,
+    ) -> Option<(change::raw::Native<'d>, ready::Handle<'d>, close::Kind)> {
+        // SAFETY: actual phase selection lends the original initialized field.
+        // The native witness transfers no destruction until resident retirement.
+        unsafe {
+            Some(match self.phase {
+                Phase::Creating => {
+                    let value = &mut *self.payload.creating;
+                    (
+                        change::raw::Native::Creating(ptr::NonNull::from(&mut *value)),
+                        value.ready_handle(),
+                        close::Kind::Opening,
+                    )
+                }
+                Phase::Idle => {
+                    let value = &mut *self.payload.descriptor;
+                    (
+                        change::raw::Native::Descriptor(ptr::NonNull::from(&mut *value)),
+                        value.ready_handle(),
+                        close::Kind::Opening,
+                    )
+                }
+                Phase::Connected => {
+                    let value = &mut *self.payload.descriptor;
+                    (
+                        change::raw::Native::Descriptor(ptr::NonNull::from(&mut *value)),
+                        value.ready_handle(),
+                        close::Kind::Connected,
+                    )
+                }
+                Phase::Tuning | Phase::Connecting => return None,
+            })
+        }
+    }
+
+    pub(crate) fn cancel(
+        &mut self,
+        close: &mut state::Close,
+        driver: &mut driver::Local<'d>,
+    ) -> Cancellation {
+        // SAFETY: pending phases retain the exact native cancellation owner.
+        let result = unsafe {
+            match self.phase {
+                Phase::Tuning if close.can_cancel() => (&mut *self.payload.tuning)
+                    .try_cancel(driver)
+                    .map_err(cancel::Error::Full),
+                Phase::Connecting if close.can_cancel() => {
+                    (&mut *self.payload.connecting).try_cancel(driver)
+                }
+                Phase::Tuning | Phase::Connecting => return Cancellation::Pending,
+                Phase::Creating | Phase::Idle | Phase::Connected => {
+                    return Cancellation::Ready;
+                }
+            }
+        };
+        match result {
+            Ok(()) => {
+                close.mark_cancel();
+                Cancellation::Pending
+            }
+            Err(cancel::Error::Full(_)) => Cancellation::Retry,
+            Err(cancel::Error::Rejected(cause)) => match cause {
+                #[cfg(target_os = "macos")]
+                cause => {
+                    close.deny_cancel();
+                    Cancellation::Rejected(cause)
+                }
+            },
+        }
+    }
+
+    pub(in crate::network::connection) fn established(&self) -> Option<&handles::Descriptor<'d>> {
+        match self.phase {
+            // SAFETY: Connected retains this initialized descriptor prefix.
+            Phase::Connected => Some(unsafe { &self.payload.descriptor }),
+            Phase::Creating | Phase::Idle | Phase::Tuning | Phase::Connecting => None,
+        }
+    }
+}
+
+impl Drop for Setup<'_> {
+    fn drop(&mut self) {
+        // SAFETY: normal destruction consumes exactly the phase's initialized field.
+        // Field-wise terminal retirement consumes Setup itself without this Drop.
+        unsafe {
+            match self.phase {
+                Phase::Creating => ManuallyDrop::drop(&mut self.payload.creating),
+                Phase::Idle | Phase::Connected => ManuallyDrop::drop(&mut self.payload.descriptor),
+                Phase::Tuning => ManuallyDrop::drop(&mut self.payload.tuning),
+                Phase::Connecting => ManuallyDrop::drop(&mut self.payload.connecting),
+            }
+        }
+    }
 }
 
 const _: () = {

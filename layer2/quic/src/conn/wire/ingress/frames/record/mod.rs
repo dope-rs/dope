@@ -14,7 +14,6 @@ use plan::Record;
 mod check;
 pub(super) mod commit;
 mod crypto;
-mod planner;
 pub(in crate::conn) mod sources;
 mod storage;
 pub(in crate::conn) use crypto::{Scratch, Spaces};
@@ -139,6 +138,24 @@ struct CryptoRecord {
     offset: varint::VarInt,
     data: ops::Range<usize>,
     step: chunks::Kind,
+}
+
+pub(super) struct Impact {
+    pub(super) accepted_bytes: usize,
+    pub(super) stream_slots: usize,
+    pub(super) event_slots: usize,
+    pub(super) flow_control_bytes: u64,
+}
+
+impl Impact {
+    const fn none() -> Self {
+        Self {
+            accepted_bytes: 0,
+            stream_slots: 0,
+            event_slots: 0,
+            flow_control_bytes: 0,
+        }
+    }
 }
 
 /// Parsing accounts for payloads while the initialized record owner admits rows.

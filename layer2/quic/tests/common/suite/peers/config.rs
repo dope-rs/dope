@@ -13,33 +13,10 @@ impl TimeProvider for FixedTime {
     }
 }
 
-pub fn try_bounds() -> Result<Options, Setup> {
-    let params = param::Set::builder()
-        .idle_ms(30_000)
-        .initial_data(1 << 24)
-        .local_bidi(1 << 16)
-        .remote_bidi(1 << 16)
-        .bidi_count(512)
-        .try_build()
-        .map_err(Setup::Params)?;
-    Options::try_from(params).map_err(Setup::Options)
-}
-
-pub fn try_ceiling() -> Result<Options, Setup> {
-    Config::default()
-        .try_build()?
-        .into_builder()
-        .packet::<{ u16::MAX as usize }>()
-        .crypto::<{ u16::MAX as usize }>()
-        .control::<{ u16::MAX as usize }>()
-        .stream::<{ u16::MAX as usize }>()
-        .try_build()
-        .map_err(Setup::Options)
-}
-
 /// Transport configurations used by packet recovery and allocation fixtures.
 pub trait Parameters: Sized {
-    fn try_pto() -> Result<Self, Setup>;
+    fn try_bounds() -> Result<Self, Setup>;
+    fn try_datagram<const MTU: u64>() -> Result<Self, Setup>;
     fn try_steady() -> Result<Self, Setup>;
     fn try_send() -> Result<Self, Setup>;
     fn try_recv() -> Result<Self, Setup>;
@@ -48,13 +25,29 @@ pub trait Parameters: Sized {
 }
 
 impl Parameters for Options {
-    fn try_pto() -> Result<Self, Setup> {
+    fn try_bounds() -> Result<Self, Setup> {
+        let params = param::Set::builder()
+            .idle_ms(30_000)
+            .initial_data(1 << 24)
+            .local_bidi(1 << 16)
+            .remote_bidi(1 << 16)
+            .bidi_count(512)
+            .try_build()
+            .map_err(Setup::Params)?;
+        Options::try_from(params).map_err(Setup::Options)
+    }
+
+    fn try_datagram<const MTU: u64>() -> Result<Self, Setup> {
         let params = param::Set::builder()
             .idle_ms(30_000)
             .datagram(Some(65535))
             .try_build()
             .map_err(Setup::Params)?;
-        Options::try_from(params).map_err(Setup::Options)
+        Options::builder()
+            .params(params)
+            .max_pmtu(MTU)
+            .try_build()
+            .map_err(Setup::Options)
     }
 
     fn try_steady() -> Result<Self, Setup> {

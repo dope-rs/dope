@@ -1,52 +1,90 @@
-use dope::core::driver::schedule::clock;
-use dope::manifold::network::datagram::send;
-use dope_quic::{
-    conn::{id, scope::Access, stream::Event},
-    errors,
-    proto::{datagram, param},
-    runtime::{
-        endpoint::{self, Endpoint, owner},
-        mux::{self, handler},
+use crate::common::{recovery, retry, runtime::Error, suite::peers::tls};
+use dope::core::{
+    driver::{life::creation, route, schedule::clock},
+    executor::{
+        Build as _,
+        drive::clock::{Bound, Span},
+        session::{self, Session},
     },
+    io::datagram::ReceiveError,
 };
-use std::{net::SocketAddr, pin::Pin};
+use dope::manifold::network::datagram::{self, send};
+use dope_quic::runtime::mux::handler::writable;
+use dope_quic::{
+    config,
+    conn::{
+        id,
+        life::options::Options,
+        scope::Access,
+        stream::{self, Event},
+        wire::ingress::events,
+    },
+    errors,
+    proto::datagram::Sealed,
+    runtime::{
+        endpoint::{self, Endpoint, client, owner, server},
+        mux::{self, handler},
+        receive,
+    },
+    stream::release,
+};
+use dope_test::harness::scenario::TIMEOUT;
+use o3::buffer::hold::evidence;
+use std::{convert::Infallible, net::SocketAddr, pin::Pin, time::Duration};
 
 pub const CID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
-pub fn options() -> Result<dope_quic::conn::life::options::Options, crate::common::runtime::Error> {
-    use crate::common::runtime::Error;
-    let params = param::Set::builder()
-        .idle_ms(30_000)
-        .datagram(Some(65_535))
-        .try_build()
-        .map_err(Error::Parameters)?;
-    dope_quic::conn::life::options::Options::builder()
-        .params(params)
-        .max_pmtu(1_200)
-        .try_build()
-        .map_err(Error::Options)
-}
-
 #[derive(Default)]
 pub struct Events<'d, const ID: u8> {
-    pub certificates: usize,
     pub established: Vec<id::Handle<id::Driver<'d>, ID>>,
     pub streams: Vec<(id::Handle<id::Driver<'d>, ID>, Event)>,
     pub datagrams: Vec<(id::Handle<id::Driver<'d>, ID>, Vec<u8>)>,
-    pub data: Vec<(id::Handle<id::Driver<'d>, ID>, Option<Event>)>,
-    pub defer_readable: bool,
+    pub deferred: Option<Vec<(id::Handle<id::Driver<'d>, ID>, Option<Event>)>>,
     pub accepted: Vec<(SocketAddr, usize, handler::Shape)>,
     pub settled: Vec<(SocketAddr, usize, usize)>,
     pub transmitted: Vec<errors::Transmit<id::Driver<'d>, ID>>,
-    pub received: Option<errors::Receive>,
-    pub receive_error: Option<dope::core::io::datagram::ReceiveError>,
-    pub rejected: Option<dope::manifold::network::datagram::RejectCause>,
-    pub failed: Option<send::Outcome>,
+    pub error: Option<Error>,
+}
+
+impl<'d, const ID: u8> Events<'d, ID> {
+    fn fail(&mut self, error: Error) {
+        if let Some(prior) = &self.error
+            && prior.rank() <= error.rank()
+        {
+            return;
+        }
+        self.error = Some(error);
+    }
+
+    fn settle(&mut self, to: SocketAddr, outcome: &send::Outcome, payload: &[u8]) {
+        use send::Outcome;
+
+        let error = match outcome {
+            Outcome::Sent(_) => {
+                self.settled
+                    .push((to, payload.as_ptr() as usize, payload.len()));
+                return;
+            }
+            Outcome::Shutdown => return,
+            Outcome::Failed(error) => Error::NativeSend(*error),
+            Outcome::GsoFailed(error) => Error::NativeGso(*error),
+            Outcome::Submit(error) => Error::NativeSubmit(*error),
+        };
+        self.fail(error);
+    }
+
+    fn into_error(self) -> Option<Error> {
+        match (self.error, self.transmitted.into_iter().next()) {
+            (Some(error), _) if error.rank() == 0 => Some(error),
+            (_, Some(error)) => Some(Error::Output(error.into_parts().1)),
+            (error, None) => error,
+        }
+    }
 }
 
 impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mut Events<'d, ID> {
     type Connection = ();
-    type Writable = handler::writable::Off;
+    type Writable = writable::Off;
     const ESTABLISHED: bool = true;
     const DATAGRAMS: bool = true;
     const STREAMS: bool = true;
@@ -56,13 +94,13 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<()> {
+    ) -> Option<Self::Connection> {
         Some(())
     }
 
     fn established<'scope>(
         self: Pin<&'scope mut Self>,
-        _: &'scope mut (),
+        _: &'scope mut Self::Connection,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, ID>,
         _: clock::Moment<'d>,
@@ -72,7 +110,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
 
     fn datagram<'scope>(
         self: Pin<&'scope mut Self>,
-        _: &'scope mut (),
+        _: &'scope mut Self::Connection,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, ID>,
         data: Vec<u8>,
@@ -80,34 +118,33 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
     ) {
         let this = self.get_mut();
         this.datagrams.push((handle, data));
-        if this.defer_readable {
-            this.data.push((handle, None));
+        if let Some(events) = &mut this.deferred {
+            events.push((handle, None));
         }
     }
 
     fn stream<'scope>(
         self: Pin<&'scope mut Self>,
-        _: &'scope mut (),
+        _: &'scope mut Self::Connection,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, ID>,
-        event: dope_quic::conn::stream::BoundEvent<'scope>,
+        event: stream::BoundEvent<'scope>,
         _: clock::Moment<'d>,
     ) -> mux::Disposition {
         let event = event.event();
         let this = self.get_mut();
         this.streams.push((handle, event));
-        if this.defer_readable {
-            this.data.push((handle, Some(event)));
+        if let Some(events) = &mut this.deferred {
+            events.push((handle, Some(event)));
+            if matches!(event, Event::Readable { .. }) {
+                return mux::Disposition::Defer;
+            }
         }
-        if this.defer_readable && matches!(event, Event::Readable { .. }) {
-            mux::Disposition::Defer
-        } else {
-            mux::Disposition::Accept
-        }
+        mux::Disposition::Accept
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        self.get_mut().received.get_or_insert(error);
+        self.get_mut().fail(Error::Receive(error));
     }
 
     fn accepted(
@@ -130,19 +167,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         payload: &[u8],
         _: clock::Moment<'d>,
     ) {
-        let this = self.get_mut();
-        if matches!(outcome, send::Outcome::Sent(_)) {
-            this.settled
-                .push((to, payload.as_ptr() as usize, payload.len()));
-        } else {
-            let failure = match outcome {
-                send::Outcome::Sent(_) | send::Outcome::Shutdown => return,
-                send::Outcome::Failed(error) => send::Outcome::Failed(*error),
-                send::Outcome::GsoFailed(error) => send::Outcome::GsoFailed(*error),
-                send::Outcome::Submit(error) => send::Outcome::Submit(*error),
-            };
-            this.failed.get_or_insert(failure);
-        }
+        self.get_mut().settle(to, outcome, payload);
     }
 
     fn settled_flight(
@@ -154,50 +179,33 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         payload: &[u8],
         _: clock::Moment<'d>,
     ) {
-        let this = self.get_mut();
-        if matches!(outcome, send::Outcome::Sent(_)) {
-            this.settled
-                .push((to, payload.as_ptr() as usize, payload.len()));
-        } else {
-            let failure = match outcome {
-                send::Outcome::Sent(_) | send::Outcome::Shutdown => return,
-                send::Outcome::Failed(error) => send::Outcome::Failed(*error),
-                send::Outcome::GsoFailed(error) => send::Outcome::GsoFailed(*error),
-                send::Outcome::Submit(error) => send::Outcome::Submit(*error),
-            };
-            this.failed.get_or_insert(failure);
-        }
+        self.get_mut().settle(to, outcome, payload);
     }
 
     fn transmit(self: Pin<&mut Self>, error: errors::Transmit<id::Driver<'d>, ID>) {
         self.get_mut().transmitted.push(error);
     }
 
-    fn receive_error(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, ID>,
-        error: dope::core::io::datagram::ReceiveError,
-    ) {
-        self.get_mut().receive_error.get_or_insert(error);
+    fn receive_error(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, ID>, error: ReceiveError) {
+        self.get_mut().fail(Error::NativeReceive(error));
     }
 
     fn rejected(
         self: Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, ID>,
-        error: dope::manifold::network::datagram::RejectCause,
+        error: datagram::RejectCause,
     ) {
-        self.get_mut().rejected.get_or_insert(error);
+        self.get_mut().fail(Error::NativeReject(error));
     }
 }
 
-impl<'d, const ID: u8> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, ID>>
+impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
     for Pin<&mut &mut Events<'d, ID>>
 {
-    type Mode = o3::buffer::hold::evidence::Off;
+    type Mode = evidence::Off;
 }
 
-impl<'d, 'peer, const ID: u8>
-    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
+impl<'d, 'peer, const ID: u8> events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
     for Pin<&mut &mut Events<'d, ID>>
 {
     fn certificate(
@@ -206,7 +214,12 @@ impl<'d, 'peer, const ID: u8>
         _: &'peer SocketAddr,
         _: &rustls::Error,
     ) {
-        self.as_mut().get_mut().certificates += 1;
+        let this = self.as_mut().get_mut();
+        if let Some(Error::Certificates(count)) = &mut this.error {
+            *count += 1;
+        } else {
+            this.fail(Error::Certificates(1));
+        }
     }
 }
 
@@ -241,159 +254,123 @@ pub struct Pair<'events, 'd, 'pool> {
         Vec<u8>,
         endpoint::Idle,
         owner::Owned,
-        endpoint::Native<'d, 1, &'events mut Events<'d, 1>, Vec<u8>, datagram::Sealed<'pool>>,
+        endpoint::Native<'d, 1, &'events mut Events<'d, 1>, Vec<u8>, Sealed<'pool>>,
     >,
 }
 
-pub fn run(
-    server_options: dope_quic::conn::life::options::Options,
-    client_options: dope_quic::conn::life::options::Options,
-    budget: std::time::Duration,
-    body: impl for<'app, 'events, 'env, 'd, 'pool> FnOnce(
-        &mut dope::core::executor::session::App<
-            'app,
-            'env,
-            'd,
-            Pair<'events, 'd, 'pool>,
-            crate::common::recovery::Teardown<2>,
-        >,
-        id::Handle<id::Driver<'d>, 0>,
-        id::Handle<id::Driver<'d>, 1>,
-        dope::core::executor::drive::clock::Bound<dope::core::executor::drive::clock::Span>,
-    ),
-) -> Result<(), crate::common::runtime::Error> {
-    use crate::common::runtime::Error;
-    use crate::common::{
-        peer, recovery,
-        retry::{BIND, ENDPOINT, Events as DriverEvents},
-        suite::peers::tls,
-    };
-    use dope::core::{
-        driver::route::Id as RouteId,
-        executor::drive::clock::{Bound, Span},
-    };
-    use dope_quic::runtime::{
-        endpoint::{client, server},
-        receive,
-    };
-    use dope_test::harness::scenario::TIMEOUT;
-    use std::time::Duration;
-
-    let (signing, public) = peer::raw(0x47).expect("identity");
-    let serve = server::Plan::<0, receive::Copied>::new(
-        BIND,
-        signing.server().expect("server TLS"),
-        server_options,
-        ENDPOINT,
-    )
-    .expect("server plan");
-    let dial = client::Plan::<1>::new(BIND, ENDPOINT).expect("client plan");
-    let authority = tls::client(public).expect("client authority");
-    let settings =
-        DriverEvents::settings(32, (serve.as_ref(), dial.as_ref())).expect("native claims");
-    let mut teardown = recovery::Teardown::new([RouteId::fixed::<0>(), RouteId::fixed::<1>()]);
-    let output = dope_test::run_with(settings, (), (), &mut teardown, |(), _, core| {
-        let mut server_events = Events::default();
-        let mut client_events = Events::default();
-        let (server, client, bound) = {
-            let driver = core.driver();
-            let bound: Bound<Span> = budget.into();
-            (
-                serve
-                    .bind(&mut server_events, driver)
-                    .expect("server endpoint"),
-                dial.bind(&mut client_events, driver)
-                    .expect("client endpoint"),
-                bound,
-            )
-        };
-        let remote = server.local_addr();
-        core.with_quiesce(Pair { server, client }, TIMEOUT, |app| 'active: {
-            let client = loop {
-                let mut turn = app.turn(bound).expect("connect turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    let handle = endpoints
-                        .client
-                        .connect_with(
-                            step.now(),
-                            remote,
-                            &authority,
-                            client_options,
-                            vec![0x47; 8],
-                        )
-                        .expect("client connection");
-                    let _ = turn.finish().expect("finish connect");
-                    break handle;
-                }
-                turn.wait(bound, Duration::from_millis(10))
-                    .expect("connect wait");
-            };
-            let server = loop {
-                let mut turn = app.turn(bound).expect("handshake turn");
-                if let Some((endpoints, _)) = turn.step() {
-                    let server_events = endpoints.server.handler();
-                    let client_events = endpoints.client.handler();
-                    if server_events.received.is_some()
-                        || client_events.received.is_some()
-                        || !server_events.transmitted.is_empty()
-                        || !client_events.transmitted.is_empty()
-                        || server_events.receive_error.is_some()
-                        || client_events.receive_error.is_some()
-                        || server_events.rejected.is_some()
-                        || client_events.rejected.is_some()
-                        || server_events.failed.is_some()
-                        || client_events.failed.is_some()
-                    {
-                        break 'active;
-                    }
-                    if let Some(&server) = endpoints.server.handler().established.first() {
-                        let (_, _, left) = endpoints.client.inspect(client).expect("client");
-                        let (_, _, right) = endpoints.server.inspect(server).expect("server");
-                        if left.is_ready() && right.is_ready() {
-                            let _ = turn.finish().expect("finish handshake");
-                            break server;
-                        }
-                    }
-                }
-                turn.wait(bound, Duration::from_millis(10))
-                    .expect("handshake wait");
-            };
-            body(app, server, client, bound);
-        })
-        .expect("session retirement");
-        'outcome: {
-            if let Some(error) = server_events.received.or(client_events.received) {
-                break 'outcome Err(Error::Receive(error));
-            }
-            if let Some(error) = server_events.transmitted.into_iter().next() {
-                break 'outcome Err(Error::Output(error.into_parts().1));
-            }
-            if let Some(error) = client_events.transmitted.into_iter().next() {
-                break 'outcome Err(Error::Output(error.into_parts().1));
-            }
-            if let Some(error) = server_events.receive_error.or(client_events.receive_error) {
-                break 'outcome Err(Error::NativeReceive(error));
-            }
-            if let Some(error) = server_events.rejected.or(client_events.rejected) {
-                break 'outcome Err(Error::NativeReject(error));
-            }
-            if let Some(outcome) = server_events.failed.or(client_events.failed) {
-                match outcome {
-                    send::Outcome::Sent(_) | send::Outcome::Shutdown => {}
-                    send::Outcome::Failed(error) => {
-                        break 'outcome Err(Error::NativeSend(error));
-                    }
-                    send::Outcome::GsoFailed(error) => {
-                        break 'outcome Err(Error::NativeGso(error));
-                    }
-                    send::Outcome::Submit(error) => {
-                        break 'outcome Err(Error::NativeSubmit(error));
-                    }
-                }
-            }
-            Ok(())
-        }
-    });
-    teardown.verify().expect("native retirement");
-    output
+impl Pair<'_, '_, '_> {
+    pub fn try_run(
+        srv_opts: Options,
+        cli_opts: Options,
+        budget: Duration,
+        body: impl for<'app, 'events, 'env, 'd, 'pool> FnOnce(
+            &mut session::App<'app, 'env, 'd, Pair<'events, 'd, 'pool>, recovery::Teardown<2>>,
+            id::Handle<id::Driver<'d>, 0>,
+            id::Handle<id::Driver<'d>, 1>,
+            Bound<Span>,
+        ),
+        finish: impl for<'error> FnOnce(
+            Result<
+                Result<session::Result<Result<(), Error>>, Error>,
+                creation::Cause<'error, &'error Infallible>,
+            >,
+        ) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let signing = config::raw::Identity::from_seed(&[0x47; 32]).map_err(Error::Identity)?;
+        let public = signing.public_key();
+        let serve = server::Plan::<0, receive::Copied>::new(
+            retry::BIND,
+            signing.server().map_err(Error::Tls)?,
+            srv_opts,
+            retry::ENDPOINT,
+        )
+        .map_err(Error::Plan)?;
+        let dial = client::Plan::<1>::new(retry::BIND, retry::ENDPOINT).map_err(Error::Config)?;
+        let auth = tls::client(public).map_err(Error::Tls)?;
+        let settings =
+            retry::Events::settings(32, (serve.as_ref(), dial.as_ref())).map_err(Error::Claim)?;
+        let mut teardown =
+            recovery::Teardown::new([route::Id::fixed::<0>(), route::Id::fixed::<1>()]);
+        let output = ().run(
+            settings,
+            (),
+            (),
+            &mut teardown,
+            |(), _, core| {
+                let mut srv_log = Events::default();
+                let mut cli_log = Events::default();
+                let (server, client) = {
+                    let driver = core.driver();
+                    (
+                        serve.bind(&mut srv_log, driver).map_err(Error::Bind)?,
+                        dial.bind(&mut cli_log, driver).map_err(Error::Bind)?,
+                    )
+                };
+                let bound: Bound<Span> = budget.into();
+                let remote = server.local_addr();
+                let session =
+                    Session::run_for(core, Pair { server, client }, TIMEOUT, |app| 'active: {
+                        let client = loop {
+                            let mut turn = app.turn(bound).map_err(Error::Drive)?;
+                            if let Some((mut peers, step)) = turn.step() {
+                                let handle = peers
+                                    .client
+                                    .connect_with(
+                                        step.now(),
+                                        remote,
+                                        &auth,
+                                        cli_opts,
+                                        vec![0x47; 8],
+                                    )
+                                    .map_err(Error::Connect)?;
+                                let _ = turn.finish().map_err(Error::Drive)?;
+                                break handle;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .map_err(Error::Drive)?;
+                        };
+                        let server = loop {
+                            let mut turn = app.turn(bound).map_err(Error::Drive)?;
+                            if let Some((peers, _)) = turn.step() {
+                                let left = peers.server.handler();
+                                let right = peers.client.handler();
+                                if left.error.is_some()
+                                    || right.error.is_some()
+                                    || !left.transmitted.is_empty()
+                                    || !right.transmitted.is_empty()
+                                {
+                                    break 'active Ok(());
+                                }
+                                if let Some(&server) = left.established.first() {
+                                    let (_, _, left) =
+                                        peers.client.inspect(client).ok_or(Error::Connection)?;
+                                    let (_, _, right) =
+                                        peers.server.inspect(server).ok_or(Error::Connection)?;
+                                    if left.is_ready() && right.is_ready() {
+                                        let _ = turn.finish().map_err(Error::Drive)?;
+                                        break server;
+                                    }
+                                }
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .map_err(Error::Drive)?;
+                        };
+                        body(app, server, client, bound);
+                        Ok(())
+                    });
+                Ok(match session {
+                    Ok(Err(error)) => Ok(Err(error)),
+                    Ok(Ok(())) => Ok(match (srv_log.into_error(), cli_log.into_error()) {
+                        (Some(left), Some(right)) if right.rank() < left.rank() => Err(right),
+                        (Some(error), _) | (_, Some(error)) => Err(error),
+                        (None, None) => Ok(()),
+                    }),
+                    Err(error) => Err(error),
+                })
+            },
+            finish,
+        );
+        teardown.verify().map_err(Error::Retire)?;
+        output
+    }
 }

@@ -10,16 +10,16 @@ use dope_quic::{
     conn::{
         id,
         scope::Access,
-        stream::{Event, SendOutcome},
+        stream::{Error, Event, SendOutcome},
         wire::ingress::events,
     },
-    errors,
+    errors::{self, detail::Diagnostic},
     runtime::{
         endpoint::Endpoint,
         mux::handler::{self, writable},
     },
     stream::{
-        self,
+        release,
         send::{self, admit},
     },
     wire::stream::Id,
@@ -38,18 +38,22 @@ pub enum Unexpected {
     Connect(errors::Connect),
     Certificate(rustls::Error),
     Receive(errors::Receive),
-    Diagnostic(errors::detail::Diagnostic),
+    Diagnostic(Diagnostic),
     Datagram,
     Stream(Id),
     StreamEvent,
     Payload(storage::Zero),
+    Open(Error),
+    Allocate(storage::AllocError),
+    StopMissing,
+    Shutdown(shutdown::FireError),
 }
 
 #[derive(Default)]
 pub struct Observed {
     pub ready: Cell<u8>,
     pub stop: Cell<Option<shutdown::Trigger>>,
-    pub released: Cell<Option<(admit::Source, hold::Charge, stream::release::Cause)>>,
+    pub released: Cell<Option<(admit::Source, hold::Charge, release::Cause)>>,
     pub server_closed: Cell<bool>,
     pub client_closed: Cell<bool>,
     pub unexpected: OnceCell<(u8, Unexpected)>,
@@ -57,18 +61,21 @@ pub struct Observed {
 
 impl Observed {
     fn record(&self, domain: u8, event: Unexpected) {
-        self.unexpected.get_or_init(|| (domain, event));
+        let _ = self.unexpected.set((domain, event));
     }
 
-    fn ready(&self) {
+    fn ready(&self, domain: u8) {
         let ready = self.ready.get() + 1;
         self.ready.set(ready);
         if ready == 2 {
-            self.stop
-                .take()
-                .expect("shutdown trigger")
-                .fire()
-                .expect("shutdown signal");
+            match self.stop.take() {
+                Some(stop) => {
+                    if let Err(error) = stop.fire() {
+                        self.record(domain, Unexpected::Shutdown(error));
+                    }
+                }
+                None => self.record(domain, Unexpected::StopMissing),
+            }
         }
     }
 }
@@ -95,22 +102,38 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
         _: id::Handle<id::Driver<'d>, 0>,
         _: <id::Driver<'d> as id::Temporal>::Observation,
     ) {
-        let stream = conn.open_bidi().expect("one peer stream");
-        let payload = storage::Shared::try_copy(PAYLOAD).expect("retained payload");
-        let payload = match storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(payload)) {
-            Ok(payload) => payload,
-            Err(rejected) => {
-                let (_, error) = rejected.into_parts();
-                self.0.record(0, Unexpected::Payload(error));
-                self.0.ready();
+        let stream = match conn.open_bidi() {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.0.record(0, Unexpected::Open(error));
+                self.0.ready(0);
                 return;
             }
         };
+        let payload = match storage::Shared::try_copy(PAYLOAD) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.0.record(0, Unexpected::Allocate(error));
+                self.0.ready(0);
+                return;
+            }
+        };
+        let payload =
+            match storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(payload))
+            {
+                Ok(payload) => payload,
+                Err(rejected) => {
+                    let (_, error) = rejected.into_parts();
+                    self.0.record(0, Unexpected::Payload(error));
+                    self.0.ready(0);
+                    return;
+                }
+            };
         assert!(matches!(
             conn.try_send(stream.send(), send::Buffer::Retained(payload.into())),
             SendOutcome::Accepted
         ));
-        self.0.ready();
+        self.0.ready(0);
     }
 
     fn close(
@@ -127,15 +150,15 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
     }
 }
 
-impl<'d> stream::release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut Server<'_>> {
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut Server<'_>> {
     type Mode = evidence::On;
 
     fn release(
         &mut self,
         _: id::Handle<id::Driver<'d>, 0>,
-        charge: hold::Charge,
+        [charge]: [hold::Charge; 1],
         source: admit::Source,
-        cause: stream::release::Cause,
+        cause: release::Cause,
     ) {
         assert!(!self.0.server_closed.get());
         assert!(
@@ -161,7 +184,7 @@ impl<'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
         self.0.record(0, Unexpected::Certificate(error.clone()));
     }
 
-    fn diagnostic(&mut self, _: &'peer SocketAddr, _: usize, error: &errors::detail::Diagnostic) {
+    fn diagnostic(&mut self, _: &'peer SocketAddr, _: usize, error: &Diagnostic) {
         self.0.record(0, Unexpected::Diagnostic(error.clone()));
     }
 }
@@ -173,7 +196,7 @@ impl<'d> protocol::Protocol<'d> for Client<'_> {
     type Writable = writable::Off;
 
     fn connect(self: Pin<&mut Self>, _: client::SlotScope<'_>) {
-        self.0.ready();
+        self.0.ready(1);
     }
 
     fn close(self: Pin<&mut Self>, _: client::SlotScope<'_>) {
@@ -200,12 +223,7 @@ impl<'d> protocol::Protocol<'d> for Client<'_> {
         self.0.record(1, Unexpected::Receive(error));
     }
 
-    fn diagnostic(
-        self: Pin<&mut Self>,
-        _: SocketAddr,
-        error: &errors::detail::Diagnostic,
-        _: usize,
-    ) {
+    fn diagnostic(self: Pin<&mut Self>, _: SocketAddr, error: &Diagnostic, _: usize) {
         self.0.record(1, Unexpected::Diagnostic(error.clone()));
     }
 

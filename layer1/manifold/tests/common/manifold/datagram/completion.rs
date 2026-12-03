@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{cell::Cell, marker::PhantomData, mem::MaybeUninit, net, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
@@ -132,10 +133,10 @@ unsafe impl<'d> raw::App<'d> for Observed<'_, 'd> {
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         if matches!(event.as_ref(), Kind::SendOwned(_))
             && (this.completed.is_some() || this.rejected.get().is_some())
@@ -152,7 +153,7 @@ unsafe impl<'d> raw::App<'d> for Observed<'_, 'd> {
                     this.settled.hit();
                     ControlFlow::Continue(())
                 }
-                other => ControlFlow::Break(other.into_dispatch()),
+                other => ControlFlow::Break(other.dispatch()),
             };
         }
         if this.rejected.get().is_some()
@@ -165,10 +166,10 @@ unsafe impl<'d> raw::App<'d> for Observed<'_, 'd> {
                 let original = std::ptr::from_ref(member.get());
                 let target = member.operation();
                 let Ok(mut front) = this.retained.front() else {
-                    return ControlFlow::Break(member.into_dispatch());
+                    return ControlFlow::Break(member.dispatch());
                 };
                 let Ok(admission) = Admission::try_new(driver.context()) else {
-                    return ControlFlow::Break(member.into_dispatch());
+                    return ControlFlow::Break(member.dispatch());
                 };
                 let backing = front.as_mut_ptr();
                 // SAFETY: this front exclusively owns the uninitialized fixture B.
@@ -207,7 +208,7 @@ unsafe impl<'d> raw::App<'d> for Observed<'_, 'd> {
                     }
                 };
                 assert_eq!(std::ptr::from_ref(member.get()), original);
-                let (done, _) = member.into_dispatch().retain();
+                let (done, _) = member.dispatch().retain();
                 *this.shutdown = Some(
                     this.flights
                         .shutdown(driver.context(), this.socket, (&target).into())
@@ -217,17 +218,17 @@ unsafe impl<'d> raw::App<'d> for Observed<'_, 'd> {
                 return ControlFlow::Continue(());
             }
             Selected::Send(member) => member,
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         };
         let Some(completed) = this.completed.take() else {
-            return ControlFlow::Break(member.into_dispatch());
+            return ControlFlow::Break(member.dispatch());
         };
         let shutdown = this.shutdown.take().expect("submitted shutdown");
         assert!(
             shutdown.matches(member.get().token()),
             "terminal shutdown completion"
         );
-        let (done, vacant) = member.into_dispatch().retain();
+        let (done, vacant) = member.dispatch().retain();
         let mut output = MaybeUninit::uninit();
         let result = Handler::dispatch(
             this.endpoint.as_mut(),

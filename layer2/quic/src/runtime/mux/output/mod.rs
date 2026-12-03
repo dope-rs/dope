@@ -1,4 +1,4 @@
-use std::num::NonZero;
+use std::{num::NonZero, time};
 
 mod flight;
 pub(in crate::runtime) mod gate;
@@ -11,7 +11,20 @@ use o3::{
     depot::{capacity, queue::ring},
 };
 
-use crate::conn::{self, output::transmit};
+use crate::{
+    conn::{self, id, output::transmit, wire::path::local::routes},
+    proto::datagram::Size,
+    runtime::{self, mux},
+    stream,
+};
+use transmit::{batch, permit};
+
+pub(in crate::runtime) enum Flush {
+    Idle,
+    More,
+    Backpressure,
+    Waiting,
+}
 
 pub(crate) struct Storage {
     pub(in crate::runtime) pending: Pending,
@@ -70,8 +83,8 @@ impl Pending {
         self.bytes
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.flights.is_empty()
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        self.packets == 0
     }
 }
 
@@ -126,6 +139,140 @@ impl Cache {
 }
 
 impl Storage {
+    pub(in crate::runtime) fn can_flush<'d, A, C, const DOMAIN: u8, B>(
+        &self,
+        table: &routes::Table<'d, A, C, DOMAIN, B>,
+        previous: usize,
+    ) -> bool
+    where
+        A: mux::auth::Mode<'d, DOMAIN>,
+        B: stream::Recv,
+    {
+        let bytes = self.pending.bytes();
+        let blocked = if previous == bytes {
+            table.flush_blocked
+        } else {
+            0
+        };
+        self.pending.len() < self.pending.capacity()
+            && bytes < self.bytes_capacity
+            && blocked < table.queues[mux::FLUSH_QUEUE].len()
+    }
+
+    pub(in crate::runtime) fn flush<'d, C, T, const DOMAIN: u8, B: stream::Recv, I: Copy>(
+        &mut self,
+        slot: &mut routes::Slot<'d, C, DOMAIN, B, T>,
+        handle: id::Handle<I, DOMAIN>,
+        peers: usize,
+        now: time::Instant,
+    ) -> Result<Flush, transmit::Error> {
+        let max = NonZero::<usize>::from(NonZero::<u16>::from(if slot.flags.first_flush {
+            Size::MIN
+        } else {
+            slot.max_packet_bytes
+        }));
+        let size = max.get();
+        let view = slot.conn.view();
+        let overhead = if view.has_output() {
+            slot.peer_addr.overhead().max(view.max_overhead())
+        } else {
+            slot.peer_addr.overhead()
+        };
+        let outer = max.saturating_add(overhead);
+        let mut gso = match (self.cache.gso, view.gso()) {
+            (Some(limits), Some(path)) if permit::is_gso_ready(&slot.conn, size, 4) => {
+                Some((limits, path))
+            }
+            _ => None,
+        };
+        let quota = match gso {
+            Some((limits, _)) => {
+                let max = limits.capacity().count();
+                max.div_ceil(peers.saturating_add(1))
+                    .max(mux::FLUSH_PACKET_QUANTUM.min(max))
+                    .min(max)
+            }
+            None => mux::FLUSH_PACKET_QUANTUM,
+        };
+        let room = self
+            .pending
+            .capacity()
+            .saturating_sub(self.pending.len())
+            .min(quota);
+        if room == 0 {
+            return Ok(Flush::Backpressure);
+        }
+        let space = self.bytes_capacity.saturating_sub(self.pending.bytes());
+        let chunk = match gso {
+            Some((limits, _)) => mux::FLUSH_BYTE_QUANTUM.min(limits.max_bytes().into_raw()),
+            None => mux::FLUSH_BYTE_QUANTUM,
+        };
+        let bytes = space.min(chunk.max(outer.get()));
+        let mut count = room.min(bytes / outer).min(conn::MAX_BATCH_PACKETS);
+        if count == 0 {
+            return Ok(Flush::Backpressure);
+        }
+        if let Some((limits, _)) = gso {
+            count = if view.has_output() {
+                1
+            } else {
+                count.min(limits.capacity().count())
+            };
+            count = runtime::Gso::capacity::<false>(limits, self.bytes_capacity, outer, count);
+            if count < 2 {
+                gso = None;
+                count = 1;
+            }
+        }
+        let (sent, result) = if let Some((_, path)) = gso {
+            let peer = slot.peer_addr;
+            let mut buffer = Vec::new();
+            match self.gso(&mut buffer, count, bytes, outer.get(), 1)? {
+                None => (0, Ok(())),
+                Some(mut flight) => {
+                    let before = flight.batch.packets();
+                    let mut targets = [None];
+                    let result = batch::fill(
+                        &mut slot.conn,
+                        &mut flight.batch,
+                        &peer,
+                        now,
+                        count,
+                        size,
+                        &mut targets,
+                    );
+                    flight.committed(handle, path, before);
+                    let addr = targets[0].unwrap_or(peer.addr());
+                    (flight.finish(addr), result)
+                }
+            }
+        } else {
+            let before = self.pending.len();
+            let result = batch::fill(
+                &mut slot.conn,
+                &mut *self,
+                &slot.peer_addr,
+                now,
+                count,
+                size,
+                &mut [],
+            );
+            (self.pending.len() - before, result)
+        };
+        if sent != 0 {
+            slot.flags.first_flush = false;
+        }
+        result?;
+        let more = permit::has_pending(&slot.conn);
+        if more && sent != 0 {
+            Ok(Flush::More)
+        } else if more {
+            Ok(Flush::Waiting)
+        } else {
+            Ok(Flush::Idle)
+        }
+    }
+
     pub(in crate::runtime) fn try_new(
         capacity: capacity::Count,
         limit: usize,

@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{net, num::NonZero, time::Duration};
@@ -30,28 +31,32 @@ fn backlog_recycles() {
     let runtime = Runtime::quic::<2, 2048>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    dope_test::run_with(runtime.config(), (), (), &mut reports, |(), _, session| {
-        let endpoint = {
-            let mut driver = session.driver();
-            handler::Handler::bind(
-                plan::Plan::<KeyTag<0>>::new(Config::new(1, 0, 1).expect("send bounds"))
-                    .prepare(&mut driver)
-                    .expect("endpoint preparation"),
-                (net::Ipv4Addr::LOCALHOST, 0).into(),
-                handler::State::Backlog(budget::Backlog {
-                    packets: packet::Backlog::try_new(capacity::Count::new(1))
-                        .expect("backlog allocation"),
-                    received,
-                    cleared,
-                }),
-                &mut driver,
-            )
-            .expect("endpoint bind")
-        };
-        let address = endpoint.local_addr();
-        let sender = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind");
-        session
-            .with_quiesce(endpoint, Duration::from_secs(2), |app| {
+    ().run(
+        runtime.config(),
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let endpoint = {
+                let mut driver = session.driver();
+                handler::Handler::bind(
+                    plan::Plan::<KeyTag<0>>::new(Config::new(1, 0, 1).expect("send bounds"))
+                        .prepare(&mut driver)
+                        .expect("endpoint preparation"),
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    handler::State::Backlog(budget::Backlog {
+                        packets: packet::Backlog::try_new(capacity::Count::new(1))
+                            .expect("backlog allocation"),
+                        received,
+                        cleared,
+                    }),
+                    &mut driver,
+                )
+                .expect("endpoint bind")
+            };
+            let address = endpoint.local_addr();
+            let sender = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind");
+            Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
                 for byte in 0_u8..3 {
                     assert_eq!(sender.send_to(&[byte], address).expect("datagram"), 1);
                     assert_eq!(
@@ -63,8 +68,10 @@ fn backlog_recycles() {
                 }
             })
             .expect("endpoint retirement");
-        assert_eq!(cleared.hits(), 1, "shutdown clears an admitted packet");
-    });
+            assert_eq!(cleared.hits(), 1, "shutdown clears an admitted packet");
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert!(
         reports
             .matches_one(&Receive::<KeyTag<0>>(Parts::new(
@@ -84,45 +91,52 @@ fn retained_is_bounded() {
         let mut reports =
             Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        dope_test::run_with(runtime.config(), (), (), &mut reports, |(), _, session| {
-            let config = Config::new(2, 4096, 2).expect("valid send bounds rejected");
-            let config = if slots {
-                config.retain_slots(NonZero::<usize>::MIN)
-            } else {
-                config.retain_recv(bytes.into_nonzero().get() as usize)
-            };
-            let endpoint = {
-                let mut driver = session.driver();
-                let plan = plan::Plan::<KeyTag<0>>::new(config)
-                    .prepare(&mut driver)
-                    .expect("endpoint preparation failed");
+        ().run(
+            runtime.config(),
+            (),
+            (),
+            &mut reports,
+            |(), _, session| {
+                let config = Config::new(2, 4096, 2).expect("valid send bounds rejected");
+                let config = if slots {
+                    config.retain_slots(NonZero::<usize>::MIN)
+                } else {
+                    config.retain_recv(bytes.into_nonzero().get() as usize)
+                };
+                let endpoint = {
+                    let mut driver = session.driver();
+                    let plan = plan::Plan::<KeyTag<0>>::new(config)
+                        .prepare(&mut driver)
+                        .expect("endpoint preparation failed");
 
-                handler::Handler::bind(
-                    plan,
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::State::Retained(budget::Receive {
-                        retained: None,
-                        capacity: bytes.into_nonzero().get() as usize,
-                        done: done.clone(),
-                    }),
-                    &mut driver,
-                )
-                .expect("endpoint bind failed")
-            };
-            let addr = endpoint.local_addr();
-            let sender =
-                net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind failed");
-            assert!(matches!(sender.send_to(&[1], addr), Ok(1)));
-            assert!(matches!(sender.send_to(&[2], addr), Ok(1)));
+                    handler::Handler::bind(
+                        plan,
+                        (net::Ipv4Addr::LOCALHOST, 0).into(),
+                        handler::State::Retained(budget::Receive {
+                            retained: None,
+                            capacity: bytes.into_nonzero().get() as usize,
+                            done: done.clone(),
+                        }),
+                        &mut driver,
+                    )
+                    .expect("endpoint bind failed")
+                };
+                let addr = endpoint.local_addr();
+                let sender = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
+                    .expect("sender bind failed");
+                assert!(matches!(sender.send_to(&[1], addr), Ok(1)));
+                assert!(matches!(sender.send_to(&[2], addr), Ok(1)));
 
-            let outcome = session.with_quiesce(endpoint, Duration::from_secs(2), |app| {
-                assert_eq!(
-                    fibers::TEST.try_wait(app, &done, 1).expect("progress wait"),
-                    fibers::Wait::Reached
-                );
-            });
-            assert!(outcome.is_ok(), "application teardown");
-        });
+                let outcome = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+                    assert_eq!(
+                        fibers::TEST.try_wait(app, &done, 1).expect("progress wait"),
+                        fibers::Wait::Reached
+                    );
+                });
+                assert!(outcome.is_ok(), "application teardown");
+            },
+            |native| native.expect("native lifecycle"),
+        );
         assert!(
             reports
                 .matches_one(&Receive::<KeyTag<0>>(Parts::new(
@@ -138,22 +152,29 @@ fn retained_is_bounded() {
 fn slots_overflow() {
     let runtime = Runtime::quic::<2, 2048>();
     let mut events = Events(Vec::new());
-    dope_test::run_with(runtime.config(), (), (), &mut events, |(), _, session| {
-        let config = Config::new(1, 0, 1)
-            .expect("datagram configuration")
-            .retain_slots(NonZero::<usize>::MAX);
-        let mut driver = session.driver();
-        let bytes = driver.receive().buffer_len().into_nonzero().get() as usize;
-        let result = plan::Plan::<KeyTag<0>>::new(config).prepare::<pool::Cursor>(&mut driver);
-        assert!(matches!(
-            result,
-            Err(creation::Error::Config(
-                ConfigError::DatagramReceiveCapacity {
-                    slots,
-                    bytes: actual,
-                }
-            )) if slots == NonZero::<usize>::MAX && actual.get() == bytes
-        ));
-    });
+    ().run(
+        runtime.config(),
+        (),
+        (),
+        &mut events,
+        |(), _, session| {
+            let config = Config::new(1, 0, 1)
+                .expect("datagram configuration")
+                .retain_slots(NonZero::<usize>::MAX);
+            let mut driver = session.driver();
+            let bytes = driver.receive().buffer_len().into_nonzero().get() as usize;
+            let result = plan::Plan::<KeyTag<0>>::new(config).prepare::<pool::Cursor>(&mut driver);
+            assert!(matches!(
+                result,
+                Err(creation::Error::Config(
+                    ConfigError::DatagramReceiveCapacity {
+                        slots,
+                        bytes: actual,
+                    }
+                )) if slots == NonZero::<usize>::MAX && actual.get() == bytes
+            ));
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert!(events.0.is_empty(), "{:?}", events.0);
 }

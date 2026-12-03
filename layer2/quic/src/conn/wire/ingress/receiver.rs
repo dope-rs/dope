@@ -352,7 +352,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         token: &mut Option<reset::Token>,
         error: conn::Error,
     ) -> Result<(), conn::Error> {
-        if !matches!(
+        if matches!(
             error,
             conn::Error::Short(_)
                 | conn::Error::Long(_)
@@ -364,12 +364,13 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
                         | crypto::Error::Number { .. }
                 )
         ) {
+            if matches!(Self::reset_tail(input, token), machine::Reset::Accept) {
+                return Ok(());
+            }
+        } else {
             *token = None;
-            return input.reject_packet(error);
         }
-        match Self::reset_tail(input, token) {
-            machine::Reset::Accept => Ok(()),
-            machine::Reset::Ignore => input.reject_packet(error),
-        }
+        input.reject(&error);
+        Err(error)
     }
 }

@@ -131,7 +131,7 @@ fn native_reset_policy_identity_and_restart() {
                                         events.socket_failures
                                     );
                                 }
-                                let mut turn = app.turn_wall().expect("reset turn");
+                                let mut turn = app.turn(()).expect("reset turn");
                                 if let Some((_, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                 }
@@ -139,7 +139,7 @@ fn native_reset_policy_identity_and_restart() {
                                     let _ = turn.finish().expect("finish reset turn");
                                     break token;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("reset wait");
                             };
                             if let Some(previous) = previous {
@@ -230,7 +230,7 @@ fn native_reset_policy_identity_and_restart() {
                                     events.socket_failures
                                 );
                             }
-                            let mut turn = app.turn_wall().expect("handshake turn");
+                            let mut turn = app.turn(()).expect("handshake turn");
                             if let Some((_, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "reset deadline");
                             }
@@ -238,7 +238,7 @@ fn native_reset_policy_identity_and_restart() {
                                 let _ = turn.finish().expect("finish handshake turn");
                                 break finish;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("handshake wait");
                         };
                         let peer = param::Codec::decode(
@@ -281,7 +281,7 @@ fn native_reset_policy_identity_and_restart() {
                                     false
                                 }
                             };
-                            let mut turn = app.turn_wall().expect("established turn");
+                            let mut turn = app.turn(()).expect("established turn");
                             if let Some((_, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "reset deadline");
                             }
@@ -289,11 +289,11 @@ fn native_reset_policy_identity_and_restart() {
                                 let _ = turn.finish().expect("finish established turn");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("established wait");
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native retirement")
                     .expect("application");

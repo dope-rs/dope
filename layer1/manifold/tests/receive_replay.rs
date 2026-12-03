@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use common::manifold::listener::reached;
@@ -10,12 +11,13 @@ use common::{
         trace::One,
     },
     observed::{App, Observed, State},
-    scenario::case::listener::Listener,
+    scenario::case::Listener,
 };
 use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope_manifold::network::wire::{Identity, domain};
 use dope_manifold::{app::env::Bundle, network::listener, timing::Throughput};
 use dope_net::tcp::Tcp;
+use dope_runtime::random;
 use dope_test::{
     fibers,
     harness::{
@@ -31,8 +33,8 @@ fn replays_owner() {
     let closed = Gate::new();
     let done = Gate::new();
     let seen = Rc::new(Trace::new());
-    let scenario_listener = Listener::new::<4>(Default::default());
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::new::<4>(Default::default());
+    let (logic, wiring) = (
         scoped::App {
             closed: closed.clone(),
             retired: done.clone(),
@@ -40,28 +42,33 @@ fn replays_owner() {
         },
         Identity,
     );
-    scenario_listener.check::<Bundle<Tcp, Identity, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
-        |case| {
-            Peer::at(case.inspect().local_addr())
-                .exchange(b"one receive owner".to_vec(), |peer| {
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &closed, 1),
-                        closed.hits(),
-                        1,
-                    );
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &done, 1),
-                        done.hits(),
-                        1,
-                    );
-                    let reply = peer.finish().expect("peer finish").expect("peer I/O");
-                    assert!(reply.is_empty());
-                })
-                .expect("peer spawn");
-        },
-    );
+    {
+        let reports = setup
+            .try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    Peer::at(case.inspect().local_addr())
+                        .exchange(b"one receive owner".to_vec(), |peer| {
+                            reached(fibers::TEST.try_wait(case, &closed, 1), closed.hits(), 1);
+                            reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                            let reply = peer.finish().expect("peer finish").expect("peer I/O");
+                            assert!(reply.is_empty());
+                        })
+                        .expect("peer spawn");
+                },
+                |native| {
+                    native
+                        .expect("native lifecycle")
+                        .expect("application lifecycle")
+                },
+            )
+            .expect("listener layout");
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
     let seen = seen.values().expect("scoped observations");
     assert!(
         matches!(&*seen, [
@@ -78,42 +85,49 @@ fn replay_preserves_wake() {
     let config = One::driver().expect("listener layout");
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::run_with(config, (), (), &mut reports, |(), _, scope| {
-        let hash = dope_runtime::random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
-        let listener_install =
-            listener::Install::<KeyTag<0>, Bundle<Tcp, Control, Throughput>, _>::new(
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, scope| {
+            let hash = random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
+            let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Control, Throughput>, _>::new(
                 One::config(),
                 domain::Local::new(()),
             );
-        let listener_application = App(Rc::clone(&state));
-        let listener_watch = listener::Watch::new();
-        let listener_prepared = listener_install
-            .prepare::<_, _, _>(hash, scope.driver())
-            .expect("install listener");
-        let listener = listener_prepared
-            .build(listener_application, &listener_watch, scope.driver())
-            .expect("install listener");
-        let addr = listener.local_addr();
-        let result = scope.with_quiesce(
-            Observed {
-                listener,
-                state: Rc::clone(&state),
-                pending: None,
-            },
-            Duration::from_secs(2),
-            |app| {
-                let mut peer = TcpStream::connect(addr).expect("connect peer");
-                peer.write_all(b"A").expect("write parked receive");
-                reached(
-                    fibers::TEST.try_wait(app, &state.received, 2),
-                    state.received.hits(),
-                    2,
-                );
-                assert_eq!(state.bytes.get(), 1);
-            },
-        );
-        assert!(result.is_ok(), "finish replay application");
-    });
+            let logic = App(Rc::clone(&state));
+            let watch = listener::Watch::new();
+            let prepared = install
+                .prepare::<_, _, _>(hash, scope.driver())
+                .expect("install listener");
+            let listener = prepared
+                .build(logic, &watch, scope.driver())
+                .expect("install listener");
+            let addr = listener.local_addr();
+            let result = Session::run_for(
+                scope,
+                Observed {
+                    listener,
+                    state: Rc::clone(&state),
+                    pending: None,
+                },
+                Duration::from_secs(2),
+                |app| {
+                    let mut peer = TcpStream::connect(addr).expect("connect peer");
+                    peer.write_all(b"A").expect("write parked receive");
+                    reached(
+                        fibers::TEST.try_wait(app, &state.received, 2),
+                        state.received.hits(),
+                        2,
+                    );
+                    assert_eq!(state.bytes.get(), 1);
+                },
+            );
+            assert!(result.is_ok(), "finish replay application");
+        },
+        |native| native.expect("native lifecycle"),
+    );
 
     reports.closed().expect("reclaimed close operations");
     assert_eq!(

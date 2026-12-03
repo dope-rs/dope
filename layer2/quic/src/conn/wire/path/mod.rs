@@ -1,4 +1,4 @@
-use std::{num, time};
+use std::{iter, num, time};
 
 use o3::depot::capacity;
 
@@ -12,19 +12,21 @@ pub(crate) mod setup;
 pub(crate) mod view;
 
 use crate::conn;
-use crate::conn::output::control;
+use crate::conn::output::{Activity, control};
 use crate::proto::path::Peer;
+use crate::proto::recovery::{numbers, pmtud};
 use crate::wire::packet::{cid, header};
+use crate::wire::{frame::decode, varint};
 
 use address::state;
-pub(crate) use local::{LocalCidKey, RouteKey};
+pub(crate) use local::LocalCidKey;
 
 pub(in crate::conn) struct State {
     pub(in crate::conn) peer: peer::Peer,
     pub(in crate::conn) local: local::State,
     pub(in crate::conn) origin: origin::State,
     pub(in crate::conn) gso: Option<num::NonZero<u64>>,
-    address: state::State,
+    pub(in crate::conn) address: state::State,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,33 +121,12 @@ impl State {
             local: local::State::new(local, reset, limit),
             origin: origin::State::new(original, first, tokens),
             address: state::State::new(side, fixed),
-            gso: Some(std::num::NonZero::<u64>::MIN),
+            gso: Some(num::NonZero::<u64>::MIN),
         }
     }
 
     pub(in crate::conn) const fn ingress(&self) -> view::Ingress<'_> {
         view::Ingress::new(self)
-    }
-
-    pub(in crate::conn) fn bind(&mut self, address: Peer) {
-        if self.address.active.is_none() {
-            self.address.active = Some(address);
-        }
-    }
-
-    pub(in crate::conn) fn begin(
-        &mut self,
-        address: Peer,
-        bytes: usize,
-        outer_bytes: usize,
-        token: Option<[[u8; 8]; 2]>,
-    ) {
-        self.address.ingress = Some(state::Ingress {
-            address,
-            bytes,
-            outer_bytes,
-            challenge: token,
-        });
     }
 
     pub(in crate::conn) fn end(&mut self, control: &control::Pending) {
@@ -164,7 +145,7 @@ impl State {
         control: &mut control::Pending,
         now: time::Instant,
         pto: time::Duration,
-        admission: Admission,
+        mode: Admission,
         response: bool,
     ) -> (Result<Option<Key>, Error>, conn::Effects<TRACKED>) {
         let mut effects = conn::Effects::<TRACKED>::none();
@@ -196,33 +177,30 @@ impl State {
                     source: source.address,
                 });
             }
-            if matches!(admission, Admission::Preserve) {
+            if matches!(mode, Admission::Preserve) {
                 return Ok(None);
             }
-            let candidate =
-                self.address
-                    .candidate
-                    .and_then(|item| self.address.get(item.path()))
-                    .is_some_and(|path| path.address == source.address)
-                    && self.address.candidate.is_some_and(|item| {
-                        !item.is_stopped() || control.has_response(item.path())
-                    });
-            if matches!(admission, Admission::Respond) {
+            let pending = self
+                .address
+                .candidate
+                .and_then(|item| self.address.get(item.path()))
+                .is_some_and(|path| path.address == source.address)
+                && self.address.candidate.is_some_and(|item| {
+                    !item.is_stopped() || control.probe.has_response(item.path())
+                });
+            if matches!(mode, Admission::Respond) {
                 let previous = self
                     .address
                     .previous
                     .and_then(|item| self.address.get(item.path()))
                     .is_some_and(|path| path.address == source.address);
-                if !candidate && !previous {
-                    // A response cannot borrow a CID owned by another path.
-                    // The matched receipt was already settled before this
-                    // bounded route admission; this rejects only the reply.
+                if !pending && !previous {
                     return Err(Error::Address(Address::Cid {
                         address: source.address,
                     }));
                 }
             }
-            if candidate || matches!(admission, Admission::Respond) {
+            if pending || matches!(mode, Admission::Respond) {
                 let path = self
                     .address
                     .try_observe(source.address, source.bytes, source.outer_bytes)
@@ -243,13 +221,13 @@ impl State {
                 .checked_add(pto)
                 .ok_or(Error::Address(Address::Deadline { now, period: pto }))?;
             let old = self.address.candidate;
-            if old.is_some_and(|item| control.has_response(item.path())) {
+            if old.is_some_and(|item| control.probe.has_response(item.path())) {
                 return Err(Error::Address(Address::Cid {
                     address: source.address,
                 }));
             }
             if let Some(previous) = self.address.previous {
-                if control.has_response(previous.path())
+                if control.probe.has_response(previous.path())
                     && self
                         .address
                         .get(previous.path())
@@ -259,13 +237,13 @@ impl State {
                         address: source.address,
                     }));
                 }
-                self.try_expire_previous(previous.path(), control)
+                self.expire_old(previous.path(), control)
                     .map_err(Error::Peer)?;
                 effects.merge(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT));
             }
             if let Some(old) = old {
                 self.peer.try_abandon(control).map_err(Error::Peer)?;
-                control.abandon_path(old.path());
+                control.abandon(old.path());
                 self.address.candidate = None;
                 self.sweep(old.path(), control);
                 effects.merge(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT));
@@ -281,12 +259,12 @@ impl State {
                     return Err(Error::Address(error));
                 }
             };
-            if let Err(error) = control.try_probe_pair(data, [path, previous]) {
+            if let Err(error) = control.probe.try_pair(data, [path, previous]) {
                 self.sweep(path, control);
                 self.sweep(previous, control);
                 return Err(Error::Probe(error));
             }
-            self.peer.reserve();
+            self.peer.spare.reserve(false);
             self.address.candidate = Some(state::Candidate::new(path, deadline));
             self.address.previous = Some(state::Candidate::new(previous, deadline));
             effects.merge(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT));
@@ -302,7 +280,7 @@ impl State {
         token: Option<[u8; 8]>,
         control: &mut control::Pending,
     ) -> Result<conn::Effects<TRACKED>, capacity::Reason> {
-        let Some((kind, item)) = self.address.next_validation() else {
+        let Some((kind, item)) = self.address.validation() else {
             return Ok(conn::Effects::<TRACKED>::none());
         };
         let Some(deadline) = item.deadline() else {
@@ -325,7 +303,7 @@ impl State {
             return Ok(conn::Effects::<TRACKED>::none());
         };
         let path = item.path();
-        match control.try_probe(data, Some(path)) {
+        match control.probe.try_probe(data, Some(path)) {
             Ok(()) => {
                 if item.retry(pto).is_some() {
                     Ok(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT))
@@ -345,8 +323,8 @@ impl State {
     ) -> Result<conn::Effects<TRACKED>, capacity::Reason> {
         match kind {
             state::Validation::Candidate => {
-                control.abandon_path(path);
-                if control.has_response(path) {
+                control.abandon(path);
+                if control.probe.has_response(path) {
                     if let Some(item) = self.address.candidate.as_mut() {
                         item.stop();
                     }
@@ -356,27 +334,25 @@ impl State {
                     self.sweep(path, control);
                 }
             }
-            state::Validation::Previous => self.try_expire_previous(path, control)?,
+            state::Validation::Previous => self.expire_old(path, control)?,
         }
         Ok(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT))
     }
 
-    fn try_expire_previous(
+    fn expire_old(
         &mut self,
         path: Key,
         control: &mut control::Pending,
     ) -> Result<(), capacity::Reason> {
-        // A candidate may still commit after the active path validates or
-        // expires. Retain that route for replies admitted before its commit.
-        if self.address.candidate.is_some() || control.has_response(path) {
-            control.abandon_path(path);
+        if self.address.candidate.is_some() || control.probe.has_response(path) {
+            control.abandon(path);
             if let Some(item) = self.address.previous.as_mut() {
                 item.stop();
             }
             return Ok(());
         }
-        self.peer.try_release_previous(control)?;
-        control.abandon_path(path);
+        self.peer.release_old(control)?;
+        control.abandon(path);
         self.address.previous = None;
         self.sweep(path, control);
         Ok(())
@@ -386,7 +362,7 @@ impl State {
         &mut self,
         path: Option<Key>,
         bytes: usize,
-        outer_bytes: usize,
+        outer: usize,
         control: &control::Pending,
     ) -> conn::Effects<TRACKED> {
         'record: {
@@ -405,11 +381,11 @@ impl State {
                 let Some(sent) = item.sent.checked_add(bytes as u64) else {
                     break 'record;
                 };
-                let Some(outer_sent) = item.outer_sent.checked_add(outer_bytes as u64) else {
+                let Some(outer) = item.outer_sent.checked_add(outer as u64) else {
                     break 'record;
                 };
                 item.sent = sent;
-                item.outer_sent = outer_sent;
+                item.outer_sent = outer;
             }
             self.sweep(path, control);
         }
@@ -426,7 +402,7 @@ impl State {
         now: time::Instant,
         control: &mut control::Pending,
     ) -> Result<probe::Completion, capacity::Reason> {
-        let result = control.validate_probe(token);
+        let result = control.validate(token);
         let probe::Completion::Accepted {
             path: Some(key),
             expanded,
@@ -445,35 +421,15 @@ impl State {
             } else {
                 item.expand(now);
             }
-            control.abandon_path(key);
+            control.abandon(key);
         }
         if let Some(path) = self.address.get_mut(key) {
             path.validated = true;
         }
         if self.address.previous.is_some_and(|item| item.path() == key) {
-            self.try_expire_previous(key, control)?;
+            self.expire_old(key, control)?;
         }
         Ok(result)
-    }
-
-    /// Only the newest authenticated non-probing 1-RTT packet carries intent.
-    pub(in crate::conn) fn intent(&self, number: header::Number) -> Option<Intent> {
-        if self
-            .address
-            .highest_non_probing
-            .is_some_and(|prior| number <= prior)
-        {
-            return None;
-        }
-        Some(Intent(number))
-    }
-
-    pub(in crate::conn) fn observe(&mut self, intent: Intent) {
-        self.address.highest_non_probing = Some(intent.0);
-        let ingress = self.ingress().response();
-        if let Some(item) = self.address.candidate.as_mut() {
-            item.observe(ingress == Some(item.path()));
-        }
     }
 
     /// Reachability and the latest migration intent may arrive in either order.
@@ -502,9 +458,9 @@ impl State {
     }
 
     fn migrate(&mut self, path: Key, address: Peer, control: &mut control::Pending) {
-        control.abandon_path(path);
+        control.abandon(path);
         self.address.active = Some(address);
-        self.gso = Some(control.next_key());
+        self.gso = Some(control.probe.next_key());
         self.address.candidate = None;
         self.sweep(path, control);
     }
@@ -518,7 +474,7 @@ impl State {
                 .address
                 .previous
                 .is_some_and(|item| item.path() == path)
-            || control.has_path(path)
+            || control.probe.has_path(path)
         {
             return;
         }
@@ -530,11 +486,230 @@ impl State {
         self.origin.peer_first_scid = Some(id);
         Ok(())
     }
+
+    pub(in crate::conn) fn accept(
+        &mut self,
+        update: decode::Notice<cid::Id>,
+        retire: decode::Retire,
+        control: &mut control::Pending,
+    ) -> Result<Migration, peer::Error> {
+        let previous = self
+            .address
+            .previous
+            .and_then(|item| self.address.get(item.path()))
+            .map(|route| {
+                (
+                    route.address,
+                    *self.peer.previous().unwrap_or_else(|| self.peer.id()),
+                )
+            });
+        let pending = self.candidate();
+        let peer = &mut self.peer;
+        let (sequence, prior) = retire.into_parts();
+        let (id, token) = update.into_parts();
+        if peer.active.id.is_empty() {
+            return Err(peer::Error::Connection(conn::Error::ProtocolViolation));
+        }
+        peer.validate_id(id.as_ref_id())
+            .map_err(peer::Error::Connection)?;
+        let token = reset::Token::new(token);
+        let known = if peer.active.sequence == sequence {
+            Some(&peer.active)
+        } else {
+            peer.spare.iter().find(|cid| cid.sequence == sequence)
+        };
+        if let Some(existing) = known
+            && !existing.matches(id, token)
+        {
+            return Err(peer::Error::Connection(conn::Error::ProtocolViolation));
+        }
+        let known = known.is_some();
+        let prior = peer.retire_prior_to.max(prior);
+
+        let retained = usize::from(peer.active.sequence >= prior)
+            + peer
+                .spare
+                .iter()
+                .filter(|cid| cid.sequence >= prior)
+                .count();
+        let admit = !known && sequence.get() > control.probe.retired() && sequence >= prior;
+        let obsolete = (!known && !admit).then_some((sequence, false));
+        let total = retained + usize::from(admit);
+        if total == 0 || total as u64 > self.local.active_connection_id_limit {
+            return Err(peer::Error::Connection(conn::Error::ConnectionIdLimit));
+        }
+
+        let incoming = admit.then_some(peer::Cid {
+            sequence,
+            id,
+            reset_token: Some(token),
+            used: false,
+        });
+        let changed = peer.active.sequence < prior;
+        let occupied = match peer.spare.selected() {
+            peer::Selection::Candidate(cid) | peer::Selection::Previous(cid) if cid.used => {
+                Some(cid.sequence)
+            }
+            peer::Selection::Idle
+            | peer::Selection::Candidate(_)
+            | peer::Selection::Previous(_) => None,
+        };
+        let promoted = match (peer.spare.selected(), pending) {
+            (peer::Selection::Candidate(cid), Some(pending))
+                if changed && cid.sequence >= prior =>
+            {
+                Some((*cid, pending))
+            }
+            _ => None,
+        };
+        let next = if changed {
+            Some(
+                match &promoted {
+                    Some((cid, _)) => Some(*cid),
+                    None => None,
+                }
+                .or_else(|| {
+                    peer.spare
+                        .iter()
+                        .filter(|cid| cid.sequence >= prior && Some(cid.sequence) != occupied)
+                        .copied()
+                        .chain(incoming)
+                        .min_by_key(|cid| cid.sequence)
+                })
+                .ok_or(peer::Error::Connection(
+                    conn::Error::ConnectionIdUnavailable,
+                ))?,
+            )
+        } else {
+            None
+        };
+        if prior > peer.retire_prior_to || obsolete.is_some() {
+            control
+                .probe
+                .try_retire(
+                    varint::VarInt::saturate(u128::from(prior.get().saturating_sub(1))),
+                    iter::once((peer.active.sequence, peer.active.sequence >= prior))
+                        .chain(
+                            peer.spare
+                                .iter()
+                                .map(|cid| (cid.sequence, cid.sequence >= prior)),
+                        )
+                        .chain(obsolete),
+                )
+                .map_err(|reason| match reason {
+                    capacity::Reason::Full => {
+                        peer::Error::Connection(conn::Error::ConnectionIdLimit)
+                    }
+                    capacity::Reason::Allocation(_) => peer::Error::Capacity(reason),
+                })?;
+        }
+        peer.retire_prior_to = prior;
+        peer.spare
+            .update(prior, next, incoming, &mut peer.reset_tokens_dirty);
+        if let Some(next) = next {
+            peer.active = next;
+        }
+        peer.reset_tokens_dirty |= changed;
+        let result = match promoted {
+            Some((_, (path, address))) => {
+                self.migrate(path, address, control);
+                Migration::Committed
+            }
+            None => Migration::Pending,
+        };
+        let previous = previous
+            .filter(|(address, _)| Some(*address) != self.address.active)
+            .map(|(_, cid)| cid);
+        if let Some(previous) = previous
+            && self.peer.previous().unwrap_or_else(|| self.peer.id()) != &previous
+        {
+            if let Some(path) = self.address.previous.as_mut() {
+                path.stop();
+                let key = path.path();
+                control.abandon(key);
+                if !control.probe.has_response(key) {
+                    self.address.previous = None;
+                    self.sweep(key, control);
+                }
+            }
+        }
+        if self.address.candidate.is_some() {
+            self.peer.spare.reserve(false);
+        } else if previous.is_some() && self.address.previous.is_some() {
+            self.peer.spare.reserve(true);
+        }
+        Ok(result)
+    }
+    pub(in crate::conn) fn output_route(
+        &self,
+        control: &control::Pending,
+        ceiling: usize,
+        packet: &numbers::Packet,
+    ) -> (OutputRoute, &cid::Id, usize, Option<&Peer>) {
+        for path in control.paths() {
+            let Some(observed) = self.address.get(path) else {
+                continue;
+            };
+            let cid = if self.address.active.as_ref() == Some(&observed.address) {
+                Some(self.peer.id())
+            } else if self
+                .address
+                .candidate
+                .is_some_and(|item| item.path() == path)
+            {
+                self.peer.spare()
+            } else if self
+                .address
+                .previous
+                .is_some_and(|item| item.path() == path)
+            {
+                self.peer.previous()
+            } else {
+                None
+            };
+            let Some(cid) = cid else {
+                continue;
+            };
+            let mut limit = ceiling.min(usize::from(observed.address.max_payload().get()));
+            let mut expanded = observed.validated;
+            if !observed.validated {
+                let inner = Activity::credit(false, observed.received, observed.sent);
+                let outer = Activity::credit(false, observed.outer_received, observed.outer_sent)
+                    .saturating_sub(observed.address.overhead() as u64);
+                let room = inner.min(outer).min(usize::MAX as u64) as usize;
+                expanded = room >= pmtud::BASE_PMTU as usize;
+                limit = limit.min(room);
+            }
+            let minimum = 1usize
+                .saturating_add(cid.len())
+                .saturating_add(usize::from(packet.encoded_len()))
+                .saturating_add(9)
+                .saturating_add(conn::TAG_LEN);
+            let minimum = if expanded {
+                minimum.max(pmtud::BASE_PMTU as usize)
+            } else {
+                minimum
+            };
+            if limit >= minimum {
+                return (
+                    OutputRoute { path: Some(path) },
+                    cid,
+                    limit,
+                    Some(&observed.address),
+                );
+            }
+        }
+        (
+            OutputRoute::ACTIVE,
+            self.peer.id(),
+            ceiling.min(usize::from(self.address.max_payload().get())),
+            None,
+        )
+    }
 }
 
 const _: () = {
     assert!(std::mem::size_of::<LocalCidKey>() == 8);
-    assert!(std::mem::size_of::<RouteKey>() == 8);
     assert!(std::mem::size_of::<Key>() == 8);
     assert!(std::mem::size_of::<OutputRoute>() == 8);
 };

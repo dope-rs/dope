@@ -1,6 +1,10 @@
 use std::{task::Poll, time::Duration};
 
-use dope_core::executor::task::{Context, Fiber, PollCall, time::sleep};
+use dope_core::executor::task::{
+    Fiber,
+    context::{Context, PollCall},
+    time::sleep,
+};
 
 pub(in crate::fibers) struct Delay<'d> {
     duration: Option<Duration>,

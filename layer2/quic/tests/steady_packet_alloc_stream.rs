@@ -8,14 +8,14 @@ use dope_quic::{
     conn::{Epoch, stream::Event},
     wire::{frame, frame::decode::Cursor, stream::Id, varint::VarInt},
 };
-use dope_test::harness::peer as native;
+use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
-fn receive_state_and_readable_reuse() {
-    for recurring in [false, true] {
+fn reuses_readable() {
+    for recurs in [false, true] {
         let config = Config::default();
-        gso::run(
+        gso::Pair::try_run(
             config.try_build().expect("server options"),
             config.try_build().expect("client options"),
             Duration::from_secs(5),
@@ -23,24 +23,24 @@ fn receive_state_and_readable_reuse() {
                 let mut stream = None;
                 let mut received = vec![0];
                 for (round, payload) in [
-                    if recurring { &[0x41; 512][..] } else { &[0x51; 512][..] },
-                    if recurring { &[0x42; 128][..] } else { &[0x52; 128][..] },
+                    if recurs { &[0x41; 512][..] } else { &[0x51; 512][..] },
+                    if recurs { &[0x42; 128][..] } else { &[0x52; 128][..] },
                 ].into_iter().enumerate() {
                     let id = loop {
                         let mut turn = app.turn(bound).expect("send turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            endpoints.server.view().get_mut().streams.clear();
-                            let id = endpoints.client.with_conn(step.now(), client, |connection| {
-                                let mut conn = connection.expect("client access");
-                                let send = if let Some(id) = stream.filter(|_| recurring) {
+                        if let Some((mut peers, step)) = turn.step() {
+                            peers.server.view().get_mut().streams.clear();
+                            let id = peers.client.with_conn(step.now(), client, |conn| {
+                                let mut conn = conn.expect("client access");
+                                let send = if let Some(id) = stream.filter(|_| recurs) {
                                     conn.resolve_send(id).expect("recurring direction")
-                                } else if recurring {
+                                } else if recurs {
                                     conn.open_bidi().expect("recurring slot").send()
                                 } else {
                                     conn.open_uni().expect("receive reuse slot")
                                 };
                                 conn.send(send, payload).expect("stream payload");
-                                if !recurring { conn.finish(send).expect("stream FIN"); }
+                                if !recurs { conn.finish(send).expect("stream FIN"); }
                                 send.id()
                             });
                             let _ = turn.finish().expect("finish send");
@@ -53,20 +53,20 @@ fn receive_state_and_readable_reuse() {
                     let initial = received.len();
                     loop {
                         let mut turn = app.turn(bound).expect("receive turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            let readable = endpoints.server.handler().streams.iter().any(
+                        if let Some((mut peers, step)) = turn.step() {
+                            let readable = peers.server.handler().streams.iter().any(
                                 |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == id)
                             );
                             if readable {
-                                let eof = endpoints.server.with_conn(step.now(), server, |connection| {
-                                    let mut conn = connection.expect("server access");
+                                let eof = peers.server.with_conn(step.now(), server, |conn| {
+                                    let mut conn = conn.expect("server access");
                                     let recv = conn.resolve_recv(id).expect("receive direction");
                                     conn.recv(recv, &mut received).expect("receive bytes");
                                     conn.is_recv_eof(recv)
                                 });
                                 assert!(received.len() <= initial + payload.len());
                                 assert_eq!(&received[initial..], &payload[..received.len() - initial]);
-                                if received.len() == initial + payload.len() && (recurring || eof) {
+                                if received.len() == initial + payload.len() && (recurs || eof) {
                                     let _ = turn.finish().expect("finish receive");
                                     break;
                                 }
@@ -76,14 +76,15 @@ fn receive_state_and_readable_reuse() {
                     }
                 }
             },
+            |native| native.expect("native lifecycle").expect("endpoint setup").expect("session retirement"),
         ).expect("native receive reuse");
     }
 }
 
 #[test]
-fn repeated_ack_and_gap_reassembly() {
+fn repeated_ack_and_gaps() {
     for gap in [false, true] {
-        relay::run(
+        relay::Events::try_run(
             Config::default().try_build().expect("server options"),
             Duration::from_secs(5),
             |app, peer, socket, remote, handle, buffer, bound| {
@@ -129,11 +130,11 @@ fn repeated_ack_and_gap_reassembly() {
                 for (_, packet) in &packets {
                     relay::send(socket, remote, None, packet).expect("stream packet");
                 }
-                let mut acknowledged = None;
+                let mut acked = None;
                 let mut received = Vec::new();
                 loop {
                     match socket.recv_from(buffer) {
-                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
                         result => {
                             let (len, from) = result.expect("native ACK packet");
                             assert_eq!(from, remote);
@@ -176,7 +177,7 @@ fn repeated_ack_and_gap_reassembly() {
                                                     && largest.get() == last
                                                     && leading.get() >= last - first
                                                 {
-                                                    acknowledged = Some((largest, count, leading));
+                                                    acked = Some((largest, count, leading));
                                                 }
                                             } else if followup.is_some()
                                                 && largest.get() == first
@@ -191,7 +192,7 @@ fn repeated_ack_and_gap_reassembly() {
                                                 && leading.get() == 0
                                                 && count.get() == 1
                                             {
-                                                acknowledged = Some((largest, count, leading));
+                                                acked = Some((largest, count, leading));
                                             }
                                         }
                                         frame::TYPE_CRYPTO => peer
@@ -244,13 +245,13 @@ fn repeated_ack_and_gap_reassembly() {
                             endpoint.handler().socket_failures
                         );
                         assert!(endpoint.inspect(handle).expect("server").2.is_ready());
-                        if acknowledged.is_some() {
+                        if acked.is_some() {
                             if !gap {
                                 let _ = turn.finish().expect("finish repeated ACK");
                                 break;
                             }
-                            let eof = endpoint.with_conn(step.now(), handle, |connection| {
-                                let mut conn = connection.expect("server access");
+                            let eof = endpoint.with_conn(step.now(), handle, |conn| {
+                                let mut conn = conn.expect("server access");
                                 let recv =
                                     conn.resolve_recv(stream).expect("gap receive direction");
                                 while let Some(held) = conn.hold(recv) {
@@ -271,7 +272,12 @@ fn repeated_ack_and_gap_reassembly() {
                         .expect("ACK generation wait");
                 }
             },
-            |result| result.expect("native driver creation and retirement"),
+            |result| {
+                result
+                    .expect("native driver creation and retirement")
+                    .expect("endpoint setup")
+                    .expect("session retirement")
+            },
         )
         .expect("native ACK generation");
     }

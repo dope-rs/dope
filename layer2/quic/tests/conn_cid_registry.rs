@@ -437,7 +437,7 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                             .expect("replacement delivery wait");
                     }
                     stop.fire().expect("one shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native endpoint quiescence")
                 .expect("native CID application");

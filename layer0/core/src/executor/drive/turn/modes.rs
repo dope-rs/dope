@@ -1,3 +1,4 @@
+use crate::io::event::Dispatch;
 use std::{
     convert::Infallible,
     mem::{self, MaybeUninit},
@@ -10,7 +11,7 @@ use crate::{
         self,
         schedule::{self, app},
     },
-    io::{Event, event::Occupied},
+    io::Event,
 };
 use o3::{
     base::cell::{brand, region},
@@ -36,7 +37,7 @@ pub(crate) trait Mode<'d>: Sized {
 
     fn emit<'p>(
         &mut self,
-        event: Occupied<'_, 'd>,
+        event: slot::Occupied<'_, Event<'d>>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
         pending: &mut Self::Pending<'p>,
@@ -96,7 +97,7 @@ where
 
     fn emit<'p>(
         &mut self,
-        event: Occupied<'_, 'd>,
+        event: slot::Occupied<'_, Event<'d>>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
         pending: &mut Self::Pending<'p>,
@@ -105,7 +106,7 @@ where
         'd: 'p,
     {
         let app = self.token.pin_mut(self.stored).project().app;
-        let event = match executor::raw::Dispatch::new(event).scoped::<D::Scope>() {
+        let event = match Dispatch::new(event).scoped::<D::Scope>() {
             Ok(event) => match D::dispatch(app, event, turn, driver) {
                 ControlFlow::Continue(()) => return ControlFlow::Continue(()),
                 ControlFlow::Break(event) => event.into_event(),
@@ -144,7 +145,7 @@ impl<'d> Mode<'d> for Boot {
 
     fn emit<'p>(
         &mut self,
-        event: Occupied<'_, 'd>,
+        event: slot::Occupied<'_, Event<'d>>,
         _turn: schedule::Turn<'_, 'd>,
         _driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
         _pending: &mut Self::Pending<'p>,

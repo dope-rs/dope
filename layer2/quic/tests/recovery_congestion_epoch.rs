@@ -1,17 +1,23 @@
 pub mod common;
 
-use common::runtime::{gso, relay};
+use common::runtime;
+
+use common::suite::peers::config::Parameters as _;
+
+use dope_quic::conn::life::options::Options;
+
+use common::runtime::relay;
 use dope_quic::{
     conn::Epoch,
     wire::{frame, frame::decode::Cursor, varint::VarInt},
 };
-use dope_test::harness::peer as native;
+use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
-fn loss_feedback_preserves_recovery_epochs() -> Result<(), common::runtime::Error> {
-    relay::run(
-        gso::options().expect("transport options"),
+fn loss_preserves_epochs() -> Result<(), runtime::Error> {
+    relay::Events::try_run(
+        Options::try_datagram::<1200>().expect("transport options"),
         Duration::from_secs(5),
         |app, peer, socket, remote, handle, buffer, bound| {
             let mut prior: Option<(_, u64)> = None;
@@ -21,8 +27,8 @@ fn loss_feedback_preserves_recovery_epochs() -> Result<(), common::runtime::Erro
                     if let Some((mut endpoint, step)) = turn.step()
                         && prior.is_none_or(|(observed, _)| step.now() > observed)
                     {
-                        endpoint.with_conn(step.now(), handle, |connection| {
-                            let mut conn = connection.expect("server access");
+                        endpoint.with_conn(step.now(), handle, |conn| {
+                            let mut conn = conn.expect("server access");
                             for _ in 0..count {
                                 conn.try_datagram(vec![byte; 128]).expect("datagram");
                             }
@@ -35,11 +41,11 @@ fn loss_feedback_preserves_recovery_epochs() -> Result<(), common::runtime::Erro
                 }
 
                 let mut packets = Vec::new();
-                let mut datagrams = Vec::new();
+                let mut messages = Vec::new();
                 let mut observed = loop {
                     loop {
                         let (len, from) = match socket.recv_from(buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => break,
+                            Err(peer::Error::Syscall(error)) if error.is_block() => break,
                             result => result.expect("flight ciphertext"),
                         };
                         assert_eq!(from, remote);
@@ -71,8 +77,8 @@ fn loss_feedback_preserves_recovery_epochs() -> Result<(), common::runtime::Erro
                                         rest = cursor.rest();
                                     }
                                     frame::TYPE_DATAGRAM => {
-                                        if tail == [byte; 128] && !datagrams.contains(&number) {
-                                            datagrams.push(number);
+                                        if tail == [byte; 128] && !messages.contains(&number) {
+                                            messages.push(number);
                                         }
                                         break;
                                     }
@@ -95,7 +101,7 @@ fn loss_feedback_preserves_recovery_epochs() -> Result<(), common::runtime::Erro
                         );
                         let (_, _, view) = endpoint.inspect(handle).expect("server");
                         assert!(view.is_ready());
-                        if datagrams.len() == count
+                        if messages.len() == count
                             && view.tx_queued() == 0
                             && view.unacked(Epoch::Initial) == 0
                             && view.unacked(Epoch::Handshake) == 0
@@ -116,7 +122,7 @@ fn loss_feedback_preserves_recovery_epochs() -> Result<(), common::runtime::Erro
                         .expect("flight observation wait");
                 };
                 packets.sort_unstable();
-                datagrams.sort_unstable();
+                messages.sort_unstable();
                 assert!(packets.len() >= count);
 
                 for receipt in 0..if prior.is_none() { 2 } else { 1 } {
@@ -136,7 +142,7 @@ fn loss_feedback_preserves_recovery_epochs() -> Result<(), common::runtime::Erro
                         let number = if prior.is_none() {
                             packets[4]
                         } else {
-                            *datagrams.last().expect("new datagram")
+                            *messages.last().expect("new datagram")
                         };
                         VarInt::new(number)
                             .expect("received packet number")
@@ -152,7 +158,7 @@ fn loss_feedback_preserves_recovery_epochs() -> Result<(), common::runtime::Erro
                     'receipt: loop {
                         loop {
                             let (len, from) = match socket.recv_from(buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                Err(peer::Error::Syscall(error)) if error.is_block() => break,
                                 result => result.expect("feedback receipt"),
                             };
                             assert_eq!(from, remote);
@@ -227,6 +233,11 @@ fn loss_feedback_preserves_recovery_epochs() -> Result<(), common::runtime::Erro
                 prior = Some(observed);
             }
         },
-        |result| result.expect("native driver creation and retirement"),
+        |result| {
+            result
+                .expect("native driver creation and retirement")
+                .expect("endpoint setup")
+                .expect("session retirement")
+        },
     )
 }

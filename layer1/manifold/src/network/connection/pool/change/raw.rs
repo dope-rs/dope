@@ -6,187 +6,30 @@ use std::{
 use crate::network::wire;
 use crate::network::wire::{domain, send};
 use dope_core::driver::{
-    self,
-    retained::flight::{self, cancel},
+    self, life,
+    retained::{self, flight},
     route::{self, Identity, kind, lease, table::conn},
-    schedule::ready,
 };
 use dope_core::io::{
+    Report,
     event::net::{connect, tuning},
     fd::handles,
-    socket::{self, option, pending as native},
+    socket::{self, option, pending},
 };
 use dope_net::Resource;
 use dope_net::link::egress::data;
 use o3::mem::slot;
 
 use crate::network::connection::{
-    duplex::state,
     egress::{self, reserve::demand},
     pool::{
-        self, change, pending,
-        recv::{self, input, storage::tail},
+        self, change,
+        pending::Queue,
+        recv::{input, storage::tail},
     },
-    setup::{self, Payload, Phase, Setup},
+    setup::{self, Phase, Setup},
     slot::types,
 };
-
-impl<'d> Setup<'d> {
-    pub(crate) fn creating(value: handles::Creation<'d>) -> Self {
-        Self {
-            phase: Phase::Creating,
-            payload: Payload {
-                creating: ManuallyDrop::new(value),
-            },
-        }
-    }
-
-    pub(crate) fn idle(value: handles::Descriptor<'d>) -> Self {
-        Self {
-            phase: Phase::Idle,
-            payload: Payload {
-                descriptor: ManuallyDrop::new(value),
-            },
-        }
-    }
-
-    pub(crate) fn tuning(value: native::Tuning<'d>) -> Self {
-        Self {
-            phase: Phase::Tuning,
-            payload: Payload {
-                tuning: ManuallyDrop::new(value),
-            },
-        }
-    }
-
-    pub(crate) fn connected(value: handles::Descriptor<'d>) -> Self {
-        Self {
-            phase: Phase::Connected,
-            payload: Payload {
-                descriptor: ManuallyDrop::new(value),
-            },
-        }
-    }
-
-    pub(crate) fn fd(&self) -> Option<&handles::Descriptor<'d>> {
-        // SAFETY: the owning phase names exactly one initialized native field.
-        unsafe {
-            match self.phase {
-                Phase::Creating => None,
-                Phase::Idle | Phase::Connected => Some(&self.payload.descriptor),
-                Phase::Tuning => Some(self.payload.tuning.fd()),
-                Phase::Connecting => Some(self.payload.connecting.fd()),
-            }
-        }
-    }
-
-    pub(crate) fn ready_handle(&self) -> ready::Handle<'d> {
-        // SAFETY: every phase retains its native lease until its consuming transition.
-        unsafe {
-            match self.phase {
-                Phase::Creating => self.payload.creating.ready_handle(),
-                Phase::Idle | Phase::Connected => self.payload.descriptor.ready_handle(),
-                Phase::Tuning => self.payload.tuning.fd().ready_handle(),
-                Phase::Connecting => self.payload.connecting.fd().ready_handle(),
-            }
-        }
-    }
-
-    pub(crate) fn terminal(
-        &mut self,
-    ) -> Option<(Native<'d>, ready::Handle<'d>, change::close::Kind)> {
-        // SAFETY: actual phase selection lends the original initialized field.
-        // The native witness transfers no destruction until resident retirement.
-        unsafe {
-            Some(match self.phase {
-                Phase::Creating => {
-                    let value = &mut *self.payload.creating;
-                    (
-                        Native::Creating(ptr::NonNull::from(&mut *value)),
-                        value.ready_handle(),
-                        change::close::Kind::Opening,
-                    )
-                }
-                Phase::Idle => {
-                    let value = &mut *self.payload.descriptor;
-                    (
-                        Native::Descriptor(ptr::NonNull::from(&mut *value)),
-                        value.ready_handle(),
-                        change::close::Kind::Opening,
-                    )
-                }
-                Phase::Connected => {
-                    let value = &mut *self.payload.descriptor;
-                    (
-                        Native::Descriptor(ptr::NonNull::from(&mut *value)),
-                        value.ready_handle(),
-                        change::close::Kind::Connected,
-                    )
-                }
-                Phase::Tuning | Phase::Connecting => return None,
-            })
-        }
-    }
-
-    pub(crate) fn cancel(
-        &mut self,
-        close: &mut state::Close,
-        driver: &mut driver::Local<'d>,
-    ) -> setup::Cancellation {
-        // SAFETY: pending phases retain the exact native cancellation owner.
-        let result = unsafe {
-            match self.phase {
-                Phase::Tuning if close.can_cancel() => (&mut *self.payload.tuning)
-                    .try_cancel(driver)
-                    .map_err(cancel::Error::Full),
-                Phase::Connecting if close.can_cancel() => {
-                    (&mut *self.payload.connecting).try_cancel(driver)
-                }
-                Phase::Tuning | Phase::Connecting => return setup::Cancellation::Pending,
-                Phase::Creating | Phase::Idle | Phase::Connected => {
-                    return setup::Cancellation::Ready;
-                }
-            }
-        };
-        match result {
-            Ok(()) => {
-                close.mark_cancel();
-                setup::Cancellation::Pending
-            }
-            Err(cancel::Error::Full(_)) => setup::Cancellation::Retry,
-            Err(cancel::Error::Rejected(cause)) => match cause {
-                #[cfg(target_os = "macos")]
-                cause => {
-                    close.deny_cancel();
-                    setup::Cancellation::Rejected(cause)
-                }
-            },
-        }
-    }
-
-    pub(in crate::network::connection) fn established(&self) -> Option<&handles::Descriptor<'d>> {
-        match self.phase {
-            // SAFETY: Connected retains this initialized descriptor prefix.
-            Phase::Connected => Some(unsafe { &self.payload.descriptor }),
-            Phase::Creating | Phase::Idle | Phase::Tuning | Phase::Connecting => None,
-        }
-    }
-}
-
-impl Drop for Setup<'_> {
-    fn drop(&mut self) {
-        // SAFETY: normal destruction consumes exactly the phase's initialized field.
-        // Field-wise terminal retirement consumes Setup itself without this Drop.
-        unsafe {
-            match self.phase {
-                Phase::Creating => ManuallyDrop::drop(&mut self.payload.creating),
-                Phase::Idle | Phase::Connected => ManuallyDrop::drop(&mut self.payload.descriptor),
-                Phase::Tuning => ManuallyDrop::drop(&mut self.payload.tuning),
-                Phase::Connecting => ManuallyDrop::drop(&mut self.payload.connecting),
-            }
-        }
-    }
-}
 
 pub(crate) enum Native<'d> {
     Creating(ptr::NonNull<handles::Creation<'d>>),
@@ -194,12 +37,9 @@ pub(crate) enum Native<'d> {
 }
 
 impl<'d> Native<'d> {
-    // The retired resident owns the selected unchanged field and has no
-    // surviving borrow. Its enclosing engine must not be dropped afterwards.
-    pub(crate) unsafe fn consume(
-        self,
-        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) {
+    /// # Safety
+    /// The quiescent retired resident exclusively owns this field; its enclosing engine must not be dropped.
+    pub(crate) unsafe fn consume(self, driver: &mut life::Lifecycle<'d, impl Report>) {
         match self {
             Self::Creating(value) => {
                 // SAFETY: the original resident transfers its selected field's
@@ -241,10 +81,10 @@ pub(crate) fn tuned<'d>(
     let item = unsafe { &mut *setup.payload.tuning };
     // SAFETY: this exclusive enum loan owns the initialized selected field.
     let item = unsafe {
-        slot::raw::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<native::Tuning<'d>>>())
+        slot::raw::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<pending::Tuning<'d>>>())
             .assume_init()
     };
-    let (fd, outcome) = match native::Tuning::<()>::complete(item, done) {
+    let (fd, outcome) = match pending::Tuning::<()>::complete(item, done) {
         Ok(result) => result,
         Err(item) => {
             drop(item.into_uninit());
@@ -275,10 +115,12 @@ pub(crate) fn connected<'d>(
     let item = unsafe { &mut *setup.payload.connecting };
     // SAFETY: this exclusive enum loan owns the initialized selected field.
     let item = unsafe {
-        slot::raw::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<native::Connection<'d>>>())
-            .assume_init()
+        slot::raw::Vacant::new(
+            &mut *ptr::from_mut(item).cast::<MaybeUninit<pending::Connection<'d>>>(),
+        )
+        .assume_init()
     };
-    let (fd, outcome) = match native::Connection::complete(item, done) {
+    let (fd, outcome) = match pending::Connection::complete(item, done) {
         Ok(result) => result,
         Err(item) => {
             drop(item.into_uninit());
@@ -313,8 +155,10 @@ pub(crate) fn created<'d, ID: Identity, A: socket::Prepared>(
     let item = unsafe { &mut *setup.payload.creating };
     // SAFETY: the exclusive Setup loan owns this exact initialized Creation.
     let item = unsafe {
-        slot::raw::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<handles::Creation<'d>>>())
-            .assume_init()
+        slot::raw::Vacant::new(
+            &mut *ptr::from_mut(item).cast::<MaybeUninit<handles::Creation<'d>>>(),
+        )
+        .assume_init()
     };
     let fd = match handles::CreatedSlot::join(made, item, token) {
         Ok(fd) => fd,
@@ -325,14 +169,12 @@ pub(crate) fn created<'d, ID: Identity, A: socket::Prepared>(
     };
     // SAFETY: Links installed this address before publishing the resident;
     // its backing remains exclusive until terminal native completion.
-    let submitted = unsafe {
-        dope_core::driver::retained::raw::connect(driver, flights, target, &fd, opts, addr)
-    };
-    let (tag, result) = match submitted {
+    let result = unsafe { retained::raw::connect(driver, flights, target, &fd, opts, addr) };
+    let (tag, result) = match result {
         Ok(flight) => {
             // SAFETY: Creation's admitted payload extent covers Connection;
             // join left only its original descriptor prefix initialized.
-            drop(unsafe { native::Connection::install(fd, flight) }.into_uninit());
+            drop(unsafe { pending::Connection::install(fd, flight) }.into_uninit());
             (Phase::Connecting, setup::Submission::Pending)
         }
         Err(cause) => {
@@ -357,7 +199,7 @@ pub(crate) struct Storage<
     capacity: conn::Capacity,
     flights: flight::Need<ID>,
     egress: egress::Storage<'d, ID, B, K, IOV, D, O>,
-    pending: pending::Queue<'d, ID>,
+    pending: Queue<'d, ID>,
 }
 
 impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: demand::Mode, O>
@@ -374,7 +216,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         let flights = flight::Capacity::connections::<2>(capacity)
             .map_err(dope_net::ConfigError::FlightCapacity)
             .map_err(Resource::Config)?;
-        let pending = pending::Queue::try_new(capacity).map_err(Resource::Allocation)?;
+        let pending = Queue::try_new(capacity).map_err(Resource::Allocation)?;
         let egress = egress::Storage::try_new(setup, driver).map_err(Resource::Egress)?;
         Ok(Self {
             capacity,
@@ -390,7 +232,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         bytes: domain::Resident,
         end: R,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>, Resource>
+    ) -> Result<pool::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>, Resource>
     where
         'd: 'w,
         ID: 'w,
@@ -439,10 +281,10 @@ pub(crate) struct Prepared<
     C = (),
 > {
     pub(crate) flights: F,
-    pub(crate) slab: Resident<'w, 'd, ID, W, S, M, C>,
+    pub(crate) slab: pool::Resident<'w, 'd, ID, W, S, M, C>,
     pub(crate) egress: egress::Storage<'d, ID, B, K, IOV, D, O>,
     pub(crate) runtime: W::Runtime<'w, 'd, ID>,
-    pub(crate) pending: pending::Queue<'d, ID>,
+    pub(crate) pending: Queue<'d, ID>,
 }
 
 impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D, O, C>
@@ -486,12 +328,13 @@ where
     K: Copy,
     D: demand::Mode,
 {
-    // The actual owning Listener/Links installs lifecycle handling before it can submit.
+    /// # Safety
+    /// The owning Listener or Links must install lifecycle handling before submission.
     pub(crate) unsafe fn bind(
         mut self,
         route: lease::Claim<'d, ID>,
     ) -> pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C> {
-        self.slab.access().advance_to(route.next_generation());
+        self.slab.access().advance_to(route.next_epoch());
         let keys = pool::Keyspace::from_claim(&route);
         let Self {
             flights,
@@ -511,17 +354,10 @@ where
     }
 }
 
-pub(crate) type Resident<'w, 'd, ID, W, S, M, C = ()> = tail::Table<
-    ManuallyDrop<types::Connection<'w, 'd, ID, W, S>>,
-    ID,
-    input::Tail<'w, 'd, W, M>,
-    recv::State<'d, input::Ingress<W, M>, C>,
->;
-
 pub(crate) unsafe fn drop_state<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w, S>(
-    connection: *mut types::Connection<'w, 'd, ID, W, S>,
+    conn: *mut types::Connection<'w, 'd, ID, W, S>,
 ) {
-    unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*connection).state)) };
+    unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*conn).state)) };
 }
 
 pub(crate) unsafe fn release<
@@ -550,8 +386,3 @@ pub(crate) unsafe fn release<
         released
     }
 }
-
-pub(crate) type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C = ()> = (
-    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, (), C>,
-    flight::Need<ID>,
-);

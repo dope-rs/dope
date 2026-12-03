@@ -1,7 +1,9 @@
-use std::{marker, mem, num::NonZero};
+use std::{marker, mem, num::NonZero, task};
 
+#[cfg(target_os = "macos")]
+use crate::driver::result::poll;
 use dope_sys::table::{
-    reclaim,
+    self, closed, reclaim,
     reclaim::{Item, Kind},
     token::host,
 };
@@ -13,10 +15,14 @@ use resident::retire::{Retirement, Reuse};
 
 use crate::{
     driver::{
+        life::Lifecycle,
         route,
         route::{indices, indices::SlotIndex},
     },
-    io::fd::{domain, domain::resident, handles, identity},
+    io::{
+        self,
+        fd::{domain, domain::resident, handles, identity},
+    },
 };
 
 const GENERATION_SHIFT: u32 = route::SLOT_BITS;
@@ -191,6 +197,42 @@ impl<'a> View<'a> {
 }
 
 impl<'d> Pending<'d> {
+    pub(crate) fn submit(self, life: &mut Lifecycle<'d, impl io::Report>) -> task::Poll<()> {
+        let raw = self.0;
+        let kind = if raw & RETIRE_BIT == 0 {
+            Kind::Close(Close(raw, self.1, self.2))
+        } else {
+            Kind::Retire(Retire(raw & ITEM_MASK, self.1, self.2))
+        };
+        let retire = life.local.driver.descriptors().retirement();
+        match table::Retire::retire(&mut *life.local.backend, kind, retire) {
+            task::Poll::Ready(done) => {
+                #[cfg(target_os = "linux")]
+                let closed::Submitted {} = done;
+                #[cfg(target_os = "macos")]
+                {
+                    use closed::{Completed, File};
+                    let Completed {
+                        slot,
+                        file,
+                        reactor,
+                    } = done;
+                    let file = match file {
+                        File::Missing(cause) => poll::Close::Missing(cause.into()),
+                        File::Closed(result) => poll::Close::Closed(result),
+                    };
+                    life.report.report(io::Reclaimed::Close {
+                        slot: slot.into(),
+                        file,
+                        reactor: reactor.map_err(poll::Cause::from),
+                    });
+                }
+                task::Poll::Ready(())
+            }
+            task::Poll::Pending => task::Poll::Pending,
+        }
+    }
+
     fn new(inner: Retirement, class: handles::Retirement) -> Self {
         let packed = pack(&inner)
             | if class == handles::Retirement::Standalone {
@@ -199,15 +241,6 @@ impl<'d> Pending<'d> {
                 0
             };
         Self(packed, marker::PhantomData, ThreadBound::NEW)
-    }
-
-    pub(crate) fn classify(self) -> Kind<Close<'d>, Retire<'d>> {
-        let raw = self.0;
-        if raw & RETIRE_BIT == 0 {
-            Kind::Close(Close(raw, self.1, self.2))
-        } else {
-            Kind::Retire(Retire(raw & ITEM_MASK, self.1, self.2))
-        }
     }
 }
 

@@ -29,6 +29,15 @@ unsafe impl<F> Variant<F> for () {
     type Value = F;
 }
 
+#[pin_project::pin_project]
+#[repr(C)]
+pub struct Future<Tag, F, Id> {
+    pub tag: Tag,
+    #[pin]
+    pub future: F,
+    pub id: Id,
+}
+
 mod sealed {
     pub trait Placement {}
 }
@@ -308,6 +317,20 @@ impl<'a, 'd, F, T: Copy, Source: 'a, P: Variant<F>> State<'a, 'd, F, T, Source, 
 }
 
 impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>> Vacant<'plane, 'd, F, T, Q> {
+    pub fn idle(self) -> Vacant<'plane, 'd, F, T, Attached<'plane, 'd, Q::Source>> {
+        let mut this = ManuallyDrop::new(self);
+        let (occupied, placement) = unsafe {
+            (
+                ManuallyDrop::take(&mut this.occupied),
+                ManuallyDrop::take(&mut this.placement),
+            )
+        };
+        Vacant {
+            occupied: ManuallyDrop::new(occupied),
+            placement: ManuallyDrop::new(placement.park()),
+        }
+    }
+
     /// Returns the original complete F backing, after its selected value ended.
     fn as_mut_ptr<P: Variant<F>>(&mut self) -> *mut P::Value {
         const {

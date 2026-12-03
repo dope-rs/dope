@@ -297,7 +297,7 @@ fn native_retry_policy_and_binding() {
                         assert!(packet.into_inner().is_empty());
                     }
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 }).expect("native retirement").expect("application");
                 assert!(relay_events.socket_failures.is_none(), "{:?}", relay_events.socket_failures);
                 assert!(relay_events.received.is_empty(), "{:?}", relay_events.received);
@@ -731,7 +731,7 @@ fn native_client_retry_identity_number_and_ceiling() {
                             }
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native retirement")
                     .expect("application");

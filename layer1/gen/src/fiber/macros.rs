@@ -29,7 +29,6 @@ impl Config {
         let brand = crate::tokens::ident(&source, "__dope_brand");
         let scope = crate::tokens::ident(&source, "__DopeScope");
         fiber::Lower::try_lower(&brand, &brand_ty, &mut body.block)?;
-        // The local helper shields generated bindings from unseen outer const names.
         Ok(quote::quote! {
             struct #scope;
             /// # Safety
@@ -76,7 +75,7 @@ impl Config {
             label: None,
             block,
         }));
-        let declaration = quote::quote! {
+        let decl = quote::quote! {
             struct #scope;
             /// # Safety
             /// Keep the brand affine in this generated machine.
@@ -85,7 +84,7 @@ impl Config {
                 unsafe { #brand_ty::scope() }
             }
         };
-        Ok((declaration, business, scope))
+        Ok((decl, business, scope))
     }
 
     fn parse(tokens: TokenStream) -> Result<Self, Failure> {
@@ -245,7 +244,7 @@ impl Macro {
                 }
                 let run = crate::tokens::ident(&source, "__dope_business");
                 let input = crate::tokens::ident(&source, "__dope_input");
-                let (declaration, business, scope) = config.closure(business, &source)?;
+                let (decl, business, scope) = config.closure(business, &source)?;
                 let Config { driver, abi } = config;
                 let business = match context {
                     Some(context) => quote::quote!(
@@ -254,7 +253,7 @@ impl Macro {
                     None => quote::quote!(#business),
                 };
                 Ok(quote::quote!({
-                    #declaration
+                    #decl
                     let #run = #business;
                     move |#input| unsafe {
                         #abi::future::FiberAdapter::<#driver, #scope, _>::new(#run(#input))
@@ -284,12 +283,12 @@ impl Entry {
         let Self { provider, business } = self;
         let source = quote::quote!(#provider #business);
         let core = paths::core(None);
-        let config_fiber = Config {
+        let config = Config {
             driver: syn::parse_quote!('_),
             abi: paths::fiber(None),
         };
         let node = crate::tokens::ident(&source, "__dope_provider");
-        let report_name = crate::tokens::ident(&source, "__dope_report");
+        let report = crate::tokens::ident(&source, "__dope_report");
         let run = crate::tokens::ident(&source, "__dope_business");
         let future = crate::tokens::ident(&source, "__dope_future");
         let result = crate::tokens::ident(&source, "__dope_result");
@@ -298,13 +297,13 @@ impl Entry {
         let storage = crate::tokens::ident(&source, "__dope_storage");
         let port = crate::tokens::ident(&source, "__dope_port");
         let pending = crate::tokens::ident(&source, "__dope_pending");
-        let core_name = crate::tokens::ident(&source, "__dope_core");
+        let context = crate::tokens::ident(&source, "__dope_core");
         let admitted = crate::tokens::ident(&source, "__dope_admitted");
         let execute = if business.asyncness.is_some() {
-            let (declaration, business, scope) = config_fiber.closure(business, &source)?;
-            let abi = config_fiber.abi;
+            let (decl, business, scope) = config.closure(business, &source)?;
+            let abi = config.abi;
             quote::quote! { |#app| {
-                #declaration
+                #decl
                 let #run = #business;
                 let #future = #run(#app.root_client());
                 // SAFETY: this machine awaits only its affine brand and retains no waker.
@@ -318,8 +317,8 @@ impl Entry {
         };
         Ok(quote::quote!({
             let #node = #provider;
-            let mut #report_name = ();
-            let #result = match #core::client::provider::config(&#node) {
+            let mut #report = ();
+            let #result = match #core::client::provider::Setup::config(&#node) {
                 Err(cause) => Err(#core::client::provider::Error::build(
                     #core::BranchError::First(cause),
                 )),
@@ -331,22 +330,22 @@ impl Entry {
                     Ok(generation) => #core::client::provider::Error::completed(generation.run(
                         (),
                         #node,
-                        |#node, _, #core_name| {
+                        |#node, _, #context| {
                             let mut #storage = ::core::default::Default::default();
                             let (#port, #pending) = #core::client::provider::Setup::prepare(
-                                #node, &mut #storage, &mut #core_name.driver(),
+                                #node, &mut #storage, &mut #context.driver(),
                             ).map_err(|cause| #core::topology::lending::Error::Build(
                                 #core::BranchError::Second(#core::client::provider::Build::Prepare(cause)),
                             ))?;
                             let #native = #core::client::provider::Bind::bind(
-                                &#port, #pending, &mut #core_name.driver(),
+                                &#port, #pending, &mut #context.driver(),
                             ).map_err(|cause| #core::topology::lending::Error::Build(
                                 #core::BranchError::Second(#core::client::provider::Build::Native(cause)),
                             ))?;
-                            #core_name.with_app(#native, #execute)
+                            #core::executor::session::Session::run(#context, #native, #execute)
                                 .map_err(#core::topology::lending::Error::Run)
                         },
-                        &mut #report_name,
+                        &mut #report,
                     )),
                 },
             };

@@ -1,3 +1,6 @@
+use dope_core::executor::Build as _;
+use dope_core::{driver::life::creation, executor::session::Session};
+use std::convert::Infallible;
 pub mod common;
 
 use std::{
@@ -26,24 +29,25 @@ use dope_test::{
 };
 
 #[test]
-fn gso_admission_preserves_owner() {
-    let available = datagram::GSO_LIMITS.is_some();
-    let mut lens = vec![1000usize; if available { 63 } else { 1 }];
+fn admission_keeps_owner() {
+    let gso = datagram::GSO_LIMITS.is_some();
+    let mut lens = vec![1000usize; if gso { 63 } else { 1 }];
     lens.push(500);
     run_case::<send::Plain>(
         &lens,
         Ipv4Addr::LOCALHOST,
         Ipv4Addr::LOCALHOST,
         Ok,
-        available,
+        gso,
+        |native| native.expect("native lifecycle"),
     );
 }
 
 #[test]
 fn keeps_selected_source() {
-    let available = datagram::GSO_LIMITS.is_some();
+    let gso = datagram::GSO_LIMITS.is_some();
     for lens in [&[777][..], &[1000, 1000, 500][..]] {
-        if lens.len() > 1 && !available {
+        if lens.len() > 1 && !gso {
             break;
         }
         run_case::<send::Sourced<Segmented>>(
@@ -51,7 +55,8 @@ fn keeps_selected_source() {
             Ipv4Addr::UNSPECIFIED,
             Ipv4Addr::LOCALHOST,
             senders::selected_source,
-            available,
+            gso,
+            |native| native.expect("native lifecycle"),
         );
     }
 }
@@ -61,13 +66,14 @@ fn run_case<M: send::Segmented>(
     bind: Ipv4Addr,
     source: Ipv4Addr,
     address: impl FnOnce(SocketAddr) -> Result<M::Address, source::Error>,
-    available: bool,
+    gso: bool,
+    finish: impl for<'error> FnOnce(Result<(), creation::Cause<'error, &'error Infallible>>),
 ) where
     M::Address: Copy + Unpin,
 {
     let total: usize = lens.iter().sum();
-    let count = NonZero::<usize>::new(if available { lens.len() } else { 1 })
-        .expect("GSO case has no segments");
+    let count =
+        NonZero::<usize>::new(if gso { lens.len() } else { 1 }).expect("GSO case has no segments");
     udp::Script::with(
         |socket| senders::collect(socket, count),
         |peer| {
@@ -78,52 +84,59 @@ fn run_case<M: send::Segmented>(
             let received = Gate::new();
             let runtime = Runtime::quic::<4096, 2048>();
 
-            dope_test::run_with(runtime.config(), (), (), &mut (), |(), _, sess| {
-                let want = Pattern(total).bytes();
-                let size = if lens.len() > 1 {
-                    let size = u16::try_from(lens[0]).expect("GSO segment exceeds u16");
-                    Some(NonZero::<u16>::new(size).expect("GSO segment is empty"))
-                } else {
-                    None
-                };
-                let config = Config::new(1, total, 1).expect("GSO send bounds rejected");
-                let sender = {
-                    let mut driver = sess.driver();
-                    let plan = plan::Plan::<KeyTag<0>, M>::new(config)
-                        .prepare(&mut driver)
-                        .expect("sender preparation failed");
-                    senders::Sender::bind(
-                        plan,
-                        (bind, 0).into(),
-                        State::<M> {
-                            queued: queued.clone(),
-                            received: received.clone(),
-                            pending: Some((want.clone(), size, address)),
-                        },
-                        &mut driver,
-                    )
-                    .expect("sender bind failed")
-                };
-                let origin = SocketAddr::from((source, sender.local_addr().port()));
-                let app = sender;
+            ().run(
+                runtime.config(),
+                (),
+                (),
+                &mut (),
+                |(), _, sess| {
+                    let want = Pattern(total).bytes();
+                    let size = if lens.len() > 1 {
+                        let size = u16::try_from(lens[0]).expect("GSO segment exceeds u16");
+                        Some(NonZero::<u16>::new(size).expect("GSO segment is empty"))
+                    } else {
+                        None
+                    };
+                    let config = Config::new(1, total, 1).expect("GSO send bounds rejected");
+                    let sender = {
+                        let mut driver = sess.driver();
+                        let plan = plan::Plan::<KeyTag<0>, M>::new(config)
+                            .prepare(&mut driver)
+                            .expect("sender preparation failed");
+                        senders::Sender::bind(
+                            plan,
+                            (bind, 0).into(),
+                            State::<M> {
+                                queued: queued.clone(),
+                                received: received.clone(),
+                                pending: Some((want.clone(), size, address)),
+                            },
+                            &mut driver,
+                        )
+                        .expect("sender bind failed")
+                    };
+                    let origin = SocketAddr::from((source, sender.local_addr().port()));
+                    let app = sender;
 
-                let outcome = sess.with_quiesce(app, Duration::from_secs(2), |app| {
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &queued, 1)
-                            .expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
-                    let result = peer.finish().expect("UDP collector worker failed");
-                    let capture = result.expect("collect GSO packets from one source");
-                    assert_eq!(capture.source, origin, "GSO must originate from sender");
-                    assert_eq!(
-                        capture.bytes, want,
-                        "reassembled GSO payload differs from source"
-                    );
-                });
-                outcome.expect("application teardown")
-            });
+                    let outcome = Session::run_for(sess, app, Duration::from_secs(2), |app| {
+                        assert_eq!(
+                            fibers::TEST
+                                .try_wait(app, &queued, 1)
+                                .expect("progress wait"),
+                            fibers::Wait::Reached
+                        );
+                        let result = peer.finish().expect("UDP collector worker failed");
+                        let capture = result.expect("collect GSO packets from one source");
+                        assert_eq!(capture.source, origin, "GSO must originate from sender");
+                        assert_eq!(
+                            capture.bytes, want,
+                            "reassembled GSO payload differs from source"
+                        );
+                    });
+                    outcome.expect("application teardown")
+                },
+                finish,
+            );
 
             assert_eq!(
                 received.hits(),

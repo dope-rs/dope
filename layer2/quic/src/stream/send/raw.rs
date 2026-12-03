@@ -1,6 +1,6 @@
 use std::{convert::Infallible, mem::ManuallyDrop};
 
-use crate::stream::{outbound, send};
+use crate::stream::{self, send};
 use o3::{
     buffer::storage::inline,
     depot::{arena::linked, capacity, raw::Proof},
@@ -31,7 +31,7 @@ unsafe impl<'d> Batch<'d> for send::Buffer<'d> {
     type Error = Infallible;
 
     fn demand(&self) -> Result<(usize, usize, usize, capacity::Count), Infallible> {
-        let charge = outbound::Charge::for_buffer(self);
+        let charge = stream::Charge::for_buffer(self);
         Ok((
             charge.wire_bytes,
             charge.resident_bytes,
@@ -62,10 +62,10 @@ unsafe impl<'d> Batch<'d> for (send::Buffer<'d>, Option<send::Buffer<'d>>, send:
     type Error = send::Overflow;
 
     fn demand(&self) -> Result<(usize, usize, usize, capacity::Count), send::Overflow> {
-        let head = outbound::Charge::for_buffer(&self.0);
+        let head = stream::Charge::for_buffer(&self.0);
         let tail = match &self.1 {
-            Some(tail) => outbound::Charge::for_buffer(tail),
-            None => outbound::Charge::default(),
+            Some(tail) => stream::Charge::for_buffer(tail),
+            None => stream::Charge::default(),
         };
         let wire = head
             .wire_bytes

@@ -49,7 +49,6 @@ impl<A, B> From<std::convert::Infallible> for BranchError<A, B> {
 cfg_select! {
     target_os = "linux" => {
         pub type Backend = dope_uring::Uring;
-        pub use dope_uring::try_crc32;
         use dope_uring::watch;
         mod ring;
         use ring as completion;
@@ -57,7 +56,6 @@ cfg_select! {
     target_os = "macos" => {
         pub type Backend = dope_kqueue::Kqueue;
         type Buffer = <Engine as dope_sys::engine::Buffer>::Token;
-        pub use dope_kqueue::try_crc32;
         use dope_kqueue::watch;
         mod poll;
         use poll as completion;

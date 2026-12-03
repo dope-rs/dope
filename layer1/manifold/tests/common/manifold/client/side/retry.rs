@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, pin::Pin, task};
 
 use dope_core::{
@@ -193,10 +194,10 @@ where
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: raw::Dispatch<'event, 'd, Self::Scope>,
+        done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let check = matches!(this.phase, Phase::Native)
             && matches!(done.as_ref(), io::event::Kind::Socket(_));

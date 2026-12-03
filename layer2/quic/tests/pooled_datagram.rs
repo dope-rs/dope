@@ -281,7 +281,7 @@ fn slot_returns() {
                     turn.wait(bound, Duration::from_millis(10))?;
                 }
                 stop.fire().expect("shutdown");
-                app.run_for(TIMEOUT).map(|_| ())
+                app.run(TIMEOUT).map(|_| ())
             });
             let _ = server_peer.handle?;
             let _ = client_peer.handle?;

@@ -13,7 +13,7 @@ use dope_net::link::egress::data;
 
 use crate::network::connection::{
     egress::reserve::demand,
-    pool::{change, outbound, recv::input},
+    pool::{self, change, outbound, recv::input},
 };
 
 /// Route-branded outbound slots derived from fully allocated pool storage.
@@ -66,7 +66,7 @@ where
     'd: 'w,
 {
     pub(crate) fn try_reserve(
-        (base, flights): change::raw::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>,
+        (base, flights): pool::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>,
         files: table::Capacity,
         driver: &driver::Local<'d>,
     ) -> Result<Self, dope_net::Resource> {
@@ -94,7 +94,10 @@ where
     pub(crate) fn try_flights(
         self,
         store: storage::Context<'_, 'd>,
-    ) -> Result<Admitted<'w, 'd, ID, T, W, S, M, B, K, IOV, D, O, C>, dope_net::Resource> {
+    ) -> Result<
+        Prepared<'w, 'd, ID, T, W, S, M, B, K, IOV, D, O, flight::Slots<'d, ID>, C>,
+        dope_net::Resource,
+    > {
         let Self {
             prepared,
             flights,
@@ -113,6 +116,3 @@ where
         })
     }
 }
-
-pub(crate) type Admitted<'w, 'd, ID, T, W, S, M, B, K, const IOV: usize, D, O, C = ()> =
-    Prepared<'w, 'd, ID, T, W, S, M, B, K, IOV, D, O, flight::Slots<'d, ID>, C>;

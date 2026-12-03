@@ -1,7 +1,7 @@
-use std::{ffi::OsStr, path::Path, process, time};
+use std::{path::Path, process, time};
 
 use dope_core::{Errno, platform::thread};
-use dope_runtime::process::lifecycle::{Main, Outcome, WaitError};
+use dope_runtime::process::{STACK, control::{Main, Outcome, WaitError}};
 
 use crate::harness::scenario::native;
 
@@ -26,12 +26,12 @@ impl Deadline<'_> {
         let (cancel, worker) = Main::try_pair().map_err(deadline::Error::Create)?;
         thread::raw::scope(
             move || {
-                worker.run(|source| match source.control().wait_stop_until(deadline) {
+                worker.run(|source| match source.control().wait_until(deadline) {
                     Err(WaitError::Timeout { .. }) => native::terminate(),
                     result => result,
                 })
             },
-            dope_runtime::process::STACK,
+            STACK,
             |join| {
                 let mut watchdog = Deadline {
                     worker: Some((cancel, join)),
@@ -88,22 +88,22 @@ pub struct Test<'a> {
 }
 
 impl Test<'_> {
-    pub fn run(self, exe: &Path, child: Option<&OsStr>) -> Option<process::Command> {
+    pub fn run(self, exe: &Path, child: Option<&std::ffi::OsStr>) -> Option<process::Command> {
         self.invoke(exe, child, false)
     }
 
     /// Configures direct child execution so libtest cannot replace its termination signal.
-    pub fn signal(self, exe: &Path, child: Option<&OsStr>) -> Option<process::Command> {
+    pub fn signal(self, exe: &Path, child: Option<&std::ffi::OsStr>) -> Option<process::Command> {
         self.invoke(exe, child, true)
     }
 
     fn invoke(
         self,
         exe: &Path,
-        child: Option<&OsStr>,
+        child: Option<&std::ffi::OsStr>,
         direct: bool,
     ) -> Option<process::Command> {
-        if child == Some(OsStr::new(self.name)) {
+        if child == Some(std::ffi::OsStr::new(self.name)) {
             return None;
         }
         let mut child = process::Command::new(exe);

@@ -169,7 +169,7 @@ fn saturated_progress() {
                                     timeout,
                                 },
                                 TIMEOUT,
-                                |app| app.run_for(TIMEOUT).map(|_| ()),
+                                |app| app.run(TIMEOUT).map(|_| ()),
                             )
                             .expect("session completion")
                             .expect("application completion");

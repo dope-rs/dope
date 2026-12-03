@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{marker::PhantomData, ops::ControlFlow, pin};
 
 use dope_core::{
@@ -183,10 +184,10 @@ where
 
     fn dispatch<'event>(
         mut this: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         use io::event::Selected;
 
         match event.select() {
@@ -224,13 +225,13 @@ where
                 if let Err(member) =
                     Complete::send(this.as_mut(), member, turn.reborrow(), &mut *driver)
                 {
-                    return ControlFlow::Break(member.into_dispatch());
+                    return ControlFlow::Break(member.dispatch());
                 }
             }
             Selected::Socket(member) => {
                 Complete::socket(
                     this.as_mut(),
-                    member.into_occupied(),
+                    member.into_slot(),
                     turn.reborrow(),
                     &mut *driver,
                 );
@@ -239,10 +240,10 @@ where
                 if let Err(member) =
                     Complete::connect(this.as_mut(), member, turn.reborrow(), &mut *driver)
                 {
-                    return ControlFlow::Break(member.into_dispatch());
+                    return ControlFlow::Break(member.dispatch());
                 }
             }
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         }
         this.as_mut().flush_receive(turn.reborrow(), driver);
         Complete::flush(this, turn, &mut *driver);

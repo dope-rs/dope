@@ -1,4 +1,4 @@
-use dope::core::executor::task::PollResult;
+use dope::core::executor::task::context::PollResult;
 
 use dope::core::driver::{
     settings,
@@ -24,7 +24,10 @@ use dope::core::driver::{
         ready::{Capacity, wake::Waker},
     },
 };
-use dope::core::executor::task::{self as abi, Context, Fiber, PollCall, Ready, Task, context};
+use dope::core::executor::task::{
+    self as abi, Fiber, Ready, Task,
+    context::{self, Context, PollCall},
+};
 
 pub enum Domain {}
 

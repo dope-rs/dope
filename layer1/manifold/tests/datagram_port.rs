@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{
@@ -48,33 +49,51 @@ fn binds_concurrently() {
             let config = scenario::quic::<4096, 2048>();
             let mut events1 = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-            let result = dope_test::run_with(config, (), (), &mut events1, |(), _, first| {
-                let endpoint = Idle(received.clone()).bind(addr, first.driver())?;
-                let result = first.with_quiesce(endpoint, Duration::from_secs(2), |_| {
-                    let config = scenario::quic::<4096, 2048>();
-                    let mut events2 =
-                        Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+            let result = ().run(
+                config,
+                (),
+                (),
+                &mut events1,
+                |(), _, first| {
+                    let endpoint = Idle(received.clone()).bind(addr, first.driver())?;
+                    let result = Session::run_for(first, endpoint, Duration::from_secs(2), |_| {
+                        let config = scenario::quic::<4096, 2048>();
+                        let mut events2 =
+                            Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-                    dope_test::run_with(config, (), (), &mut events2, |(), _, second| {
-                        let endpoint = Idle(received.clone())
-                            .bind(addr, second.driver())
-                            .expect("SO_REUSEPORT must permit a second live bind");
-                        assert_eq!(endpoint.local_addr(), addr);
+                        ().run(
+                            config,
+                            (),
+                            (),
+                            &mut events2,
+                            |(), _, second| {
+                                let endpoint = Idle(received.clone())
+                                    .bind(addr, second.driver())
+                                    .expect("SO_REUSEPORT must permit a second live bind");
+                                assert_eq!(endpoint.local_addr(), addr);
+                                assert!(
+                                    Session::run_for(
+                                        second,
+                                        endpoint,
+                                        Duration::from_secs(2),
+                                        |_| {}
+                                    )
+                                    .is_ok(),
+                                    "second endpoint teardown"
+                                );
+                            },
+                            |native| native.expect("native lifecycle"),
+                        );
                         assert!(
-                            second
-                                .with_quiesce(endpoint, Duration::from_secs(2), |_| {})
-                                .is_ok(),
-                            "second endpoint teardown"
+                            events2.events().expect("reclaim validation").is_empty(),
+                            "unexpected reclaimed operations: {events2:?}"
                         );
                     });
-                    assert!(
-                        events2.events().expect("reclaim validation").is_empty(),
-                        "unexpected reclaimed operations: {events2:?}"
-                    );
-                });
-                assert!(result.is_ok(), "first endpoint teardown");
-                Ok(())
-            });
+                    assert!(result.is_ok(), "first endpoint teardown");
+                    Ok(())
+                },
+                |native| native.expect("native lifecycle"),
+            );
             assert!(
                 events1.events().expect("reclaim validation").is_empty(),
                 "unexpected reclaimed operations: {events1:?}"
@@ -104,22 +123,27 @@ fn finish_reuses_slot() {
     let received = Gate::new();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
-        for _ in 0..8 {
-            let endpoint = {
-                let driver = session.driver();
-                Idle(received.clone())
-                    .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
-                    .expect("fixed slot must be reclaimed")
-            };
-            assert!(
-                session
-                    .with_quiesce(endpoint, Duration::from_secs(2), |_| {})
-                    .is_ok(),
-                "endpoint teardown"
-            );
-        }
-    });
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            for _ in 0..8 {
+                let endpoint = {
+                    let driver = session.driver();
+                    Idle(received.clone())
+                        .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
+                        .expect("fixed slot must be reclaimed")
+                };
+                assert!(
+                    Session::run_for(session, endpoint, Duration::from_secs(2), |_| {}).is_ok(),
+                    "endpoint teardown"
+                );
+            }
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert!(
         reports.events().expect("reclaim validation").is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -128,7 +152,7 @@ fn finish_reuses_slot() {
 }
 
 #[test]
-fn reinstallation_preserves_payload_identity() {
+fn reinstall_keeps_identity() {
     let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("peer socket");
     let addr = peer.local_addr().expect("peer address");
     let config = scenario::quic::<64, 2048>()
@@ -137,63 +161,65 @@ fn reinstallation_preserves_payload_identity() {
     let received = Cell::new(Vec::new());
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
-        let send = plan::Config::new(2, 2, 1).expect("send bounds");
-        let mut queued = Vec::new();
-        let mut flights = Vec::new();
-        {
-            let driver = session.driver();
-            let prepared = plan::Plan::<KeyTag<0>>::new(send)
-                .prepare::<Vec<u8>>(driver)
-                .expect("endpoint preparation");
-            let endpoint = prepared
-                .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
-                .expect("endpoint bind");
-            let mut endpoint = Box::pin(endpoint);
-            for byte in [1, 2] {
-                let socket = endpoint.as_mut();
-                queued.push(
-                    socket
-                        .queue_to(vec![byte], addr)
-                        .ok()
-                        .expect("unsubmitted payload"),
-                );
-            }
-        }
-        assert!(
-            session
-                .with_quiesce(Empty {}, Duration::from_secs(2), |_| {})
-                .is_ok(),
-            "uninstalled endpoint retirement"
-        );
-
-        for _ in 0..2 {
-            let settled = Gate::new();
-            let endpoint = {
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let send = plan::Config::new(2, 2, 1).expect("send bounds");
+            let mut queued = Vec::new();
+            let mut flights = Vec::new();
+            {
                 let driver = session.driver();
-                handler::Handler::bind(
-                    plan::Plan::<KeyTag<0>>::new(send)
-                        .prepare(driver)
-                        .expect("endpoint preparation"),
-                    (Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::State::Reinstallation(Reinstallation {
-                        addr,
-                        queued: &mut queued,
-                        flights: &mut flights,
-                        received: &received,
-                        current: Owners {
-                            queued: None,
-                            flight: None,
-                        },
-                        settled: settled.clone(),
-                    }),
-                    driver,
-                )
-                .expect("reinstalled endpoint")
-            };
+                let prepared = plan::Plan::<KeyTag<0>>::new(send)
+                    .prepare::<Vec<u8>>(driver)
+                    .expect("endpoint preparation");
+                let endpoint = prepared
+                    .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
+                    .expect("endpoint bind");
+                let mut endpoint = Box::pin(endpoint);
+                for byte in [1, 2] {
+                    let socket = endpoint.as_mut();
+                    queued.push(
+                        socket
+                            .queue_to(vec![byte], addr)
+                            .ok()
+                            .expect("unsubmitted payload"),
+                    );
+                }
+            }
             assert!(
-                session
-                    .with_quiesce(endpoint, Duration::from_secs(2), |app| {
+                Session::run_for(session, Empty {}, Duration::from_secs(2), |_| {}).is_ok(),
+                "uninstalled endpoint retirement"
+            );
+
+            for _ in 0..2 {
+                let settled = Gate::new();
+                let endpoint = {
+                    let driver = session.driver();
+                    handler::Handler::bind(
+                        plan::Plan::<KeyTag<0>>::new(send)
+                            .prepare(driver)
+                            .expect("endpoint preparation"),
+                        (Ipv4Addr::LOCALHOST, 0).into(),
+                        handler::State::Reinstallation(Reinstallation {
+                            addr,
+                            queued: &mut queued,
+                            flights: &mut flights,
+                            received: &received,
+                            current: Owners {
+                                queued: None,
+                                flight: None,
+                            },
+                            settled: settled.clone(),
+                        }),
+                        driver,
+                    )
+                    .expect("reinstalled endpoint")
+                };
+                assert!(
+                    Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
                         assert_eq!(
                             fibers::TEST
                                 .try_wait(app, &settled, 1)
@@ -202,10 +228,12 @@ fn reinstallation_preserves_payload_identity() {
                         );
                     },)
                     .is_ok(),
-                "endpoint retirement"
-            );
-        }
-    });
+                    "endpoint retirement"
+                );
+            }
+        },
+        |native| native.expect("native lifecycle"),
+    );
     reports.events().expect("reclaim validation");
     assert!(
         received.take().is_empty(),
@@ -214,55 +242,60 @@ fn reinstallation_preserves_payload_identity() {
 }
 
 #[test]
-fn reinstallation_preserves_exhaustion() {
+fn retains_exhaustion() {
     let config = scenario::quic::<64, 2048>().with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
-        {
-            let driver = session.driver();
-            let owner = lease::Owner::<KeyTag<0>>::try_reserve(driver)
-                .expect("route reservation")
-                .commit();
-            owner.advance_to(Some(Epoch::new(NonZero::<u64>::MAX, ThreadBound::NEW)));
-            owner.release(driver);
-        }
-        for last in [true, false] {
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
             {
                 let driver = session.driver();
-                let send = plan::Config::new(2, 2, 1).expect("send bounds");
-                let endpoint = plan::Plan::<KeyTag<0>>::new(send)
-                    .prepare::<Vec<u8>>(driver)
-                    .expect("endpoint preparation")
-                    .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
-                    .expect("endpoint bind");
-                let mut endpoint = Box::pin(endpoint);
-                let mut socket = endpoint.as_mut();
-                let addr = (Ipv4Addr::LOCALHOST, 9).into();
-                let first = socket.as_mut().queue_to(vec![1], addr);
-                if last {
-                    assert!(first.is_ok(), "last identity must remain usable");
-                } else {
+                let owner = lease::Owner::<KeyTag<0>>::try_reserve(driver)
+                    .expect("route reservation")
+                    .commit();
+                owner.advance_to(Some(Epoch::new(NonZero::<u64>::MAX, ThreadBound::NEW)));
+                owner.release(driver);
+            }
+            for last in [true, false] {
+                {
+                    let driver = session.driver();
+                    let send = plan::Config::new(2, 2, 1).expect("send bounds");
+                    let endpoint = plan::Plan::<KeyTag<0>>::new(send)
+                        .prepare::<Vec<u8>>(driver)
+                        .expect("endpoint preparation")
+                        .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
+                        .expect("endpoint bind");
+                    let mut endpoint = Box::pin(endpoint);
+                    let mut socket = endpoint.as_mut();
+                    let addr = (Ipv4Addr::LOCALHOST, 9).into();
+                    let first = socket.as_mut().queue_to(vec![1], addr);
+                    if last {
+                        assert!(first.is_ok(), "last identity must remain usable");
+                    } else {
+                        assert!(matches!(
+                            first.map_err(|rejected| rejected.into_parts().1),
+                            Err(RejectCause::IdentityExhausted)
+                        ));
+                    }
                     assert!(matches!(
-                        first.map_err(|rejected| rejected.into_parts().1),
+                        socket
+                            .queue_to(vec![2], addr)
+                            .map_err(|rejected| rejected.into_parts().1),
                         Err(RejectCause::IdentityExhausted)
                     ));
                 }
-                assert!(matches!(
-                    socket
-                        .queue_to(vec![2], addr)
-                        .map_err(|rejected| rejected.into_parts().1),
-                    Err(RejectCause::IdentityExhausted)
-                ));
+                assert!(
+                    Session::run_for(session, Empty {}, Duration::from_secs(2), |_| {}).is_ok(),
+                    "uninstalled endpoint retirement"
+                );
             }
-            assert!(
-                session
-                    .with_quiesce(Empty {}, Duration::from_secs(2), |_| {})
-                    .is_ok(),
-                "uninstalled endpoint retirement"
-            );
-        }
-    });
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert!(reports.events().expect("reclaim validation").is_empty());
 }
 
@@ -274,14 +307,14 @@ fn shutdown_reaps_slot() {
     let received = Gate::new();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
+    ().run( config, (), (), &mut reports, |(), _, session| {
         let endpoint = {
             let driver = session.driver();
             Idle(received.clone())
                 .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
                 .expect("first endpoint bind failed")
         };
-        let result = session.with_quiesce(endpoint, Duration::ZERO, |_| {});
+        let result = Session::run_for(session, endpoint, Duration::ZERO, |_| {});
         assert!(
             matches!(result, Err(dope_core::executor::session::Error::Quiesce { output: (), drive, disarm: None })
                     if matches!(drive, drive::Error::QuiescenceTimeout))
@@ -294,12 +327,11 @@ fn shutdown_reaps_slot() {
                 .expect("forced endpoint must release its only fixed slot")
         };
         assert!(
-            session
-                .with_quiesce(endpoint, Duration::from_secs(2), |_| {})
+            Session::run_for(session, endpoint, Duration::from_secs(2), |_| {})
                 .is_ok(),
             "endpoint teardown"
         );
-    });
+    }, |native| native.expect("native lifecycle"));
     assert!(
         reports.events().expect("reclaim validation").is_empty(),
         "unexpected reclaimed operations: {reports:?}"

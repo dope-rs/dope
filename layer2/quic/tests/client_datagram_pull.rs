@@ -258,7 +258,7 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                             }
                             turn.wait(bound, Duration::from_millis(10))?;
                         }
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     },
                 );
                 assert!(server_events.error.is_none(), "{:?}", server_events.error);

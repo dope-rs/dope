@@ -109,7 +109,7 @@ impl Plan for Flat {
         let mut next = self.coord as usize;
         let coord = start(&mut next, turn.coord().remaining(), self.groups as usize);
         self.coord = next as u32;
-        let mut sweep = Sweep {
+        let mut sweep = schedule::raw::Sweep {
             turn,
             driver,
             parks: self.parks,
@@ -154,13 +154,4 @@ fn start(next: &mut usize, credits: usize, count: usize) -> usize {
     let following = at.wrapping_add(1);
     *next = if following == count { 0 } else { following };
     at
-}
-
-pub struct Sweep<'driver, 'turn, 'd, Report> {
-    pub(crate) turn: schedule::Turn<'turn, 'd>,
-    pub(crate) driver: &'driver mut driver::life::Lifecycle<'d, Report>,
-    pub(crate) parks: usize,
-    pub(crate) ahead: [usize; 2],
-    pub(crate) groups: u32,
-    pub(crate) coord: u32,
 }

@@ -3,7 +3,11 @@
 use std::{cell::Cell, task::Poll};
 
 use dope::core::driver::schedule::ready::wake;
-use dope::core::executor::task::{Fiber, PollCall, wait, wait::Waiter};
+use dope::core::executor::task::{
+    Fiber,
+    context::PollCall,
+    wait::{self, Waiter},
+};
 
 pub struct FanIn<'cells, 'd, const N: usize> {
     pub(crate) index: usize,

@@ -10,10 +10,13 @@ use dope_core::{
     driver::{
         result,
         route::{Identity, KeyTag, lease},
-        schedule::{clock::timer, ready, ready::wake},
+        schedule::{
+            clock::timer,
+            ready::{self, wake},
+        },
         storage::Context,
     },
-    executor::task,
+    executor::task::{self, context},
     io::socket,
 };
 use o3::{
@@ -321,7 +324,7 @@ impl<'source, 'd, T: dope_net::Transport, C, O, ID: Identity> task::Fiber<'d>
 {
     type Output = (O, queue::Lease<'source, 'd, T, ID>);
 
-    fn poll(call: task::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, cx) = call.into_parts();
         let this = this.get_mut();
         match this.slot.poll(cx.completion()) {

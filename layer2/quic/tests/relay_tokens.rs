@@ -1,398 +1,371 @@
 pub mod common;
 
 use common::{
-    peer, recovery,
+    peer::Initial,
+    retry::{BIND, ENDPOINT, Events},
+};
+use dope_quic::{runtime::endpoint::config::Config, wire::frame::decode::Cursor};
+
+use common::{
+    recovery,
     runtime::relay::{self, Client},
     suite::peers::tls,
 };
 use dope::{
     core::{
-        control,
-        driver::{life::domain, route::Id, schedule::clock},
-        executor::session,
+        driver::route::Id,
+        executor::{
+            Build as _,
+            drive::clock::{Bound, Span},
+            session::Session,
+        },
     },
     runtime::shutdown,
 };
 use dope_quic::{
-    conn::{
-        id,
-        life::{
-            accept,
-            options::Options,
-            tls::{clients, servers},
-        },
-    },
-    proto::{param, path::Peer},
+    conn::life::{accept, options::Options, tls::servers},
+    proto::{datagram::Sealed, param, path::Peer},
     runtime::{
-        endpoint::{self, client, owner::pool},
+        endpoint::{
+            self, client,
+            owner::{self, pool},
+        },
         receive, routing,
     },
     security::relay::{Key, Ticket},
-    wire::{frame, packet::version},
+    stream,
+    wire::packet::version,
 };
-use dope_test::harness::peer::{self as native, udp::Socket};
+use dope_test::harness::peer::{self, udp::Socket};
 use dope_test::harness::scenario::TIMEOUT;
-use std::{net::SocketAddr, num::NonZero, time::Duration};
-
-struct Request<'a, 'd> {
-    socket: &'a Socket<'static>,
-    second: &'a Socket<'static>,
-    remote: SocketAddr,
-    physical: SocketAddr,
-    local: SocketAddr,
-    reconnect_local: SocketAddr,
-    original: Option<Ticket>,
-    ticket: Ticket,
-    changed: Ticket,
-    authority: Option<clients::Authority>,
-    handle: Option<id::Handle<id::Driver<'d>, 1>>,
-    phase: u8,
-    accepted: Vec<u8>,
-    buffer: [u8; 2048],
-    done: &'a mut bool,
-    stop: &'a mut Option<shutdown::Trigger>,
-}
+use std::{num::NonZero, time::Duration};
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-#[coordinate]
-struct TokenRoute<'case, 'input, 'd, 'tls, 'pool> {
+struct TokenRoute<'case, 'd, 'tls, 'pool> {
     #[pin]
     #[app(control)]
-    server: relay::Server<'case, 'd, 'tls, 'pool>,
+    server: endpoint::Endpoint<
+        'd,
+        0,
+        &'case mut relay::Events<'d>,
+        stream::RecvBuffer<'d>,
+        endpoint::Idle,
+        owner::Pooled<'tls, routing::SingleRoute>,
+        endpoint::Native<
+            'd,
+            0,
+            &'case mut relay::Events<'d>,
+            stream::RecvBuffer<'d>,
+            Sealed<'pool>,
+        >,
+    >,
     #[pin]
     #[app(control)]
     client: endpoint::Endpoint<'d, 1, &'case mut Client>,
     #[pin]
     #[app(control)]
     reconnect: endpoint::Endpoint<'d, 2, &'case mut Client>,
-    #[dispatcher(state)]
-    request: &'case mut Request<'input, 'd>,
-    #[dispatcher(schedule)]
-    timeout: clock::Deadline<'d>,
-}
-
-impl<'case, 'input, 'd, 'tls, 'pool> TokenRoute<'case, 'input, 'd, 'tls, 'pool> {
-    fn coordinate(
-        mut this: token_route_coord::Fields<'_, 'case, 'input, 'd, 'tls, 'pool>,
-    ) -> control::Flow {
-        let now = this.step.now();
-        let state = &mut **this.request;
-        if *state.done {
-            return control::Flow::Idle;
-        }
-        assert!(
-            !this.timeout.is_due(now),
-            "token test timed out in phase {}",
-            state.phase
-        );
-        if let Some(authority) = state.authority.take() {
-            state.handle = Some(
-                this.client
-                    .connect(
-                        now,
-                        state.physical,
-                        &authority,
-                        param::Set::default(),
-                        vec![0x61; 8],
-                    )
-                    .expect("client connection"),
-            );
-        }
-        match state.socket.recv_from(&mut state.buffer[Ticket::LEN..]) {
-            Err(native::Error::Syscall(error)) if error.is_block() => {}
-            received => {
-                let (len, from) = received.expect("relay receive");
-                if from == state.reconnect_local {
-                    let packet = &state.buffer[Ticket::LEN..Ticket::LEN + len];
-                    if state.phase == 1 && packet.first().is_some_and(|byte| byte & 0xf0 == 0xc0) {
-                        let mut header = frame::decode::Cursor::new(
-                            packet.get(5..).expect("native Initial prefix"),
-                        );
-                        for _ in 0..2 {
-                            let length = usize::from(header.array::<1>().expect("CID length")[0]);
-                            header.bytes(length, length).expect("native CID");
-                        }
-                        let length = header.varint().expect("native token length");
-                        let token = header.data(length).expect("native token");
-                        assert_eq!(token.len(), 24, "NEW_TOKEN reaches reconnect Initial");
-                        state.accepted = peer::Initial::new(&[0x91; 8], &[0xa1; 8], 0)
-                            .token(token)
-                            .seal(&[0x01])
-                            .expect("token-bearing Initial");
-                        let other = Some(if state.original.is_some() {
-                            state.changed
-                        } else {
-                            state.ticket
-                        });
-                        relay::send(state.socket, state.remote, other, &state.accepted)
-                            .expect("changed ticket send");
-                        relay::send(state.second, state.remote, state.original, &state.accepted)
-                            .expect("changed physical send");
-                        if state.original.is_some() {
-                            relay::send(state.socket, state.remote, None, &state.accepted)
-                                .expect("relay token on direct path");
-                        }
-                        relay::send(
-                            state.socket,
-                            state.remote,
-                            state.original,
-                            &relay::negotiation(),
-                        )
-                        .expect("barrier send");
-                        state.phase = 2;
-                    }
-                } else if from == state.remote {
-                    let packet = &state.buffer[Ticket::LEN..Ticket::LEN + len];
-                    if state.phase == 0 {
-                        let inner = match state.original {
-                            Some(ticket) => packet
-                                .strip_prefix(&ticket.as_bytes()[..])
-                                .expect("original relay ticket"),
-                            None => packet,
-                        };
-                        assert!(!inner.is_empty(), "authenticated handshake response");
-                        assert_eq!(
-                            state
-                                .socket
-                                .send_to(inner, state.local)
-                                .expect("client relay input"),
-                            inner.len(),
-                        );
-                    } else if state.phase == 2 {
-                        let wire = if matches!(packet.first(), Some(0x14 | 0x16)) {
-                            &packet[Ticket::LEN..]
-                        } else {
-                            packet
-                        };
-                        if version::Negotiation::decode(wire).is_ok() {
-                            assert_eq!(
-                                this.server.handler().created.len(),
-                                1,
-                                "changed routes require fresh validation"
-                            );
-                            relay::send(
-                                state.socket,
-                                state.remote,
-                                state.original,
-                                &state.accepted,
-                            )
-                            .expect("same full route");
-                            state.phase = 3;
-                        }
-                    }
-                } else {
-                    assert_eq!(from, state.local);
-                    if state.phase == 0 {
-                        let wire = match state.original {
-                            Some(ticket) => {
-                                state.buffer[..Ticket::LEN].copy_from_slice(ticket.as_bytes());
-                                &state.buffer[..Ticket::LEN + len]
-                            }
-                            None => &state.buffer[Ticket::LEN..Ticket::LEN + len],
-                        };
-                        assert_eq!(
-                            state
-                                .socket
-                                .send_to(wire, state.remote)
-                                .expect("client relay send"),
-                            wire.len(),
-                        );
-                    }
-                }
-            }
-        }
-        if state.phase == 0 {
-            let handle = state.handle.expect("issued client connection");
-            let saved = this
-                .client
-                .with_conn(now, handle, |connection| {
-                    connection.expect("client connection").try_saved()
-                })
-                .expect("saved capability");
-            if let Some(saved) = saved {
-                assert_eq!(this.server.handler().created.len(), 1);
-                if let Err(error) =
-                    this.reconnect
-                        .reconnect(now, Options::default(), saved, routing::Plain)
-                {
-                    panic!("reconnect setup: {:?}", error.error());
-                }
-                state.phase = 1;
-            }
-        }
-        if state.phase == 3 && this.server.handler().created.len() == 2 {
-            let handle = this.server.handler().created[1];
-            let (_, _, view) = this
-                .server
-                .inspect(handle)
-                .expect("accepted token connection");
-            let expected = state
-                .original
-                .map_or(Peer::direct(state.physical), |ticket| {
-                    Peer::relayed(state.physical, ticket)
-                });
-            assert_eq!(view.peer_route(), Some(expected));
-            assert!(
-                view.is_valid(),
-                "NEW_TOKEN validates only its complete route"
-            );
-            assert!(
-                this.server.handler().received.is_empty(),
-                "{:?}",
-                this.server.handler().received
-            );
-            assert_eq!(this.server.handler().certificates, 0);
-            assert_eq!(this.client.handler().certificates, 0);
-            *state.done = true;
-            state
-                .stop
-                .take()
-                .expect("one shutdown")
-                .fire()
-                .expect("shutdown");
-            return control::Flow::Idle;
-        }
-        control::Flow::More
-    }
 }
 
 #[test]
-fn new_token_binds_direct_and_relay_routes() {
+fn binds_token_routes() {
     let key = Key::try_new().expect("ticket key");
     let ticket = key.issue(0, "10.0.0.1:5000".parse().expect("original peer"));
     let changed = key.issue(0, "10.0.0.1:5001".parse().expect("changed peer"));
     for original in [None, Some(ticket)] {
-        let (identity, public) = peer::raw(0x39).expect("server identity");
+        let (identity, public) = common::peer::raw(0x39).expect("server identity");
         let options = Options::builder()
             .retry([0x9a; 32])
             .try_build()
             .expect("Retry policy");
-        let authority =
-            accept::Authority::<0>::new(identity.server().expect("server TLS"), options)
-                .expect("server authority");
-        let pool = servers::Pool::new(authority, NonZero::new(4).expect("handshake capacity"));
+        let auth = accept::Authority::<0>::new(identity.server().expect("server TLS"), options)
+            .expect("server authority");
+        let pool = servers::Pool::new(auth, NonZero::new(4).expect("handshake capacity"));
         let bind = routing::Single::new("127.0.0.1:0".parse().expect("native bind"));
-        let config = endpoint::config::Config {
+        let config = Config {
             max_conns: 4,
             outgoing_capacity: 32,
             outgoing_bytes_capacity: 1200 * 32,
             packet_buffer_slots: 32,
             packet_buffer_bytes: 1200,
-            ..common::retry::ENDPOINT
+            ..ENDPOINT
         };
         let plan = endpoint::Plan::<0, receive::Adaptive>::single(config, &bind)
             .expect("relay endpoint plan");
-        let client =
-            client::Plan::<1>::new(common::retry::BIND, config).expect("first client endpoint");
-        let reconnect =
-            client::Plan::<2>::new(common::retry::BIND, config).expect("reconnect endpoint");
-        let settings = common::retry::Events::settings(
-            64,
-            ((plan.as_ref(), client.as_ref()), reconnect.as_ref()),
-        )
-        .expect("native resources");
+        let client = client::Plan::<1>::new(BIND, config).expect("first client endpoint");
+        let renew = client::Plan::<2>::new(BIND, config).expect("reconnect endpoint");
+        let settings = Events::settings(64, ((&plan, client.as_ref()), renew.as_ref()))
+            .expect("native resources");
         let socket = Socket::bind(([127, 0, 0, 1], 0).into()).expect("relay socket");
         let second = Socket::bind(([127, 0, 0, 1], 0).into()).expect("second relay socket");
         socket.nonblock(true);
         second.nonblock(true);
         let physical = socket.local_addr().expect("relay address");
-        let authority = tls::client(public).expect("client authority");
+        let auth = tls::client(public).expect("client authority");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut stop = Some(stop);
-        let generation = recovery::executor(source, settings);
-        let mut done = false;
+
         let mut teardown =
             recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>(), Id::fixed::<2>()]);
-        let mut native = domain::Teardown::default();
-        let result = generation.run(
-            &mut native,
+        source.run(
+            settings,
             (),
             (),
+            &mut teardown,
             |_, _, core| {
-                let mut relay_events = relay::Events::default();
-                let mut client_events = Client::default();
-                let mut reconnect_events = Client::default();
-                let (server, client, reconnect, timeout) = {
-                    let driver = core.driver();
-                    let timeout = driver
+                let mut events = relay::Events::default();
+                let mut first = Client::default();
+                let mut renewed = Client::default();
+                let (server, client, renew, timeout) = {
+                    let timeout = core
+                        .driver_ref()
                         .clock()
                         .now()
                         .try_add(Duration::from_secs(3))
                         .expect("deadline");
+                    let driver = core.driver();
                     let server = pool::Binding::new(&pool)
-                        .bind_single(bind, &mut relay_events, plan, driver)
+                        .bind_single(bind, &mut events, plan, driver)
                         .expect("single relay endpoint");
                     let client = client
-                        .bind(&mut client_events, driver)
+                        .bind(&mut first, driver)
                         .expect("first native client");
-                    let reconnect = reconnect
-                        .bind(&mut reconnect_events, driver)
+                    let renew = renew
+                        .bind(&mut renewed, driver)
                         .expect("reconnect native client");
-                    (server, client, reconnect, timeout)
+                    (server, client, renew, timeout)
                 };
-                let mut request = Request {
-                    socket: &socket,
-                    second: &second,
-                    remote: server.local_addr(),
-                    physical,
-                    local: client.local_addr(),
-                    reconnect_local: reconnect.local_addr(),
-                    original,
-                    ticket,
-                    changed,
-                    authority: Some(authority),
-                    handle: None,
-                    phase: 0,
-                    accepted: Vec::new(),
-                    buffer: [0; 2048],
-                    done: &mut done,
-                    stop: &mut stop,
-                };
-                let mut finish = session::Completion::new();
-                core.with_quiesce(
-                    &mut finish,
+                let remote = server.local_addr();
+                let local = client.local_addr();
+                let resumed = renew.local_addr();
+                let bound: Bound<Span> = TIMEOUT.into();
+                Session::run_for(
+                    core,
                     TokenRoute {
                         server,
                         client,
-                        reconnect,
-                        request: &mut request,
-                        timeout,
+                        reconnect: renew,
                     },
                     TIMEOUT,
-                    |app| app.run_for(TIMEOUT).map(|_| ()),
+                    |app| {
+                        let handle = loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut ports, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "token connect timed out");
+                                let handle = ports
+                                    .client
+                                    .connect(
+                                        step.now(),
+                                        physical,
+                                        &auth,
+                                        param::Set::default(),
+                                        vec![0x61; 8],
+                                    )
+                                    .expect("client connection");
+                                drop(auth);
+                                let _ = turn.finish()?;
+                                break handle;
+                            }
+                            turn.wait(bound, Duration::ZERO)?;
+                        };
+                        let mut phase = 0;
+                        let mut accepted = Vec::new();
+                        let mut buffer = [0; 2048];
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut ports, step)) = turn.step() {
+                                let now = step.now();
+                                assert!(
+                                    !timeout.is_due(now),
+                                    "token test timed out in phase {}",
+                                    phase
+                                );
+                                match socket.recv_from(&mut buffer[Ticket::LEN..]) {
+                                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
+                                    received => {
+                                        let (len, from) = received.expect("relay receive");
+                                        if from == resumed {
+                                            let packet = &buffer[Ticket::LEN..Ticket::LEN + len];
+                                            if phase == 1
+                                                && packet
+                                                    .first()
+                                                    .is_some_and(|byte| byte & 0xf0 == 0xc0)
+                                            {
+                                                let mut header = Cursor::new(
+                                                    packet.get(5..).expect("native Initial prefix"),
+                                                );
+                                                for _ in 0..2 {
+                                                    let length = usize::from(
+                                                        header.array::<1>().expect("CID length")[0],
+                                                    );
+                                                    header
+                                                        .bytes(length, length)
+                                                        .expect("native CID");
+                                                }
+                                                let length =
+                                                    header.varint().expect("native token length");
+                                                let token =
+                                                    header.data(length).expect("native token");
+                                                assert_eq!(
+                                                    token.len(),
+                                                    24,
+                                                    "NEW_TOKEN reaches reconnect Initial"
+                                                );
+                                                accepted = Initial::new(&[0x91; 8], &[0xa1; 8], 0)
+                                                    .token(token)
+                                                    .seal(&[0x01])
+                                                    .expect("token-bearing Initial");
+                                                let other = Some(if original.is_some() {
+                                                    changed
+                                                } else {
+                                                    ticket
+                                                });
+                                                relay::send(&socket, remote, other, &accepted)
+                                                    .expect("changed ticket send");
+                                                relay::send(&second, remote, original, &accepted)
+                                                    .expect("changed physical send");
+                                                if original.is_some() {
+                                                    relay::send(&socket, remote, None, &accepted)
+                                                        .expect("relay token on direct path");
+                                                }
+                                                relay::send(
+                                                    &socket,
+                                                    remote,
+                                                    original,
+                                                    &relay::NEGOTIATION,
+                                                )
+                                                .expect("barrier send");
+                                                phase = 2;
+                                            }
+                                        } else if from == remote {
+                                            let packet = &buffer[Ticket::LEN..Ticket::LEN + len];
+                                            if phase == 0 {
+                                                let inner = match original {
+                                                    Some(ticket) => packet
+                                                        .strip_prefix(&ticket.as_bytes()[..])
+                                                        .expect("original relay ticket"),
+                                                    None => packet,
+                                                };
+                                                assert!(
+                                                    !inner.is_empty(),
+                                                    "authenticated handshake response"
+                                                );
+                                                assert_eq!(
+                                                    socket
+                                                        .send_to(inner, local)
+                                                        .expect("client relay input"),
+                                                    inner.len(),
+                                                );
+                                            } else if phase == 2 {
+                                                let wire = if matches!(
+                                                    packet.first(),
+                                                    Some(0x14 | 0x16)
+                                                ) {
+                                                    &packet[Ticket::LEN..]
+                                                } else {
+                                                    packet
+                                                };
+                                                if version::Negotiation::decode(wire).is_ok() {
+                                                    assert_eq!(
+                                                        ports.server.handler().created.len(),
+                                                        1,
+                                                        "changed routes require fresh validation"
+                                                    );
+                                                    relay::send(
+                                                        &socket, remote, original, &accepted,
+                                                    )
+                                                    .expect("same full route");
+                                                    phase = 3;
+                                                }
+                                            }
+                                        } else {
+                                            assert_eq!(from, local);
+                                            if phase == 0 {
+                                                let wire = match original {
+                                                    Some(ticket) => {
+                                                        buffer[..Ticket::LEN]
+                                                            .copy_from_slice(ticket.as_bytes());
+                                                        &buffer[..Ticket::LEN + len]
+                                                    }
+                                                    None => &buffer[Ticket::LEN..Ticket::LEN + len],
+                                                };
+                                                assert_eq!(
+                                                    socket
+                                                        .send_to(wire, remote)
+                                                        .expect("client relay send"),
+                                                    wire.len(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if phase == 0 {
+                                    let saved = ports
+                                        .client
+                                        .with_conn(now, handle, |conn| {
+                                            conn.expect("client connection").try_saved()
+                                        })
+                                        .expect("saved capability");
+                                    if let Some(saved) = saved {
+                                        assert_eq!(ports.server.handler().created.len(), 1);
+                                        if let Err(error) = ports.reconnect.reconnect(
+                                            now,
+                                            Options::default(),
+                                            saved,
+                                            routing::Plain,
+                                        ) {
+                                            panic!("reconnect setup: {:?}", error.error());
+                                        }
+                                        phase = 1;
+                                    }
+                                }
+                                if phase == 3 && ports.server.handler().created.len() == 2 {
+                                    let handle = ports.server.handler().created[1];
+                                    let (_, _, view) = ports
+                                        .server
+                                        .inspect(handle)
+                                        .expect("accepted token connection");
+                                    let expected = original
+                                        .map_or(Peer::direct(physical), |ticket| {
+                                            Peer::relayed(physical, ticket)
+                                        });
+                                    assert_eq!(view.peer_route(), Some(expected));
+                                    assert!(
+                                        view.is_valid(),
+                                        "NEW_TOKEN validates only its complete route"
+                                    );
+                                    assert!(
+                                        ports.server.handler().received.is_empty(),
+                                        "{:?}",
+                                        ports.server.handler().received
+                                    );
+                                    assert_eq!(ports.server.handler().certificates, 0);
+                                    assert_eq!(ports.client.handler().certificates, 0);
+                                    stop.fire().expect("shutdown");
+                                    let _ = turn.finish()?;
+                                    break;
+                                }
+                            }
+                            turn.wait(bound, Duration::ZERO)?;
+                        }
+
+                        app.run(TIMEOUT).map(|_| ())
+                    },
                 )
                 .expect("session retirement")
                 .expect("native application");
                 assert!(
-                    relay_events.socket_failures.is_none(),
+                    events.socket_failures.is_none(),
                     "{:?}",
-                    relay_events.socket_failures
+                    events.socket_failures
                 );
-                assert!(
-                    relay_events.received.is_empty(),
-                    "{:?}",
-                    relay_events.received
-                );
-                assert!(
-                    client_events.received.is_none(),
-                    "{:?}",
-                    client_events.received
-                );
-                assert!(
-                    reconnect_events.received.is_none(),
-                    "{:?}",
-                    reconnect_events.received
-                );
+                assert!(events.received.is_empty(), "{:?}", events.received);
+                assert!(first.received.is_none(), "{:?}", first.received);
+                assert!(renewed.received.is_none(), "{:?}", renewed.received);
             },
-            &mut teardown,
+            |result| result.expect("driver retirement"),
         );
-        result
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("driver retirement");
-        assert!(done);
         teardown.verify().expect("native retirement");
     }
 }

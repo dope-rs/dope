@@ -125,7 +125,7 @@ fn stale_ready_is_inert() {
                         seen: &seen,
                     },
                     |mut app| {
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &seen,
@@ -249,7 +249,7 @@ fn close_before_fd_reuse() {
                         count: &count,
                     },
                     |mut app| {
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &count,
@@ -325,7 +325,7 @@ fn close_retires_generation() {
                         count: &count,
                     },
                     |mut app| {
-                        app.drive_for(
+                        app.drive_on(
                             Duration::from_secs(1),
                             Seen {
                                 count: &count,

@@ -153,7 +153,7 @@ fn verified_handshake() {
                     }
                     peer.wait().expect("reap OpenSSL");
                     stop.fire().expect("shutdown");
-                    app.run_for(TIMEOUT).map(|_| ())
+                    app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("session retirement")
                 .expect("native application");

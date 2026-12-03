@@ -568,7 +568,7 @@ fn early_streams_replay_and_ticket_loss() {
                                             .expect("closing expiry wait");
                                     }
                                     stop.fire().expect("terminal amplification shutdown");
-                                    return app.run_for(TIMEOUT).map(|_| ());
+                                    return app.run(TIMEOUT).map(|_| ());
                                 }
                                 loop {
                                     let mut turn = app.turn(bound).expect("blocked control turn");
@@ -652,7 +652,7 @@ fn early_streams_replay_and_ticket_loss() {
                                         .expect("Initial replay accounting wait");
                                 }
                                 stop.fire().expect("early control shutdown");
-                                return app.run_for(TIMEOUT).map(|_| ());
+                                return app.run(TIMEOUT).map(|_| ());
                             }
                             let mut pending_finish = None;
                             let mut received = Vec::new();
@@ -700,7 +700,7 @@ fn early_streams_replay_and_ticket_loss() {
                                             assert_eq!(received, &expected[..early_len]);
                                             let _ = turn.finish().expect("finish early identity turn");
                                             stop.fire().expect("early identity shutdown");
-                                            return app.run_for(TIMEOUT).map(|_| ());
+                                            return app.run(TIMEOUT).map(|_| ());
                                         }
                                         if !resumed || received.len() == early_len {
                                             if let Some(finish) = pending_finish.take() {
@@ -1019,7 +1019,7 @@ fn early_streams_replay_and_ticket_loss() {
                                 assert_eq!(late, if limit.is_some() { &b"late-1rtt"[..] } else { expected });
                             }
                             stop.fire().expect("shutdown");
-                            app.run_for(TIMEOUT).map(|_| ())
+                            app.run(TIMEOUT).map(|_| ())
                         }).expect("native retirement").expect("application");
                         assert!(relay_events.socket_failures.is_none(), "{:?}", relay_events.socket_failures);
                         assert!(relay_events.received.is_empty(), "{:?}", relay_events.received);

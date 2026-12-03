@@ -4,7 +4,6 @@ use std::{
     ptr,
 };
 
-use libc::socklen_t;
 use option::fast;
 
 use crate::{
@@ -50,7 +49,7 @@ pub enum ListeningError {
     Native(Errno),
     #[cfg(target_os = "macos")]
     Length {
-        actual: socklen_t,
+        actual: libc::socklen_t,
     },
 }
 
@@ -286,7 +285,7 @@ impl Setup {
 
 const _: () = assert!(mem::size_of::<Setup>() == 2 * mem::size_of::<u32>());
 
-/// Native socket creation and asynchronous tuning capability.
+/// Native socket creation and synchronous transfer.
 pub trait Socket: errno::Source {
     const MAX_IOVECS: usize;
     type Error;
@@ -342,47 +341,6 @@ pub trait Socket: errno::Source {
         unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }
     }
 
-    /// Makes closing this exclusively owned connection send a reset.
-    fn reset_on_close<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<(), E> {
-        let linger = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        // SAFETY: the live descriptor and complete native value outlive the call.
-        let raw = unsafe {
-            libc::setsockopt(
-                file.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_LINGER,
-                ptr::from_ref(&linger).cast(),
-                mem::size_of_val(&linger) as socklen_t,
-            )
-        };
-        // SAFETY: setsockopt returns zero or -1; errno is captured immediately.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }
-    }
-
-    /// Observes the socket type of one adopted descriptor.
-    fn kind<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<Type, E> {
-        Self::get_option::<{ libc::SO_TYPE }, E>(file).map(Type)
-    }
-
-    /// Whether one adopted descriptor is already listening.
-    fn is_listening(file: BorrowedFd<'_>) -> Result<bool, ListeningError> {
-        let value = Self::get_option::<{ libc::SO_ACCEPTCONN }, Errno>(file)
-            .map_err(ListeningError::Native)?;
-        Ok(value != 0)
-    }
-
-    /// Admits the requested address reuse on one socket.
-    fn set_reuse<E: From<Errno>>(file: BorrowedFd<'_>, reuse: Reuse) -> Result<(), E> {
-        let option = match reuse {
-            Reuse::Address => libc::SO_REUSEADDR,
-            Reuse::Port => libc::SO_REUSEPORT,
-        };
-        Self::set_option(file, libc::SOL_SOCKET, option, &1)
-    }
-
     /// Sends one byte string without raising the termination signal.
     fn send_quiet<'a, E: From<Errno>>(
         file: BorrowedFd<'_>,
@@ -394,51 +352,6 @@ pub trait Socket: errno::Source {
     /// Sends without waiting or raising the termination signal.
     fn send_now<'a, E: From<Errno>>(file: BorrowedFd<'_>, input: &'a [u8]) -> Result<&'a [u8], E> {
         Self::send::<{ libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL }, E>(file, input)
-    }
-
-    fn get_option<const OPTION: libc::c_int, E: From<Errno>>(
-        file: BorrowedFd<'_>,
-    ) -> Result<libc::c_int, E> {
-        const {
-            assert!(
-                OPTION == libc::SO_TYPE
-                    || OPTION == libc::SO_ACCEPTCONN
-                    || OPTION == libc::SO_ERROR
-            );
-        }
-        let mut value = 0;
-        let mut len = mem::size_of::<libc::c_int>() as socklen_t;
-        let raw = unsafe {
-            libc::getsockopt(
-                file.as_raw_fd(),
-                libc::SOL_SOCKET,
-                OPTION,
-                ptr::from_mut(&mut value).cast(),
-                &mut len,
-            )
-        };
-        // SAFETY: getsockopt returns exactly zero or minus one.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }?;
-        Ok(value)
-    }
-
-    fn set_option<E: From<Errno>>(
-        file: BorrowedFd<'_>,
-        level: libc::c_int,
-        option: libc::c_int,
-        value: &libc::c_int,
-    ) -> Result<(), E> {
-        let raw = unsafe {
-            libc::setsockopt(
-                file.as_raw_fd(),
-                level,
-                option,
-                ptr::from_ref(value).cast(),
-                mem::size_of::<libc::c_int>() as socklen_t,
-            )
-        };
-        // SAFETY: setsockopt returns exactly zero or minus one.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }
     }
 
     fn send<'a, const FLAGS: libc::c_int, E: From<Errno>>(

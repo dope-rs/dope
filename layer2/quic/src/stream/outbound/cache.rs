@@ -1,17 +1,10 @@
-use o3::{
-    alloc::{self, VecExt as _},
-    buffer::storage::inline,
-};
-
-use crate::stream::send;
-
 const SLOTS: usize = 2;
 const BYTES: usize = 8 * 1024;
 
 /// Tiny per-connection cache for copied convenience-send allocations.
 /// Ownership-transfer sends remain excluded and release at their terminal boundary.
 pub(crate) struct BufferCache {
-    slots: [Option<Vec<u8>>; SLOTS],
+    pub(crate) slots: [Option<Vec<u8>>; SLOTS],
 }
 
 impl BufferCache {
@@ -21,40 +14,14 @@ impl BufferCache {
         }
     }
 
-    /// Copies bytes into an internal owner, consuming a fitting cached owner
-    /// when one is available.
-    pub(crate) fn copy<'d>(&mut self, bytes: &[u8]) -> Result<send::Buffer<'d>, alloc::Error> {
-        if let Ok(inline) = inline::Bytes::from_slice(bytes) {
-            return Ok(send::Buffer::Inline(inline));
-        }
-
-        let fitting = self
-            .slots
-            .iter_mut()
-            .filter(|slot| {
-                slot.as_ref()
-                    .is_some_and(|buffer| buffer.capacity() >= bytes.len())
-            })
-            .min_by_key(|slot| slot.as_ref().map(Vec::capacity));
-        let mut buffer = match fitting.and_then(Option::take) {
-            Some(buffer) => buffer,
-            None => Vec::try_new(bytes.len())?,
-        };
-        buffer.clear();
-        buffer.extend_from_slice(bytes);
-        Ok(send::Buffer::Copied(send::Copied::new(buffer)))
-    }
-
-    pub(in crate::stream) fn recycle(&mut self, buffer: send::Copied) {
-        let mut buffer = buffer.into_vec();
+    pub(crate) fn recycle(&mut self, buffer: Vec<u8>) {
         let capacity = buffer.capacity();
-        if capacity == 0 || capacity > BYTES || self.resident() + capacity > BYTES {
+        if capacity > BYTES || self.resident() + capacity > BYTES {
             return;
         }
         let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) else {
             return;
         };
-        buffer.clear();
         *slot = Some(buffer);
     }
 

@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use crate::common::manifold::client::assert_reclaimed;
@@ -40,80 +41,104 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn reserves_independently() {
-    dope_test::run(
-        dope_core::driver::settings::Config::for_profile::<dope_manifold::timing::Throughput>(),
-        |(), _, scope| {
-            let queue = queue::mailbox::Domain::<Tcp, (), ()>::try_new(
-                capacity::Count::new(2),
-                &mut scope.driver().storage(),
-            )
-            .expect("attempt source");
-            let ((), alloc) = Tracker::usage(|| {
-                let second = {
-                    let first = queue.try_reserve().expect("first reservation");
-                    let second = queue.try_reserve().expect("independent reservation");
+    {
+        let mut native_reports = dope_test::reclaim::Events(Vec::new());
+        ().run(
+            dope_core::driver::settings::Config::for_profile::<dope_manifold::timing::Throughput>(),
+            (),
+            (),
+            &mut native_reports,
+            |(), _, scope| {
+                let queue = queue::mailbox::Domain::<Tcp, (), ()>::try_new(
+                    capacity::Count::new(2),
+                    &mut scope.driver().storage(),
+                )
+                .expect("attempt source");
+                let ((), alloc) = Tracker::usage(|| {
+                    let second = {
+                        let first = queue.try_reserve().expect("first reservation");
+                        let second = queue.try_reserve().expect("independent reservation");
+                        assert!(!queue.has_room());
+                        assert!(matches!(
+                            queue.try_reserve(),
+                            Err(queue::mailbox::Error::Queue(Vacancy::Full))
+                        ));
+                        drop(first);
+                        second
+                    };
+                    let first = queue.try_reserve().expect("reservation returns capacity");
+                    let second = {
+                        let first = first.start((), Loopback(8994).target());
+                        let second = second.start((), Loopback(8995).target());
+                        drop(first);
+                        second
+                    };
+                    let next = queue.try_reserve().expect("lease returns only its slot");
                     assert!(!queue.has_room());
-                    assert!(matches!(
-                        queue.try_reserve(),
-                        Err(queue::mailbox::Error::Queue(Vacancy::Full))
-                    ));
-                    drop(first);
-                    second
-                };
-                let first = queue.try_reserve().expect("reservation returns capacity");
-                let second = {
-                    let first = first.start((), Loopback(8994).target());
-                    let second = second.start((), Loopback(8995).target());
-                    drop(first);
-                    second
-                };
-                let next = queue.try_reserve().expect("lease returns only its slot");
-                assert!(!queue.has_room());
-                let _ = second.cancel();
-                assert!(queue.has_room());
-                drop(next);
-            });
-            assert_eq!(alloc, (0, 0));
-        },
-    );
+                    let _ = second.cancel();
+                    assert!(queue.has_room());
+                    drop(next);
+                });
+                assert_eq!(alloc, (0, 0));
+            },
+            |native| native.expect("native lifecycle"),
+        );
+        assert!(
+            native_reports.0.is_empty(),
+            "unexpected reclaimed operations: {:?}",
+            native_reports.0
+        );
+    };
 }
 
 #[test]
 fn capacity_mismatch() {
     let audit = Rc::new(Report::default());
     let trace = Rc::new(Trace::default());
-    dope_test::run(
-        dope_core::driver::settings::Config::for_profile::<dope_manifold::timing::Throughput>(),
-        |(), _, scope| {
-            let source = queue::mailbox::Domain::<Tcp, (), ()>::try_new(
-                capacity::Count::new(1),
-                &mut scope.driver().storage(),
-            )
-            .expect("attempt source");
-            let result = engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>>::prepare(
-                Identity,
-                (),
-                dope_manifold::service::bindings::failures::Root,
-                Empty {
-                    audit: Rc::clone(&audit),
-                    trace: Rc::clone(&trace),
-                },
-                &source,
-                dope_manifold::client::side::Disabled,
-                dope_manifold::client::side::Capacities::standard(Capacity::fixed::<2>()),
-                Default::default(),
-                None,
-                scope.driver(),
-            );
-            let (error,) = match result {
-                Err(creation::Error::Attempt(error)) => Some((error,)),
-                _ => None,
-            }
-            .expect("attempt capacity error");
-            assert!((error.requested()) == (capacity::Count::new(2)));
-            assert!((error.available()) == (capacity::Count::new(1)));
-        },
-    );
+    {
+        let mut native_reports = dope_test::reclaim::Events(Vec::new());
+        ().run(
+            dope_core::driver::settings::Config::for_profile::<dope_manifold::timing::Throughput>(),
+            (),
+            (),
+            &mut native_reports,
+            |(), _, scope| {
+                let source = queue::mailbox::Domain::<Tcp, (), ()>::try_new(
+                    capacity::Count::new(1),
+                    &mut scope.driver().storage(),
+                )
+                .expect("attempt source");
+                let result = engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>>::prepare(
+                    Identity,
+                    (),
+                    dope_manifold::service::bindings::failures::Root,
+                    Empty {
+                        audit: Rc::clone(&audit),
+                        trace: Rc::clone(&trace),
+                    },
+                    &source,
+                    dope_manifold::client::side::Disabled,
+                    dope_manifold::client::side::Capacities::standard(Capacity::fixed::<2>()),
+                    Default::default(),
+                    None,
+                    scope.driver(),
+                );
+                let (error,) = match result {
+                    Err(creation::Error::Attempt(error)) => Some((error,)),
+                    _ => None,
+                }
+                .expect("attempt capacity error");
+                assert!((error.requested()) == (capacity::Count::new(2)));
+                assert!((error.available()) == (capacity::Count::new(1)));
+            },
+            |native| native.expect("native lifecycle"),
+        );
+        assert!(
+            native_reports.0.is_empty(),
+            "unexpected reclaimed operations: {:?}",
+            native_reports.0
+        );
+    };
 
     checked(&audit, &trace);
 }
@@ -126,7 +151,7 @@ fn cancel_before_reuse() {
     let trace = Rc::new(Trace::default());
     let audit = Rc::new(Report::default());
 
-    dope_test::run_with(
+    ().run(
         runtime,
         Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(1)),
         (),
@@ -157,8 +182,8 @@ fn cancel_before_reuse() {
                 .expect("connector construction");
 
                 let start = clock::Deadline::from(sess.driver().driver_ref().clock().now());
-                let result = sess.with_at_for(core, start, Duration::from_secs(2), |app| {
-                    let fixed = app.drive_at(start, Cancellation { lease: Some(lease) });
+                let result = Session::run_at(sess, core, start, Duration::from_secs(2), |app| {
+                    let fixed = app.drive_on(start, Cancellation { lease: Some(lease) });
                     let fixed = (fixed).expect("cancellation drive");
                     let () = fixed;
                     assert_eq!(trace.connected.get(), 0);
@@ -181,6 +206,7 @@ fn cancel_before_reuse() {
                 assert!(result.is_ok(), "manual application teardown");
             };
         },
+        |native| native.expect("native lifecycle"),
     );
 
     assert_reclaimed(&reports);
@@ -198,7 +224,7 @@ fn connected_cancel_retires_attempt() {
     let audit = Rc::new(Report::default());
     let trace = Rc::new(Trace::default());
 
-    dope_test::run_with(
+    ().run(
         runtime,
         Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(1)),
         (),
@@ -228,14 +254,14 @@ fn connected_cancel_retires_attempt() {
                     )
                     .expect("connector construction");
 
-                session.with_quiesce(engine, Duration::from_secs(2), |app| {
+                Session::run_for(session, engine, Duration::from_secs(2), |app| {
                     fibers::TEST
                         .try_pause(app, Duration::from_millis(100))
                         .expect("quiet connected peer");
                     assert_eq!(trace.connected.get(), 1);
                     let _ = lease.cancel();
                     assert!(matches!(
-                        app.run_for(Duration::from_millis(100)),
+                        app.run(Duration::from_millis(100)),
                         Err(drive::Error::Timeout)
                     ));
                     assert_eq!(
@@ -247,6 +273,7 @@ fn connected_cancel_retires_attempt() {
             };
             assert!(result.is_ok(), "client teardown");
         },
+        |native| native.expect("native lifecycle"),
     );
     assert!(
         matches!(reports.events(), Ok(events) if events.is_empty()),
@@ -281,89 +308,102 @@ fn timeout_and_shutdown_settle_late_connect() {
             dope_core::driver::settings::Config::for_profile::<dope_manifold::timing::Throughput>();
         let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-        dope_test::run_with(runtime, (), (), &mut reports, |(), _, session| {
-            let source = queue::mailbox::Domain::<Tcp, (), ()>::try_new(
-                capacity::Count::new(1),
-                &mut session.driver().storage(),
-            )
-            .expect("attempt source");
-            let lease = source
-                .try_reserve()
-                .expect("attempt reservation")
-                .start((), StreamTarget::new(&target, Default::default()));
-            {
-                let engine =
-                    engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>>::prepare(
-                        Identity,
-                        (),
-                        dope_manifold::service::bindings::failures::Root,
-                        Empty {
-                            audit: Rc::clone(&audit),
-                            trace: Rc::clone(&trace),
-                        },
-                        &source,
-                        dope_manifold::client::side::Disabled,
-                        dope_manifold::client::side::Capacities::standard(Capacity::fixed::<1>()),
-                        Default::default(),
-                        None,
-                        session.driver(),
-                    )
-                    .expect("client machine");
+        ().run(
+            runtime,
+            (),
+            (),
+            &mut reports,
+            |(), _, session| {
+                let source = queue::mailbox::Domain::<Tcp, (), ()>::try_new(
+                    capacity::Count::new(1),
+                    &mut session.driver().storage(),
+                )
+                .expect("attempt source");
+                let lease = source
+                    .try_reserve()
+                    .expect("attempt reservation")
+                    .start((), StreamTarget::new(&target, Default::default()));
+                {
+                    let engine =
+                        engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>>::prepare(
+                            Identity,
+                            (),
+                            dope_manifold::service::bindings::failures::Root,
+                            Empty {
+                                audit: Rc::clone(&audit),
+                                trace: Rc::clone(&trace),
+                            },
+                            &source,
+                            dope_manifold::client::side::Disabled,
+                            dope_manifold::client::side::Capacities::standard(
+                                Capacity::fixed::<1>(),
+                            ),
+                            Default::default(),
+                            None,
+                            session.driver(),
+                        )
+                        .expect("client machine");
 
-                let start = clock::Deadline::from(session.driver().driver_ref().clock().now());
-                let due = start
-                    .try_add(Throughput::CONNECT_DEADLINE.get())
-                    .expect("connect deadline");
-                let result = session.with_at_for(
-                    Observed {
-                        listener: engine,
-                        state: Rc::clone(&observed),
-                        pending: None,
-                    },
-                    start,
-                    GUARD,
-                    |app| {
-                        app.drive_at_for(start, GUARD, Until(|| observed.intercepted.hits() == 1))
+                    let start = clock::Deadline::from(session.driver().driver_ref().clock().now());
+                    let due = start
+                        .try_add(Throughput::CONNECT_DEADLINE.get())
+                        .expect("connect deadline");
+                    let result = Session::run_at(
+                        session,
+                        Observed {
+                            listener: engine,
+                            state: Rc::clone(&observed),
+                            pending: None,
+                        },
+                        start,
+                        GUARD,
+                        |app| {
+                            app.drive_on(
+                                (start, GUARD),
+                                Until(|| observed.intercepted.hits() == 1),
+                            )
                             .expect("retain connect completion");
-                        if shutdown {
-                            return (None, Some(lease), None);
-                        }
-                        let held = listener
-                            .accept_for(GUARD)
-                            .expect("accept peer")
-                            .expect("native connection succeeded");
-                        app.drive_at_for(due, GUARD, Until(|| true))
-                            .expect("expire held connect");
-                        assert!(app.inspect().get_ref().pending.is_some());
-                        assert!(matches!(
-                            trace.failed.values().as_deref(),
-                            Ok([ConnectFault::ConnectTimeout])
-                        ));
-                        let _ = lease.cancel();
-                        let replacement = source
-                            .try_reserve()
-                            .expect("new unpublished attempt generation");
-                        observed.hold.set(false);
-                        app.drive_at_for(due, GUARD, Until(|| true))
-                            .expect("retire late connect");
-                        assert!(app.inspect().get_ref().pending.is_none());
-                        assert!(
-                            listener
-                                .try_accept()
-                                .expect("no automatic redial")
-                                .is_none()
-                        );
-                        assert!(!source.has_room());
-                        (Some(held), None, Some(replacement))
-                    },
-                );
-                result
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("client teardown");
-            };
-            assert!(source.has_room());
-        });
+                            if shutdown {
+                                return (None, Some(lease), None);
+                            }
+                            let held = listener
+                                .accept_for(GUARD)
+                                .expect("accept peer")
+                                .expect("native connection succeeded");
+                            app.drive_on((due, GUARD), Until(|| true))
+                                .expect("expire held connect");
+                            assert!(app.inspect().get_ref().pending.is_some());
+                            assert!(matches!(
+                                trace.failed.values().as_deref(),
+                                Ok([ConnectFault::ConnectTimeout])
+                            ));
+                            let _ = lease.cancel();
+                            let replacement = source
+                                .try_reserve()
+                                .expect("new unpublished attempt generation");
+                            observed.hold.set(false);
+                            app.drive_on((due, GUARD), Until(|| true))
+                                .expect("retire late connect");
+                            assert!(app.inspect().get_ref().pending.is_none());
+                            assert!(
+                                listener
+                                    .try_accept()
+                                    .expect("no automatic redial")
+                                    .is_none()
+                            );
+                            assert!(!source.has_room());
+                            (Some(held), None, Some(replacement))
+                        },
+                    );
+                    result
+                        .as_ref()
+                        .map_err(|error| error.cause())
+                        .expect("client teardown");
+                };
+                assert!(source.has_room());
+            },
+            |native| native.expect("native lifecycle"),
+        );
         assert!(matches!(
             (shutdown, trace.failed.values().as_deref()),
             (false, Ok([ConnectFault::ConnectTimeout]))

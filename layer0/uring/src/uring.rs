@@ -7,7 +7,7 @@ use dope_sys::{
     Cloexec, Nonblock,
     io::{
         fd::{self, Fd},
-        socket::{Setup, Socket as _, addr},
+        socket::{Setup, Socket as _, addr, option::Source as _},
     },
     thread::{self, Thread},
 };
@@ -26,6 +26,14 @@ use crate::{
 pub struct Uring;
 
 impl Uring {
+    pub fn try_crc32() -> Result<bool, Errno> {
+        if let Some(enabled) = thread::raw::crc32() {
+            return Ok(enabled);
+        }
+        // SAFETY: AArch64 AT_HWCAP is immutable loader data; UAPI HWCAP_CRC32 is bit 7.
+        Ok(unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 7) != 0)
+    }
+
     fn open_with(flags: libc::c_int) -> Result<(OwnedFd, OwnedFd), pipe::Error> {
         let mut fds = [0; 2];
         // SAFETY: fds names writable storage for exactly two descriptors.
@@ -145,15 +153,6 @@ impl kernel::Source for Uring {
     type Code = op::Code;
     type Failure<S: Copy + Eq> = error::Failure<S>;
     type Returned = error::Returned;
-}
-
-#[inline]
-pub fn try_crc32() -> Result<bool, Errno> {
-    if let Some(enabled) = thread::raw::crc32() {
-        return Ok(enabled);
-    }
-    // SAFETY: AArch64 AT_HWCAP is immutable loader data; UAPI HWCAP_CRC32 is bit 7.
-    Ok(unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 7) != 0)
 }
 
 impl Thread for Uring {

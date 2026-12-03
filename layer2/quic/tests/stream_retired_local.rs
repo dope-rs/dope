@@ -1,12 +1,14 @@
 pub mod common;
 
+use dope_quic::conn::stream;
+
 use common::{
     peer::Config,
-    runtime::{gso, relay},
+    runtime::{self, gso, relay},
     suite::{owners::Capture, peers::packet::bytes},
 };
 use dope_quic::{
-    conn::{self, Epoch},
+    conn::Epoch,
     errors::{self, Code},
     stream::send::{self, admit},
     wire::{
@@ -15,34 +17,32 @@ use dope_quic::{
         varint::VarInt,
     },
 };
-use dope_test::harness::peer as native;
+use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
-fn retired_local_stays_done() -> Result<(), common::runtime::Error> {
+fn retired_local_stays_done() -> Result<(), runtime::Error> {
     let config = Config::default();
-    gso::run(
+    gso::Pair::try_run(
         config.try_build().expect("server options"),
         config.try_build().expect("client options"),
         Duration::from_secs(5),
         |app, _, client, bound| {
             let id = loop {
                 let mut turn = app.turn(bound).expect("local stream turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    let id = endpoints
-                        .client
-                        .with_conn(step.now(), client, |connection| {
-                            let mut conn = connection.expect("client access");
-                            let handle = conn.open_handle(Direction::Bidi).expect("local stream");
-                            conn.try_attach(handle).expect("retain binding");
-                            let parts = (send::Buffer::Owned(vec![1]), None, send::Boundary::End);
-                            let admit::Outcome::Admitted(admitted) = conn.try_write(handle, parts)
-                            else {
-                                panic!("local admission");
-                            };
-                            admitted.commit();
-                            handle.id()
-                        });
+                if let Some((mut peers, step)) = turn.step() {
+                    let id = peers.client.with_conn(step.now(), client, |conn| {
+                        let mut conn = conn.expect("client access");
+                        let handle = conn.open_handle(Direction::Bidi).expect("local stream");
+                        conn.try_attach(handle).expect("retain binding");
+                        let parts = (send::Buffer::Owned(vec![1]), None, send::Boundary::End);
+                        let admit::Outcome::Admitted(admitted) = conn.try_write(handle, parts)
+                        else {
+                            panic!("local admission");
+                        };
+                        admitted.commit();
+                        handle.id()
+                    });
                     let _ = turn.finish().expect("finish local stream");
                     break id;
                 }
@@ -51,8 +51,8 @@ fn retired_local_stays_done() -> Result<(), common::runtime::Error> {
             };
             loop {
                 let mut turn = app.turn(bound).expect("FIN acknowledgement turn");
-                if let Some((mut endpoints, step)) = turn.step() {
-                    if endpoints
+                if let Some((mut peers, step)) = turn.step() {
+                    if peers
                         .client
                         .inspect(client)
                         .expect("client")
@@ -60,34 +60,30 @@ fn retired_local_stays_done() -> Result<(), common::runtime::Error> {
                         .is_send_complete(id)
                         .expect("send direction")
                     {
-                        endpoints
-                            .client
-                            .with_conn(step.now(), client, |connection| {
-                                let mut conn = connection.expect("client access");
-                                let handle = conn.resident_handle(id).expect("retained binding");
-                                let send = conn.resolve_send(id).expect("retired send");
-                                assert_eq!(
-                                    conn.send(send, b"late"),
-                                    Err(conn::stream::Error::Discarded(admit::Cause::Retired)),
-                                );
-                                assert_eq!(conn.send(send, &[]), Ok(()));
-                                conn.finish(send).expect("retired finish is inert");
-                                assert!(!conn.view().is_send_open(id).expect("send direction"));
-                                conn.try_prepare(handle).expect("retired send");
-                                let parts =
-                                    (send::Buffer::Owned(vec![2]), None, send::Boundary::End);
-                                let admit::Outcome::Discarded(discarded) =
-                                    conn.try_write(handle, parts)
-                                else {
-                                    panic!("retired stream preserves its discarded owner");
-                                };
-                                assert_eq!(discarded.cause(), admit::Cause::Retired);
-                                discarded.commit();
-                                let mut released = Vec::new();
-                                conn.try_reset(handle, Code::ZERO, &mut Capture(&mut released))
-                                    .expect("retired reset");
-                                assert!(released.is_empty());
-                            });
+                        peers.client.with_conn(step.now(), client, |conn| {
+                            let mut conn = conn.expect("client access");
+                            let handle = conn.resident_handle(id).expect("retained binding");
+                            let send = conn.resolve_send(id).expect("retired send");
+                            assert_eq!(
+                                conn.send(send, b"late"),
+                                Err(stream::Error::Discarded(admit::Cause::Retired)),
+                            );
+                            assert_eq!(conn.send(send, &[]), Ok(()));
+                            conn.finish(send).expect("retired finish is inert");
+                            assert!(!conn.view().is_send_open(id).expect("send direction"));
+                            conn.try_prepare(handle).expect("retired send");
+                            let parts = (send::Buffer::Owned(vec![2]), None, send::Boundary::End);
+                            let admit::Outcome::Discarded(discard) = conn.try_write(handle, parts)
+                            else {
+                                panic!("retired stream preserves its discarded owner");
+                            };
+                            assert_eq!(discard.cause(), admit::Cause::Retired);
+                            discard.commit();
+                            let mut released = Vec::new();
+                            conn.try_reset(handle, Code::ZERO, &mut Capture(&mut released))
+                                .expect("retired reset");
+                            assert!(released.is_empty());
+                        });
                         let _ = turn.finish().expect("finish retired send observation");
                         break;
                     }
@@ -96,14 +92,20 @@ fn retired_local_stays_done() -> Result<(), common::runtime::Error> {
                     .expect("FIN acknowledgement wait");
             }
         },
+        |native| {
+            native
+                .expect("native lifecycle")
+                .expect("endpoint setup")
+                .expect("session retirement")
+        },
     )
 }
 
 #[test]
-fn split_merge_reuse() -> Result<(), common::runtime::Error> {
+fn split_merge_reuse() -> Result<(), runtime::Error> {
     let mut config = Config::new(1 << 20, 1 << 20, 0, 512);
     config.local = Some([0, 512]);
-    gso::run(
+    gso::Pair::try_run(
         config.try_build().expect("server stream capacity"),
         config.try_build().expect("client stream capacity"),
         Duration::from_secs(30),
@@ -112,22 +114,20 @@ fn split_merge_reuse() -> Result<(), common::runtime::Error> {
                 let mut ids = Vec::new();
                 loop {
                     let mut turn = app.turn(bound).expect("stream credit turn");
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        endpoints
-                            .client
-                            .with_conn(step.now(), client, |connection| {
-                                let mut conn = connection.expect("client access");
-                                while ids.len() < 512 {
-                                    let stream = match conn.open_uni() {
-                                        Ok(stream) => stream,
-                                        Err(conn::stream::Error::PeerLimit) => break,
-                                        Err(error) => panic!("stream admission: {error:?}"),
-                                    };
-                                    conn.send(stream, b"x").expect("payload");
-                                    conn.finish(stream).expect("stream FIN");
-                                    ids.push(stream.id());
-                                }
-                            });
+                    if let Some((mut peers, step)) = turn.step() {
+                        peers.client.with_conn(step.now(), client, |conn| {
+                            let mut conn = conn.expect("client access");
+                            while ids.len() < 512 {
+                                let stream = match conn.open_uni() {
+                                    Ok(stream) => stream,
+                                    Err(stream::Error::PeerLimit) => break,
+                                    Err(error) => panic!("stream admission: {error:?}"),
+                                };
+                                conn.send(stream, b"x").expect("payload");
+                                conn.finish(stream).expect("stream FIN");
+                                ids.push(stream.id());
+                            }
+                        });
                         if ids.len() == 512 {
                             let _ = turn.finish().expect("finish stream admission");
                             break;
@@ -138,37 +138,35 @@ fn split_merge_reuse() -> Result<(), common::runtime::Error> {
                 }
                 loop {
                     let mut turn = app.turn(bound).expect("stream FIN turn");
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let (_, _, view) = endpoints.client.inspect(client).expect("client");
+                    if let Some((mut peers, step)) = turn.step() {
+                        let (_, _, view) = peers.client.inspect(client).expect("client");
                         if ids
                             .iter()
                             .all(|&id| view.is_send_complete(id).expect("send direction"))
                         {
-                            endpoints
-                                .server
-                                .with_conn(step.now(), server, |connection| {
-                                    let mut conn = connection.expect("server access");
-                                    for start in [1, 2] {
-                                        for index in
-                                            (start..512).step_by(2).chain((start == 2).then_some(0))
-                                        {
-                                            let recv = conn
-                                                .resolve_recv(ids[index])
-                                                .expect("receive direction");
-                                            let held = conn.hold(recv).expect("completed payload");
-                                            let bytes = held.release(&mut conn);
-                                            assert_eq!(bytes.as_slice(), b"x", "stream {index}");
-                                        }
-                                        for (index, &id) in ids.iter().enumerate() {
-                                            let recv =
-                                                conn.resolve_recv(id).expect("receive direction");
-                                            assert_eq!(
-                                                conn.is_recv_eof(recv),
-                                                start == 2 || index % 2 == 1,
-                                            );
-                                        }
+                            peers.server.with_conn(step.now(), server, |conn| {
+                                let mut conn = conn.expect("server access");
+                                for start in [1, 2] {
+                                    for index in
+                                        (start..512).step_by(2).chain((start == 2).then_some(0))
+                                    {
+                                        let recv = conn
+                                            .resolve_recv(ids[index])
+                                            .expect("receive direction");
+                                        let held = conn.hold(recv).expect("completed payload");
+                                        let bytes = held.release(&mut conn);
+                                        assert_eq!(bytes.as_slice(), b"x", "stream {index}");
                                     }
-                                });
+                                    for (index, &id) in ids.iter().enumerate() {
+                                        let recv =
+                                            conn.resolve_recv(id).expect("receive direction");
+                                        assert_eq!(
+                                            conn.is_recv_eof(recv),
+                                            start == 2 || index % 2 == 1,
+                                        );
+                                    }
+                                }
+                            });
                             let _ = turn.finish().expect("finish stream retirement");
                             break;
                         }
@@ -178,14 +176,20 @@ fn split_merge_reuse() -> Result<(), common::runtime::Error> {
                 }
             }
         },
+        |native| {
+            native
+                .expect("native lifecycle")
+                .expect("endpoint setup")
+                .expect("session retirement")
+        },
     )
 }
 
 #[test]
-fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
+fn held_eof_stays_done() -> Result<(), runtime::Error> {
     let mut config = Config::new(5, 5, 1, 0);
     config.local = Some([0, 0]);
-    relay::run(
+    relay::Events::try_run(
         config.try_build().expect("one receive slot"),
         Duration::from_secs(30),
         |app, peer, socket, remote, handle, buffer, bound| {
@@ -201,8 +205,8 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
                         "{:?}",
                         endpoint.handler().socket_failures,
                     );
-                    let held = endpoint.with_conn(step.now(), handle, |connection| {
-                        let mut conn = connection.expect("server access");
+                    let held = endpoint.with_conn(step.now(), handle, |conn| {
+                        let mut conn = conn.expect("server access");
                         let recv = conn.resolve_recv(id).expect("receive half");
                         let held = conn.hold(recv)?;
                         assert_eq!(held.as_ref(), b"held!");
@@ -221,7 +225,7 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
             };
             loop {
                 match socket.recv_from(buffer) {
-                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                     result => {
                         let (len, from) = result.expect("reply ciphertext");
                         assert_eq!(from, remote);
@@ -264,15 +268,15 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
                     .expect("reply FIN ACK wait");
             }
 
-            let duplicate = peer.next_packet_number();
+            let repeat = peer.next_packet_number();
             let wire = peer
                 .packet(bytes::HELD_FIN)
                 .expect("fresh-number retransmission");
             relay::send(socket, remote, None, &wire).expect("retransmission send");
-            let mut largest_ack = None;
+            let mut max_ack = None;
             loop {
                 match socket.recv_from(buffer) {
-                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                     result => {
                         let (len, from) = result.expect("retransmission ACK ciphertext");
                         assert_eq!(from, remote);
@@ -296,7 +300,7 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
                                         let ranges = cursor
                                             .ranges(count, largest, first)
                                             .expect("ACK ranges");
-                                        largest_ack = largest_ack.max(Some(ranges.largest()));
+                                        max_ack = max_ack.max(Some(ranges.largest()));
                                         if tag == frame::TYPE_ACK_ECN {
                                             for _ in 0..3 {
                                                 cursor.skip().expect("ECN");
@@ -368,9 +372,9 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
                         "{:?}",
                         endpoint.handler().socket_failures,
                     );
-                    if largest_ack == Some(duplicate) {
-                        endpoint.with_conn(step.now(), handle, |connection| {
-                            let mut conn = connection.expect("server access");
+                    if max_ack == Some(repeat) {
+                        endpoint.with_conn(step.now(), handle, |conn| {
+                            let mut conn = conn.expect("server access");
                             let recv = conn.resolve_recv(id).expect("receive half");
                             assert!(conn.hold(recv).is_none());
                             assert!(conn.is_recv_eof(recv));
@@ -385,8 +389,8 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
             let retained = loop {
                 let mut turn = app.turn(bound).expect("held release turn");
                 if let Some((mut endpoint, step)) = turn.step() {
-                    let retained = endpoint.with_conn(step.now(), handle, |connection| {
-                        let mut conn = connection.expect("original server access");
+                    let retained = endpoint.with_conn(step.now(), handle, |conn| {
+                        let mut conn = conn.expect("original server access");
                         let Ok(bytes) = held.release(&mut conn) else {
                             panic!("same connection credit");
                         };
@@ -402,7 +406,7 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
             let mut limits = (None, None);
             loop {
                 match socket.recv_from(buffer) {
-                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                     result => {
                         let (len, from) = result.expect("credit ciphertext");
                         assert_eq!(from, remote);
@@ -532,8 +536,8 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
                         "{:?}",
                         endpoint.handler().socket_failures,
                     );
-                    let bytes = endpoint.with_conn(step.now(), handle, |connection| {
-                        let mut conn = connection.expect("server access");
+                    let bytes = endpoint.with_conn(step.now(), handle, |conn| {
+                        let mut conn = conn.expect("server access");
                         let next = conn
                             .resolve_recv(Id::new(4).expect("next stream"))
                             .expect("receive direction");
@@ -568,7 +572,7 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
             }
             loop {
                 match socket.recv_from(buffer) {
-                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                     result => {
                         let (_, from) = result.expect("terminal ciphertext");
                         assert_eq!(from, remote);
@@ -582,9 +586,7 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
                         endpoint.handler().socket_failures,
                     );
                     assert!(endpoint.handler().received.is_empty());
-                    match endpoint
-                        .with_conn(step.now(), handle, |connection| connection.map(|_| ()))
-                    {
+                    match endpoint.with_conn(step.now(), handle, |conn| conn.map(|_| ())) {
                         Err(errors::Access::InvalidHandle) => {
                             assert_eq!(retained.as_ref(), b"held!");
                             let _ = turn.finish().expect("finish owner survival observation");
@@ -598,6 +600,11 @@ fn held_eof_stays_done() -> Result<(), common::runtime::Error> {
                     .expect("connection retirement wait");
             }
         },
-        |result| result.expect("native driver creation and retirement"),
+        |result| {
+            result
+                .expect("native driver creation and retirement")
+                .expect("endpoint setup")
+                .expect("session retirement")
+        },
     )
 }

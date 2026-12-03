@@ -106,7 +106,7 @@ fn multishot_slot_reuse() {
                             assert!(!driver.ready().has_ready());
                             previous = Some(current);
                             assert_eq!(
-                                app.drive_for(Duration::from_secs(1), Eof(&mut peer))
+                                app.drive_on(Duration::from_secs(1), Eof(&mut peer))
                                     .expect("close progress")
                                     .expect("closed peer"),
                                 0,

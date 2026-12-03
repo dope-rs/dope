@@ -1,9 +1,10 @@
+use dope_manifold::network::connection::egress::{self, exec::Fallible};
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
-use o3::buffer::write::Sink as _;
+use o3::buffer::write::{Sink as _, consume};
 use std::{
     cell::Cell,
     convert, marker,
+    mem::MaybeUninit,
     pin::Pin,
     rc::Rc,
     time::{Duration, Instant},
@@ -13,16 +14,16 @@ use dope_core::{
     driver::{self, route},
     random::Seed,
 };
+use dope_manifold::network::wire::Identity;
+use dope_manifold::network::wire::receive::mode::Disabled;
+use dope_manifold::network::wire::receive::{Chunk, discard};
 use dope_manifold::{
     app::receive::{self, Outcome, limits},
     network::listener::{
-        conn::{self, write, write::error},
+        conn::{self, deadline, write, write::error},
         handler::{self, Application, failures},
     },
 };
-use dope_manifold::network::wire::Identity;
-use dope_manifold::network::wire::receive::{Chunk, discard};
-use dope_manifold::network::wire::receive::mode::Disabled;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident};
 
@@ -44,8 +45,9 @@ pub enum Event<'a> {
     Length(usize),
     Discard(discard::Start),
     Discarded,
-    Deadline(Result<(), conn::deadline::Error>),
+    Deadline(Result<(), deadline::Error>),
     Write(Result<(), error::Admission>),
+    Prefix(consume::Error),
 }
 
 pub struct Discard<F> {
@@ -62,8 +64,8 @@ pub struct Payload<I, F> {
     pub(crate) observe: F,
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
-    Application<'w, 'd, ID> for Discard<F>
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 'd, ID>
+    for Discard<F>
 {
     type Conn = Vec<u8>;
     type Build = convert::Infallible;
@@ -84,7 +86,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
 
     fn timing(&self) -> handler::Timing {
         match self.finish {
-            Finish::Timeout(_) => handler::Timing::timeout(Duration::from_millis(100)),
+            Finish::Timeout(_) => handler::Timing::Timeout(Duration::from_millis(100)),
             Finish::Prefix(_) | Finish::Eof(_) => handler::Timing::default(),
         }
     }
@@ -101,12 +103,13 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
         handler::Timeout::CloseAfter
     }
 
-    fn can_receive(
+    fn is_blocked(
         self: Pin<&Self>,
         state: &Vec<u8>,
         _: conn::Ref<'_, 'w, 'd, ID, Identity>,
+        pending: egress::Pending,
     ) -> bool {
-        !state.is_empty()
+        matches!(pending, egress::Pending::Present) && state.is_empty()
     }
 
     fn discarded(
@@ -118,11 +121,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
         (self.observe)(Event::Discarded);
     }
 
-    fn close(
-        self: Pin<&mut Self>,
-        _: &mut Vec<u8>,
-        _: conn::Id<'d, ID>,
-    ) {
+    fn close(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Id<'d, ID>) {
         let this = self.as_ref().get_ref();
         if let Finish::Prefix(closed) | Finish::Eof(closed) = &this.finish {
             closed.set(Some(Instant::now()));
@@ -130,20 +129,29 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
         this.gate.hit();
     }
 
-    fn retired(
-        self: Pin<&mut Self>,
-        _: &mut Vec<u8>,
-        _: conn::Retired<'_, 'd, ID>,
-    ) {
+    fn retired(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Retired<'_, 'd, ID>) {
         self.as_ref().get_ref().retired.hit();
     }
 
     fn receive<'call, R: TryRetain>(
-        self: Pin<&mut Self>, state: &mut Vec<u8>,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
-        chunk: R, driver: &mut driver::Local<'d>,
+        self: Pin<&mut Self>,
+        state: &mut Vec<u8>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
+        chunk: R,
+        driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         let this = self.as_ref().get_ref();
         let finish = &this.finish;
         let observe = &this.observe;
@@ -153,10 +161,13 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
         }
         observe(Event::Request(chunk));
         state.extend_from_slice(chunk);
-        let mut output_slot = std::mem::MaybeUninit::uninit();
-        let result = match conn.try_prefix(driver, &mut output_slot) {
+        let mut slot = MaybeUninit::uninit();
+        let result = match conn.try_prefix(driver, &mut slot) {
             Ok(mut output) => {
-                output.get_mut().header().write_slice(ACK).unwrap();
+                if let Err(cause) = output.get_mut().header().write_slice(ACK) {
+                    observe(Event::Prefix(cause));
+                    return Outcome::Failed(receive::Failure::Contract);
+                }
                 write::Output::finish(output, write::End::Open);
                 Ok(())
             }
@@ -174,8 +185,8 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
-    Application<'w, 'd, ID> for Payload<receive::Borrowed, F>
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 'd, ID>
+    for Payload<receive::Borrowed, F>
 {
     type Conn = Vec<u8>;
     type Build = convert::Infallible;
@@ -197,7 +208,16 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     fn accept(
         self: Pin<&mut Self>,
         _: &mut Vec<u8>,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
     ) -> Outcome {
         (self.observe)(Event::Discard(conn.discard(PREFIX_LENGTH)));
         Outcome::Continue
@@ -207,29 +227,36 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
         self.as_ref().get_ref().gate.hit();
     }
 
-    fn retired(
-        self: Pin<&mut Self>,
-        _: &mut Vec<u8>,
-        _: conn::Retired<'_, 'd, ID>,
-    ) {
+    fn retired(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Retired<'_, 'd, ID>) {
         self.as_ref().get_ref().retired.hit();
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Vec<u8>,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         let this = self.as_ref().get_ref();
         reply(&this.observe, state, conn, chunk.as_ref(), driver)
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
-    Application<'w, 'd, ID> for Payload<receive::Owned, F>
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 'd, ID>
+    for Payload<receive::Owned, F>
 {
     type Conn = Vec<u8>;
     type Build = convert::Infallible;
@@ -252,7 +279,16 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     fn accept(
         self: Pin<&mut Self>,
         _: &mut Vec<u8>,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
     ) -> Outcome {
         (self.observe)(Event::Discard(conn.discard(PREFIX_LENGTH)));
         Outcome::Continue
@@ -262,22 +298,29 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
         self.as_ref().get_ref().gate.hit();
     }
 
-    fn retired(
-        self: Pin<&mut Self>,
-        _: &mut Vec<u8>,
-        _: conn::Retired<'_, 'd, ID>,
-    ) {
+    fn retired(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Retired<'_, 'd, ID>) {
         self.as_ref().get_ref().retired.hit();
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Vec<u8>,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         chunk: Chunk<'w, 'd, Identity, Disabled>,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         let this = self.as_ref().get_ref();
         reply(&this.observe, state, conn, chunk.as_ref(), driver)
     }
@@ -286,7 +329,16 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
 fn reply<'w, 'd: 'w, ID: route::Identity>(
     observe: &impl for<'a> Fn(Event<'a>),
     state: &mut Vec<u8>,
-    mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+    mut conn: conn::Ctx<
+        '_,
+        'w,
+        'd,
+        ID,
+        Identity,
+        storage::Shared<resident::State<'d>>,
+        (),
+        Fallible,
+    >,
     chunk: &[u8],
     driver: &mut driver::Local<'d>,
 ) -> Outcome {
@@ -295,12 +347,15 @@ fn reply<'w, 'd: 'w, ID: route::Identity>(
     if state.len() != PAYLOAD.len() {
         return Outcome::Continue;
     }
-    let mut output_slot = std::mem::MaybeUninit::uninit();
-    let result = match conn.try_prefix(driver, &mut output_slot) {
+    let mut slot = MaybeUninit::uninit();
+    let result = match conn.try_prefix(driver, &mut slot) {
         Ok(mut output) => {
             let mut prefix = output.get_mut().header();
             observe(Event::Length(state.len()));
-            prefix.write_slice(PAYLOAD).unwrap();
+            if let Err(cause) = prefix.write_slice(PAYLOAD) {
+                observe(Event::Prefix(cause));
+                return Outcome::Failed(receive::Failure::Contract);
+            }
             write::Output::finish(output, write::End::Open);
             Ok(())
         }

@@ -144,7 +144,7 @@ fn retains_scalar_failure() {
                     timeout,
                 },
                 TIMEOUT,
-                |app| app.run_for(TIMEOUT).map(|_| ()),
+                |app| app.run(TIMEOUT).map(|_| ()),
             )
             .expect("session completion")
             .expect("application completion");

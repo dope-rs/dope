@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{net, num::NonZero, time::Duration};
@@ -13,7 +14,7 @@ use common::{
 use dope_core::driver::route::{
     Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts,
 };
-use dope_manifold::network::datagram::{plan, plan::Config};
+use dope_manifold::network::datagram::{group::Plan, plan, plan::Config};
 use dope_test::{
     fibers,
     harness::signals::{Gate, Progress as _},
@@ -30,50 +31,54 @@ fn charges_complete_slot() {
     let bytes = config.receive().buffer_len();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
-        let config = Config::new(1, bytes.into_nonzero().get() as usize - 1, 1)
-            .expect("valid send bounds rejected");
-        let sender =
-            net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind failed");
-        let client = sender.local_addr().expect("sender address");
-        let endpoint = {
-            let driver = session.driver();
-            let plan = dope_manifold::network::datagram::group::plan::Plan::<KeyTag<0>>::try_new(
-                config,
-                NonZero::<u32>::MIN,
-            )
-            .expect("one socket");
-            group::Handler::bind(
-                plan,
-                (net::Ipv4Addr::LOCALHOST, 0).into(),
-                (net::Ipv4Addr::LOCALHOST, 0).into(),
-                group::State {
-                    client,
-                    upstream: client,
-                    received: Gate::new(),
-                },
-                group::Case::Budget {
-                    rejected: rejected.clone(),
-                },
-                Gate::new(),
-                Gate::new(),
-                driver,
-            )
-            .expect("endpoint bind failed")
-        };
-        let addr = endpoint.local_addr(SlotIndex::ZERO).expect("listener");
-        assert!(matches!(sender.send_to(&[], addr), Ok(0)));
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let config = Config::new(1, bytes.into_nonzero().get() as usize - 1, 1)
+                .expect("valid send bounds rejected");
+            let sender =
+                net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind failed");
+            let client = sender.local_addr().expect("sender address");
+            let endpoint = {
+                let driver = session.driver();
+                let plan =
+                    Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN).expect("one socket");
+                group::Handler::bind(
+                    plan,
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    group::State {
+                        client,
+                        upstream: client,
+                        received: Gate::new(),
+                    },
+                    group::Case::Budget {
+                        rejected: rejected.clone(),
+                    },
+                    Gate::new(),
+                    Gate::new(),
+                    driver,
+                )
+                .expect("endpoint bind failed")
+            };
+            let addr = endpoint.local_addr(SlotIndex::ZERO).expect("listener");
+            assert!(matches!(sender.send_to(&[], addr), Ok(0)));
 
-        let outcome = session.with_quiesce(endpoint, Duration::from_secs(2), |app| {
-            assert_eq!(
-                fibers::TEST
-                    .try_wait(app, &rejected, 1)
-                    .expect("progress wait"),
-                fibers::Wait::Reached
-            );
-        });
-        assert!(outcome.is_ok(), "application teardown");
-    });
+            let outcome = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+                assert_eq!(
+                    fibers::TEST
+                        .try_wait(app, &rejected, 1)
+                        .expect("progress wait"),
+                    fibers::Wait::Reached
+                );
+            });
+            assert!(outcome.is_ok(), "application teardown");
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert!(
         reports
             .matches_one(&Receive::<KeyTag<0>>(Parts::new(
@@ -103,37 +108,44 @@ fn completion_releases() {
     let config = scenario::quic::<4096, 2048>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
-        let config = Config::new(2, bytes, 2).expect("send bounds must be valid");
-        let endpoint = {
-            let driver = session.driver();
-            let plan = plan::Plan::<KeyTag<0>>::new(config)
-                .prepare(driver)
-                .expect("endpoint preparation failed");
-            handler::Handler::bind(
-                plan,
-                (net::Ipv4Addr::LOCALHOST, 0).into(),
-                handler::State::Capacity(Capacity {
-                    addr,
-                    stage: Stage::Initial(first, second),
-                    released: released.clone(),
-                    received: received.clone(),
-                }),
-                driver,
-            )
-            .expect("endpoint bind failed")
-        };
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let config = Config::new(2, bytes, 2).expect("send bounds must be valid");
+            let endpoint = {
+                let driver = session.driver();
+                let plan = plan::Plan::<KeyTag<0>>::new(config)
+                    .prepare(driver)
+                    .expect("endpoint preparation failed");
+                handler::Handler::bind(
+                    plan,
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    handler::State::Capacity(Capacity {
+                        addr,
+                        stage: Stage::Initial(first, second),
+                        released: released.clone(),
+                        received: received.clone(),
+                    }),
+                    driver,
+                )
+                .expect("endpoint bind failed")
+            };
 
-        let outcome = session.with_quiesce(endpoint, Duration::from_secs(2), |app| {
-            assert_eq!(
-                fibers::TEST
-                    .try_wait(app, &released, 1)
-                    .expect("progress wait"),
-                fibers::Wait::Reached
-            );
-        });
-        assert!(outcome.is_ok(), "application teardown");
-    });
+            let outcome = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+                assert_eq!(
+                    fibers::TEST
+                        .try_wait(app, &released, 1)
+                        .expect("progress wait"),
+                    fibers::Wait::Reached
+                );
+            });
+            assert!(outcome.is_ok(), "application teardown");
+        },
+        |native| native.expect("native lifecycle"),
+    );
     assert!(
         reports
             .matches_one(&Receive::<KeyTag<0>>(Parts::new(

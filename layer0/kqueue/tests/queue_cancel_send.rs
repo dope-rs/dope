@@ -20,7 +20,7 @@ use dope_sys::{
             ready::{self, Poll as _},
             retry::{self, Entry as _, Occupied as _, State as _, raw::Write as _},
         },
-        socket::{self, Prepare as _, Socket as _, msg, raw::Open as _},
+        socket::{self, Prepare as _, Socket as _, msg, option::Source as _, raw::Open as _},
     },
     table::{
         Files as _,
@@ -44,10 +44,10 @@ type File = <Pending as retry::Entry>::File;
 type Retry<'a> = <Kqueue as retry::Source>::Retry<'a, Context, Write, Poll>;
 
 #[test]
-fn adopted_child_send_keeps_error() {
+fn adopted_send_error() {
     use retry::raw::Send as _;
 
-    let name = "adopted_child_send_keeps_error";
+    let name = "adopted_send_error";
     if env::var_os("O3_TEST_CHILD").as_deref() != Some(OsStr::new(name)) {
         let output = Command::new(env::current_exe().expect("test executable"))
             .args([name, "--exact"])
@@ -69,8 +69,8 @@ fn adopted_child_send_keeps_error() {
         net::TcpStream::connect(listener.local_addr().expect("address")).expect("prequeued peer");
     let listener = Kqueue::adopt(listener.into()).expect("adopt listener");
     let accepted = listener.accept(None).expect("accept prequeued peer");
-    let mut suppressed: libc::c_int = 1;
-    let mut len = mem::size_of_val(&suppressed) as libc::socklen_t;
+    let mut enabled: libc::c_int = 1;
+    let mut len = mem::size_of_val(&enabled) as libc::socklen_t;
     // SAFETY: the owned descriptor and complete scalar output outlive this query.
     assert_eq!(
         unsafe {
@@ -78,13 +78,13 @@ fn adopted_child_send_keeps_error() {
                 accepted.as_fd().as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_NOSIGPIPE,
-                ptr::from_mut(&mut suppressed).cast(),
+                ptr::from_mut(&mut enabled).cast(),
                 &mut len,
             )
         },
         0,
     );
-    assert_eq!(suppressed, 0);
+    assert_eq!(enabled, 0);
     Kqueue::shutdown::<Errno>(accepted.as_fd(), socket::How::WRITE).expect("close send half");
     let input = [msg::Iovec::from_slice(b"x")];
     let mut message = msg::Header::new();

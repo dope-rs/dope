@@ -163,19 +163,19 @@ where
         while let Some(first) = order.first() {
             let id = records.frames.get(*first).id();
             let (indices, rest) = order.split_while(|index| records.frames.get(*index).id() == id);
-            state
-                .copy_receive(
-                    record::Group {
-                        id,
-                        indices,
-                        frames: records.frames,
-                    },
-                    &mut work.segments,
-                    &mut work.parts,
-                    body,
-                    &mut writer,
-                )
-                .map_err(detail::Preparation::Copy)?;
+            (record::Group {
+                id,
+                indices,
+                frames: records.frames,
+            })
+            .copy(
+                state,
+                &mut work.segments,
+                &mut work.parts,
+                body,
+                &mut writer,
+            )
+            .map_err(detail::Preparation::Copy)?;
             order = rest;
         }
         writer

@@ -1,3 +1,4 @@
+use dope_core::executor::Build as _;
 pub mod common;
 
 use common::manifold::listener::reached;
@@ -18,7 +19,6 @@ use common::manifold::listener::defer::{
 use dope_core::executor::session::Completion;
 use dope_core::{
     driver::{
-        life::creation,
         route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
         settings::claim::Needs,
     },
@@ -67,10 +67,11 @@ fn reports_early_frames() {
     let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     let mut completion = Completion::new();
 
-    creation::try_run(
+    ().run(
         runtime,
         (),
         (),
+        &mut reports,
         |(), _, core| {
             let config = config::Prepared {
                 connections: Capacity::fixed::<16>(),
@@ -136,12 +137,8 @@ fn reports_early_frames() {
             })
             .expect("application lifecycle");
         },
-        &mut reports,
         |result| {
-            result
-                .as_ref()
-                .map_err(creation::Error::cause)
-                .expect("native lifecycle");
+            result.expect("native lifecycle");
         },
     );
     crate::common::manifold::client::assert_reclaimed(&reports);
@@ -161,10 +158,11 @@ fn recycle_resumes_waiter() {
     let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     let mut completion = Completion::new();
 
-    creation::try_run(
+    ().run(
         runtime,
         (),
         (),
+        &mut reports,
         |(), _, core| {
             let config = config::Prepared {
                 connections: Capacity::fixed::<4>(),
@@ -282,12 +280,8 @@ fn recycle_resumes_waiter() {
             })
             .expect("application lifecycle");
         },
-        &mut reports,
         |result| {
-            result
-                .as_ref()
-                .map_err(creation::Error::cause)
-                .expect("native lifecycle");
+            result.expect("native lifecycle");
         },
     );
     crate::common::manifold::client::assert_reclaimed(&reports);

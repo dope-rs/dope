@@ -7,26 +7,26 @@ use std::{
 };
 
 use crate::{
+    Errno,
     dope_sys::thread::signal::Signal as _,
     driver::{
-        life::{creation, domain},
+        Driver,
+        life::domain,
         schedule::ready::wake::{self, store::Slot},
         settings,
     },
     executor::{
-        self, create,
+        self,
         drive::{self, clock},
         root, session,
     },
     platform::signal,
 };
 
-pub type Error = <signal::Source<'static> as crate::dope_sys::thread::signal::Signal>::Error;
-
 /// Owns the process signal across executor generations.
 pub struct Signal<'process> {
     source: signal::Source<'process>,
-    result: Cell<Option<Result<(), Error>>>,
+    result: Cell<Option<Result<(), Errno>>>,
 }
 
 impl<'process> Signal<'process> {
@@ -37,7 +37,7 @@ impl<'process> Signal<'process> {
         }
     }
 
-    pub fn result(&self) -> Option<Result<(), Error>> {
+    pub fn result(&self) -> Option<Result<(), Errno>> {
         self.result.get()
     }
 }
@@ -50,6 +50,11 @@ impl fd::AsFd for Signal<'_> {
 
 impl executor::Startup for &mut Signal<'_> {
     type Error = Infallible;
+    type Target = Infallible;
+
+    fn failed(target: &Self::Target) {
+        match *target {}
+    }
 
     fn observed(&self, _request: executor::Requested<Self>) -> ControlFlow<()> {
         if self.result.get().is_none() {
@@ -59,46 +64,27 @@ impl executor::Startup for &mut Signal<'_> {
     }
 }
 
-impl<Q: executor::Startup> executor::Startup<Q> for (&Q, &Slot<'_>) {
-    type Error = Q::Error;
-    const INTEREST: crate::dope_sys::engine::register::Interest = Q::INTEREST;
-
-    fn installed(&self) -> Result<(), Self::Error> {
-        self.0.installed()
-    }
-
-    fn observed(&self, request: executor::Requested<Q>) -> ControlFlow<()> {
-        let _ = self.0.observed(request);
-        self.1.wake_once();
-        ControlFlow::Continue(())
-    }
-
-    fn failed(&self) {
-        self.0.failed();
-    }
-}
-
 impl<'source, 'process> executor::Build for &'source mut Signal<'process> {
     type Shutdown = Self;
 
     fn try_build(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self>, create::Error> {
-        domain::Generation::new(creation::try_driver(config)?)
+    ) -> Result<domain::Generation<Self>, executor::Error> {
+        domain::Generation::new(Driver::try_new(config)?)
             .poll(self, <Self as executor::Startup>::INTEREST)
-            .map_err(create::Error::from)
+            .map_err(executor::Error::from)
     }
 }
 
 /// One reborrowable waiter inside its live application.
 pub struct Wait<'signal, 'd> {
-    result: &'signal Cell<Option<Result<(), Error>>>,
+    result: &'signal Cell<Option<Result<(), Errno>>>,
     wake: &'signal Slot<'d>,
 }
 
 impl<'d> Wait<'_, 'd> {
-    pub fn poll(&mut self, wake: wake::Waker<'d>) -> Poll<Result<(), Error>> {
+    pub fn poll(&mut self, wake: wake::Waker<'d>) -> Poll<Result<(), Errno>> {
         match self.result.get() {
             Some(result) => Poll::Ready(result),
             None => {
@@ -116,25 +102,22 @@ pub struct App<'signal, 'app, 'env: 'd, 'd: 'app, D: executor::raw::Layout<'d>, 
 }
 
 impl<'app, 'env: 'd, 'd: 'app, 'source, 'process, D, Report: crate::io::Report>
-    session::App<'app, 'env, 'd, D, Report, &'source mut Signal<'process>>
+    App<'_, 'app, 'env, 'd, D, Report, &'source mut Signal<'process>>
 where
     D: executor::raw::App<'d>,
 {
-    pub fn with_signal<R>(
-        &mut self,
+    pub fn with<R>(
+        app: &mut session::App<'app, 'env, 'd, D, Report, &'source mut Signal<'process>>,
         run: impl for<'signal> FnOnce(
             App<'signal, 'app, 'env, 'd, D, Report, &'source mut Signal<'process>>,
             Wait<'signal, 'd>,
         ) -> R,
     ) -> R {
         let wake = Slot::empty();
-        let source = self.core.source;
+        let source = app.core.source;
         let result = &source.result;
         run(
-            App {
-                app: self,
-                wake: &wake,
-            },
+            App { app, wake: &wake },
             Wait {
                 result,
                 wake: &wake,
@@ -155,7 +138,8 @@ where
     {
         let source = self.app.core.source;
         self.app
-            .drive_with(clock::wall(), root, &(source, self.wake))
+            .poll_root(clock::wall(), root, &(source, self.wake))?
+            .complete()
     }
 }
 

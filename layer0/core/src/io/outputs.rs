@@ -8,9 +8,10 @@ use crate::{
     io::{
         Event, event,
         event::{
+            Entry,
             batch::Flow,
             file::{open, read, sync, write},
-            net::{accept, connect, send, socket},
+            net::{accept, connect, socket},
         },
         fd::{
             domain,
@@ -86,7 +87,7 @@ pub(crate) fn sent<'d>(
     token: route::Erased<'d, kind::Send>,
     outcome: Result<transfer::Len, Errno>,
 ) -> Event<'d> {
-    Event(event::Kind::Send(send::Completion::new(token, outcome)))
+    Event(event::Kind::Send(Entry::new(token, outcome)))
 }
 
 pub(crate) fn connected<'d>(

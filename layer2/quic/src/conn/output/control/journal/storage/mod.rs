@@ -6,7 +6,13 @@ use crate::conn::{
     output::{control, delivery},
 };
 use control::{journal::Error, owner, revision};
-use o3::depot::{self, arena::slab::key::Generation, capacity::Count, queue::links};
+use o3::depot::{
+    self,
+    arena::slab::key::{Generation, Handle, Parts},
+    capacity::Count,
+    index::Initialized,
+    queue::links,
+};
 use std::num::NonZero;
 
 #[derive(Clone, Copy)]
@@ -42,7 +48,7 @@ pub(in crate::conn::output::control) struct Flight {
     pub(in crate::conn::output::control) round: u32,
 }
 
-pub(in crate::conn::output::control) struct Set {
+pub(in crate::conn) struct Set {
     slots: compact::raw::Core<Slot, Generation<{ owner::MAX }>>,
     limit: Count,
     pub(in crate::conn::output::control) bits: u16,
@@ -72,11 +78,11 @@ impl Set {
         }
     }
 
-    pub(in crate::conn::output::control) fn available(&self) -> Count {
+    pub(in crate::conn) fn available(&self) -> Count {
         self.slots.available()
     }
 
-    pub(in crate::conn::output::control) fn bytes(&self) -> usize {
+    pub(in crate::conn) fn bytes(&self) -> usize {
         self.slots.capacity().get()
             * compact::raw::Core::<Slot, Generation<{ owner::MAX }>>::SLOT_SIZE
     }
@@ -103,7 +109,7 @@ impl Set {
         Ok(())
     }
 
-    pub(in crate::conn::output::control) fn try_insert<Kind>(
+    pub(in crate::conn) fn try_insert<Kind>(
         &mut self,
         record: delivery::Control,
     ) -> Result<owner::Key<Kind>, control::Admission> {
@@ -112,10 +118,7 @@ impl Set {
         Ok(unsafe { raw::insert(self, record) })
     }
 
-    pub(in crate::conn::output::control) fn remove<Kind>(
-        &mut self,
-        owner: &mut Option<owner::Key<Kind>>,
-    ) {
+    pub(in crate::conn) fn remove<Kind>(&mut self, owner: &mut Option<owner::Key<Kind>>) {
         let Some(owner) = owner.take() else {
             return;
         };
@@ -130,7 +133,7 @@ impl Set {
         unsafe { raw::remove_at(self, index, lane, status) };
     }
 
-    pub(in crate::conn::output::control) fn revise<Kind>(
+    pub(in crate::conn) fn revise<Kind>(
         &mut self,
         owner: &mut Option<owner::Key<Kind>>,
         record: delivery::Control,
@@ -160,7 +163,7 @@ impl Set {
         Ok(())
     }
 
-    pub(in crate::conn::output::control) fn try_queue<Kind>(
+    pub(in crate::conn) fn try_queue<Kind>(
         &mut self,
         owner: &mut Option<owner::Key<Kind>>,
         record: delivery::Control,
@@ -171,5 +174,58 @@ impl Set {
         self.try_reserve(Count::new(action.admission()))?;
         action.commit(self, record, owner);
         Ok(())
+    }
+
+    pub(in crate::conn) fn clear<Kind>(&mut self, signal: &mut owner::Signal<Kind>) {
+        let mut owner = signal.owner();
+        self.remove(&mut owner);
+        signal.clear();
+    }
+
+    pub(in crate::conn) fn is_queued<K>(&self, owner: Option<owner::Key<K>>) -> bool {
+        self.entry(owner)
+            .is_some_and(|entry| matches!(entry.status, Status::Queued))
+    }
+
+    pub(in crate::conn) fn is_empty(&self) -> bool {
+        self.bits == 0
+    }
+
+    pub(in crate::conn) fn has_sendable(&self) -> bool {
+        self.ready_bits & (control::PREFIX | control::SUFFIX) != 0
+    }
+
+    pub(in crate::conn) fn can_queue<K>(&self, key: Option<owner::Key<K>>) -> bool {
+        match key {
+            None => self.available().raw() != 0,
+            Some(owner) => self.is_queued(Some(owner)),
+        }
+    }
+
+    pub(in crate::conn) fn arm(&mut self) {
+        let flight = &mut self.flight;
+        let cycle = flight.round;
+        let next = if let Some(next) = cycle.checked_add(1) {
+            next
+        } else {
+            for index in 0..self.slots.initialized().raw() {
+                let Some((epoch, _)) = self.slots.entry_at(index) else {
+                    continue;
+                };
+                let key =
+                    Handle::<control::Tag, { owner::MAX }>::from_parts(Parts::new(index, epoch));
+                let mut live =
+                    unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&mut self.slots, key)) };
+                if let Status::InFlight {
+                    probe_round: round, ..
+                } = &mut compact::raw::write(&mut live).status
+                {
+                    *round = 0;
+                }
+            }
+            1
+        };
+        flight.round = next;
+        flight.cursor = flight.chain.first();
     }
 }

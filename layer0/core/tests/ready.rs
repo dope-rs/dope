@@ -119,7 +119,7 @@ fn preserves_sparse_rounds() {
                                 slot.activate();
                             }
                             let (_, usage) = Tracker::usage(|| {
-                                app.drive_for(
+                                app.drive_on(
                                     Duration::from_secs(5),
                                     Seen {
                                         count: &count,

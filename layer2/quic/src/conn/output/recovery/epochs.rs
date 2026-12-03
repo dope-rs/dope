@@ -1,7 +1,6 @@
 use crate::{
     conn::{self, output, wire::tls},
     proto::recovery::numbers,
-    stream,
 };
 #[derive(Clone, Copy, Default)]
 pub(in crate::conn) enum Discarded {
@@ -33,7 +32,7 @@ pub(in crate::conn) fn discard<const DOMAIN: u8>(
     *epoch.bind_mut(&mut egress.recovery.spaces) = numbers::PnSpace::default();
 }
 
-fn drain<const DOMAIN: u8>(
+pub(in crate::conn) fn drain<const DOMAIN: u8>(
     egress: &mut output::Egress,
     handshake: &tls::Handshake<DOMAIN>,
     epoch: conn::Epoch,
@@ -52,24 +51,4 @@ fn drain<const DOMAIN: u8>(
         recovery.probe.epoch = None;
     }
     recovery.packet_journals.discard(epoch);
-}
-
-impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
-    conn::Machine<'d, DOMAIN, B, TRACKED>
-{
-    pub(in crate::conn) fn discard_epoch(&mut self, epoch: conn::Epoch) {
-        discard(&mut self.egress, &mut self.handshake, epoch);
-        self.receive.packet_numbers.discard(epoch);
-        self.receive.crypto.discard(epoch);
-    }
-
-    pub(in crate::conn) fn retry_epoch(&mut self) {
-        drain(&mut self.egress, &self.handshake, conn::Epoch::Initial);
-        self.handshake.crypto.retry();
-        let space = conn::Epoch::Initial.bind_mut(&mut self.egress.recovery.spaces);
-        space.largest_acked = None;
-        space.time_of_last_ack_eliciting = None;
-        self.receive.packet_numbers.discard(conn::Epoch::Initial);
-        self.receive.crypto.discard(conn::Epoch::Initial);
-    }
 }

@@ -1,23 +1,30 @@
+use dope::core::executor::{Build as _, session::Session};
 pub mod common;
 
-use std::{array, cell::{Cell, RefCell}, num::NonZero, sync::Arc, time::Duration};
+use std::{
+    array,
+    cell::{Cell, RefCell},
+    num::NonZero,
+    sync::Arc,
+    time::Duration,
+};
 
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
-use dope::core::driver::{settings, storage::Resident};
 use dope::core::driver::settings::claim::Needs;
+use dope::core::driver::{settings, storage::Resident};
+use dope::core::executor::{drive, session};
 use dope::core::io::socket;
 use dope::manifold::app::env::Bundle;
 use dope::manifold::app::receive::Borrowed;
+use dope::manifold::network::connection::egress::Pending;
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::config::Config;
 use dope::manifold::network::listener::handler;
 use dope::manifold::network::listener::topology::Layout;
+use dope::manifold::network::wire::domain::Owner;
 use dope::manifold::timing;
-use dope::manifold::network::connection::egress::Pending;
 use dope::net::link::egress;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::domain::Owner;
-use dope::core::executor::{drive, session};
 use dope::runtime::random;
 use dope_test::{
     fibers,
@@ -83,14 +90,16 @@ fn released_direct() {
             .and_then(|needs| needs.resolve::<timing::Throughput>())
             .expect("driver configuration");
         let mut reports = Reports::<1>::new(drive, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let (driven, replies) = dope_test::run_with(
+        let (driven, replies) = ().run(
             drive
                 .with_queues(QUEUES)
                 .with_domains(settings::Domain::ONE),
-            (), (), &mut reports,
+            (),
+            (),
+            &mut reports,
             |(), _, sess| {
-                let owner = Owner::<Wire, KeyTag<0>>::try_new(net.connections())
-                    .expect("TLS storage");
+                let owner =
+                    Owner::<Wire, KeyTag<0>>::try_new(net.connections()).expect("TLS storage");
                 let targets = Cell::new([None; 2]);
                 let armed = Cell::new(false);
                 let budget = sess
@@ -100,14 +109,13 @@ fn released_direct() {
                     .expect("output resident domain");
                 let bodies = array::from_fn(|_| {
                     let charge = budget.try_charge(body.len()).expect("admitted output");
-                    let mut bytes = storage::Owned::try_charge(charge)
-                        .expect("resident output storage");
+                    let mut bytes =
+                        storage::Owned::try_charge(charge).expect("resident output storage");
                     bytes.write_slice(body).expect("initialized reply");
                     storage::Shared::<resident::State<'_>>::from(bytes)
                 });
                 let starts = bodies.each_ref().map(|body| body.as_ref().as_ptr());
-                let held =
-                    || released.get().into_iter().filter(|&done| !done).count() * body.len();
+                let held = || released.get().into_iter().filter(|&done| !done).count() * body.len();
                 let capacity = |event: Change<'_>| match event {
                     Change::Ready(pending) => {
                         assert!(matches!(pending, Pending::Absent));
@@ -146,19 +154,14 @@ fn released_direct() {
                         released.set(done);
                     }
                 };
-                let wire =
-                    endpoint::Config::from(Arc::new(key.server().expect("server policy")))
-                        .with_send(NonZero::<usize>::MIN);
+                let wire = endpoint::Config::from(Arc::new(key.server().expect("server policy")))
+                    .with_send(NonZero::<usize>::MIN);
                 let Ok(endpoint) = owner.bind(wire);
-                let init = listener::Install::<
-                    KeyTag<0>,
-                    Bundle<Tcp, Wire, timing::Throughput>,
-                    _,
-                >::new(net, endpoint);
-                let hash = random::HashState::new(
-                    sess.driver(),
-                    listener::Domain::for_listener(0),
-                );
+                let init =
+                    listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, timing::Throughput>, _>::new(
+                        net, endpoint,
+                    );
+                let hash = random::HashState::new(sess.driver(), listener::Domain::for_listener(0));
                 let app = Capacity {
                     reply: Reply {
                         body: Vec::new(),
@@ -183,7 +186,8 @@ fn released_direct() {
                     .with_many::<2, _, _>(
                         move |sockets| Capacity::exchange(sockets, pubkey),
                         |client| {
-                            let driven = sess.with_quiesce(
+                            let driven = Session::run_for(
+                                sess,
                                 listen,
                                 if forced { Duration::ZERO } else { TIMEOUT },
                                 |app| {
@@ -227,6 +231,7 @@ fn released_direct() {
                     )
                     .expect("spawn TLS peers")
             },
+            |native| native.expect("native lifecycle"),
         );
         let fault = fault.into_inner();
         assert!(fault.is_none(), "unexpected TLS event");
@@ -244,7 +249,10 @@ fn released_direct() {
             );
             drop(replies.expect("join quiesced TLS peers"));
         } else {
-            assert!(matches!(driven, Ok(Ok(()))), "listener shutdown: {driven:?}");
+            assert!(
+                matches!(driven, Ok(Ok(()))),
+                "listener shutdown: {driven:?}"
+            );
             let replies = replies.expect("finish native peers").expect("TLS replies");
             let mut expected = PREFIX.to_vec();
             expected.extend_from_slice(body);

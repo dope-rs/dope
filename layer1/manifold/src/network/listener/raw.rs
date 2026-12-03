@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{ops::ControlFlow, pin};
 
 use dope_core::{
@@ -372,10 +373,10 @@ where
 
     fn dispatch<'event>(
         mut this: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         use io::event::Selected;
 
         match event.select() {
@@ -424,17 +425,17 @@ where
                 pump_send(this.as_mut(), done, turn.reborrow(), &mut *driver)
             }
             Selected::Accept(member) => {
-                let done = member.into_occupied();
+                let done = member.into_slot();
                 accept::accept(this.as_mut(), done, turn.reborrow(), &mut *driver);
             }
             Selected::Tuning(member) => {
                 if let Err(member) =
                     accept::tune(this.as_mut(), member, turn.reborrow(), &mut *driver)
                 {
-                    return ControlFlow::Break(member.into_dispatch());
+                    return ControlFlow::Break(member.dispatch());
                 }
             }
-            other => return ControlFlow::Break(other.into_dispatch()),
+            other => return ControlFlow::Break(other.dispatch()),
         }
         Self::flush(this.as_mut(), turn.reborrow(), &mut *driver);
         phase::flush_dirty(this, turn.reborrow(), &mut *driver);

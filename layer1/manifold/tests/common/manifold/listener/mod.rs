@@ -1,3 +1,4 @@
+use dope_core::io::event::Dispatch;
 use std::{cell::Cell, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope_core::{
@@ -140,10 +141,10 @@ where
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let accept = matches!(done.as_ref(), Kind::Accept(_));
         let tuning = matches!(done.as_ref(), Kind::Tuning(_));
@@ -154,7 +155,7 @@ where
         };
         let done = match (done.select(), &mut *this.at) {
             (Selected::Accept(member), CancelAt::Retain(slot)) if this.gate.hits() == 0 => {
-                let (_, flow, outcome) = accept::Completion::consume(member.into_occupied());
+                let (_, flow, outcome) = accept::Completion::consume(member.into_slot());
                 assert_eq!(flow, Flow::More, "retain only a multishot prefix");
                 let accepted = match outcome {
                     accept::Outcome::Accepted(accepted) => Ok(accepted.into_inner()),
@@ -165,7 +166,7 @@ where
                 this.gate.hit();
                 return ControlFlow::Continue(());
             }
-            (selected, _) => selected.into_dispatch(),
+            (selected, _) => selected.dispatch(),
         };
         let before = this.listener.as_ref().get_ref().len();
         if cancel {

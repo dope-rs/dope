@@ -1,14 +1,9 @@
 use crate::conn::stream::state::streams;
-use crate::wire::{
-    stream::{Direction, Id},
-    varint,
-};
-use crate::{conn, stream};
+use crate::wire::{stream::Direction, varint};
 
 pub(in crate::conn) mod control;
 pub(in crate::conn) mod credits;
 mod state;
-mod update;
 
 pub(in crate::conn) use state::State;
 
@@ -35,21 +30,5 @@ const _: () = {
     assert!(core::mem::size_of::<Limits>() == 3 * core::mem::size_of::<varint::VarInt>());
     assert!(core::mem::align_of::<Limits>() == core::mem::align_of::<varint::VarInt>());
 };
-
-impl<'d, B: stream::Recv> conn::stream::State<'d, B> {
-    pub(in crate::conn) fn finish_receive<const CONNECTION: bool>(
-        &mut self,
-        free: u64,
-        retired: Option<Id>,
-        ctrl: &mut conn::output::control::Pending,
-    ) {
-        if CONNECTION && free != 0 {
-            self.receive.connection_window.release(free);
-        }
-        if let Some(id) = retired {
-            self.close_recv(id, ctrl);
-        }
-    }
-}
 
 const _: () = assert!(usize::BITS <= u64::BITS);

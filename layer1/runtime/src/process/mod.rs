@@ -5,14 +5,14 @@ use dope_core::dope_sys::thread;
 mod context;
 pub mod failure;
 pub mod gate;
-pub mod lifecycle;
+pub mod control;
 mod runtime;
 mod shutdown;
 mod terminal;
 pub mod watch;
 
 pub use context::Context;
-pub use runtime::Process;
+pub use runtime::Runtime;
 pub use shutdown::Shutdown;
 pub use terminal::Terminal;
 

@@ -6,10 +6,10 @@ use dope::core::driver::schedule::clock;
 use o3::mem::Rejected;
 
 use crate::client::{self, auth, control::Sender, life, protocol};
+use crate::conn::wire::path::local::routes::Admission;
 use crate::errors;
 use crate::proto::datagram;
 use crate::runtime::endpoint::{control::SendError, owner};
-use crate::runtime::mux::router::Admission;
 use crate::runtime::routing;
 
 impl<'pool, 'd, const ID: u8, P, B, A, C, R> super::Dialer<'pool, 'd, ID, P, B, A, C, R>
@@ -24,7 +24,7 @@ where
     /// Existing transport deadlines own capacity wakeup.
     pub(in crate::client) fn next_retry(&self) -> Option<time::Instant> {
         let retry = self.endpoint.handler().lifecycle().next_retry()?;
-        match self.endpoint.admission() {
+        match self.endpoint.mux.state.admission() {
             Admission::Retained => None,
             Admission::Available | Admission::Full => Some(retry),
         }
@@ -45,7 +45,7 @@ where
             endpoint
                 .handler()
                 .lifecycle()
-                .next_due(endpoint.domain().identity(), raw)
+                .next_due(endpoint.mux.state.domain().identity(), raw)
         }?;
         enum Failure {
             Fresh(errors::Connect),
@@ -177,7 +177,9 @@ where
         }
         let mux = self.project().endpoint.project().mux.project();
         let (bridge, state) = (mux.handler, mux.state);
-        state.pull_datagram(bridge, now.into_raw())
+        state
+            .table
+            .pull_datagram(&mut state.binding, bridge, now.into_raw())
     }
 
     pub(in crate::client) fn recv_stream(
@@ -189,7 +191,9 @@ where
         }
         let mux = self.project().endpoint.project().mux.project();
         let (bridge, state) = (mux.handler, mux.state);
-        state.pull_stream(bridge, now.into_raw())
+        state
+            .table
+            .pull_stream(&mut state.binding, bridge, now.into_raw())
     }
 
     pub(super) fn close_at(mut self: pin::Pin<&mut Self>, now: time::Instant) {

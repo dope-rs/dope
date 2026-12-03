@@ -8,7 +8,7 @@ pub mod recv;
 pub mod socket;
 pub mod transfer;
 
-use event::{batch, net::accept};
+use event::{batch, net::{accept, connect}};
 
 use crate::{
     Errno,
@@ -26,11 +26,14 @@ use crate::{
 ///
 /// [`Event::into_kind`] consumes its exact payload and operation authority.
 /// Safe code cannot mint completion authority.
-///
-///
-///
 #[repr(transparent)]
 pub struct Event<'d>(event::Kind<'d>);
+
+#[repr(C)]
+struct Payload<T> {
+    tag: u8,
+    value: T,
+}
 
 impl<'d> AsRef<event::Kind<'d>> for Event<'d> {
     fn as_ref(&self) -> &event::Kind<'d> {
@@ -123,7 +126,7 @@ pub enum Reclaimed {
     },
     Connect {
         echo: Echo,
-        result: Result<(), event::net::connect::Error>,
+        result: Result<(), connect::Error>,
     },
     Socket {
         echo: Echo,

@@ -120,7 +120,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                 cid::Id::try_from([0xa5 + index as u8; 9]).expect("server CID");
                             let token = [0xc1 + index as u8; 16];
                             let handle = loop {
-                                let mut turn = app.turn_wall().expect("connect turn");
+                                let mut turn = app.turn(()).expect("connect turn");
                                 if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                     let handle = endpoint
@@ -136,7 +136,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                     let _ = turn.finish().expect("finish connect turn");
                                     break handle;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("connect wait");
                             };
                             loop {
@@ -240,7 +240,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                             true
                                         })
                                 };
-                                let mut turn = app.turn_wall().expect("handshake turn");
+                                let mut turn = app.turn(()).expect("handshake turn");
                                 if let Some((_, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                 }
@@ -248,7 +248,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                     let _ = turn.finish().expect("finish handshake turn");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("handshake wait");
                             }
                             if index != usize::from(collide) {
@@ -283,7 +283,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                             }
                                         }
                                     };
-                                    let mut turn = app.turn_wall().expect("unknown-token turn");
+                                    let mut turn = app.turn(()).expect("unknown-token turn");
                                     if let Some((mut endpoint, step)) = turn.step() {
                                         assert!(!timeout.is_due(step.now()), "reset deadline");
                                         endpoint
@@ -296,7 +296,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                         let _ = turn.finish().expect("finish unknown-token turn");
                                         break;
                                     }
-                                    turn.wait_wall(Duration::from_millis(10))
+                                    turn.wait((), Duration::from_millis(10))
                                         .expect("unknown-token wait");
                                 }
                             }
@@ -325,7 +325,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                 reset.len()
                             );
                             loop {
-                                let mut turn = app.turn_wall().expect("matching-reset turn");
+                                let mut turn = app.turn(()).expect("matching-reset turn");
                                 let closed = if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                     match endpoint.with_conn(step.now(), peers[0].1, |connection| {
@@ -344,12 +344,12 @@ fn native_client_reset_dispatch_and_retirement() {
                                     let _ = turn.finish().expect("finish matching-reset turn");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("matching-reset wait");
                             }
                             if collide {
                                 loop {
-                                    let mut turn = app.turn_wall().expect("other connection turn");
+                                    let mut turn = app.turn(()).expect("other connection turn");
                                     if let Some((mut endpoint, step)) = turn.step() {
                                         assert!(!timeout.is_due(step.now()), "reset deadline");
                                         endpoint
@@ -363,7 +363,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                             turn.finish().expect("finish other connection turn");
                                         break;
                                     }
-                                    turn.wait_wall(Duration::from_millis(10))
+                                    turn.wait((), Duration::from_millis(10))
                                         .expect("other connection wait");
                                 }
                                 loop {
@@ -461,8 +461,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                             received
                                         }
                                     };
-                                    let mut turn =
-                                        app.turn_wall().expect("unrelated DATAGRAM turn");
+                                    let mut turn = app.turn(()).expect("unrelated DATAGRAM turn");
                                     if let Some((mut endpoint, step)) = turn.step() {
                                         assert!(!timeout.is_due(step.now()), "reset deadline");
                                         endpoint
@@ -476,7 +475,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                             turn.finish().expect("finish unrelated DATAGRAM turn");
                                         break;
                                     }
-                                    turn.wait_wall(Duration::from_millis(10))
+                                    turn.wait((), Duration::from_millis(10))
                                         .expect("unrelated DATAGRAM wait");
                                 }
                             }
@@ -488,7 +487,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                     reset.len()
                                 );
                                 loop {
-                                    let mut turn = app.turn_wall().expect("retirement turn");
+                                    let mut turn = app.turn(()).expect("retirement turn");
                                     let retired = if let Some((mut endpoint, step)) = turn.step() {
                                         assert!(!timeout.is_due(step.now()), "reset deadline");
                                         match endpoint.with_conn(
@@ -507,7 +506,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                         let _ = turn.finish().expect("finish retirement turn");
                                         break;
                                     }
-                                    turn.wait_wall(Duration::from_millis(10))
+                                    turn.wait((), Duration::from_millis(10))
                                         .expect("retirement wait");
                                 }
                             }
@@ -540,7 +539,7 @@ fn native_client_reset_dispatch_and_retirement() {
                             }
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native retirement")
                     .expect("application");
@@ -672,7 +671,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                     events.socket_failures
                                 );
                             }
-                            let mut turn = app.turn_wall().expect("handshake turn");
+                            let mut turn = app.turn(()).expect("handshake turn");
                             if let Some((_, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "reset deadline");
                             }
@@ -680,7 +679,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                 let _ = turn.finish().expect("finish handshake turn");
                                 break finish;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("handshake wait");
                         };
                         assert_eq!(
@@ -706,7 +705,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                     handles => panic!("unexpected connections: {handles:?}"),
                                 }
                             };
-                            let mut turn = app.turn_wall().expect("established turn");
+                            let mut turn = app.turn(()).expect("established turn");
                             if let Some((_, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "reset deadline");
                             }
@@ -714,7 +713,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                 let _ = turn.finish().expect("finish established turn");
                                 break handle;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("established wait");
                         };
                         let authenticated = match form {
@@ -826,7 +825,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                     events.socket_failures
                                 );
                             }
-                            let mut turn = app.turn_wall().expect("CID use turn");
+                            let mut turn = app.turn(()).expect("CID use turn");
                             if let Some((_, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "reset deadline");
                             }
@@ -834,7 +833,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                 let _ = turn.finish().expect("finish CID use turn");
                                 break;
                             }
-                            turn.wait_wall(Duration::from_millis(10))
+                            turn.wait((), Duration::from_millis(10))
                                 .expect("CID use wait");
                         }
                         if form == 0 {
@@ -897,7 +896,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                         assert_eq!(events.created.len(), 2);
                                     }
                                 }
-                                let mut turn = app.turn_wall().expect("address binding turn");
+                                let mut turn = app.turn(()).expect("address binding turn");
                                 if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                     endpoint
@@ -910,7 +909,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                     let _ = turn.finish().expect("finish address binding turn");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("address binding wait");
                             }
                         }
@@ -992,7 +991,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                         events.socket_failures
                                     );
                                 }
-                                let mut turn = app.turn_wall().expect("authenticated PING turn");
+                                let mut turn = app.turn(()).expect("authenticated PING turn");
                                 if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                     endpoint
@@ -1005,7 +1004,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                     let _ = turn.finish().expect("finish authenticated PING turn");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("authenticated PING wait");
                             }
                         } else {
@@ -1033,7 +1032,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                         true
                                     }
                                 };
-                                let mut turn = app.turn_wall().expect("reset-tail outcome turn");
+                                let mut turn = app.turn(()).expect("reset-tail outcome turn");
                                 let closed = if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                     match endpoint.with_conn(step.now(), handle, |connection| {
@@ -1052,12 +1051,12 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                     let _ = turn.finish().expect("finish reset-tail outcome turn");
                                     break;
                                 }
-                                turn.wait_wall(Duration::from_millis(10))
+                                turn.wait((), Duration::from_millis(10))
                                     .expect("reset-tail outcome wait");
                             }
                         }
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("native retirement")
                     .expect("application");

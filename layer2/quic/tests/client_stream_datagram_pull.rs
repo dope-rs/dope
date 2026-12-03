@@ -516,7 +516,7 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                             }
                             turn.wait(bound, Duration::from_millis(10))?;
                         }
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     },
                 );
                 assert!(first_events.error.is_none(), "{:?}", first_events.error);

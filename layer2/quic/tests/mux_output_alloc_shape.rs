@@ -2,10 +2,10 @@ pub mod common;
 
 use common::{
     recovery,
-    retry::{BIND, ENDPOINT, Events as DriverEvents},
+    retry::{self, BIND, ENDPOINT},
     runtime::gso::Events,
 };
-use dope::{core::driver::life::domain, runtime::shutdown};
+use dope::runtime::shutdown;
 use dope_quic::runtime::{
     endpoint::{self, client, config::Config},
     mux::builder,
@@ -13,10 +13,10 @@ use dope_quic::runtime::{
 use dope_test::alloc::Tracker;
 
 #[test]
-fn native_startup_preserves_output_failure_through_retirement() {
+fn retains_output_failure() {
     let mut count = 0;
     let mut budget = None;
-    let mut output_failure = false;
+    let mut failed = false;
     loop {
         let plan = client::Plan::<1>::new(
             BIND,
@@ -27,13 +27,11 @@ fn native_startup_preserves_output_failure_through_retirement() {
             },
         )
         .expect("original output limits");
-        let settings = DriverEvents::settings(16, plan.as_ref()).expect("native claims");
+        let settings = retry::Events::settings(16, plan.as_ref()).expect("native claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
-        let mut native = domain::Teardown::default();
+        let executor = recovery::executor(source, settings);
         let mut report = ();
-        let returned = generation.run(
-            &mut native,
+        let returned = executor.run(
             (),
             (),
             |(), _, core| {
@@ -43,9 +41,9 @@ fn native_startup_preserves_output_failure_through_retirement() {
                     endpoint::BindError,
                 > = match budget {
                     None => {
-                        let (result, allocations) =
+                        let (result, allocs) =
                             Tracker::count(|| plan.bind(&mut events, core.driver()));
-                        count = allocations;
+                        count = allocs;
                         result
                     }
                     Some(budget) => {
@@ -53,11 +51,8 @@ fn native_startup_preserves_output_failure_through_retirement() {
                     }
                 };
                 let result = result.map(drop);
-                assert!(events.received.is_none(), "{:?}", events.received);
-                assert!(events.receive_error.is_none(), "{:?}", events.receive_error);
-                assert!(events.rejected.is_none(), "{:?}", events.rejected);
+                assert!(events.error.is_none(), "{:?}", events.error);
                 assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
-                assert!(events.failed.is_none());
                 stop.fire().expect("shutdown");
                 result
             },
@@ -83,7 +78,7 @@ fn native_startup_preserves_output_failure_through_retirement() {
                     assert_eq!(packets.get(), 2);
                     assert_eq!(*bytes, 2400);
                     assert_eq!(*error, o3::alloc::Error::Exhausted);
-                    output_failure = true;
+                    failed = true;
                 }
                 if current + 1 == count {
                     break;
@@ -93,7 +88,7 @@ fn native_startup_preserves_output_failure_through_retirement() {
         }
     }
     assert!(
-        output_failure,
+        failed,
         "native startup reaches the original typed Output boundary"
     );
 }

@@ -1,6 +1,7 @@
+use dope_core::driver::{life::creation::Cause, settings::errors::Claim};
+use dope_test::reclaim::Reports;
+use std::convert::Infallible;
 pub mod common;
-
-use common::manifold::listener::reached;
 
 use std::{
     cell::Cell,
@@ -14,56 +15,97 @@ use common::{
     manifold::listener::pipeline::discard::{
         ACK, Discard, Event, Finish, PAYLOAD, PREFIX, Payload, REQUEST,
     },
-    scenario::case::listener::Listener,
+    scenario::case::{Failure, Listener},
 };
 use dope_core::driver::route::KeyTag;
-use dope_manifold::network::wire::Identity;
+use dope_core::executor;
+use dope_manifold::network::wire::{Identity, receive::discard};
 use dope_manifold::{
     app::{env::Bundle, receive},
     network::listener::{self, handler::Application},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
+use dope_test::fibers::{self, Run, Wait};
 use dope_test::harness::{
     GUARD,
     peer::{self, Peer},
     signals::{Gate, Progress as _},
 };
 
-fn observe(event: Event<'_>) {
-    use dope_manifold::network::wire::receive::discard;
-    assert!(match event {
-        Event::Request(bytes) => bytes == REQUEST,
-        Event::Payload(bytes) => PAYLOAD.starts_with(bytes),
-        Event::Length(len) => len == PAYLOAD.len(),
-        Event::Discard(start) => matches!(start, discard::Start::Started),
-        Event::Discarded => true,
-        Event::Deadline(armed) => armed.is_ok(),
-        Event::Write(result) => matches!(result, Ok(())),
-    });
-}
-
 #[test]
-fn borrowed_keeps_payload() {
-    run::<receive::Borrowed, _>(observe);
+fn payload_modes() {
+    let observe = |event: Event<'_>| match event {
+        Event::Payload(bytes) => assert!(PAYLOAD.starts_with(bytes)),
+        Event::Length(len) => assert_eq!(len, PAYLOAD.len()),
+        Event::Write(result) => result.expect("output admission"),
+        event => assert!(
+            matches!(event, Event::Discard(discard::Start::Started)),
+            "header prefix: {:?}",
+            match event {
+                Event::Prefix(cause) => Some(cause),
+                _ => None,
+            }
+        ),
+    };
+    for result in [
+        run::<receive::Borrowed, _>(observe, |native| {
+            native
+                .expect("native lifecycle")
+                .expect("application lifecycle")
+        }),
+        run::<receive::Owned, _>(observe, |native| {
+            native
+                .expect("native lifecycle")
+                .expect("application lifecycle")
+        }),
+    ] {
+        let (reports, outcome) = result.expect("listener layout");
+        let (wait, reply, closed) = outcome
+            .expect("application executed")
+            .expect("spawn payload peer");
+        assert_eq!(wait.expect("drive progress"), Wait::Reached);
+        assert_eq!(
+            reply.expect("finish client peer").expect("client peer"),
+            PAYLOAD
+        );
+        assert_eq!(closed, 1);
+        assert!(
+            reports.events().expect("reclaimed events").is_empty(),
+            "{reports:?}"
+        );
+    }
 }
 
-#[test]
-fn retained_keeps_payload() {
-    run::<receive::Owned, _>(observe);
-}
-
-fn run<I, F: for<'a> Fn(Event<'a>)>(observe: F)
+fn run<I, F: for<'a> Fn(Event<'a>)>(
+    observe: F,
+    finish: impl for<'e> FnOnce(Result<Result<(), Failure<()>>, Cause<'e, &'e Infallible>>),
+) -> Result<
+    (
+        Reports<1>,
+        Option<
+            Result<
+                (
+                    Result<Wait, Run>,
+                    Result<Result<Vec<u8>, peer::Exchange>, peer::Finish>,
+                    u32,
+                ),
+                peer::Spawn,
+            >,
+        >,
+    ),
+    Claim,
+>
 where
     I: receive::Mode<Identity>,
     for<'d> Payload<I, F>: Application<'d, 'd, KeyTag<0>, Wire = Identity, Input = I>,
     for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, Payload<I, F>, Bundle<Tcp, Identity, Throughput>>:
-        dope_core::executor::raw::App<'d>,
+        executor::raw::App<'d>,
 {
     let gate = Gate::new();
     let retired = Gate::new();
-    let scenario_listener = Listener::<I>::new::<64>(Default::default());
-    let (scenario_application, scenario_wire) = (
+    let setup = Listener::<I>::new::<64>(Default::default());
+    let (logic, wiring) = (
         Payload {
             gate: gate.clone(),
             retired: retired.clone(),
@@ -72,30 +114,23 @@ where
         },
         Identity,
     );
-    scenario_listener.check::<Bundle<Tcp, Identity, Throughput>, _, _>(
-        scenario_application,
-        scenario_wire,
+    let mut outcome = None;
+    let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
+        logic,
+        wiring,
         |case| {
             let mut request = PREFIX.to_vec();
             request.extend_from_slice(PAYLOAD);
-            Peer::at(case.inspect().local_addr())
-                .exchange(request, |peer| {
-                    reached(
-                        dope_test::fibers::TEST.try_wait(case, &retired, 1),
-                        retired.hits(),
-                        1,
-                    );
-                    assert_eq!(
-                        peer.finish()
-                            .expect("finish client peer")
-                            .expect("client peer failed"),
-                        PAYLOAD
-                    );
-                    assert_eq!(gate.hits(), 1);
-                })
-                .expect("spawn payload peer");
+            outcome = Some(
+                Peer::at(case.inspect().local_addr()).exchange(request, |peer| {
+                    let wait = fibers::TEST.try_wait(case, &retired, 1);
+                    (wait, peer.finish(), gate.hits())
+                }),
+            );
         },
-    );
+        finish,
+    )?;
+    Ok((reports, outcome))
 }
 
 #[test]
@@ -111,73 +146,94 @@ fn partial_prefix_finishes() {
         let complete = matches!(finish, Finish::Prefix(_));
         let eof = matches!(finish, Finish::Eof(_));
         let timeout = matches!(finish, Finish::Timeout(_));
-        let discarded = Cell::new(0);
+        let dropped = Cell::new(0);
         let closed = Gate::new();
         let retired = Gate::new();
-        let scenario_listener = Listener::<receive::Coupled>::new::<4>(Default::default());
-        let (scenario_application, scenario_wire) = (
+        let setup = Listener::<receive::Coupled>::new::<4>(Default::default());
+        let (logic, wiring) = (
             Discard {
                 gate: closed.clone(),
                 retired: retired.clone(),
                 finish,
                 observe: |event: Event<'_>| match event {
-                    Event::Discarded => discarded.set(discarded.get() + 1),
-                    event => observe(event),
+                    Event::Discarded => dropped.set(dropped.get() + 1),
+                    Event::Request(bytes) => assert_eq!(bytes, REQUEST),
+                    Event::Deadline(result) => result.expect("deadline admission"),
+                    Event::Write(result) => result.expect("output admission"),
+                    event => assert!(
+                        matches!(event, Event::Discard(discard::Start::Started)),
+                        "header prefix: {:?}",
+                        match event {
+                            Event::Prefix(cause) => Some(cause),
+                            _ => None,
+                        }
+                    ),
                 },
             },
             Identity,
         );
-        scenario_listener.check::<Bundle<Tcp, Identity, Throughput>, _, _>(
-            scenario_application,
-            scenario_wire,
-            |case| {
-                Peer::at(case.inspect().local_addr())
-                    .with(
-                        move |socket| -> Result<(Option<Instant>, Vec<u8>), peer::Error> {
-                            socket.write_all(REQUEST)?;
-                            let mut ack = [0; ACK.len()];
-                            socket.read_exact(&mut ack)?;
-                            assert_eq!(ack, ACK);
-                            if !timeout {
-                                socket.write_all(&PREFIX[..PREFIX.len() - 1])?;
-                                socket.read_wait(Some(Duration::from_millis(20)))?;
-                                let error = socket.read(&mut [0]).expect_err(
-                                    "incomplete prefix must keep the connection open",
+        {
+            let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
+                logic,
+                wiring,
+                |case| {
+                    Peer::at(case.inspect().local_addr())
+                        .with(
+                            move |socket| -> Result<(Option<Instant>, Vec<u8>), peer::Error> {
+                                socket.write_all(REQUEST)?;
+                                let mut ack = [0; ACK.len()];
+                                socket.read_exact(&mut ack)?;
+                                assert_eq!(ack, ACK);
+                                if !timeout {
+                                    socket.write_all(&PREFIX[..PREFIX.len() - 1])?;
+                                    socket.read_wait(Some(Duration::from_millis(20)))?;
+                                    let error = socket.read(&mut [0]).err().expect(
+                                        "incomplete prefix must keep the connection open",
+                                    );
+                                    assert!(matches!(error, peer::Error::TimedOut)
+                                        || matches!(error, peer::Error::Syscall(error) if error.is_block()));
+                                    socket.read_wait(Some(GUARD))?;
+                                }
+                                let released = (!timeout).then(Instant::now);
+                                if complete {
+                                    socket.write_all(&PREFIX[PREFIX.len() - 1..])?;
+                                } else if eof {
+                                    socket.shutdown(Shutdown::Write)?;
+                                }
+                                let mut trailing = Vec::new();
+                                socket.read_to_end(&mut trailing)?;
+                                Ok((released, trailing))
+                            },
+                            |peer| {
+                                assert_eq!(
+                                    fibers::TEST.try_wait(case, &retired, 1).expect("retirement"),
+                                    Wait::Reached,
                                 );
-                                assert!(matches!(error, peer::Error::TimedOut)
-                                    || matches!(error, peer::Error::Syscall(error) if error.is_block()));
-                                socket.read_wait(Some(GUARD))?;
-                            }
-                            let released = (!timeout).then(Instant::now);
-                            if complete {
-                                socket.write_all(&PREFIX[PREFIX.len() - 1..])?;
-                            } else if eof {
-                                socket.shutdown(Shutdown::Write)?;
-                            }
-                            let mut trailing = Vec::new();
-                            socket.read_to_end(&mut trailing)?;
-                            Ok((released, trailing))
-                        },
-                        |peer| {
-                            reached(dope_test::fibers::TEST.try_wait(case, &retired, 1), retired.hits(), 1);
-                            let (released, trailing) = peer
-                                .finish()
-                                .expect("finish prefix peer")
-                                .expect("prefix peer");
-                            assert!(trailing.is_empty());
-                            if let Some(released) = released {
-                                assert!(
-                                    close_at.get().expect("close timestamp") >= released,
-                                    "incomplete prefix closed early"
-                                );
-                            }
-                            assert_eq!(closed.hits(), 1);
-                            assert_eq!(expired.hits(), u32::from(timeout));
-                            assert_eq!(discarded.get(), u32::from(complete));
-                        },
-                    )
-                    .expect("spawn prefix peer");
-            },
-        );
+                                let (released, trailing) = peer
+                                    .finish()
+                                    .expect("finish prefix peer")
+                                    .expect("prefix peer");
+                                assert!(trailing.is_empty());
+                                if let Some(released) = released {
+                                    assert!(
+                                        close_at.get().expect("close timestamp") >= released,
+                                        "incomplete prefix closed early"
+                                    );
+                                }
+                                assert_eq!(closed.hits(), 1);
+                                assert_eq!(expired.hits(), u32::from(timeout));
+                                assert_eq!(dropped.get(), u32::from(complete));
+                            },
+                        )
+                        .expect("spawn prefix peer");
+                },
+                |native| native.expect("native lifecycle").expect("application lifecycle"),
+            )
+                .expect("listener layout");
+            assert!(
+                reports.events().expect("reclaimed events").is_empty(),
+                "{reports:?}"
+            );
+        }
     }
 }

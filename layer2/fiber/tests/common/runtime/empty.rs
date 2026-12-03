@@ -1,3 +1,4 @@
+use dope::core::io::event::Dispatch;
 use std::{ops::ControlFlow, pin::Pin};
 
 use dope::{
@@ -21,10 +22,10 @@ unsafe impl<'d> executor::raw::App<'d> for Empty {
 
     fn dispatch<'event>(
         _: Pin<&mut Self>,
-        _: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        _: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         ControlFlow::Continue(())
     }
 }

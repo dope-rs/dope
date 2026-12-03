@@ -2,16 +2,16 @@ pub mod common;
 
 use common::{
     peer, recovery,
-    retry::{BIND, ENDPOINT, Events as DriverEvents},
+    retry::{self, BIND, ENDPOINT},
     runtime::gso::{Events, Pair},
     suite::peers::tls,
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
-            session,
+            session::Session,
         },
     },
     runtime::shutdown,
@@ -82,28 +82,26 @@ fn journal_keeps_prefix() {
             },
         )
         .expect("client plan");
-        let authority = tls::client(public).expect("client authority");
+        let auth = tls::client(public).expect("client authority");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(
+        let executor = recovery::executor(
             source,
-            DriverEvents::settings(32, (serve.as_ref(), dial.as_ref()))
+            retry::Events::settings(32, (serve.as_ref(), dial.as_ref()))
                 .expect("native endpoint claims"),
         );
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        executor
             .run(
-                &mut native,
                 (),
                 (),
                 |(), _, core| {
-                    let mut server_events = Events {
+                    let mut srv_log = Events {
                         accepted: Vec::with_capacity(64),
                         settled: Vec::with_capacity(64),
                         transmitted: Vec::with_capacity(1),
                         ..Events::default()
                     };
-                    let mut client_events = Events {
+                    let mut cli_log = Events {
                         accepted: Vec::with_capacity(64),
                         settled: Vec::with_capacity(64),
                         transmitted: Vec::with_capacity(1),
@@ -112,27 +110,22 @@ fn journal_keeps_prefix() {
                     let (server, client, bound) = {
                         let driver = core.driver();
                         let bound: Bound<Span> = TIMEOUT.into();
-                        let server = serve
-                            .bind(&mut server_events, driver)
-                            .expect("server endpoint");
-                        let client = dial
-                            .bind(&mut client_events, driver)
-                            .expect("client endpoint");
+                        let server = serve.bind(&mut srv_log, driver).expect("server endpoint");
+                        let client = dial.bind(&mut cli_log, driver).expect("client endpoint");
                         (server, client, bound)
                     };
                     let remote = server.local_addr();
                     let local = client.local_addr();
-                    let mut completion = session::Completion::new();
-                    core.with_quiesce(&mut completion, Pair { server, client }, TIMEOUT, |app| {
-                        let client_handle = loop {
+                    Session::run_for(core, Pair { server, client }, TIMEOUT, |app| {
+                        let cli_id = loop {
                             let mut turn = app.turn(bound).expect("connect turn");
-                            if let Some((mut endpoints, step)) = turn.step() {
-                                let handle = endpoints
+                            if let Some((mut peers, step)) = turn.step() {
+                                let handle = peers
                                     .client
                                     .connect_with(
                                         step.now(),
                                         remote,
-                                        &authority,
+                                        &auth,
                                         Options::builder()
                                             .params(params.clone())
                                             .max_pmtu(1200)
@@ -148,25 +141,19 @@ fn journal_keeps_prefix() {
                             turn.wait(bound, Duration::from_millis(1))
                                 .expect("connect wait");
                         };
-                        let server_handle = loop {
+                        let srv_id = loop {
                             let mut turn = app.turn(bound).expect("handshake turn");
-                            if let Some((endpoints, _)) = turn.step() {
-                                assert!(endpoints.client.handler().transmitted.is_empty());
-                                assert!(endpoints.server.handler().transmitted.is_empty());
-                                if endpoints.client.handler().established.len() == 1
-                                    && endpoints.server.handler().established.len() == 1
+                            if let Some((peers, _)) = turn.step() {
+                                assert!(peers.client.handler().transmitted.is_empty());
+                                assert!(peers.server.handler().transmitted.is_empty());
+                                if peers.client.handler().established.len() == 1
+                                    && peers.server.handler().established.len() == 1
                                 {
-                                    let handle = endpoints.server.handler().established[0];
-                                    let client = endpoints
-                                        .client
-                                        .inspect(client_handle)
-                                        .expect("established client")
-                                        .2;
-                                    let server = endpoints
-                                        .server
-                                        .inspect(handle)
-                                        .expect("established server")
-                                        .2;
+                                    let handle = peers.server.handler().established[0];
+                                    let client =
+                                        peers.client.inspect(cli_id).expect("established client").2;
+                                    let server =
+                                        peers.server.inspect(handle).expect("established server").2;
                                     if client.is_ready()
                                         && [Epoch::Initial, Epoch::Handshake, Epoch::Application]
                                             .into_iter()
@@ -174,10 +161,10 @@ fn journal_keeps_prefix() {
                                                 client.unacked(epoch) == 0
                                                     && server.unacked(epoch) == 0
                                             })
-                                        && endpoints.client.handler().accepted.len()
-                                            == endpoints.client.handler().settled.len()
-                                        && endpoints.server.handler().accepted.len()
-                                            == endpoints.server.handler().settled.len()
+                                        && peers.client.handler().accepted.len()
+                                            == peers.client.handler().settled.len()
+                                        && peers.server.handler().accepted.len()
+                                            == peers.server.handler().settled.len()
                                     {
                                         let _ =
                                             turn.finish().expect("finish handshake observations");
@@ -190,17 +177,17 @@ fn journal_keeps_prefix() {
                         };
                         let (activity, ids) = loop {
                             let mut turn = app.turn(bound).expect("stream admission turn");
-                            if let Some((mut endpoints, step)) = turn.step() {
-                                endpoints.client.enable_gso().expect("native GSO");
+                            if let Some((mut peers, step)) = turn.step() {
+                                peers.client.enable_gso().expect("native GSO");
                                 {
-                                    let mut view = endpoints.client.view();
+                                    let mut view = peers.client.view();
                                     let events = view.as_mut().get_mut();
                                     events.accepted.clear();
                                     events.settled.clear();
                                     events.transmitted.clear();
                                 }
                                 {
-                                    let mut view = endpoints.server.view();
+                                    let mut view = peers.server.view();
                                     let events = view.as_mut().get_mut();
                                     events.accepted.clear();
                                     events.settled.clear();
@@ -208,21 +195,17 @@ fn journal_keeps_prefix() {
                                     events.streams.clear();
                                 }
                                 let mut ids = Vec::with_capacity(STREAMS);
-                                endpoints.client.with_conn(
-                                    step.now(),
-                                    client_handle,
-                                    |connection| {
-                                        let mut conn = connection.expect("established sender");
-                                        for ordinal in 0..STREAMS {
-                                            let stream =
-                                                conn.open_uni().expect("negotiated stream count");
-                                            conn.send(stream, &[ordinal as u8; BYTES])
-                                                .expect("stream flow credit");
-                                            conn.finish(stream).expect("stream FIN");
-                                            ids.push(stream.id());
-                                        }
-                                    },
-                                );
+                                peers.client.with_conn(step.now(), cli_id, |conn| {
+                                    let mut conn = conn.expect("established sender");
+                                    for ordinal in 0..STREAMS {
+                                        let stream =
+                                            conn.open_uni().expect("negotiated stream count");
+                                        conn.send(stream, &[ordinal as u8; BYTES])
+                                            .expect("stream flow credit");
+                                        conn.finish(stream).expect("stream FIN");
+                                        ids.push(stream.id());
+                                    }
+                                });
                                 let (result, activity) = Tracker::activity(|| {
                                     Tracker::fail_after(budget, || turn.finish())
                                 });
@@ -232,15 +215,15 @@ fn journal_keeps_prefix() {
                             turn.wait(bound, Duration::from_millis(1))
                                 .expect("stream admission wait");
                         };
-                        let (server_cause, client_cause) = loop {
+                        let (srv_err, cli_err) = loop {
                             let mut turn = app.turn(bound).expect("transmit observation turn");
-                            if let Some((mut endpoints, _)) = turn.step() {
-                                let server_cause = {
-                                    let mut view = endpoints.server.view();
+                            if let Some((mut peers, _)) = turn.step() {
+                                let srv_err = {
+                                    let mut view = peers.server.view();
                                     let events = view.as_mut().get_mut();
                                     assert!(events.transmitted.len() <= 1);
                                     events.transmitted.pop().map(|error| {
-                                        assert_eq!(*error.connection(), server_handle);
+                                        assert_eq!(*error.connection(), srv_id);
                                         assert!(
                                             matches!(
                                                 error.cause(),
@@ -261,12 +244,12 @@ fn journal_keeps_prefix() {
                                         error.into_parts().1
                                     })
                                 };
-                                let client_cause = {
-                                    let mut view = endpoints.client.view();
+                                let cli_err = {
+                                    let mut view = peers.client.view();
                                     let events = view.as_mut().get_mut();
                                     assert!(events.transmitted.len() <= 1);
                                     events.transmitted.pop().map(|error| {
-                                        assert_eq!(*error.connection(), client_handle);
+                                        assert_eq!(*error.connection(), cli_id);
                                         assert!(
                                             matches!(
                                                 error.cause(),
@@ -288,52 +271,45 @@ fn journal_keeps_prefix() {
                                     })
                                 };
                                 assert!(
-                                    server_cause.is_none() || client_cause.is_none(),
+                                    srv_err.is_none() || cli_err.is_none(),
                                     "one rejected allocation"
                                 );
                                 let _ = turn.finish().expect("finish transmit observations");
-                                break (server_cause, client_cause);
+                                break (srv_err, cli_err);
                             }
                             turn.wait(bound, Duration::from_millis(1))
                                 .expect("transmit observation wait");
                         };
-                        if server_cause.is_none() && client_cause.is_none() {
-                            let mut remaining = ids.as_slice();
+                        if srv_err.is_none() && cli_err.is_none() {
+                            let mut remain = ids.as_slice();
+                            let mut bytes = Vec::new();
                             loop {
                                 let mut turn = app.turn(bound).expect("stream receive turn");
-                                if let Some((mut endpoints, step)) = turn.step() {
-                                    assert!(endpoints.client.handler().transmitted.is_empty());
-                                    assert!(endpoints.server.handler().transmitted.is_empty());
-                                    endpoints.server.with_conn(
-                                        step.now(),
-                                        server_handle,
-                                        |connection| {
-                                            let mut conn =
-                                                connection.expect("receiving connection");
-                                            while let Some((&id, rest)) = remaining.split_first() {
-                                                let stream = conn
-                                                    .resolve_recv(id)
-                                                    .expect("original stream direction");
-                                                if !conn.is_recv_eof(stream) {
-                                                    break;
-                                                }
-                                                assert_eq!(
-                                                    conn.recv_owned(stream)
-                                                        .expect("committed receive")
-                                                        .expect("each original payload"),
-                                                    [id.number() as u8; BYTES],
-                                                );
-                                                assert!(conn.is_recv_eof(stream));
-                                                assert!(
-                                                    conn.recv_owned(stream)
-                                                        .expect("drained receive")
-                                                        .is_none()
-                                                );
-                                                remaining = rest;
+                                if let Some((mut peers, step)) = turn.step() {
+                                    assert!(peers.client.handler().transmitted.is_empty());
+                                    assert!(peers.server.handler().transmitted.is_empty());
+                                    peers.server.with_conn(step.now(), srv_id, |conn| {
+                                        let mut conn = conn.expect("receiving connection");
+                                        while let Some((&id, rest)) = remain.split_first() {
+                                            let stream = conn
+                                                .resolve_recv(id)
+                                                .expect("original stream direction");
+                                            conn.recv(stream, &mut bytes)
+                                                .expect("committed receive");
+                                            if !conn.is_recv_eof(stream) {
+                                                break;
                                             }
-                                        },
-                                    );
-                                    if remaining.is_empty() {
+                                            assert_eq!(bytes, [id.number() as u8; BYTES]);
+                                            assert_eq!(
+                                                conn.recv(stream, &mut bytes)
+                                                    .expect("drained receive"),
+                                                0,
+                                            );
+                                            bytes.clear();
+                                            remain = rest;
+                                        }
+                                    });
+                                    if remain.is_empty() {
                                         let _ = turn.finish().expect("finish stream observations");
                                         break;
                                     }
@@ -343,12 +319,12 @@ fn journal_keeps_prefix() {
                             }
                             loop {
                                 let mut turn = app.turn(bound).expect("stream ACK turn");
-                                if let Some((endpoints, _)) = turn.step() {
-                                    assert!(endpoints.client.handler().transmitted.is_empty());
-                                    assert!(endpoints.server.handler().transmitted.is_empty());
-                                    let conn = endpoints
+                                if let Some((peers, _)) = turn.step() {
+                                    assert!(peers.client.handler().transmitted.is_empty());
+                                    assert!(peers.server.handler().transmitted.is_empty());
+                                    let conn = peers
                                         .client
-                                        .inspect(client_handle)
+                                        .inspect(cli_id)
                                         .expect("acknowledging client")
                                         .2;
                                     if ids.iter().copied().all(|id| {
@@ -366,39 +342,23 @@ fn journal_keeps_prefix() {
                         let packets = loop {
                             let mut turn =
                                 app.turn(bound).expect("native ownership completion turn");
-                            if let Some((endpoints, _)) = turn.step() {
-                                let client = endpoints.client.handler();
-                                let server = endpoints.server.handler();
+                            if let Some((peers, _)) = turn.step() {
+                                let client = peers.client.handler();
+                                let server = peers.server.handler();
                                 assert!(client.transmitted.is_empty());
                                 assert!(server.transmitted.is_empty());
-                                assert!(client.received.is_none(), "{:?}", client.received);
-                                assert!(
-                                    client.receive_error.is_none(),
-                                    "{:?}",
-                                    client.receive_error
-                                );
-                                assert!(client.rejected.is_none(), "{:?}", client.rejected);
-                                assert!(client.failed.is_none());
-                                assert!(server.received.is_none(), "{:?}", server.received);
-                                assert!(
-                                    server.receive_error.is_none(),
-                                    "{:?}",
-                                    server.receive_error
-                                );
-                                assert!(server.rejected.is_none(), "{:?}", server.rejected);
-                                assert!(server.failed.is_none());
-                                assert_eq!(client.certificates, 0);
-                                assert_eq!(server.certificates, 0);
-                                if (client_cause.is_none() || endpoints.client.len() == 0)
-                                    && (server_cause.is_none() || endpoints.server.len() == 0)
+                                assert!(client.error.is_none(), "{:?}", client.error);
+                                assert!(server.error.is_none(), "{:?}", server.error);
+                                if (cli_err.is_none() || peers.client.len() == 0)
+                                    && (srv_err.is_none() || peers.server.len() == 0)
                                     && client.accepted.len() == client.settled.len()
                                     && server.accepted.len() == server.settled.len()
                                 {
-                                    if client_cause.is_some() {
-                                        assert!(endpoints.client.inspect(client_handle).is_none());
+                                    if cli_err.is_some() {
+                                        assert!(peers.client.inspect(cli_id).is_none());
                                     }
-                                    if server_cause.is_some() {
-                                        assert!(endpoints.server.inspect(server_handle).is_none());
+                                    if srv_err.is_some() {
+                                        assert!(peers.server.inspect(srv_id).is_none());
                                     }
                                     for (accepted, settled, address) in [
                                         (&client.accepted, &client.settled, remote),
@@ -427,11 +387,11 @@ fn journal_keeps_prefix() {
                                                 packets += 1;
                                             }
                                             Shape::Segmented {
-                                                segment_size,
-                                                datagrams,
+                                                segment_size: stride,
+                                                datagrams: messages,
                                             } => {
-                                                let width = usize::from(segment_size.get());
-                                                let count = datagrams.get();
+                                                let width = usize::from(stride.get());
+                                                let count = messages.get();
                                                 assert!(width <= 1200);
                                                 assert!(*bytes > (count - 1) * width);
                                                 assert!(*bytes <= count * width);
@@ -440,7 +400,7 @@ fn journal_keeps_prefix() {
                                         }
                                     }
                                     if matches!(
-                                        &client_cause,
+                                        &cli_err,
                                         Some(Error::Admission(
                                             Admission::Stream {
                                                 reason: Reason::Allocation(_),
@@ -451,8 +411,8 @@ fn journal_keeps_prefix() {
                                             }
                                         ))
                                     ) && client.accepted.iter().any(|(_, _, shape)| {
-                                        matches!(shape, Shape::Segmented { datagrams, .. }
-                                        if datagrams.get() > 1)
+                                        matches!(shape, Shape::Segmented { datagrams: messages, .. }
+                                        if messages.get() > 1)
                                     }) {
                                         observed = true;
                                     }
@@ -463,57 +423,18 @@ fn journal_keeps_prefix() {
                             turn.wait(bound, Duration::from_millis(1))
                                 .expect("native ownership wait");
                         };
-                        complete = server_cause.is_none()
-                            && client_cause.is_none()
-                            && activity.allocations < budget;
-                        attempts.push((budget, server_cause, client_cause, packets));
+                        complete =
+                            srv_err.is_none() && cli_err.is_none() && activity.allocations < budget;
+                        attempts.push((budget, srv_err, cli_err, packets));
                         stop.fire().expect("shutdown");
-                        app.run_for(TIMEOUT).map(|_| ())
+                        app.run(TIMEOUT).map(|_| ())
                     })
                     .expect("session retirement")
                     .expect("native application");
-                    assert!(
-                        server_events.received.is_none(),
-                        "{:?}",
-                        server_events.received
-                    );
-                    assert!(
-                        server_events.receive_error.is_none(),
-                        "{:?}",
-                        server_events.receive_error
-                    );
-                    assert!(
-                        server_events.rejected.is_none(),
-                        "{:?}",
-                        server_events.rejected
-                    );
-                    assert!(
-                        server_events.transmitted.is_empty(),
-                        "{:?}",
-                        server_events.transmitted
-                    );
-                    assert!(server_events.failed.is_none());
-                    assert!(
-                        client_events.received.is_none(),
-                        "{:?}",
-                        client_events.received
-                    );
-                    assert!(
-                        client_events.receive_error.is_none(),
-                        "{:?}",
-                        client_events.receive_error
-                    );
-                    assert!(
-                        client_events.rejected.is_none(),
-                        "{:?}",
-                        client_events.rejected
-                    );
-                    assert!(
-                        client_events.transmitted.is_empty(),
-                        "{:?}",
-                        client_events.transmitted
-                    );
-                    assert!(client_events.failed.is_none());
+                    assert!(srv_log.error.is_none(), "{:?}", srv_log.error);
+                    assert!(srv_log.transmitted.is_empty(), "{:?}", srv_log.transmitted);
+                    assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
+                    assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
                 },
                 &mut teardown,
             )

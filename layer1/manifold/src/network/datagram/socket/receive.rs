@@ -16,7 +16,8 @@ use dope_core::{
             self,
             net::recv::{Completion, Data, Retryable},
         },
-        fd::handles, transfer,
+        fd::handles,
+        transfer,
     },
 };
 use o3::base::cell::region;
@@ -60,7 +61,9 @@ impl<'d, ID: Identity> Receive<'d, ID> {
     ) -> Result<(), result::SubmitError> {
         let this = self.project();
         let arm = this.arm;
-        let Some(lease) = work.lease() else { return Ok(()) };
+        let Some(lease) = work.lease() else {
+            return Ok(());
+        };
         let arming = if this.retry.is_some() {
             arm.begin_retry()
         } else {
@@ -99,7 +102,7 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         'delivery: {
             let done = member.get();
             match this.arm.complete(done.token(), done.flow()) {
-                arm::Disposition::Discard => return ControlFlow::Break(member.into_dispatch()),
+                arm::Disposition::Discard => return ControlFlow::Break(member.dispatch()),
                 arm::Disposition::Retiring => break 'delivery,
                 arm::Disposition::Deliver => {}
                 arm::Disposition::Probe => {
@@ -127,20 +130,25 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         let (target, flow, buffer) = member.consume();
         let result = Ok(buffer.len());
         drop(buffer);
-        driver.receive_result(target, flow, result);
+        driver.received(target, flow, result);
         ControlFlow::Continue(None)
     }
 
     pub fn exhausted<'event>(
         self: pin::Pin<&mut Self>,
-        member: event::Member<'event, 'd, Completion<'d, route::Route, receive::Exhausted<'d>>, PhantomData<ID>>,
+        member: event::Member<
+            'event,
+            'd,
+            Completion<'d, route::Route, receive::Exhausted<'d>>,
+            PhantomData<ID>,
+        >,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
         let this = self.project();
         let member = 'registration: {
             let done = member.get();
             match this.arm.complete(done.token(), done.flow()) {
-                arm::Disposition::Discard => return ControlFlow::Break(member.into_dispatch()),
+                arm::Disposition::Discard => return ControlFlow::Break(member.dispatch()),
                 arm::Disposition::Retiring => break 'registration member,
                 arm::Disposition::Deliver | arm::Disposition::Probe => {}
             }
@@ -166,25 +174,30 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         let target = done.token();
         let flow = done.flow();
         drop(member);
-        driver.receive_result(target, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
+        driver.received(target, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
         ControlFlow::Continue(None)
     }
 
     pub fn failed<'event>(
         self: pin::Pin<&mut Self>,
-        member: event::Member<'event, 'd, Completion<'d, route::Route, dope_core::Errno>, PhantomData<ID>>,
+        member: event::Member<
+            'event,
+            'd,
+            Completion<'d, route::Route, dope_core::Errno>,
+            PhantomData<ID>,
+        >,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
         let this = self.project();
         let done = member.get();
         match this.arm.complete(done.token(), done.flow()) {
-            arm::Disposition::Discard => return ControlFlow::Break(member.into_dispatch()),
+            arm::Disposition::Discard => return ControlFlow::Break(member.dispatch()),
             arm::Disposition::Retiring => {
                 let target = done.token();
                 let flow = done.flow();
                 let result = Err(*done.value());
                 drop(member);
-                driver.receive_result(target, flow, result);
+                driver.received(target, flow, result);
                 return ControlFlow::Continue(None);
             }
             arm::Disposition::Probe => Self::settle(this.arm, this.ready.target()),
@@ -230,12 +243,12 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         let target = done.token();
         let flow = done.flow();
         match this.arm.complete(target, flow) {
-            arm::Disposition::Discard => return ControlFlow::Break(member.into_dispatch()),
+            arm::Disposition::Discard => return ControlFlow::Break(member.dispatch()),
             arm::Disposition::Probe => Self::settle(this.arm, this.ready.target()),
             arm::Disposition::Deliver | arm::Disposition::Retiring => {}
         }
         drop(member);
-        driver.receive_result(target, flow, result);
+        driver.received(target, flow, result);
         ControlFlow::Continue(None)
     }
 

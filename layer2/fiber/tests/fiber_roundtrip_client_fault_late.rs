@@ -17,7 +17,7 @@ use dope::{
     manifold::timing::Balanced,
     net::tcp::Tcp,
 };
-use dope_fiber::{BlockOn as _, abi::poll_fn, net::client::Plan};
+use dope_fiber::{BlockOn as _, abi::PollFn, net::client::Plan};
 use dope_test::{fibers, reclaim::Reports};
 
 use crate::common::network::rounds::client::fault::late::*;
@@ -70,7 +70,7 @@ fn reuses_after_late_error() {
                             fibers::TEST
                                 .try_run(
                                     app,
-                                    poll_fn(|context| match first.read(&mut [0]) {
+                                    PollFn::new(|context| match first.read(&mut [0]) {
                                         Err(peer::Error::Syscall(error))
                                             if error.is_block() || error.is_intr() =>
                                         {

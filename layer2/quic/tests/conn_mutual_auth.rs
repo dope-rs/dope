@@ -1,3 +1,4 @@
+use common::retry;
 pub mod common;
 
 use common::{
@@ -10,8 +11,8 @@ use common::{
 use dope::{
     core::{
         control,
-        driver::{life::domain, route::Id, schedule::clock},
-        executor::session,
+        driver::{route::Id, schedule::clock},
+        executor::session::Session,
     },
     runtime::shutdown,
 };
@@ -23,7 +24,10 @@ use dope_quic::{
     },
     errors,
     proto::param,
-    runtime::endpoint::{self, client, server},
+    runtime::{
+        endpoint::{self, client, server},
+        receive,
+    },
 };
 use dope_test::harness::scenario::TIMEOUT;
 use dope_tls::config::raw::Identity;
@@ -70,9 +74,9 @@ impl<'d> Mutual<'d> {
         }
         let now = this.step.now();
         assert!(!this.timeout.is_due(now), "mutual-auth handshake deadline");
-        if let Some((peer, authority, options, dcid)) = this.connect.take() {
+        if let Some((peer, auth, options, dcid)) = this.connect.take() {
             this.client
-                .connect_with(now, peer, &authority, options, dcid)
+                .connect_with(now, peer, &auth, options, dcid)
                 .expect("original mutual-auth connection");
         }
         if !this.server.handler().errors.is_empty() || !this.client.handler().errors.is_empty() {
@@ -91,8 +95,8 @@ impl<'d> Mutual<'d> {
         if let Some(traffic) = this.traffic.take() {
             *this.traffic = match traffic {
                 Datagrams::Request => {
-                    this.client.with_conn(now, client, |connection| {
-                        let mut conn = connection.expect("ready client");
+                    this.client.with_conn(now, client, |conn| {
+                        let mut conn = conn.expect("ready client");
                         assert!(conn.view().peer_certificates().is_some());
                         let view = conn.view();
                         let params = view.params().expect("negotiated server parameters");
@@ -101,8 +105,8 @@ impl<'d> Mutual<'d> {
                         conn.try_datagram(b"hello server".to_vec())
                             .expect("client datagram");
                     });
-                    this.server.with_conn(now, server, |connection| {
-                        let conn = connection.expect("ready server");
+                    this.server.with_conn(now, server, |conn| {
+                        let conn = conn.expect("ready server");
                         assert!(conn.view().peer_certificates().is_none());
                         assert_eq!(
                             conn.view()
@@ -115,8 +119,8 @@ impl<'d> Mutual<'d> {
                     });
                     Some(Datagrams::Response)
                 }
-                Datagrams::Response => this.server.with_conn(now, server, |connection| {
-                    let mut conn = connection.expect("server datagram receiver");
+                Datagrams::Response => this.server.with_conn(now, server, |conn| {
+                    let mut conn = conn.expect("server datagram receiver");
                     let Some(bytes) = conn.recv_datagram() else {
                         return Some(Datagrams::Response);
                     };
@@ -126,8 +130,8 @@ impl<'d> Mutual<'d> {
                         .expect("server datagram");
                     Some(Datagrams::Returned)
                 }),
-                Datagrams::Returned => this.client.with_conn(now, client, |connection| {
-                    let mut conn = connection.expect("client datagram receiver");
+                Datagrams::Returned => this.client.with_conn(now, client, |conn| {
+                    let mut conn = conn.expect("client datagram receiver");
                     let Some(bytes) = conn.recv_datagram() else {
                         return Some(Datagrams::Returned);
                     };
@@ -181,10 +185,10 @@ fn authenticates_peer_keys() {
         let signing = Identity::from_seed(&[if index < 3 { 0x51 } else { 0x39 }; 32])
             .expect("original server identity");
         let pin = signing.public_key();
-        let (server_tls, client_tls, server_options, client_options, dcid) = if index < 3 {
+        let (srv_tls, cli_tls, srv_opts, cli_opts, dcid) = if index < 3 {
             let identity = (index != 2)
                 .then(|| Identity::from_seed(&[0x52; 32]).expect("original client identity"));
-            let authorized = Identity::from_seed(&[if index == 1 { 0x53 } else { 0x52 }; 32])
+            let allowed = Identity::from_seed(&[if index == 1 { 0x53 } else { 0x52 }; 32])
                 .expect("original authorized client key")
                 .public_key();
             let client = match identity {
@@ -194,7 +198,7 @@ fn authenticates_peer_keys() {
             .expect("original client TLS configuration");
             (
                 signing
-                    .server_auth(authorized)
+                    .server_auth(allowed)
                     .expect("required client authentication"),
                 client,
                 Options::try_from(params.clone()).expect("server options"),
@@ -213,44 +217,45 @@ fn authenticates_peer_keys() {
                 6 => client.time_provider = Arc::new(FixedTime(None)),
                 _ => {}
             }
-            let (server_options, client_options, dcid) = if index >= 5 {
+            let (srv_opts, cli_opts, dcid) = if index >= 5 {
                 (
-                    Options::try_pto().expect("original server bounds"),
-                    Options::try_pto().expect("original client bounds"),
+                    Options::try_datagram::<1500>().expect("original server bounds"),
+                    Options::try_datagram::<1500>().expect("original client bounds"),
                     vec![if index == 6 { 0x72 } else { 0x71 }; 8],
                 )
             } else {
                 (Options::default(), Options::default(), vec![0x73; 8])
             };
-            (server, client, server_options, client_options, dcid)
+            (server, client, srv_opts, cli_opts, dcid)
         };
-        let server = server::Plan::<0>::new(
-            common::retry::BIND,
-            server_tls,
-            server_options,
-            common::retry::ENDPOINT,
+        let server = server::Plan::<0, receive::Copied>::new(
+            retry::BIND,
+            srv_tls,
+            srv_opts,
+            retry::ENDPOINT,
         )
         .expect("native authentication server");
-        let client = client::Plan::<1>::new(common::retry::BIND, common::retry::ENDPOINT)
+        let client = client::Plan::<1>::new(retry::BIND, retry::ENDPOINT)
             .expect("native authentication client");
-        let authority = clients::Authority::try_new(
-            client_tls,
-            ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()),
-        )
-        .expect("client authority");
-        let settings = common::retry::Events::settings(64, (server.as_ref(), client.as_ref()))
+        let auth =
+            clients::Authority::try_new(cli_tls, ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()))
+                .expect("client authority");
+        let settings = retry::Events::settings(64, (server.as_ref(), client.as_ref()))
             .expect("both endpoint claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let executor = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        let mut native = domain::Teardown::default();
-        generation.run(
-            &mut native, (), (),
+        executor.run(
+            (), (),
             |(), _, core| {
                 let (server, client, timeout) = {
-                    let driver = core.driver();
-                    let timeout = driver.clock().now().try_add(Duration::from_secs(2))
+                    let timeout = core
+                        .driver_ref()
+                        .clock()
+                        .now()
+                        .try_add(Duration::from_secs(2))
                         .expect("authentication deadline");
+                    let driver = core.driver();
                     let server = server.bind(Authentication::default(), driver)
                         .expect("installed server");
                     let client = client.bind(Authentication::default(), driver)
@@ -258,18 +263,16 @@ fn authenticates_peer_keys() {
                     (server, client, timeout)
                 };
                 let remote = server.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(
-                    &mut completion,
+                Session::run_for(core,
                     Mutual {
                         server, client, timeout,
-                        connect: Some((remote, authority, client_options, dcid)),
+                        connect: Some((remote, auth, cli_opts, dcid)),
                         traffic: (index == 7).then_some(Datagrams::Request),
                         stop: Some(stop),
                     },
                     TIMEOUT,
                     |app| {
-                        let result = app.run_for(TIMEOUT);
+                        let result = app.run(TIMEOUT);
                         let app = app.inspect();
                         let app = app.get_ref();
                         assert!(app.stop.is_none(), "native authentication result");
@@ -282,7 +285,7 @@ fn authenticates_peer_keys() {
                                 "authorized peers establish",
                             ),
                             Some((side, expected, alert)) => {
-                                let (ready, errors, certificates, other_ready, other_errors) = match side {
+                                let (ready, errors, certs, peer_up, peer_err) = match side {
                                     Side::Server => (
                                         server.ready.is_some(), &server.errors, &server.certificates,
                                         client.ready.is_some(), &client.errors,
@@ -301,15 +304,15 @@ fn authenticates_peer_keys() {
                                     })) if error == expected && alert.is_none_or(|wanted| *actual == Some(wanted))
                                 )));
                                 match side {
-                                    Side::Server => assert!(other_errors.iter().all(|error| matches!(
+                                    Side::Server => assert!(peer_err.iter().all(|error| matches!(
                                         error, errors::Receive::Packet(conn::Error::PeerClosed)
                                     ))),
                                     Side::Client => {
-                                        assert!(!other_ready);
+                                        assert!(!peer_up);
                                         assert_eq!(errors.len(), 1);
                                         if index == 4 {
                                             assert_eq!(
-                                                certificates.as_slice(),
+                                                certs.as_slice(),
                                                 [Error::InvalidCertificate(CertificateError::BadSignature)],
                                             );
                                         }

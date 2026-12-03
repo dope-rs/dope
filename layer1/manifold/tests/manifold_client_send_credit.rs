@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{cell::Cell, net::Ipv4Addr, rc::Rc, time::Duration};
@@ -59,10 +60,11 @@ fn credit_grants_source() {
     let config = settings::Config::for_profile::<profile::Slow>();
     let mut reports = Reports::new(config, [Id::fixed::<0>()]);
 
-    creation::try_run(
+    ().try_run(
         config,
         Mailbox::<()>::new(capacity::Count::new(4)),
         (),
+        &mut reports,
         |(), storage, core| {
             let source = storage.pinned().get_ref();
             let attempts: [_; 4] = std::array::from_fn(|index| {
@@ -109,7 +111,7 @@ fn credit_grants_source() {
                 )
                 .expect("install client");
 
-            core.with_quiesce(native, Duration::from_secs(2), |app| {
+            Session::run_for(core, native, Duration::from_secs(2), |app| {
                 assert_eq!(
                     fibers::TEST.try_wait(app, &conn, 4).expect("progress wait"),
                     fibers::Wait::Reached
@@ -156,7 +158,6 @@ fn credit_grants_source() {
                 let _ = attempt.cancel();
             }
         },
-        &mut reports,
     )
     .as_ref()
     .map_err(creation::Error::cause)

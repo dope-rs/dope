@@ -72,9 +72,7 @@ fn connects_before_stream_delivery() {
         let (client, timeout, next) = {
             let mut driver = session.driver();
             let now = driver.driver_ref().clock().now();
-            let timeout = now
-                .try_add(Duration::from_secs(2))
-                .expect("test deadline");
+            let timeout = now.try_add(Duration::from_secs(2)).expect("test deadline");
             let authority = tls::client(public).expect("client TLS");
             let paths = peers
                 .iter()
@@ -141,9 +139,7 @@ fn connects_before_stream_delivery() {
                         ready_in_turn.set(0);
                         let now = clock.now();
                         assert!(!timeout.is_due(now), "stream delivery timed out");
-                        *next = now
-                            .try_add(Duration::from_millis(1))
-                            .expect("peer poll");
+                        *next = now.try_add(Duration::from_millis(1)).expect("peer poll");
                         for (index, peer) in peers.iter().enumerate() {
                             let bit = 1 << index;
                             if submitted.get() & bit != 0 {
@@ -153,7 +149,9 @@ fn connects_before_stream_delivery() {
                             loop {
                                 let (length, from) = match peer.recv_from(&mut input) {
                                     Ok(received) => received,
-                                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                        break;
+                                    }
                                     Err(error) => panic!("peer receive: {error:?}"),
                                 };
                                 if sessions[index].is_none() {
@@ -163,14 +161,27 @@ fn connects_before_stream_delivery() {
                                     let local = cid::Id::try_from([0x59 + index as u8; 8])
                                         .expect("server CID");
                                     let mut encoded = Vec::new();
-                                    params.bind_server(&local, &original, None, None)
-                                        .encode(&mut encoded).expect("server parameters");
-                                    sessions[index] = Some(packet::params::Server::try_initial(
-                                        Arc::clone(&server), local, original, encoded,
-                                    ).expect("server handshake"));
+                                    params
+                                        .bind_server(&local, &original, None, None)
+                                        .encode(&mut encoded)
+                                        .expect("server parameters");
+                                    sessions[index] = Some(
+                                        packet::params::Server::try_initial(
+                                            Arc::clone(&server),
+                                            local,
+                                            original,
+                                            encoded,
+                                        )
+                                        .expect("server handshake"),
+                                    );
                                 }
                                 let session = sessions[index].as_mut().expect("peer session");
-                                assert!(session.receive(&input[..length]).expect("client handshake").is_none());
+                                assert!(
+                                    session
+                                        .receive(&input[..length])
+                                        .expect("client handshake")
+                                        .is_none()
+                                );
                                 let stream = [frame::TYPE_STREAM_BASE | 3, 1, 1, index as u8];
                                 let application = match session.packet(&stream) {
                                     Ok(packet) => packet,
@@ -178,11 +189,18 @@ fn connects_before_stream_delivery() {
                                     Err(error) => panic!("server application packet: {error:?}"),
                                 };
                                 let flights = session.send().expect("server flight");
-                                assert_eq!(flights.len(), 2, "Initial and Handshake precede application data");
+                                assert_eq!(
+                                    flights.len(),
+                                    2,
+                                    "Initial and Handshake precede application data"
+                                );
                                 let mut output = flights.into_iter().flatten().collect::<Vec<_>>();
                                 output.extend(application);
                                 assert_eq!(connected.get() & bit, 0);
-                                assert_eq!(peer.send_to(&output, from).expect("coalesced native send"), output.len());
+                                assert_eq!(
+                                    peer.send_to(&output, from).expect("coalesced native send"),
+                                    output.len()
+                                );
                                 submitted.set(submitted.get() | bit);
                                 break;
                             }
@@ -200,7 +218,7 @@ fn connects_before_stream_delivery() {
                     },
                 },
                 TIMEOUT,
-                |app| app.run_for(TIMEOUT).map(|_| ()),
+                |app| app.run(TIMEOUT).map(|_| ()),
             )
             .expect("session completion")
             .expect("application completion");

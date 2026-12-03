@@ -1,9 +1,7 @@
-mod commit;
 pub(in crate::conn) mod log;
 pub(in crate::conn) mod peer;
 pub(in crate::conn) mod queue;
 mod state;
-mod writer;
 
 pub(in crate::conn) use state::State;
 
@@ -15,7 +13,6 @@ use conn::output::control;
 use conn::stream::resident::slot::store::recv;
 use conn::stream::{Access, Error, Streams, resident, state::streams};
 use proto::param;
-use queue::plan;
 use recv::map;
 use send::admit;
 use stream::send;
@@ -52,7 +49,12 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
 }
 
 impl<'d, B: stream::Recv> Streams<'d, B> {
-    fn validate(&self, id: Id, access: Access, ready: bool) -> Result<(), Error> {
+    pub(in crate::conn) fn validate(
+        &self,
+        id: Id,
+        access: Access,
+        ready: bool,
+    ) -> Result<(), Error> {
         if !ready {
             return Err(Error::NotEstablished);
         }
@@ -79,29 +81,7 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
         let stream = streams::Relative::new(id, self.state.local());
         let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        if let Some((_, mut occupied)) = transmit.map.bind(id, registry) {
-            return occupied.copy(data);
-        }
-        if stream.is_local() {
-            return Err(Error::Discarded(admit::Cause::Retired));
-        }
-        plan::check_copy(&mut transmit.map, data)?;
-        let credit = queue::Entry::limit(params, stream);
-        let Some((_, entry)) = transmit.map.core.try_prepared(
-            queue::Id::new(id),
-            None,
-            credit,
-            queue::Preparation::Create,
-            registry,
-        )?
-        else {
-            return Err(Error::Discarded(admit::Cause::Retired));
-        };
-        queue::Occupied {
-            entry,
-            data: &mut transmit.map.data,
-        }
-        .copy(data)
+        transmit.map.copy(id, data, params, stream, registry)
     }
 
     pub(in crate::conn) fn try_prepare(
@@ -120,11 +100,13 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
         let credit = queue::Entry::limit(params, stream);
         let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        let _ =
-            transmit
-                .map
-                .core
-                .try_live(local, credit, queue::Preparation::new(stream), registry)?;
+        let _ = queue::live(
+            &mut transmit.map.core,
+            local,
+            credit,
+            queue::Preparation::new(stream),
+            registry,
+        )?;
         Ok(())
     }
 
@@ -143,12 +125,14 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
         let mode = queue::Preparation::new(stream);
         let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        if let Some((_, entry)) =
-            transmit
-                .map
-                .core
-                .try_prepared(queue::Id::new(id), None, credit, mode, registry)?
-        {
+        if let Some((_, entry)) = queue::prepare(
+            &mut transmit.map.core,
+            queue::Id::new(id),
+            None,
+            credit,
+            mode,
+            registry,
+        )? {
             queue::Occupied {
                 entry,
                 data: &mut transmit.map.data,
@@ -209,7 +193,8 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
         let credit = queue::Entry::limit(params, stream);
         let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        let Some((key, _)) = transmit.map.core.try_prepared(
+        let Some((key, _)) = queue::prepare(
+            &mut transmit.map.core,
             queue::Id::new(id),
             None,
             credit,
