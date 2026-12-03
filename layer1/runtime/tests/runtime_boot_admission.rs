@@ -1,10 +1,11 @@
+use o3::base::num::Epoch;
 use dope_core::executor::{Build as _, drive};
 use dope_core::{
     Errno,
     driver::{
         life::creation::Attempt,
         retained::flight,
-        route::{Epoch, KeyTag, Tag as _, indices::SlotIndex},
+        route::{KeyTag, Tag as _, indices::SlotIndex},
         settings::{self, Profile as _},
     },
     io::{self, fd::outbound::Reserved, socket},

@@ -26,7 +26,9 @@ pub struct Edge(pub(super) SlotIndex);
 
 impl SlotIndex {
     pub const ZERO: Self = Self(bounded::raw::NonZeroU32::exact::<1>());
-    pub const MAX: Self = Self(bounded::raw::NonZeroU32::exact::<{ route::SLOT_MASK as u32 + 1 }>());
+    pub const MAX: Self = Self(bounded::raw::NonZeroU32::exact::<
+        { route::SLOT_MASK as u32 + 1 },
+    >());
 
     pub const fn fixed<const RAW: u32>() -> Self {
         const { assert!(RAW <= route::SLOT_MASK as u32, "slot bound") };

@@ -1,16 +1,23 @@
-use dope::core::executor::session::Completion;
-use dope_fiber::reply::{LaneIndex, Work, layout::Layout, recv::attach::Error};
+use dope::{
+    core::{driver::settings::Config, executor::Build as _},
+    manifold::timing::Throughput,
+};
+use dope_fiber::reply::{
+    self, LaneIndex, Work,
+    layout::Layout,
+    recv::attach::Error,
+    usage::{Bytes, Usage},
+};
 use dope_test::{alloc, reclaim::Events};
 
-use crate::common::runtime;
 pub mod common;
 
-use std::{mem, task::Poll};
+use std::{array, hint, mem, ptr, task::Poll};
 
 use dope_fiber::reply::recv;
 use dope_test::alloc::Tracker;
-use o3::base::cell::region;
-use support::{Counted, Drops, Error as ReplyError, Maintenance};
+use o3::{base::cell::region, mem::slot::raw::Vacant};
+use support::{Counted, Drops, Maintenance};
 
 use crate::common::storage::replies::*;
 
@@ -25,7 +32,7 @@ fn drop_allocates_none() {
     region::Token::scope(|mut token| {
         let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
         {
-            let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, token.proof())
+            let arena = reply::Storage::<Counted<'_>, Usage>::try_new(layout, token.proof())
                 .expect("reply storage")
                 .try_arena::<Counted<'_>, ()>()
                 .expect("reply arena");
@@ -58,20 +65,19 @@ fn drop_allocates_none() {
 
 #[test]
 fn mixed_lanes_release() {
-    let mut finish = Completion::new();
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
+    ().run(
+        Config::for_profile::<Throughput>(),
         (),
-        dope_test::scope::Run::new(|_, mut session| {
+        (),
+        &mut reports,
+        |(), _, session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[6; 3], [3; 3]]).expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, proof)
+                let arena = reply::Storage::<Counted<'_>, Usage>::try_new(layout, proof)
                     .expect("reply storage")
                     .try_arena::<Counted<'_>, ()>()
                     .expect("reply arena");
@@ -106,27 +112,29 @@ fn mixed_lanes_release() {
                 }
                 left.complete(session.driver().region_token());
                 right.complete(session.driver().region_token());
-                let mut maintenance = Maintenance::new(&arena, &drops);
+                let mut drain = Maintenance::new(&arena, &drops);
                 {
                     let cloned = {
-                        let left_set = std::array::from_fn::<_, 3, _>(|_| {
-                            let mut value_place = std::mem::MaybeUninit::uninit();
-                            let Poll::Ready(Ok(Some(value))) = left_rx.poll_retained::<ReplyError>(
-                                session.driver().region_token(),
-                                None,
-                                o3::mem::slot::raw::Vacant::new(&mut value_place),
-                            ) else {
+                        let left_set = array::from_fn::<_, 3, _>(|_| {
+                            let mut place = mem::MaybeUninit::uninit();
+                            let Poll::Ready(Ok(Some(value))) = left_rx
+                                .poll_retained::<support::Error>(
+                                    session.driver().region_token(),
+                                    None,
+                                    Vacant::new(&mut place),
+                                )
+                            else {
                                 panic!("retained left row")
                             };
                             value.into_inner()
                         });
-                        let right_set = std::array::from_fn::<_, 3, _>(|_| {
-                            let mut value_place = std::mem::MaybeUninit::uninit();
+                        let right = array::from_fn::<_, 3, _>(|_| {
+                            let mut place = mem::MaybeUninit::uninit();
                             let Poll::Ready(Ok(Some(value))) = right_rx
-                                .poll_retained::<ReplyError>(
+                                .poll_retained::<support::Error>(
                                     session.driver().region_token(),
                                     None,
-                                    o3::mem::slot::raw::Vacant::new(&mut value_place),
+                                    Vacant::new(&mut place),
                                 )
                             else {
                                 panic!("retained right row")
@@ -135,37 +143,33 @@ fn mixed_lanes_release() {
                         });
                         left_rx.retire();
                         right_rx.retire();
-                        let [left_first, left_second, left_third] = left_set;
-                        let [right_first, right_second, right_third] = right_set;
-                        let left_one = left_first.into_parts();
+                        let [left_a, left_b, left_c] = left_set;
+                        let [right_a, right_b, right_c] = right;
+                        let left_one = left_a.into_parts();
                         let leftheld = left_one.1.into_parts();
                         let left_buf = leftheld.0.expect("left byte component");
-                        let rightone = right_first.into_parts();
+                        let rightone = right_a.into_parts();
                         let rtheld = rightone.1.into_parts();
                         assert!(rtheld.0.is_some());
                         assert!(leftheld.1.is_some());
                         assert!(rtheld.1.is_some());
                         let cloned = left_buf.try_clone();
-                        drop((left_second, left_third, right_second, right_third));
+                        drop((left_b, left_c, right_b, right_c));
                         cloned
                     };
                     assert!(cloned.is_ok(), "clone left bytes");
-                    maintenance
-                        .try_drain(&mut session, &mut finish)
-                        .expect("finish reply maintenance");
+                    drain.try_drain(session).expect("finish reply maintenance");
                     assert_eq!(
                         arena.inflight().get(),
                         1,
                         "the byte clone keeps only its own lane alive"
                     );
-                    let released = maintenance.released.drain(..);
+                    let released = drain.released.drain(..);
                     assert!(released.map(|lane| lane.index().get()).eq([1]));
                 }
-                maintenance
-                    .try_drain(&mut session, &mut finish)
-                    .expect("finish reply maintenance");
+                drain.try_drain(session).expect("finish reply maintenance");
                 assert_eq!(arena.inflight().get(), 0);
-                let released = maintenance.released.drain(..);
+                let released = drain.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0]));
                 let next_l = left
                     .register(
@@ -197,11 +201,10 @@ fn mixed_lanes_release() {
                 next_r.retire();
                 next_l.retire();
             };
-        }),
-        &mut reports,
-        runtime::check_scope,
+        },
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reclaimed(&reports.0);
+    reports.assert_stop();
 
     assert_eq!(drops.count(), 12);
 }
@@ -209,18 +212,20 @@ fn mixed_lanes_release() {
 #[test]
 fn owner_holds_credits() {
     for forget in [false, true] {
-        let mut finish = Completion::new();
         let drops = Drops::new();
         let mut reports = Events(Vec::with_capacity(1));
 
-        dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>()).run(
+        ().run(
+            Config::for_profile::<Throughput>(),
             (),
-            dope_test::scope::Run::new(|_, mut session| {
+            (),
+            &mut reports,
+            |(), _, session| {
                 let proof = session.driver().region_token().proof();
                 let layout = support::layout(1, if forget { 1 } else { 4 }, [[4, 1, 4]; 2])
                     .expect("reply layout");
                 {
-                    let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, proof)
+                    let arena = reply::Storage::<Counted<'_>, Usage>::try_new(layout, proof)
                         .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
                     let lane = arena.try_lane(LaneIndex::ZERO);
                     let lane = (lane).expect("lane exists");
@@ -240,11 +245,11 @@ fn owner_holds_credits() {
                     }
                     lane.complete(session.driver().region_token());
 
-                    let mut maintenance = Maintenance::new(&arena, &drops);
+                    let mut drain = Maintenance::new(&arena, &drops);
                     {
-                        let retained = std::array::from_fn::<_, 3, _>(|_| {
-                            let mut value_place = std::mem::MaybeUninit::uninit();
-                            let Poll::Ready(Ok(Some(value))) = response.poll_retained::<ReplyError>(session.driver().region_token(), None, o3::mem::slot::raw::Vacant::new(&mut value_place)) else { panic!("retained row") };
+                        let retained = array::from_fn::<_, 3, _>(|_| {
+                            let mut place = mem::MaybeUninit::uninit();
+                            let Poll::Ready(Ok(Some(value))) = response.poll_retained::<support::Error>(session.driver().region_token(), None, Vacant::new(&mut place)) else { panic!("retained row") };
                             value.into_inner()
                         });
                         response.retire();
@@ -252,11 +257,11 @@ fn owner_holds_credits() {
                         let middle = middle.into_parts();
                         assert!(middle.0.is_data());
                         assert_eq!(arena.inflight().get(), 1);
-                        maintenance
-                            .try_drain(&mut session, &mut finish)
+                        drain
+                            .try_drain(session)
                             .expect("finalize retained entry retirement");
                         assert!((arena.work()) == (Work::Idle));
-                        assert!(maintenance.released.is_empty());
+                        assert!(drain.released.is_empty());
                         if forget {
                             let (head, tail, leased) = {
                                 let first = first.into_parts();
@@ -277,20 +282,19 @@ fn owner_holds_credits() {
                     }
                     assert!((arena.work()) == (Work::Pending));
                     assert_eq!(arena.inflight().get(), 1);
-                    maintenance
-                        .try_drain(&mut session, &mut finish)
+                    drain
+                        .try_drain(session)
                         .expect("finalize retained reply maintenance");
                     assert_eq!(arena.inflight().get(), 0);
-                    let released = maintenance.released.drain(..);
+                    let released = drain.released.drain(..);
                     assert!(released.map(|lane| lane.index().get()).eq([0]));
                     assert!((arena.work()) == (Work::Idle));
 
                 };
-            }),
-            &mut reports,
-            runtime::check_scope,
+            },
+            |native| native.expect("native lifecycle"),
         );
-        runtime::check_reclaimed(&reports.0);
+        reports.assert_stop();
 
         assert_eq!(drops.count(), if forget { 2 } else { 3 });
     }
@@ -305,7 +309,7 @@ fn batch_drops_before_pool() {
         region::Token::scope(|mut token| {
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<_>::try_new(layout, token.proof())
+                let arena = reply::Storage::<Counted<'_>, Usage>::try_new(layout, token.proof())
                     .expect("reply storage")
                     .try_arena::<Counted<'_>, ()>()
                     .expect("reply arena");
@@ -352,17 +356,17 @@ fn scalar_nodes_return_data() {
     use builds::{SCALAR, Scalar};
 
     let drops = Drops::new();
-    let bytes = std::hint::black_box(SCALAR);
+    let bytes = hint::black_box(SCALAR);
     let layout = Layout::single(Entries::new(3), support::limit(1, 96, 2)).expect("reply layout");
     region::Token::scope(|mut token| {
         {
-            let arena = dope_fiber::reply::Storage::<_>::try_new(layout, token.proof())
+            let arena = reply::Storage::<Scalar<'_>, Bytes>::try_new(layout, token.proof())
                 .expect("reply storage")
                 .try_arena::<Counted<'_>, ()>()
                 .expect("reply arena");
             let measure = Tracker::begin();
             let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
-            let [first_rx, second_rx, third_rx] = std::array::from_fn::<_, 3, _>(|_| {
+            let [first_rx, next_rx, third_rx] = array::from_fn::<_, 3, _>(|_| {
                 lane.register(&mut token, [recv::Accepted::Payload], ())
                     .expect("reply registration")
             });
@@ -392,7 +396,8 @@ fn scalar_nodes_return_data() {
                 _ => panic!("queued item"),
             };
             lane.complete(&mut token);
-            let Poll::Ready(Ok(Some(first))) = first_rx.poll_first::<ReplyError>(&mut token, None)
+            let Poll::Ready(Ok(Some(first))) =
+                first_rx.poll_first::<support::Error>(&mut token, None)
             else {
                 panic!("scalar node")
             };
@@ -400,15 +405,15 @@ fn scalar_nodes_return_data() {
             assert!(lane.select(&mut token).try_push(value).is_ok());
             lane.complete(&mut token);
             let Poll::Ready(Ok(Some(second))) =
-                second_rx.poll_first::<ReplyError>(&mut token, None)
+                next_rx.poll_first::<support::Error>(&mut token, None)
             else {
                 panic!("scalar node")
             };
-            second_rx.retire();
+            next_rx.retire();
             let mut nodes = [first, second];
-            let address = std::ptr::from_ref(nodes[0].get());
+            let address = ptr::from_ref(nodes[0].get());
             nodes.swap(0, 1);
-            assert_eq!(std::ptr::from_ref(nodes[1].get()), address);
+            assert_eq!(ptr::from_ref(nodes[1].get()), address);
             assert_eq!(nodes[1].get().bytes, SCALAR);
             let [second, first] = nodes;
 
@@ -433,7 +438,8 @@ fn scalar_nodes_return_data() {
             assert_eq!(drops.count(), 1);
             assert!(lane.select(&mut token).try_push(value).is_ok());
             lane.complete(&mut token);
-            let Poll::Ready(Ok(Some(third))) = third_rx.poll_first::<ReplyError>(&mut token, None)
+            let Poll::Ready(Ok(Some(third))) =
+                third_rx.poll_first::<support::Error>(&mut token, None)
             else {
                 panic!("scalar node")
             };

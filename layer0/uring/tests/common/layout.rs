@@ -1,9 +1,9 @@
 use std::ptr;
 
 use dope_sys::io::file;
-use dope_uring::Uring;
+use dope_uring::Backend;
 
-type Borrowed<'a> = <Uring as file::File>::Request<'a>;
+type Borrowed<'a> = <Backend as file::File>::Request<'a>;
 
 pub fn encoded(entry: &Borrowed<'_>) -> [u8; 64] {
     // SAFETY: Borrowed transparently wraps Entry's initialized 64-byte ABI,

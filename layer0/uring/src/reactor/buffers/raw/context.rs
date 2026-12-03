@@ -1,11 +1,11 @@
-use std::ptr;
+use std::{num::NonZero, ptr};
 
 use dope_sys::{
     io::Close,
     memory,
     memory::{buffer, buffer::provided},
 };
-use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
+use o3::{base::num::bounded, buffer::{bytes::bounded::MAX, storage::provided::native}};
 
 use crate::reactor::{
     buffers::{Cleanup, Create, Selected},
@@ -56,6 +56,20 @@ impl<L: memory::raw::Receive> memory::Context for Context<L> {
 
     fn layout(&self) -> L {
         self.layout
+    }
+}
+
+// SAFETY: this mapping retains its admitted layout; each selected BID names one disjoint slot.
+unsafe impl<L: memory::raw::Receive> native::raw::Context
+    for Context<L>
+{
+    fn resident(&self) -> NonZero<u32> {
+        self.layout.capacity()
+    }
+
+    unsafe fn project(&self, bid: u16, len: usize) -> &mut [u8] {
+        // SAFETY: the native arena retains this context and admits the unique BID and prefix.
+        unsafe { Context::project(self, bid, len) }
     }
 }
 

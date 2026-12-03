@@ -1,21 +1,21 @@
-use dope_core::{
-    driver::{self, route},
-    random::Seed,
-};
+use std::{convert, mem::MaybeUninit, pin::Pin, rc::Rc};
+
+use dope_core::driver::{self, Seed, route};
 use dope_manifold::{
-    app::receive,
+    app::receive::{self, Failure, Outcome},
+    network::{
+        conn::egress::{self, exec::Fallible},
+        listener::{
+            conn::{
+                self,
+                write::{body, error},
+            },
+            handler::{self, failures},
+        },
+        wire::Identity,
+    },
 };
-
-pub mod apps;
-
-use std::{convert, pin::Pin, rc::Rc};
-
-use dope_manifold::{
-    app::receive::{Failure, Outcome},
-    network::listener::{conn, handler},
-};
-use dope_manifold::network::connection::egress;
-use dope_manifold::network::wire::Identity;
+use dope_net::link::egress::{Charge, ResidentSize, data, load};
 use dope_test::{
     alloc::Tracker,
     harness::{
@@ -23,33 +23,41 @@ use dope_test::{
         signals::{Gate, Progress as _},
     },
 };
-use handler::failures;
-use o3::buffer::bytes::TryRetain;
+use o3::{
+    buffer::{Residency, bytes::TryRetain, storage, write::consume},
+    mem::slot,
+};
 
 use crate::common::manifold::listener::pipeline::prefix::Admission;
 
+pub mod apps;
+
 pub const RESPONSE: &[u8] = b"associated-egress";
 
-pub struct Release {
-    bytes: &'static [u8],
+pub struct Release<B> {
+    bytes: B,
     gate: Gate,
 }
-impl AsRef<[u8]> for Release {
-    fn as_ref(&self) -> &[u8] { self.bytes }
+impl<B: AsRef<[u8]>> AsRef<[u8]> for Release<B> {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
 }
-impl o3::buffer::Residency for Release {
-    fn resident(&self) -> usize { 0 }
+impl<B: Residency> Residency for Release<B> {
+    fn resident(&self) -> usize {
+        self.bytes.resident()
+    }
 }
-unsafe impl<'d> dope_net::link::egress::data::raw::Contiguous<'d> for Release {}
+unsafe impl<'d, B: data::raw::Contiguous<'d>> data::raw::Contiguous<'d> for Release<B> {}
 
-impl Drop for Release {
+impl<B> Drop for Release<B> {
     fn drop(&mut self) {
         self.gate.hit();
     }
 }
 
-pub struct App {
-    pub(crate) response: &'static [u8],
+pub struct App<'body> {
+    pub(crate) response: &'body [u8],
     pub(crate) admitted: Gate,
     pub(crate) closed: Gate,
     pub(crate) released: Gate,
@@ -61,26 +69,43 @@ pub struct App {
 
 pub enum Event {
     Chunk(usize, Vec<u8>),
-    Invalid(dope_net::link::egress::load::Error),
+    Invalid(load::Error),
     Admitted(Admission, (usize, usize), usize, usize),
     Released(usize, Vec<u8>, u32, handler::Disposition),
     Retired(usize, u32, u32),
+    Storage(storage::AllocError),
+    Output(error::Admission),
+    Measured(Charge, Result<(), body::Failure>),
+    Published(Result<(), body::Failure>),
+    Stored(usize, u32, egress::Pending),
+    Header(consume::Error),
+    Resident(Option<ResidentSize>),
+    Written(Option<usize>, (usize, usize)),
+    Deferred {
+        body: Option<Option<usize>>,
+        called: bool,
+        result: Result<(), error::Admission>,
+    },
+    Activated {
+        body: Option<Option<usize>>,
+        result: Result<(), error::Admission>,
+    },
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App {
+impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App<'body> {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = Release;
+    type Egress = Release<&'body [u8]>;
     type EgressTag = ();
-    type EgressMode = egress::exec::Fallible;
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
     fn released(
         self: Pin<&mut Self>,
         conn: conn::Id<'d, ID>,
-        egress: o3::mem::slot::Occupied<'_, Self::Egress>,
+        egress: slot::Occupied<'_, Self::Egress>,
         _: (),
         cause: handler::Disposition,
     ) {
@@ -103,19 +128,11 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App {
         Ok(())
     }
 
-    fn close(
-        self: Pin<&mut Self>,
-        _: &mut (),
-        _: conn::Id<'d, ID>,
-    ) {
+    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
         self.get_mut().closed.hit();
     }
 
-    fn retired(
-        self: Pin<&mut Self>,
-        _: &mut (),
-        conn: conn::Retired<'_, 'd, ID>,
-    ) {
+    fn retired(self: Pin<&mut Self>, _: &mut (), conn: conn::Retired<'_, 'd, ID>) {
         let this = self.get_mut();
         this.events.record(Event::Retired(
             conn.id().index().into_usize(),
@@ -128,11 +145,13 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Self::Egress, (), egress::exec::Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Self::Egress, (), Fallible>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         self.events.record(Event::Chunk(
             conn.id().index().into_usize(),
             chunk.as_ref().to_vec(),
@@ -142,7 +161,10 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App {
         if !abort {
             conn.close_after();
         }
-        let payload = Release { bytes: self.response, gate: released };
+        let payload = Release {
+            bytes: self.response,
+            gate: released,
+        };
         let before = conn.work().remaining();
         let payload = match egress::NonEmpty::try_new(payload) {
             Ok(payload) => payload,
@@ -151,9 +173,9 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App {
                 return Outcome::Failed(Failure::Contract);
             }
         };
-        let mut place = std::mem::MaybeUninit::uninit();
-        let payload = o3::mem::slot::raw::Vacant::new(&mut place).insert((payload, ()));
-        let (admitted, alloc) = Tracker::usage(|| conn.admit(payload, driver));
+        let mut place = MaybeUninit::uninit();
+        let payload = slot::raw::Vacant::new(&mut place).insert((payload, ()));
+        let (admitted, alloc) = Tracker::usage(|| conn.try_send(payload, driver));
         self.events.record(Event::Admitted(
             admitted.into(),
             alloc,

@@ -1,3 +1,4 @@
+use dope_sys::io::reactor::event;
 use std::ops::ControlFlow;
 
 use crate::{
@@ -5,11 +6,20 @@ use crate::{
     executor::{
         self,
         drive::{self, clock},
+        session,
     },
 };
 
-pub(crate) fn run<'app, 'env: 'd, 'd: 'app, D, C, Q, Report: crate::io::Report>(
-    state: &mut executor::session::App<'app, 'env, 'd, D, Report, Q>,
+pub(crate) fn run<
+    'app,
+    'env: 'd,
+    'd: 'app,
+    D,
+    C,
+    Q,
+    Report: event::Report<Event = crate::Reported>,
+>(
+    state: &mut session::App<'app, 'env, 'd, D, Report, Q>,
     source: C,
 ) -> Result<(), drive::Error>
 where

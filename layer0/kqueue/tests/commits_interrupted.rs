@@ -9,15 +9,21 @@ use std::{
 };
 
 use dope_sys::{
-    io::reactor::ready::{Poll as _, delivery::Event as _},
+    io::reactor::ready::{self, Poll as _, delivery::Event as _},
     table::{
-        Files as _,
+        self, Files as _,
         change::{Changes as _, Interest as _},
     },
 };
 use o3::mem::quota;
 
-use common::{Files, Poll, reserve_budget, slots::inputs::Layout, socket::try_pair};
+use common::{Failure, slots::{Slots, inputs::Layout}, socket::try_pair};
+use dope_kqueue::Backend;
+
+type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
+type Files = <Backend as table::Source>::Files<Slots>;
+
+extern "C" fn caught(_: libc::c_int) {}
 
 #[test]
 fn commits_interrupted() {
@@ -31,11 +37,11 @@ fn commits_interrupted() {
         .arm(libc::EV_ADD | libc::EV_CLEAR, NonZeroUsize::MIN);
     let mut storage = Poll::storage();
     let source = quota::Ledger::new(1);
-    let mut budget = reserve_budget(&source);
+    let mut budget = quota::Lease::reserve_all(&source);
 
     // SAFETY: zero initializes Darwin's sigaction, and the C handler borrows no state.
     let mut action: libc::sigaction = unsafe { mem::zeroed() };
-    action.sa_sigaction = common::caught as *const () as libc::sighandler_t;
+    action.sa_sigaction = caught as *const () as libc::sighandler_t;
     // SAFETY: the initialized action owns writable mask storage in this isolated process.
     assert_eq!(unsafe { libc::sigemptyset(&mut action.sa_mask) }, 0);
     // SAFETY: SIGALRM is a valid signal and the mask remains writable.
@@ -43,30 +49,30 @@ fn commits_interrupted() {
         unsafe { libc::sigaddset(&mut action.sa_mask, libc::SIGALRM) },
         0
     );
-    let mut previous_action = mem::MaybeUninit::uninit();
+    let mut prior = mem::MaybeUninit::uninit();
     // SAFETY: this sole test owns the disposition and retains its previous value.
     assert_eq!(
-        unsafe { libc::sigaction(libc::SIGALRM, &action, previous_action.as_mut_ptr()) },
+        unsafe { libc::sigaction(libc::SIGALRM, &action, prior.as_mut_ptr()) },
         0,
         "{}",
         io::Error::last_os_error()
     );
     // SAFETY: the successful call initialized the previous disposition.
-    let previous_action = unsafe { previous_action.assume_init() };
-    let mut previous_mask = mem::MaybeUninit::uninit();
+    let prior = unsafe { prior.assume_init() };
+    let mut mask = mem::MaybeUninit::uninit();
     // SAFETY: only this waiting test thread's mask is changed and retained.
     assert_eq!(
         unsafe {
             libc::pthread_sigmask(
                 libc::SIG_UNBLOCK,
                 &action.sa_mask,
-                previous_mask.as_mut_ptr(),
+                mask.as_mut_ptr(),
             )
         },
         0
     );
     // SAFETY: the successful call initialized the previous thread mask.
-    let previous_mask = unsafe { previous_mask.assume_init() };
+    let mask = unsafe { mask.assume_init() };
     let (stop, mut stopped) = UnixStream::pair().expect("signal sender lifetime");
     stopped
         .set_read_timeout(Some(time::Duration::from_millis(20)))
@@ -75,7 +81,6 @@ fn commits_interrupted() {
     let waiting = unsafe { libc::pthread_self() } as usize;
     let (result, errno) = thread::scope(|scope| {
         let sender = scope.spawn(move || {
-            // Repeated directed delivery closes the wait-entry race; the sender is bounded.
             for _ in 0..250 {
                 match stopped.read(&mut [0]) {
                     Err(error)
@@ -140,14 +145,14 @@ fn commits_interrupted() {
     }
     // SAFETY: no signal sender remains and the test restores the saved disposition.
     assert_eq!(
-        unsafe { libc::sigaction(libc::SIGALRM, &previous_action, ptr::null_mut()) },
+        unsafe { libc::sigaction(libc::SIGALRM, &prior, ptr::null_mut()) },
         0,
         "{}",
         io::Error::last_os_error()
     );
     // SAFETY: pending test delivery was drained before restoring the original mask.
     assert_eq!(
-        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous_mask, ptr::null_mut()) },
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &mask, ptr::null_mut()) },
         0
     );
     assert_eq!(

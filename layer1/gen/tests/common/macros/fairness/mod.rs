@@ -1,3 +1,4 @@
+use engine::core::dope_sys::io::reactor::event::Report;
 use std::{
     array,
     cell::Cell,
@@ -9,19 +10,15 @@ use std::{
     task::Poll,
 };
 
-use engine::{
-    core::driver::{
-        self,
+use engine::core::{
+    control,
+    driver::{
+        life,
         route::{Identity, KeyTag},
-        schedule,
-        schedule::ready,
+        schedule::{self, ready},
         settings,
     },
-    core::{
-        control,
-        executor::{self, root},
-        io,
-    },
+    executor::{self, root},
 };
 
 pub mod native;
@@ -116,7 +113,7 @@ unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Eager<ID> {
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        _: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {

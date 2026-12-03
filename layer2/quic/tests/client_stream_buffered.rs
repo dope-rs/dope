@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::{
-    peer,
+    peer::raw,
     receive::client::{PREFIX, RESET, STOPPED, SUFFIX, StreamPush},
     recovery,
     retry::{BIND, ENDPOINT, Events, traces::Immediate},
@@ -9,7 +9,7 @@ use common::{
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -24,17 +24,17 @@ use dope_quic::{
     proto::param,
     runtime::{endpoint::client::Plan, receive},
     wire::{
-        frame,
+        frame::{self, decode::Cursor},
         packet::{cid, long},
         varint::VarInt,
     },
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{peer::{self, udp::Socket}, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
 #[test]
 fn resumes_buffered_owners() {
-    let (signing, public) = peer::raw(0x6b).expect("raw identity");
+    let (signing, public) = raw(0x6b).expect("raw identity");
     let server = Arc::new(signing.server().expect("server TLS"));
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -49,17 +49,15 @@ fn resumes_buffered_owners() {
     let address = socket.local_addr().expect("peer address");
     let dial = Plan::<1, receive::Adaptive>::new(BIND, ENDPOINT).expect("client plan");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(8, dial.as_ref()).expect("driver claims"),
     );
     let retry = Immediate::default();
     let mut received = StreamPush::default();
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -83,8 +81,7 @@ fn resumes_buffered_owners() {
                     .expect("client endpoint");
                     (client, bound)
                 };
-                let mut completion = session::Completion::new();
-                let outcome = core.with_quiesce(&mut completion, client, TIMEOUT, |app| {
+                let outcome = session::Session::run_for(core, client, TIMEOUT, |app| {
                     let mut stale: Option<Vec<u8>> = None;
                     for (index, (reset, stopped)) in
                         [(0x91, 0x92), (0xa1, 0xa2)].into_iter().enumerate()
@@ -92,7 +89,7 @@ fn resumes_buffered_owners() {
                         let mut buffer = [0; 2048];
                         let (mut peer, remote) = loop {
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(peer::Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, remote) = result.expect("client Initial");
                                     if buffer[0] & 0x80 != 0 {
@@ -129,7 +126,7 @@ fn resumes_buffered_owners() {
                         };
                         loop {
                             let finished = match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                Err(peer::Error::Syscall(error)) if error.is_block() => false,
                                 result => {
                                     let (len, from) = result.expect("client handshake flight");
                                     assert_eq!(from, remote);
@@ -151,13 +148,13 @@ fn resumes_buffered_owners() {
                         }
                         loop {
                             let mut turn = app.turn(bound)?;
-                            let connected = if let Some((mut client, step)) = turn.step() {
+                            let ready = if let Some((mut client, step)) = turn.step() {
                                 if client.protocol().connects.len() == index + 1 {
                                     client.with_conn(
                                         step.now(),
                                         SlotId::from_index(0),
-                                        |connection| {
-                                            connection.expect("live client").view().is_confirmed()
+                                        |conn| {
+                                            conn.expect("live client").view().is_confirmed()
                                         },
                                     )
                                 } else {
@@ -166,7 +163,7 @@ fn resumes_buffered_owners() {
                             } else {
                                 false
                             };
-                            if connected {
+                            if ready {
                                 let _ = turn.finish()?;
                                 break;
                             }
@@ -182,15 +179,15 @@ fn resumes_buffered_owners() {
                             SUFFIX.len() as u8,
                         ];
                         frame.extend_from_slice(SUFFIX);
-                        let suffix_pn = peer.next_packet_number();
+                        let tail_pn = peer.next_packet_number();
                         let suffix = peer.packet(&frame).expect("suffix ciphertext");
                         assert_eq!(
                             socket.send_to(&suffix, remote).expect("suffix send"),
                             suffix.len()
                         );
                         loop {
-                            let acknowledged = match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => false,
+                            let acked = match socket.recv_from(&mut buffer) {
+                                Err(peer::Error::Syscall(error)) if error.is_block() => false,
                                 result => {
                                     let (len, from) = result.expect("native suffix acknowledgment");
                                     assert_eq!(from, remote);
@@ -203,7 +200,7 @@ fn resumes_buffered_owners() {
                                             peer.open(packet).expect("native application packet");
                                         let mut rest = packet.body();
                                         while let Some((&tag, tail)) = rest.split_first() {
-                                            let mut cursor = frame::decode::Cursor::new(tail);
+                                            let mut cursor = Cursor::new(tail);
                                             match tag {
                                                 frame::TYPE_PADDING | frame::TYPE_PING => {}
                                                 frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
@@ -217,7 +214,7 @@ fn resumes_buffered_owners() {
                                                     let ranges = cursor
                                                         .ranges(count, largest, first)
                                                         .expect("ACK topology");
-                                                    if ranges.largest() == suffix_pn {
+                                                    if ranges.largest() == tail_pn {
                                                         assert_eq!(
                                                             first.get(),
                                                             0,
@@ -272,7 +269,7 @@ fn resumes_buffered_owners() {
                                     "out-of-order suffix remains retained"
                                 );
                             }
-                            if acknowledged {
+                            if acked {
                                 let _ = turn.finish()?;
                                 break;
                             }
@@ -284,14 +281,14 @@ fn resumes_buffered_owners() {
                         );
                         loop {
                             let mut turn = app.turn(bound)?;
-                            let delivered = if let Some((client, _)) = turn.step() {
+                            let recv = if let Some((client, _)) = turn.step() {
                                 let state = client.protocol();
                                 state.bytes.len() == (index + 1) * 2
                                     && state.ends.len() == index * 2 + 1
                             } else {
                                 false
                             };
-                            if delivered {
+                            if recv {
                                 let _ = turn.finish()?;
                                 break;
                             }
@@ -325,7 +322,7 @@ fn resumes_buffered_owners() {
                         stale = Some(packet);
                         loop {
                             let mut turn = app.turn(bound)?;
-                            let delivered = if let Some((mut client, step)) = turn.step() {
+                            let recv = if let Some((mut client, step)) = turn.step() {
                                 if client.protocol().terminals.len() == (index + 1) * 2
                                     && client.protocol().ends.len() == (index + 1) * 2
                                 {
@@ -341,8 +338,8 @@ fn resumes_buffered_owners() {
                                             Ok(handle) => state.with_conn(
                                                 handle,
                                                 now.into_raw(),
-                                                |connection| {
-                                                    let _ = connection?;
+                                                |conn| {
+                                                    let _ = conn?;
                                                     Ok(())
                                                 },
                                             ),
@@ -357,7 +354,7 @@ fn resumes_buffered_owners() {
                             } else {
                                 false
                             };
-                            if delivered {
+                            if recv {
                                 let _ = turn.finish()?;
                                 break;
                             }

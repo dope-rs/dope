@@ -1,4 +1,3 @@
-use crate::io::event::Dispatch;
 use std::{
     convert::Infallible,
     mem::{self, MaybeUninit},
@@ -6,77 +5,60 @@ use std::{
     pin,
 };
 
-use crate::{
-    driver::{
-        self,
-        schedule::{self, app},
-    },
-    io::Event,
+use dope_sys::{
+    engine::Mode,
+    io::reactor::event::{self, Report},
 };
 use o3::{
     base::cell::{brand, region},
     mem::slot,
 };
 
-use crate::executor::{self, drive::turn::scope::Core};
-
-pub(crate) trait Mode<'d>: Sized {
-    type Held;
-    type Pending<'p>
-    where
-        'd: 'p;
-
-    fn replay<'p>(
-        &mut self,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
-        pending: &mut Self::Pending<'p>,
-    ) -> ControlFlow<Self::Held>
-    where
-        'd: 'p;
-
-    fn emit<'p>(
-        &mut self,
-        event: slot::Occupied<'_, Event<'d>>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
-        pending: &mut Self::Pending<'p>,
-    ) -> ControlFlow<Self::Held>
-    where
-        'd: 'p;
-
-    fn park(core: &mut Core<'_, 'd, Self, impl crate::io::Report>);
-}
+use crate::{
+    driver::{
+        retained::flight,
+        schedule::{self, app},
+    },
+    executor::{self, drive::turn::scope::Core},
+    io::event::Dispatch,
+    topology::lending,
+};
 
 pub struct App<
     'turn,
     'app,
     'd: 'app,
     D: executor::raw::Layout<'d>,
+    P: lending::raw::Project<App = D> = mem::ManuallyDrop<D>,
     S = Option<app::Lease<'turn, 'd>>,
 > {
     pub(crate) stored:
-        pin::Pin<&'app region::Value<brand::Identity<'d>, executor::raw::Stored<D, D::ParkPlan>>>,
+        pin::Pin<&'app region::Value<brand::Identity<'d>, executor::raw::Stored<P, D::ParkPlan>>>,
     pub(crate) token: &'turn mut region::Token<brand::Identity<'d>>,
     pub(crate) state: S,
 }
 
 pub(crate) struct Boot;
 
-impl<'app, 'd: 'app, D> Mode<'d> for App<'_, 'app, 'd, D>
+impl<'scope, 'turn, 'app, 'd: 'app, D, P, R, Q, O> Mode<'d, Q, O>
+    for Core<'scope, 'd, App<'turn, 'app, 'd, D, P>, R>
 where
     D: executor::raw::App<'d>,
+    P: lending::raw::Project<App = D>,
+    R: Report<Event = crate::Reported>,
+    O: executor::Startup<Q>,
 {
+    type Event = event::raw::Completion<'d, flight::Complete<'d>>;
     type Held = ();
+    type Work = schedule::Turn<'scope, 'd>;
     type Pending<'p>
-        = &'p mut Option<Event<'d>>
+        = &'p mut Option<Self::Event>
     where
         'd: 'p;
 
     fn replay<'p>(
         &mut self,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+        work: Self::Work,
         pending: &mut Self::Pending<'p>,
     ) -> ControlFlow<Self::Held>
     where
@@ -84,10 +66,10 @@ where
     {
         if let Some(event) = pending.take() {
             let mut output = MaybeUninit::uninit();
-            self.emit(
+            <Self as Mode<'d, Q, O>>::emit(
+                self,
                 slot::raw::Vacant::new(&mut output).insert(event),
-                turn,
-                driver,
+                work,
                 pending,
             )
         } else {
@@ -97,17 +79,18 @@ where
 
     fn emit<'p>(
         &mut self,
-        event: slot::Occupied<'_, Event<'d>>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+        event: slot::Occupied<'_, Self::Event>,
+        work: Self::Work,
         pending: &mut Self::Pending<'p>,
     ) -> ControlFlow<Self::Held>
     where
         'd: 'p,
     {
-        let app = self.token.pin_mut(self.stored).project().app;
+        let app = lending::raw::Project::exclusive(
+            self.mode.token.pin_mut(self.mode.stored).project().app,
+        );
         let event = match Dispatch::new(event).scoped::<D::Scope>() {
-            Ok(event) => match D::dispatch(app, event, turn, driver) {
+            Ok(event) => match D::dispatch(app, event, work, &mut *self.driver) {
                 ControlFlow::Continue(()) => return ControlFlow::Continue(()),
                 ControlFlow::Break(event) => event.into_event(),
             },
@@ -117,15 +100,25 @@ where
         ControlFlow::Break(())
     }
 
-    fn park(core: &mut Core<'_, 'd, Self, impl crate::io::Report>) {
-        core.turn.expire();
-        drop(core.mode.state.take());
-        core.park_native();
+    fn park(&mut self) {
+        self.turn.expire();
+        drop(self.mode.state.take());
+        self.park_native();
+    }
+
+    fn observed(observer: &O) -> ControlFlow<()> {
+        observer.observed(executor::Requested::<Q>::new())
     }
 }
 
-impl<'d> Mode<'d> for Boot {
+impl<'scope, 'd, R, Q, O> Mode<'d, Q, O> for Core<'scope, 'd, Boot, R>
+where
+    R: Report<Event = crate::Reported>,
+    O: executor::Startup<Q>,
+{
+    type Event = event::raw::Completion<'d, flight::Complete<'d>>;
     type Held = Infallible;
+    type Work = schedule::Turn<'scope, 'd>;
     type Pending<'p>
         = ()
     where
@@ -133,8 +126,7 @@ impl<'d> Mode<'d> for Boot {
 
     fn replay<'p>(
         &mut self,
-        _turn: schedule::Turn<'_, 'd>,
-        _driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+        _work: Self::Work,
         _pending: &mut Self::Pending<'p>,
     ) -> ControlFlow<Self::Held>
     where
@@ -145,9 +137,8 @@ impl<'d> Mode<'d> for Boot {
 
     fn emit<'p>(
         &mut self,
-        event: slot::Occupied<'_, Event<'d>>,
-        _turn: schedule::Turn<'_, 'd>,
-        _driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+        event: slot::Occupied<'_, Self::Event>,
+        _work: Self::Work,
         _pending: &mut Self::Pending<'p>,
     ) -> ControlFlow<Self::Held>
     where
@@ -157,8 +148,12 @@ impl<'d> Mode<'d> for Boot {
         ControlFlow::Continue(())
     }
 
-    fn park(core: &mut Core<'_, 'd, Self, impl crate::io::Report>) {
-        core.turn.expire();
+    fn park(&mut self) {
+        self.turn.expire();
+    }
+
+    fn observed(observer: &O) -> ControlFlow<()> {
+        observer.observed(executor::Requested::<Q>::new())
     }
 }
 

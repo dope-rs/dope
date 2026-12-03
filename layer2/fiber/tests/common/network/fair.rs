@@ -1,6 +1,5 @@
 use std::{cell::Cell, convert::Infallible, rc::Rc};
 
-use dope::core::io::recv::Lease;
 use dope::core::io::transfer;
 use dope::core::io::transfer::Len;
 use dope::manifold::network::wire;
@@ -184,7 +183,7 @@ impl receive::Policy<PooledWire> for Ingress {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, PooledWire>,
-        bytes: Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -195,7 +194,7 @@ impl receive::Policy<PooledWire> for Ingress {
         let pool = txn.into_wire();
         let chunk = {
             let bytes = bytes;
-            pool.try_retain(bytes.as_slice())
+            pool.try_retain(bytes.as_ref())
         };
         Self::finish(chunk, end)
             .map(Cursor)

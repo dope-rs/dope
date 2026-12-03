@@ -1,28 +1,24 @@
-use std::{cell::Cell, pin::pin, rc::Rc};
+use std::{cell::Cell, option, rc::Rc};
 
-use dope::core::executor;
-use dope::core::executor::{session, task::Task};
-use dope::core::io::recv::Lease;
+use crate::common::Received;
+use dope::core::io::transfer;
 use dope::core::io::transfer::Length;
-use dope::core::io::{self, recv, transfer};
-use dope::manifold::client::conn;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::mode::access;
-use dope::manifold::network::wire::receive::{eof, mode, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, publication, reserve};
 use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
-use dope_core::driver::route::{Identity, KeyTag};
-use dope_fiber::net::Io;
-use dope_test::{
-    fibers,
-    harness::{GUARD, peer, signals},
-};
+use dope_core::driver::route::Identity;
+use dope_test::harness::signals;
 use o3::{
     buffer,
     buffer::{
         hold,
-        write::{consume, consume::Consume},
+        write::{
+            consume,
+            consume::{Consume, scope},
+        },
     },
 };
 
@@ -47,7 +43,7 @@ impl Drop for Wire {
 }
 
 pub struct Cursor<'d> {
-    pub(crate) view: Lease<'d>,
+    pub(crate) view: crate::common::Received<'d>,
     pub(crate) probe: Rc<Probe>,
 }
 
@@ -83,10 +79,12 @@ impl AsRef<[u8]> for Cursor<'_> {
 
 // SAFETY: all cursor views expose this same driver's exclusive receive range.
 unsafe impl buffer::raw::Consume for Cursor<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, consume::scope::Prefix<MAX>>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         let (owner, end) = prefix.into_parts();
         // SAFETY: projection preserves the exact admitted owner, range and end.
-        Lease::consume(unsafe { buffer::raw::Input::from_parts(&mut owner.view, end) });
+        <Received<'_> as buffer::raw::Consume>::consume(unsafe {
+            buffer::raw::Input::from_parts(&mut owner.view, end)
+        });
     }
 }
 
@@ -108,7 +106,7 @@ pub struct Recv;
 
 impl receive::Policy<Wire> for Recv {
     type Batch<'a>
-        = std::option::IntoIter<&'a [u8]>
+        = option::IntoIter<&'a [u8]>
     where
         Self: 'a;
     type Cursor<'w, 'd>
@@ -123,7 +121,7 @@ impl receive::Policy<Wire> for Recv {
     type Reserve = reserve::Borrowed;
     type Credit = mode::Enabled;
     type Discard = mode::Disabled;
-    type Publication = receive::publication::Decoded;
+    type Publication = publication::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
@@ -151,7 +149,7 @@ impl receive::Policy<Wire> for Recv {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -217,39 +215,5 @@ impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<Probe
             probe: Rc::clone(self),
         };
         Ok(Some((wire, ())))
-    }
-}
-
-impl Probe {
-    pub fn start<'a, 'w, 'd: 'w, D: executor::raw::App<'d>>(
-        &self,
-        app: &mut session::App<'_, '_, 'd, D, impl io::Report>,
-        listener: &peer::TcpAcceptor<'a>,
-        io: &mut Io<'_, 'w, 'd, Wire, conn::Id<'d, KeyTag<0>>>,
-    ) -> peer::Stream<'a> {
-        let stream = listener
-            .accept_for(GUARD)
-            .expect("accept")
-            .expect("connected peer");
-        stream.set_nodelay(true).expect("nodelay");
-        stream.read_wait(Some(GUARD)).expect("read timeout");
-        stream.write_wait(Some(GUARD)).expect("write timeout");
-        stream.write_all(b"H").expect("handshake");
-        assert_eq!(
-            fibers::TEST
-                .try_wait(app, &self.established, 1)
-                .expect("received handshake"),
-            fibers::Wait::Reached,
-        );
-        let mut write = pin!(Task::new(io.write_all(b"ping")));
-        assert!(
-            app.drive_on(GUARD, write.as_mut())
-                .expect("resumed write")
-                .is_ok()
-        );
-        let mut request = [0; 4];
-        stream.read_exact(&mut request).expect("request");
-        assert_eq!(request, *b"ping");
-        stream
     }
 }

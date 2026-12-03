@@ -1,5 +1,6 @@
 use std::pin::Pin;
 
+use crate::executor::task::storage::fixed::schedule;
 use crate::executor::task::storage::fixed::schedule::ready::{
     Global,
     owned::{Dequeued, Queue, Resident},
@@ -22,5 +23,5 @@ pub(in crate::executor::task::storage) unsafe fn detach<Source>(
         }
         Resident::Idle(dequeued) => dequeued,
     };
-    dequeued.detach();
+    <Dequeued<'_, '_, Source> as schedule::raw::Placement<'_, '_>>::detach(dequeued);
 }

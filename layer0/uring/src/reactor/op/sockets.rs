@@ -6,7 +6,7 @@ use dope_sys::io::socket::{
 };
 
 use crate::{
-    Uring,
+    Backend,
     reactor::{op, ring, sq},
 };
 
@@ -31,14 +31,14 @@ pub(crate) fn accept(file: sq::Fixed) -> sq::Entry {
 
 pub(crate) fn shutdown(file: sq::Fixed, how: How) -> sq::Entry {
     let mut entry = sq::Entry::new(SHUTDOWN, sq::Descriptor::Fixed(file));
-    entry.fields().length = how.raw() as u32;
+    entry.fields().command.length = how.raw() as u32;
     entry
 }
 
 pub(crate) fn set_option(file: sq::Fixed, option: Kind, value: &libc::c_int) -> sq::Borrowed<'_> {
     use crate::reactor::ring::ffi;
 
-    let (level, name) = Uring::option(option);
+    let (level, name) = Backend::option(option);
     let mut entry = command(file, ffi::SOCKET_SETSOCKOPT, level, name);
     let fields = entry.fields();
     fields.index = mem::size_of::<libc::c_int>() as u32;
@@ -74,7 +74,7 @@ fn command(file: sq::Fixed, command: u32, level: libc::c_int, name: libc::c_int)
     pair[4..].copy_from_slice(&name.to_ne_bytes());
     let mut entry = sq::Entry::new(OPTION, sq::Descriptor::Fixed(file));
     let fields = entry.fields();
-    fields.offset[..4].copy_from_slice(&command.to_ne_bytes());
-    fields.address = u64::from_ne_bytes(pair);
+    fields.command.offset[..4].copy_from_slice(&command.to_ne_bytes());
+    fields.command.address = u64::from_ne_bytes(pair);
     entry
 }

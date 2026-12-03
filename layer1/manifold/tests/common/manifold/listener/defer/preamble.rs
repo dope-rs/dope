@@ -1,11 +1,10 @@
+use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{convert, pin::Pin};
 
 use dope_core::{
+    driver::Seed,
     driver::{self, route::Identity},
-    io::recv,
-    random::Seed,
 };
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::receive::mode;
@@ -116,7 +115,7 @@ where
     where
         Preamble<F>: 'a;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         Preamble<F>: 'w,
         'd: 'w;
@@ -157,7 +156,7 @@ where
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<Preamble<F>>>::Transaction<'a, 'w, 'd, ID>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -180,7 +179,7 @@ where
         if bytes.as_ref().is_empty() {
             return wire.finish(None, end);
         }
-        wire.finish(Some(bytes.into_shared()), end)
+        wire.finish(Some(bytes.into()), end)
             .map(receive::Chunk::from_raw)
     }
 }
@@ -224,9 +223,6 @@ where
         let used = input.remaining();
         if wire.is_ready() && store.bytes.is_empty() && store.bytes.available() > used {
             (wire.observe)(Event::Write(store.bytes.write_slice(&[PREFIX])));
-            if !I::VECTORED && used == 0 {
-                (wire.observe)(Event::Write(store.bytes.write_slice(&[])));
-            }
             for part in input.take(used) {
                 (wire.observe)(Event::Write(store.bytes.write_slice(part.bytes())));
             }
@@ -291,27 +287,45 @@ where
     fn accept(
         self: Pin<&mut Self>,
         _: &mut u8,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
+        conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Preamble<F>,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
     ) -> Outcome {
-        conn.wake_target().wake();
+        conn.control().wake_target().wake();
         Outcome::Continue
     }
 
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'e, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: conn::Ctx<
+            'e,
+            'w,
+            'd,
+            ID,
+            Preamble<F>,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
         for frame in this.frames.iter().skip(usize::from(*state)) {
             let mut output_slot = std::mem::MaybeUninit::uninit();
-            let result = match conn.try_prefix(driver, &mut output_slot) {
+            let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot) {
                 Ok(mut output) => {
                     let mut prefix = output.get_mut().header();
                     prefix.write_slice(frame).unwrap();
                     *state += 1;
-                    write::Output::finish(output, write::End::Open);
+                    write::raw::Output::finish(output, write::End::Open);
                     Ok(())
                 }
                 Err(cause) => Err(cause),
@@ -323,7 +337,16 @@ where
     fn eof(
         self: Pin<&mut Self>,
         _: &mut u8,
-        _: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Preamble<F>,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         end: End,
         _: &mut driver::Local<'d>,
     ) {
@@ -337,7 +360,16 @@ where
     fn send(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Preamble<F>,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         _: &mut driver::Local<'d>,
     ) {
         let sent = state;
@@ -349,7 +381,16 @@ where
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut u8,
-        _: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Preamble<F>,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         chunk: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome

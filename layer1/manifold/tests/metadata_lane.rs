@@ -3,7 +3,7 @@ use std::{cell::Cell, mem, num::NonZero};
 use common::metadata::Counted;
 use dope_net::link::egress::Config;
 use dope_net::link::egress::lane::{Lane, LaneCount};
-use dope_manifold::network::connection::egress::metadata::arena;
+use dope_manifold::network::conn::egress::metadata::arena;
 pub mod common;
 use o3::base::cell::region;
 

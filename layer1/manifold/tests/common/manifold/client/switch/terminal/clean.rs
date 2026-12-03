@@ -1,4 +1,4 @@
-use dope_core::{driver::route::Identity, io::recv};
+use dope_core::driver::route::Identity;
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::receive::{eof, mode};
 use dope_manifold::network::wire::{failure, open, receive, send, terminal};
@@ -31,7 +31,7 @@ pub struct Ingress<const EOF: bool>;
 impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
     type Batch<'a> = std::option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         'd: 'w;
     type Native<'w, 'd>
@@ -61,7 +61,7 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Clean<EOF>>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Clean<EOF>>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -69,7 +69,7 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(receive::Chunk::from_raw(bytes.into_shared()));
+        let output = Some(receive::Chunk::from_raw(bytes.into()));
         txn.into_wire().finish::<EOF, _>(end);
         output
     }

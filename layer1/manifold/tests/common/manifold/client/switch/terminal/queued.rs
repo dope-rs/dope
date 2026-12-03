@@ -1,4 +1,11 @@
-use dope_core::io::event::Dispatch;
+use dope_core::dope_sys::io::reactor::event;
+use dope_core::{
+    dope_sys::io::reactor::{
+        complete::flags::Flow,
+        event::{Item, Kind, Report, kind},
+    },
+    driver::route::kind::Any,
+};
 use std::{
     cell::Cell,
     marker::PhantomData,
@@ -11,20 +18,23 @@ use std::{
 
 use dope_core::{
     Errno,
-    driver::{life, route, route::kind, schedule, settings},
-    executor,
-    io::{
-        self,
-        event::{Kind, batch::Flow},
+    driver::{
+        life::{self, finish},
+        retained::flight,
+        route, schedule,
+        settings::{self, claim, errors},
     },
+    executor,
+    io::event::{Dispatch, Retained},
 };
 use dope_manifold::client::close;
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
 };
+use o3::alloc;
 
-use crate::common::manifold::client::{connect::batch, finish::close::members::DemandState};
+use crate::common::manifold::client::finish::close::members::DemandState;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -71,13 +81,18 @@ where
     const COORDS: usize = M::COORDS;
     const PARK: bool = M::PARK;
 
-    fn census(app: Pin<&Self>, counts: &mut executor::raw::Census) -> Option<()> {
+    fn census(app: Pin<&Self>, counts: &mut executor::raw::Census) -> Result<(), alloc::Overflow> {
         M::census(app.project_ref().inner, counts)
     }
 
     unsafe fn sweep<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        sweep: &mut schedule::raw::Sweep<'driver, 'turn, 'd, impl io::Report>,
+        sweep: &mut schedule::raw::Sweep<
+            'driver,
+            'turn,
+            'd,
+            impl Report<Event = crate::common::Reported>,
+        >,
     ) where
         'd: 'driver + 'turn,
     {
@@ -88,7 +103,7 @@ where
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -98,10 +113,10 @@ where
 
     unsafe fn activate<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        target: route::Erased<'d, kind::Any>,
+        target: route::Erased<'d, Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
@@ -109,10 +124,7 @@ where
         unsafe { M::activate(app.project().inner, target, turn, &mut *driver) }
     }
 
-    fn admit(
-        app: Pin<&Self>,
-        needs: &mut settings::claim::Needs,
-    ) -> Result<(), settings::errors::Claim> {
+    fn admit(app: Pin<&Self>, needs: &mut claim::Needs) -> Result<(), errors::Claim> {
         M::admit(app.project_ref().inner, needs)
     }
 
@@ -125,14 +137,14 @@ where
         M::install(app.project().inner, install);
     }
 
-    fn has_dispatch_owner(app: Pin<&Self>, route: route::Route) -> bool {
-        M::has_dispatch_owner(app.project_ref().inner, route)
+    fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
+        M::has_receiver(app.project_ref().inner, route)
     }
 
     fn shutdown(
         app: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         M::shutdown(app.project().inner, turn, &mut *driver);
     }
@@ -140,7 +152,7 @@ where
     fn finish(
         app: Pin<&mut Self>,
         install: life::Install<'_, 'd>,
-        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         M::finish(app.project().inner, install, finish);
     }
@@ -157,7 +169,7 @@ where
         owner: Pin<&mut Self>,
         done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let (done, vacant) = done.into_event().take();
@@ -191,12 +203,39 @@ where
                 state.cancelled_flow.set(Some(done.flow()));
                 *this.pending = Some(done.token());
                 selected = true;
-                Kind::RecvFailed(batch::with_value(done, state.error))
+                #[repr(C)]
+                struct Entry<'d> {
+                    target: route::Erased<'d, kind::Recv>,
+                    item: Item<Errno>,
+                }
+                const {
+                    assert!(
+                        mem::size_of::<Entry<'d>>()
+                            == mem::size_of::<event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>>()
+                    );
+                    assert!(
+                        mem::align_of::<Entry<'d>>()
+                            == mem::align_of::<event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>>()
+                    );
+                }
+                let (target, flow, ()) = done.into_batch();
+                let entry = ManuallyDrop::new(Entry {
+                    target,
+                    item: Item::new(flow, state.error),
+                });
+                // SAFETY: Entry retains the native target and flow in the canonical
+                // repr(C) layout. The zero-sized class marker adds no storage.
+                // ManuallyDrop transfers the initialized payload exactly once.
+                Kind::RecvFailed(unsafe {
+                    ptr::from_ref(&*entry)
+                        .cast::<event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>>()
+                        .read()
+                })
             }
             (Kind::RecvFailed(done), Some(state))
                 if state.queued.hits() == 0
                     && done.flow() == Flow::Last
-                    && *done.value() == state.error
+                    && *done.data() == state.error
                     && this
                         .pending
                         .is_some_and(|pending| pending.matches(done.token())) =>
@@ -208,22 +247,22 @@ where
         };
         const {
             assert!(
-                mem::size_of::<io::event::Retained<'d, PhantomData<route::KeyTag<0>>>>()
-                    == mem::size_of::<io::Event<'d>>()
+                mem::size_of::<Retained<'d, PhantomData<route::KeyTag<0>>>>()
+                    == mem::size_of::<event::raw::Completion<'d, flight::Complete<'d>>>()
             );
             assert!(
-                mem::align_of::<io::event::Retained<'d, PhantomData<route::KeyTag<0>>>>()
-                    == mem::align_of::<io::Event<'d>>()
+                mem::align_of::<Retained<'d, PhantomData<route::KeyTag<0>>>>()
+                    == mem::align_of::<event::raw::Completion<'d, flight::Complete<'d>>>()
             );
         }
-        let event = ManuallyDrop::new(io::Event::from(kind));
+        let event = ManuallyDrop::new(event::raw::Completion::from(kind));
         // SAFETY: the input's fixed KeyTag<0> scope is preserved. Both replacements
         // retain its native token and Flow; all other events remain unchanged.
         // Retained is repr(C) with Event first and only a PhantomData tail.
         // ManuallyDrop transfers that exact Event's destruction authority once.
         let done = unsafe {
             ptr::from_ref(&*event)
-                .cast::<io::event::Retained<'d, PhantomData<route::KeyTag<0>>>>()
+                .cast::<Retained<'d, PhantomData<route::KeyTag<0>>>>()
                 .read()
         }
         .dispatch(vacant);

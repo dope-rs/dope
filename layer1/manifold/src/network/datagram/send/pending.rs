@@ -2,11 +2,13 @@ use std::{marker, mem, net, num::NonZero};
 
 use dope_core::driver::{
     result,
-    route::{Epoch, Identity, KeyTag, table},
+    route::{Identity, KeyTag, table},
 };
 use o3::{
     alloc,
+    base::num::Epoch,
     buffer::{
+        bytes::bounded,
         pool,
         resident::{Budget, Charge},
     },
@@ -16,7 +18,7 @@ use o3::{
 
 use crate::network::datagram::{
     RejectCause,
-    send::{self, owners},
+    send::{self, Transfer, owners},
 };
 
 pub(in crate::network::datagram) struct Pending<
@@ -26,12 +28,13 @@ pub(in crate::network::datagram) struct Pending<
     M: send::Mode = send::Plain,
 > {
     queue: ring::Fifo<send::Queued<'d, B, M>>,
+    budget: Option<Budget<'d>>,
     series: Series,
     route: marker::PhantomData<fn() -> ID>,
 }
 
 pub(in crate::network::datagram) struct Back<'a, 'd, ID: Identity, B, M: send::Mode> {
-    charge: Option<Charge<'d>>,
+    budget: Option<Budget<'d>>,
     entry: ring::Vacant<'a, ring::Fifo<send::Queued<'d, B, M>>>,
     owner: owners::Queued<'d, ID>,
 }
@@ -48,9 +51,11 @@ struct Series(Option<Epoch>);
 impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
     pub(in crate::network::datagram) fn try_new(
         capacity: table::Capacity,
+        budget: Option<Budget<'d>>,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
             queue: ring::Fifo::try_new(capacity.count())?,
+            budget,
             series: Series(Some(Epoch::INITIAL)),
             route: marker::PhantomData,
         })
@@ -66,7 +71,7 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
             .ok_or(RejectCause::IdentityExhausted)?;
         let entry = self.queue.vacant().ok_or(RejectCause::QueueFull)?;
         Ok(Back {
-            charge: None,
+            budget: self.budget,
             entry,
             owner,
         })
@@ -104,45 +109,42 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
             .map(|(current, floor)| current.max(floor));
     }
 
-    pub(in crate::network::datagram) fn next_generation(&self) -> Option<Epoch> {
-        // Queued entries already own identities even before their first submission.
+    pub(in crate::network::datagram) fn generation(&self) -> Option<Epoch> {
         self.series.after(self.queue.count().raw())
     }
 }
 
 impl<'a, 'd, ID: Identity, B, M: send::Mode> Back<'a, 'd, ID, B, M> {
     pub(in crate::network::datagram) fn charge(
-        mut self,
-        budget: Option<Budget<'d>>,
+        &self,
         size: Option<NonZero<usize>>,
-    ) -> Result<Self, RejectCause> {
-        if let Some(size) = size {
-            let budget = budget.ok_or(RejectCause::BudgetMissing {
-                required: size.get(),
-            })?;
-            self.charge = Some(budget.try_charge(size.get()).map_err(|error| {
-                let (required, free) = error.into_parts();
-                RejectCause::Resident {
-                    required,
-                    available: free,
-                }
-            })?);
-        }
-        Ok(self)
+    ) -> Result<Option<Charge<'d>>, RejectCause> {
+        let Some(size) = size else { return Ok(None) };
+        let budget = self.budget.ok_or(RejectCause::BudgetMissing {
+            required: size.get(),
+        })?;
+        Ok(Some(budget.try_charge(size.get()).map_err(|error| {
+            let (required, free) = error.into_parts();
+            RejectCause::Resident {
+                required,
+                available: free,
+            }
+        })?))
     }
 
     pub(in crate::network::datagram) fn push(
         self,
-        value: o3::buffer::bytes::bounded::Value<B>,
+        value: bounded::Value<B>,
         addr: net::SocketAddr,
         control: M::Queued,
+        charge: Option<Charge<'d>>,
     ) -> owners::Queued<'d, ID> {
         self.entry.push_back(send::Queued {
             payload: send::Payload {
                 destination: addr,
                 value,
             },
-            charge: self.charge,
+            charge,
             control,
         });
         self.owner
@@ -185,13 +187,18 @@ impl Series {
 
 const _: () = {
     assert!(mem::size_of::<Series>() == mem::size_of::<u64>());
-    type Transfer = send::Transfer<'static, KeyTag<0>>;
-    assert!(mem::size_of::<Result<Transfer, result::SubmitError>>() == mem::size_of::<Transfer>());
     assert!(
-        mem::align_of::<Result<Transfer, result::SubmitError>>() == mem::align_of::<Transfer>()
+        mem::size_of::<Result<Transfer<'_, KeyTag<0>>, result::SubmitError>>()
+            == mem::size_of::<Transfer<'_, KeyTag<0>>>()
     );
     assert!(
-        mem::size_of::<Pending<'static, KeyTag<0>>>()
-            == mem::size_of::<ring::Fifo<send::Queued<'static>>>() + mem::size_of::<u64>()
+        mem::align_of::<Result<Transfer<'_, KeyTag<0>>, result::SubmitError>>()
+            == mem::align_of::<Transfer<'_, KeyTag<0>>>()
+    );
+    assert!(
+        mem::size_of::<Pending<'_, KeyTag<0>>>()
+            == mem::size_of::<ring::Fifo<send::Queued<'_>>>()
+                + mem::size_of::<u64>()
+                + mem::size_of::<Option<Budget<'_>>>()
     );
 };

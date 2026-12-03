@@ -1,7 +1,5 @@
 pub mod common;
 
-use common::manifold::listener::reached;
-
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 #[global_allocator]
@@ -18,7 +16,7 @@ use common::{
     },
     scenario::case::Listener,
 };
-use dope_manifold::network::connection::egress::Pending;
+use dope_manifold::network::conn::egress::Pending;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{app::env::Bundle, network::listener::conn::write, timing::Throughput};
 use dope_core::io::socket::option;
@@ -61,11 +59,7 @@ fn queued_writes_survive() {
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"GO\n".to_vec(), |peer| {
-                        reached(
-                            fibers::TEST.try_wait(case, &gate, 1),
-                            gate.hits(),
-                            1,
-                        );
+                        fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
                         let got = peer
                             .finish()
                             .expect("finish client peer")
@@ -111,11 +105,7 @@ fn direct_recycles_bodies() {
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"GO\n".to_vec(), |peer| {
-                        reached(
-                            fibers::TEST.try_wait(case, &gate, 1),
-                            gate.hits(),
-                            1,
-                        );
+                        fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
                         let got = peer
                             .finish()
                             .expect("finish client peer")
@@ -203,11 +193,7 @@ fn changed_body_commits() {
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"GO\n".to_vec(), |peer| {
-                        reached(
-                            fibers::TEST.try_wait(case, &gate, 1),
-                            gate.hits(),
-                            1,
-                        );
+                        fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
                         assert_eq!(
                             peer.finish()
                                 .expect("finish client peer")
@@ -263,11 +249,7 @@ fn bounded_zero_rolls_back() {
                 |case| {
                     Peer::at(case.inspect().local_addr())
                         .exchange(b"GO\n".to_vec(), |peer| {
-                            reached(
-                                fibers::TEST.try_wait(case, &gate, 1),
-                                gate.hits(),
-                                1,
-                            );
+                            fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
                             assert_eq!(
                                 peer.finish()
                                     .expect("finish client peer")
@@ -336,29 +318,17 @@ fn waiters_preserve_grants() {
                     .try_connect()
                     .expect("first peer");
                 first.write_all(b"GO\n").expect("first request");
-                reached(
-                    fibers::TEST.try_wait(case, &received, 1),
-                    received.hits(),
-                    1,
-                );
+                fibers::TEST.try_wait(case, &received, 1).expect("drive progress");
                 let second = Peer::at(case.inspect().local_addr())
                     .try_connect()
                     .expect("second peer");
                 second.write_all(b"GO\n").expect("second request");
-                reached(
-                    fibers::TEST.try_wait(case, &received, 2),
-                    received.hits(),
-                    2,
-                );
+                fibers::TEST.try_wait(case, &received, 2).expect("drive progress");
                 let third = Peer::at(case.inspect().local_addr())
                     .try_connect()
                     .expect("third peer");
                 third.write_all(b"GO\n").expect("third request");
-                reached(
-                    fibers::TEST.try_wait(case, &received, 3),
-                    received.hits(),
-                    3,
-                );
+                fibers::TEST.try_wait(case, &received, 3).expect("drive progress");
                 assert_eq!(gate.hits(), 0);
                 first.nonblock(true);
                 let started = Instant::now();
@@ -380,11 +350,7 @@ fn waiters_preserve_grants() {
                         }
                     }
                 }
-                reached(
-                    fibers::TEST.try_wait(case, &gate, 3),
-                    gate.hits(),
-                    3,
-                );
+                fibers::TEST.try_wait(case, &gate, 3).expect("drive progress");
                 first.nonblock(false);
                 assert_eq!(Peer::try_read_all(&first).expect("first pair"), b"BC");
                 assert!(

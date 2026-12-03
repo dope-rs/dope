@@ -1,4 +1,5 @@
 use crate::runtime::endpoint::Payload;
+use crate::wire::packet::long::retry;
 use dope::core::driver::route;
 pub mod pool;
 
@@ -39,17 +40,17 @@ where
 const _: () = assert!(mem::size_of::<Pooled<'static>>() == 0);
 
 use crate::proto::{cid, datagram::Size};
-use dope::manifold::network::datagram;
+use dope::manifold::network::datagram::socket;
 
 pub struct Socket<'d, const ID: u8, H, B: stream::Recv, M, Q>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     M: Binding<'d, ID>,
 {
-    pub(super) datagram: datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>,
+    pub(super) datagram: socket::raw::State<'d, route::KeyTag<ID>, Payload<Q>>,
     pub(super) rotation: cid::Schedule,
     pub(super) packet: Size,
     pub(super) state: router::State<'d, M::Mode, H::Connection, ID, B>,
     pub(super) server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
-    pub(super) retry: Option<crate::wire::packet::long::retry::Key>,
+    pub(super) retry: Option<retry::Key>,
 }

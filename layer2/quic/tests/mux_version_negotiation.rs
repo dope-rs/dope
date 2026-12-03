@@ -1,7 +1,8 @@
 pub mod common;
 
 use common::{
-    peer, recovery,
+    retry::BIND,
+    peer::raw, recovery,
     suite::{
         mux::{
             install::{self, Counter},
@@ -13,7 +14,6 @@ use common::{
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -34,7 +34,7 @@ use dope_quic::{
     },
     wire::packet::{QUIC_V1, cid, long::initial},
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{peer::{self, udp::Socket}, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
 const ENDPOINT: Config = Config {
@@ -49,9 +49,9 @@ const ENDPOINT: Config = Config {
 
 #[test]
 fn server_negotiates() {
-    let (identity, _) = peer::raw(0x74).expect("server identity");
+    let (identity, _) = raw(0x74).expect("server identity");
     let plan = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         identity.server().expect("server TLS"),
         Options::default(),
         ENDPOINT,
@@ -64,15 +64,13 @@ fn server_negotiates() {
             Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
         )))
         .expect("native resources");
-    let socket = Socket::bind(common::retry::BIND).expect("probe socket");
+    let socket = Socket::bind(BIND).expect("probe socket");
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -81,8 +79,7 @@ fn server_negotiates() {
                     .bind(&mut events, core.driver())
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let small = install::unsupported(&[1], &[2], 1199);
                     assert_eq!(
@@ -108,7 +105,7 @@ fn server_negotiates() {
                         loop {
                             let mut turn = app.turn(bound).expect("negotiation turn");
                             let response = match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                Err(peer::Error::Syscall(error)) if error.is_block() => None,
                                 result => {
                                     let (len, from) = result.expect("negotiation response");
                                     assert_eq!(from, remote);
@@ -153,13 +150,13 @@ fn server_negotiates() {
 }
 
 #[test]
-fn client_negotiation_and_retry() {
-    for supported in [false, true] {
+fn negotiates_retry() {
+    for accept in [false, true] {
         let (identity, key) =
-            peer::raw(if supported { 0x75 } else { 0x74 }).expect("server identity");
+            raw(if accept { 0x75 } else { 0x74 }).expect("server identity");
         let auth = tls::client(key).expect("client authority");
         let server = Arc::new(identity.server().expect("server TLS"));
-        let plan = client::Plan::<0>::new(common::retry::BIND, ENDPOINT).expect("client plan");
+        let plan = client::Plan::<0>::new(BIND, ENDPOINT).expect("client plan");
         let settings = Needs::from_tree(plan.as_ref())
             .expect("endpoint claim")
             .apply_exact(Config::driver(settings::Datagram::new(
@@ -167,16 +164,14 @@ fn client_negotiation_and_retry() {
                 Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
             )))
             .expect("native resources");
-        let socket = Socket::bind(common::retry::BIND).expect("wire server socket");
+        let socket = Socket::bind(BIND).expect("wire server socket");
         socket.nonblock(true);
         let peer = socket.local_addr().expect("server address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let runtime = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        runtime
             .run(
-                &mut native,
                 (),
                 (),
                 |(), _, core| {
@@ -185,14 +180,13 @@ fn client_negotiation_and_retry() {
                         .bind(&mut events, core.driver())
                         .expect("client endpoint");
                     let remote = endpoint.local_addr();
-                    let mut completion = session::Completion::new();
-                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let handle = loop {
                             let mut turn = app.turn(bound).expect("connect turn");
                             if let Some((mut endpoint, step)) = turn.step() {
                                 let handle = endpoint
-                                    .connect_with(
+                                    .connect(
                                         step.now(),
                                         peer,
                                         &auth,
@@ -211,7 +205,7 @@ fn client_negotiation_and_retry() {
                         let (original, local) = loop {
                             let turn = app.turn(bound).expect("Initial turn");
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(peer::Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("client Initial");
                                     assert_eq!(from, remote);
@@ -226,7 +220,7 @@ fn client_negotiation_and_retry() {
                             turn.wait(bound, Duration::from_millis(10))
                                 .expect("Initial wait");
                         };
-                        let versions = if supported {
+                        let versions = if accept {
                             &[QUIC_V1, 0xface_b00c][..]
                         } else {
                             &[0xface_b00c][..]
@@ -237,7 +231,7 @@ fn client_negotiation_and_retry() {
                             socket.send_to(&response, remote).expect("negotiation send"),
                             response.len()
                         );
-                        if !supported {
+                        if !accept {
                             loop {
                                 let mut turn = app.turn(bound).expect("no-version turn");
                                 let closed = turn.step().is_some_and(|(endpoint, _)| {
@@ -271,7 +265,7 @@ fn client_negotiation_and_retry() {
                             let retried = loop {
                                 let turn = app.turn(bound).expect("Retry Initial turn");
                                 match socket.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                                     result => {
                                         let (len, from) = result.expect("retried native Initial");
                                         assert_eq!(from, remote);
@@ -312,7 +306,7 @@ fn client_negotiation_and_retry() {
                             loop {
                                 let mut turn = app.turn(bound).expect("post-Retry handshake turn");
                                 match socket.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                                     result => {
                                         let (len, from) = result.expect("client handshake");
                                         assert_eq!(from, remote);

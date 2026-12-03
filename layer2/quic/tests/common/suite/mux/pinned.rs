@@ -46,11 +46,11 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<Cell<u8>> {
+    ) -> Result<Cell<u8>, handler::Rejected> {
         let counts = self.as_ref().get_ref().counts;
         self.observe();
         counts.created.set(counts.created.get() + 1);
-        Some(Cell::new(0))
+        Ok(Cell::new(0))
     }
 
     fn established<'scope>(

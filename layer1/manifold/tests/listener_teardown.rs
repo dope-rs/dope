@@ -1,3 +1,4 @@
+use dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
 use dope_core::executor::Build as _;
 use dope_core::{dope_sys::io::socket::option::Source as _, executor::session::Session};
 use dope_test::harness::peer::Error;
@@ -5,7 +6,6 @@ pub mod common;
 
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
-use common::manifold::listener::reached;
 use common::{
     manifold::{
         Pattern,
@@ -32,8 +32,7 @@ use dope_core::{
         settings::Receive,
     },
     io::{
-        Reclaimed,
-        event::{batch::Flow, net::accept::Failure},
+        event::net::accept::Failure,
         socket::{Backlog, option},
     },
 };
@@ -49,7 +48,7 @@ use dope_net::{
 };
 use dope_runtime::random;
 use dope_test::{
-    fibers::{self, Wait},
+    fibers,
     harness::{
         GUARD,
         observe::Trace,
@@ -114,7 +113,9 @@ fn forced_releases_owner() {
                     .expect("connect peer");
                 peer.write_all(b"request").expect("write request");
                 let result = Session::run_for(session, listener, Duration::ZERO, |app| {
-                    reached(fibers::TEST.try_wait(app, &admitted, 1), admitted.hits(), 1);
+                    fibers::TEST
+                        .try_wait(app, &admitted, 1)
+                        .expect("drive progress");
                     assert_eq!((returned.hits(), released.hits()), (0, 0));
                 });
                 assert!(matches!(
@@ -190,7 +191,9 @@ fn forced_detaches_credit() {
                 peer.write_all(b"held receive credit")
                     .expect("write retained-credit request");
                 let result = Session::run_for(session, listener, Duration::ZERO, |app| {
-                    reached(fibers::TEST.try_wait(app, &retained, 1), retained.hits(), 1);
+                    fibers::TEST
+                        .try_wait(app, &retained, 1)
+                        .expect("drive progress");
                     Ok::<(), drive::Error>(())
                 });
                 let failure = result
@@ -290,7 +293,9 @@ fn reply_drains_first() {
                 |case| {
                     Peer::at(case.inspect().local_addr())
                         .exchange(b"GET\n".to_vec(), |peer| {
-                            reached(fibers::TEST.try_wait(case, &gate, 1), gate.hits(), 1);
+                            fibers::TEST
+                                .try_wait(case, &gate, 1)
+                                .expect("drive progress");
                             let got = peer
                                 .finish()
                                 .expect("finish client peer")
@@ -359,7 +364,9 @@ fn control_closes_idle() {
                     Duration::from_secs(2),
                     |app| {
                         let peer = Peer::at(addr).try_connect().expect("connect");
-                        reached(fibers::TEST.try_wait(app, &closed, 1), closed.hits(), 1);
+                        fibers::TEST
+                            .try_wait(app, &closed, 1)
+                            .expect("drive progress");
                         drop(peer);
                     },
                 )
@@ -425,38 +432,26 @@ fn reinstall_rejects_stale() {
                         Duration::from_secs(2),
                         |app| {
                             let peer = Peer::at(addr).try_connect().expect("connect");
-                            assert_eq!(
-                                fibers::TEST.try_wait(app, &accepted, 1).expect("accept"),
-                                Wait::Reached,
-                            );
+                            fibers::TEST.try_wait(app, &accepted, 1).expect("accept");
                             let current = observed.get().expect("accepted id");
                             if let Some(old) = previous {
                                 wanted.set(Some(old));
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(app, &checked, 1)
-                                        .expect("query old id"),
-                                    Wait::Reached,
-                                );
+                                fibers::TEST
+                                    .try_wait(app, &checked, 1)
+                                    .expect("query old id");
                                 assert!(
                                     !matched.get(),
                                     "previous installation id accessed new connection"
                                 );
                                 peer.write_all(b"x").expect("write after stale close");
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(app, &received, 1)
-                                        .expect("receive after stale close"),
-                                    Wait::Reached,
-                                );
+                                fibers::TEST
+                                    .try_wait(app, &received, 1)
+                                    .expect("receive after stale close");
                                 assert_eq!(closed.hits(), 0, "old id closed new connection");
                                 wanted.set(Some(current));
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(app, &closed, 1)
-                                        .expect("close current id"),
-                                    Wait::Reached,
-                                );
+                                fibers::TEST
+                                    .try_wait(app, &closed, 1)
+                                    .expect("close current id");
                                 assert!(matched.get(), "current id must select its connection");
                             } else {
                                 previous = Some(current);
@@ -522,19 +517,21 @@ fn buffers_resume_peer() {
                 let holder = Peer::at(address).try_connect().expect("holding peer");
                 for count in 1..=2 {
                     holder.write_all(b"H").expect("hold native buffer");
-                    reached(
-                        fibers::TEST.try_wait(app, &received, count),
-                        received.hits(),
-                        count,
-                    );
+                    fibers::TEST
+                        .try_wait(app, &received, count)
+                        .expect("drive progress");
                 }
                 let idle = Peer::at(address).try_connect().expect("idle peer");
-                reached(fibers::TEST.try_wait(app, &accepted, 2), accepted.hits(), 2);
+                fibers::TEST
+                    .try_wait(app, &accepted, 2)
+                    .expect("drive progress");
                 let waiting = Peer::at(address).try_connect().expect("waiting peer");
                 waiting
                     .write_all(b"N")
                     .expect("input with both buffers held");
-                reached(fibers::TEST.try_wait(app, &accepted, 3), accepted.hits(), 3);
+                fibers::TEST
+                    .try_wait(app, &accepted, 3)
+                    .expect("drive progress");
                 assert_eq!(received.hits(), 2);
                 {
                     let listener = app.inspect();
@@ -546,7 +543,9 @@ fn buffers_resume_peer() {
                     held.set([None, second]);
                     drop(first);
                 }
-                reached(fibers::TEST.try_wait(app, &received, 3), received.hits(), 3);
+                fibers::TEST
+                    .try_wait(app, &received, 3)
+                    .expect("drive progress");
                 {
                     let listener = app.inspect();
                     assert_eq!(listener.len().get(), 3);

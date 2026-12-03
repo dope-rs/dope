@@ -4,7 +4,7 @@ use dope_core::driver::{route::KeyTag, schedule::ready};
 
 use crate::{
     client::{close, conn, port::error},
-    network::connection::identity,
+    network::conn::identity,
 };
 
 pub(super) struct Entry<'d, I: identity::Identity> {

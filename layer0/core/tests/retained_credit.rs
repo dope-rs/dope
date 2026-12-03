@@ -3,9 +3,10 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
+use o3::base::num::Epoch;
 use dope_core::driver::{
     receive::credit::{Take, Wake, error::Arm},
-    route::{Epoch, KeyTag, indices::SlotIndex, table::conn},
+    route::{KeyTag, indices::SlotIndex, table::conn},
     schedule::ready::Readiness,
 };
 use dope_test::{alloc::Tracker, reclaim::Events};

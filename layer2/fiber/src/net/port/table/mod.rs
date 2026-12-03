@@ -8,7 +8,7 @@ use crate::{
     context::wake,
     core::driver::{route::table::conn, schedule::app},
     manifold::{
-        app::receive::limits, client::app::request::Requests, network::connection::identity,
+        app::receive::limits, client::app::request::Requests, network::conn::identity,
     },
     net::port::{self, active, entry, state},
 };

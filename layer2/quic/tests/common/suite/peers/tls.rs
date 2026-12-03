@@ -121,10 +121,10 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>>
         self: Pin<&'scope mut Self>,
         connection: dope_quic::conn::scope::Access<'scope, 'd, ID, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<()> {
+    ) -> Result<(), handler::Rejected> {
         assert!(connection.view().is_opening());
         assert!(connection.view().peer_certificates().is_none());
-        Some(())
+        Ok(())
     }
 
     fn established<'scope>(

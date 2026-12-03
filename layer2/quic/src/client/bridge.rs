@@ -7,9 +7,16 @@ use dope::core::{driver::result::SubmitCause, io::datagram::ReceiveError};
 use crate::client;
 use crate::client::life;
 use crate::client::protocol;
-use crate::conn::{self, id, scope, stream::Event, wire::path::local::routes};
-use crate::errors;
-use crate::runtime::mux::{self, router};
+use crate::conn::{
+    self, id, scope,
+    stream::{BoundEvent, Event},
+    wire::{ingress::events, path::local::routes},
+};
+use crate::runtime::mux::{self, auth, router};
+use crate::{
+    errors::{self, detail},
+    stream::release,
+};
 use dope::core::driver::schedule::clock;
 use dope::manifold::network::datagram::{RejectCause, send};
 use mux::handler::{self, writable};
@@ -85,7 +92,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
     }
 
     /// Both callback and pull delivery consume the same native event owner.
-    pub(crate) fn receive_stream<'scope>(
+    pub(crate) fn receive<'scope>(
         self: pin::Pin<&mut Self>,
         conn: &mut scope::Access<'scope, 'd, DOMAIN, P::Receive>,
         event: Event,
@@ -95,11 +102,29 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
                 P::Writable::exchange(self.project().writable, writable::Receipt::Ready);
                 return (Some(protocol::Stream::Writable), true);
             }
-            Event::Reset { id, error_code } => {
-                return (Some(protocol::Stream::Reset { id, error_code }), true);
+            Event::Reset {
+                id,
+                error_code: code,
+            } => {
+                return (
+                    Some(protocol::Stream::Reset {
+                        id,
+                        error_code: code,
+                    }),
+                    true,
+                );
             }
-            Event::Stopped { id, error_code } => {
-                return (Some(protocol::Stream::Stopped { id, error_code }), true);
+            Event::Stopped {
+                id,
+                error_code: code,
+            } => {
+                return (
+                    Some(protocol::Stream::Stopped {
+                        id,
+                        error_code: code,
+                    }),
+                    true,
+                );
             }
             Event::Readable { id } => id,
         };
@@ -149,7 +174,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         budget: usize,
     ) -> usize
     where
-        A: mux::auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+        A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
     {
         Identity::scope(|scope| {
             let mut left = self.as_mut().drain_close(scope.reborrow(), budget);
@@ -205,8 +230,8 @@ where
         self: pin::Pin<&'scope mut Self>,
         _: scope::Access<'scope, 'd, DOMAIN, P::Receive>,
         _: id::Handle<id::Driver<'d>, DOMAIN>,
-    ) -> Option<()> {
-        Some(())
+    ) -> Result<(), handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(
@@ -222,13 +247,13 @@ where
     fn datagram<'scope>(
         self: pin::Pin<&'scope mut Self>,
         _: &'scope mut (),
-        connection: scope::Access<'scope, 'd, DOMAIN, P::Receive>,
+        conn: scope::Access<'scope, 'd, DOMAIN, P::Receive>,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
         data: P::Receive,
         _: clock::Moment<'d>,
     ) {
         let this = self.project();
-        if let Some(bound) = this.lifecycle.bind(connection.brand(), handle) {
+        if let Some(bound) = this.lifecycle.bind(conn.brand(), handle) {
             protocol::Protocol::datagram(this.protocol, bound, data);
         }
     }
@@ -238,7 +263,7 @@ where
         _: &'scope mut (),
         _: scope::Access<'scope, 'd, DOMAIN, P::Receive>,
         _: id::Handle<id::Driver<'d>, DOMAIN>,
-        _: crate::conn::stream::BoundEvent<'scope>,
+        _: BoundEvent<'scope>,
         _: clock::Moment<'d>,
     ) -> mux::Disposition {
         mux::Disposition::Defer
@@ -247,32 +272,44 @@ where
     fn stream<'scope>(
         mut self: pin::Pin<&'scope mut Self>,
         _: &'scope mut (),
-        mut connection: scope::Access<'scope, 'd, DOMAIN, P::Receive>,
+        mut conn: scope::Access<'scope, 'd, DOMAIN, P::Receive>,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
-        event: crate::conn::stream::BoundEvent<'scope>,
+        event: BoundEvent<'scope>,
         _: clock::Moment<'d>,
     ) -> mux::Disposition {
-        let Some(bound) = self.lifecycle().bind(connection.brand(), handle) else {
+        let Some(bound) = self.lifecycle().bind(conn.brand(), handle) else {
             return mux::Disposition::Accept;
         };
-        let (input, accept) = self.as_mut().receive_stream(&mut connection, event.event());
+        let (input, accept) = self.as_mut().receive(&mut conn, event.event());
         let this = self.project();
         match input {
             Some(protocol::Stream::Readable { id, data, end }) => {
                 protocol::Protocol::stream(this.protocol, bound, id, data, end);
             }
-            Some(protocol::Stream::Reset { id, error_code }) => {
+            Some(protocol::Stream::Reset {
+                id,
+                error_code: code,
+            }) => {
                 protocol::Protocol::stream_event(
                     this.protocol,
                     bound,
-                    Event::Reset { id, error_code },
+                    Event::Reset {
+                        id,
+                        error_code: code,
+                    },
                 );
             }
-            Some(protocol::Stream::Stopped { id, error_code }) => {
+            Some(protocol::Stream::Stopped {
+                id,
+                error_code: code,
+            }) => {
                 protocol::Protocol::stream_event(
                     this.protocol,
                     bound,
-                    Event::Stopped { id, error_code },
+                    Event::Stopped {
+                        id,
+                        error_code: code,
+                    },
                 );
             }
             Some(protocol::Stream::Writable) | None => {}
@@ -287,16 +324,16 @@ where
     fn closing<'scope>(
         self: pin::Pin<&'scope mut Self>,
         _: &'scope mut (),
-        mut connection: scope::Access<'scope, 'd, DOMAIN, P::Receive>,
+        mut conn: scope::Access<'scope, 'd, DOMAIN, P::Receive>,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
     ) {
-        let again = connection.take_final();
+        let again = conn.take_final();
         let mut this = self.project();
         if let Some(bound) = this
             .lifecycle
-            .reconnect(connection.brand().reborrow(), handle, again)
+            .reconnect(conn.brand().reborrow(), handle, again)
         {
-            this.protocol.as_mut().closing(bound, connection.view());
+            this.protocol.as_mut().closing(bound, conn.view());
         }
     }
 
@@ -320,10 +357,6 @@ where
         self.project().protocol.packet_error(from, error, len);
     }
 
-    fn transmit(self: pin::Pin<&mut Self>, error: crate::errors::Transmit<id::Driver<'d>, DOMAIN>) {
-        self.project().protocol.transmit(error);
-    }
-
     fn receive_error(
         self: pin::Pin<&mut Self>,
         endpoint: id::Domain<id::Driver<'d>, DOMAIN>,
@@ -340,43 +373,19 @@ where
 
     fn rejected(
         self: pin::Pin<&mut Self>,
-        endpoint: id::Domain<id::Driver<'d>, DOMAIN>,
+        _: id::Domain<id::Driver<'d>, DOMAIN>,
         error: RejectCause,
     ) {
-        let this = self.project();
-        this.lifecycle.fail(protocol::Failure::Rejected(error));
-        this.protocol.rejected(endpoint, error);
-    }
-
-    fn accepted(
-        self: pin::Pin<&mut Self>,
-        endpoint: id::Domain<id::Driver<'d>, DOMAIN>,
-        owner: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
-        destination: SocketAddr,
-        bytes: usize,
-        shape: handler::Shape,
-    ) {
         self.project()
-            .protocol
-            .accepted(endpoint, owner, destination, bytes, shape);
+            .lifecycle
+            .fail(protocol::Failure::Rejected(error));
     }
 
-    fn transferred(
+    fn settled(
         self: pin::Pin<&mut Self>,
         endpoint: id::Domain<id::Driver<'d>, DOMAIN>,
-        queued: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
-        flight: <id::Driver<'d> as id::Temporal>::Flight<DOMAIN>,
-    ) {
-        self.project()
-            .protocol
-            .transferred(endpoint, queued, flight);
-    }
-
-    fn settled_queued(
-        self: pin::Pin<&mut Self>,
-        endpoint: id::Domain<id::Driver<'d>, DOMAIN>,
-        owner: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
-        destination: SocketAddr,
+        owner: <id::Driver<'d> as id::Temporal>::Owner<DOMAIN>,
+        peer: SocketAddr,
         outcome: &send::Outcome,
         payload: &[u8],
         at: clock::Moment<'d>,
@@ -388,26 +397,7 @@ where
             this.lifecycle.fail(protocol::Failure::Submit(*error));
         }
         this.protocol
-            .settled_queued(endpoint, owner, destination, outcome, payload, at);
-    }
-
-    fn settled_flight(
-        self: pin::Pin<&mut Self>,
-        endpoint: id::Domain<id::Driver<'d>, DOMAIN>,
-        owner: <id::Driver<'d> as id::Temporal>::Flight<DOMAIN>,
-        destination: SocketAddr,
-        outcome: &send::Outcome,
-        payload: &[u8],
-        at: clock::Moment<'d>,
-    ) {
-        let this = self.project();
-        if let send::Outcome::Submit(error) = outcome
-            && error.cause() == SubmitCause::IdentityExhausted
-        {
-            this.lifecycle.fail(protocol::Failure::Submit(*error));
-        }
-        this.protocol
-            .settled_flight(endpoint, owner, destination, outcome, payload, at);
+            .settled(endpoint, owner, peer, outcome, payload, at);
     }
 
     fn writable(self: pin::Pin<&mut Self>) {
@@ -424,14 +414,13 @@ where
 }
 
 impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff>
-    crate::stream::release::Sink<id::Handle<id::Driver<'d>, DOMAIN>>
-    for pin::Pin<&mut Bridge<'d, DOMAIN, P, B>>
+    release::Sink<id::Handle<id::Driver<'d>, DOMAIN>> for pin::Pin<&mut Bridge<'d, DOMAIN, P, B>>
 {
     type Mode = evidence::Off;
 }
 
 impl<'peer, 'd, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff>
-    crate::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, DOMAIN>, &'peer SocketAddr>
+    events::Sink<id::Handle<id::Driver<'d>, DOMAIN>, &'peer SocketAddr>
     for pin::Pin<&mut Bridge<'d, DOMAIN, P, B>>
 {
     const DIAGNOSTICS: bool = true;
@@ -448,12 +437,7 @@ impl<'peer, 'd, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff>
             .certificate(handle, *from, failure);
     }
 
-    fn diagnostic(
-        &mut self,
-        from: &'peer SocketAddr,
-        len: usize,
-        detail: &crate::errors::detail::Diagnostic,
-    ) {
+    fn diagnostic(&mut self, from: &'peer SocketAddr, len: usize, detail: &detail::Diagnostic) {
         self.as_mut()
             .project()
             .protocol

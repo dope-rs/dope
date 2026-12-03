@@ -1,35 +1,36 @@
-use std::pin;
+use dope_core::dope_sys::io::reactor::event::{Connect, Entry, Report, kind};
+use std::{convert::Infallible, pin};
 
 use dope_core::{
     Errno,
     driver::{
         life,
-        route::{self, Identity, kind, table},
+        retained::flight,
+        route::{self, Identity, table},
         schedule,
     },
     io::{
-        self,
-        event::{
-            Entry, Member,
-            net::{connect, socket},
-        },
+        event::{Member, net::socket},
+        fd::handles,
         transfer,
     },
 };
-use o3::mem::quota;
+use dope_net::link::egress::data;
+use o3::mem::{quota, slot};
 
 use crate::{
     app::env,
     client::{
-        app, attempt,
+        app::{self, resume},
+        attempt,
         conn::engine::{
             self, liveness,
-            ops::{close::Finalize, fail},
+            ops::{close::Finalize, fail, opens},
             transfer::send::Policy,
         },
         side::{self, mode::Mode, registry},
     },
-    network::{connection::oneshot, wire},
+    network::{conn::oneshot, wire},
 };
 use liveness::Schedule as _;
 
@@ -40,7 +41,7 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
+    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
     N::Requests: Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -53,57 +54,87 @@ where
             ID,
             <N as app::Application<'w, 'd, E::Wire, ID>>::Connect,
         >,
+    engine::Machine<'w, 'd, ID, N, S, E, Self, F>: opens::Phase<'d>,
 {
-    fn cancel(
-        _: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
-    ) {
-    }
+    const COUNT: u8 = if <engine::Machine<'w, 'd, ID, N, S, E, Self, F> as opens::Phase<'d>>::CANCEL
+        .is_some()
+        || Self::SIDE.is_some()
+    {
+        5
+    } else {
+        4
+    };
 
-    fn submit(
-        _: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
-    ) {
-    }
+    fn poll<const CANCEL: bool>(
+        machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
+        side: Self::Side,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    );
 
     fn flush(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         machine.flush(turn, driver);
     }
 
     fn send<'event, K: route::Selection>(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        done: Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>,
+        done: Member<
+            'event,
+            'd,
+            Entry<flight::Complete<'d>, kind::Send, Result<transfer::Len, Errno>>,
+            K,
+        >,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<(), Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>>
-    {
-        let (done, vacant) = done.take_routed();
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> Result<
+        (),
+        Member<
+            'event,
+            'd,
+            Entry<flight::Complete<'d>, kind::Send, Result<transfer::Len, Errno>>,
+            K,
+        >,
+    > {
+        let ((token, result), vacant) = done.take_routed();
         drop(vacant);
-        machine.complete(done, turn, driver);
+        machine.complete(token, result, turn, driver);
         Ok(())
     }
 
     fn socket(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        done: o3::mem::slot::Occupied<'_, socket::Completion<'d>>,
+        done: slot::Occupied<
+            '_,
+            Entry<
+                flight::Complete<'d>,
+                kind::Socket,
+                Result<handles::CreatedSlot<'d>, socket::Failure>,
+            >,
+        >,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         machine.socket(done, turn, driver);
     }
 
     fn connect<'event, K: route::Selection>(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        done: Member<'event, 'd, connect::Completion<'d>, K>,
+        done: Member<
+            'event,
+            'd,
+            Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>,
+            K,
+        >,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<(), Member<'event, 'd, connect::Completion<'d>, K>> {
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> Result<
+        (),
+        Member<'event, 'd, Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>, K>,
+    > {
         machine.try_connect(done, turn, driver)
     }
 }
@@ -114,7 +145,7 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
+    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
     N::Requests: Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -127,7 +158,16 @@ where
             ID,
             <N as app::Application<'w, 'd, E::Wire, ID>>::Connect,
         >,
+    engine::Machine<'w, 'd, ID, N, S, E, Self, F>: opens::Phase<'d>,
 {
+    fn poll<const CANCEL: bool>(
+        _: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
+        side: Infallible,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) {
+        match side {}
+    }
 }
 
 impl<'w, 'd: 'w, ID, N, S, E, I, F> Complete<'w, 'd, ID, N, S, E, F>
@@ -137,7 +177,7 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
+    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
     N::Requests: Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -150,67 +190,64 @@ where
             ID,
             <N as app::Application<'w, 'd, E::Wire, ID>>::Connect,
         >,
-    I: dope_net::link::egress::data::raw::StableOwner<'d> + 'd,
+    engine::Machine<'w, 'd, ID, N, S, E, Self, F>: opens::Phase<'d>,
+    I: data::raw::StableOwner<'d> + 'd,
 {
-    fn cancel(
+    fn poll<const CANCEL: bool>(
         mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
+        _: (),
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        loop {
-            let admit = machine
-                .as_ref()
-                .project_ref()
-                .state
-                .side
-                .registry
-                .take_cancel(turn.reborrow().maint());
-            let stop = match admit {
-                quota::Admission::Item(stop) => stop,
-                quota::Admission::Empty | quota::Admission::Exhausted => return,
-            };
-            let local = stop.target().key().lane();
-            let target = machine.as_ref().backoff();
-            let liveness = &mut machine.as_mut().project().state.liveness;
-            let before = side::Enabled::earliest(liveness);
-            let done = liveness.io.io.try_cancel(local, driver);
-            liveness.sync(before, target);
-            let done = match done {
-                Ok(done) => done,
-                Err(cause) => {
-                    machine
-                        .as_ref()
-                        .project_ref()
-                        .state
-                        .side
-                        .registry
-                        .fail_cancel(stop, cause);
-                    continue;
-                }
-            };
-            let ticket = match done {
-                oneshot::Progress::Complete {
-                    authority: owner, ..
-                } => Some(owner),
-                oneshot::Progress::Idle | oneshot::Progress::Pending => None,
-            };
-            machine
-                .as_mut()
-                .project()
-                .state
-                .side
-                .registry
-                .end_cancel(stop, ticket);
+        if CANCEL {
+            loop {
+                let admit = machine
+                    .as_ref()
+                    .project_ref()
+                    .state
+                    .side
+                    .registry
+                    .take_cancel(turn.reborrow().maint());
+                let stop = match admit {
+                    quota::Admission::Item(stop) => stop,
+                    quota::Admission::Empty | quota::Admission::Exhausted => return,
+                };
+                let local = stop.target().key().lane();
+                let target = machine.as_ref().get_ref().drive.target();
+                let liveness = &mut machine.as_mut().project().state.liveness;
+                let before = side::Enabled::earliest(liveness);
+                let done = liveness.io.io.try_cancel(local, driver);
+                liveness.sync(before, target);
+                let done = match done {
+                    Ok(done) => done,
+                    Err(cause) => {
+                        machine
+                            .as_ref()
+                            .project_ref()
+                            .state
+                            .side
+                            .registry
+                            .fail_cancel(stop, cause);
+                        continue;
+                    }
+                };
+                let ticket = match done {
+                    oneshot::Progress::Complete {
+                        authority: owner, ..
+                    } => Some(owner),
+                    oneshot::Progress::Idle | oneshot::Progress::Pending => None,
+                };
+                machine
+                    .as_mut()
+                    .project()
+                    .state
+                    .side
+                    .registry
+                    .end_cancel(stop, ticket);
+            }
         }
-    }
-
-    fn submit(
-        mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) {
         let now = driver.driver_ref().clock().now();
-        let target = machine.as_ref().backoff();
+        let target = machine.as_ref().get_ref().drive.target();
         let retry = machine
             .as_mut()
             .project()
@@ -255,7 +292,15 @@ where
                 let Some(lease) = turn.reborrow().maint().lease() else {
                     break;
                 };
-                if !machine.as_ref().project_ref().state.liveness.has_retries() {
+                if !machine
+                    .as_ref()
+                    .project_ref()
+                    .state
+                    .liveness
+                    .io
+                    .io
+                    .has_retries()
+                {
                     break;
                 }
                 let result = {
@@ -291,9 +336,9 @@ where
     fn flush(
         mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        let target = machine.as_ref().backoff();
+        let target = machine.as_ref().get_ref().drive.target();
         machine
             .as_mut()
             .project()
@@ -305,20 +350,32 @@ where
 
     fn send<'event, K: route::Selection>(
         mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        done: Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>,
+        done: Member<
+            'event,
+            'd,
+            Entry<flight::Complete<'d>, kind::Send, Result<transfer::Len, Errno>>,
+            K,
+        >,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<(), Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>>
-    {
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> Result<
+        (),
+        Member<
+            'event,
+            'd,
+            Entry<flight::Complete<'d>, kind::Send, Result<transfer::Len, Errno>>,
+            K,
+        >,
+    > {
         let primary = table::Capacity::from(machine.as_ref().project_ref().links.primary);
         if primary.contains(done.get().token().slot()) {
-            let (done, vacant) = done.take_routed();
+            let ((token, result), vacant) = done.take_routed();
             drop(vacant);
-            machine.complete(done, turn, driver);
+            machine.complete(token, result, turn, driver);
             return Ok(());
         }
 
-        let target = machine.as_ref().backoff();
+        let target = machine.as_ref().get_ref().drive.target();
         let liveness = &mut machine.as_mut().project().state.liveness;
         let before = side::Enabled::earliest(liveness);
         // SAFETY: this installed Machine retains its original side pool.
@@ -330,9 +387,16 @@ where
 
     fn socket(
         mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        done: o3::mem::slot::Occupied<'_, socket::Completion<'d>>,
+        done: slot::Occupied<
+            '_,
+            Entry<
+                flight::Complete<'d>,
+                kind::Socket,
+                Result<handles::CreatedSlot<'d>, socket::Failure>,
+            >,
+        >,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let primary = table::Capacity::from(machine.as_ref().project_ref().links.primary);
         if primary.contains(done.token().slot()) {
@@ -340,7 +404,7 @@ where
             return;
         }
 
-        let target = machine.as_ref().backoff();
+        let target = machine.as_ref().get_ref().drive.target();
         let liveness = &mut machine.as_mut().project().state.liveness;
         let before = side::Enabled::earliest(liveness);
         // SAFETY: this installed Machine retains its original side pool.
@@ -351,16 +415,24 @@ where
 
     fn connect<'event, K: route::Selection>(
         mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, Self, F>>,
-        done: Member<'event, 'd, connect::Completion<'d>, K>,
+        done: Member<
+            'event,
+            'd,
+            Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>,
+            K,
+        >,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<(), Member<'event, 'd, connect::Completion<'d>, K>> {
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> Result<
+        (),
+        Member<'event, 'd, Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>, K>,
+    > {
         let primary = table::Capacity::from(machine.as_ref().project_ref().links.primary);
         if primary.contains(done.get().token().slot()) {
             return machine.try_connect(done, turn, driver);
         }
 
-        let target = machine.as_ref().backoff();
+        let target = machine.as_ref().get_ref().drive.target();
         let liveness = &mut machine.as_mut().project().state.liveness;
         let before = side::Enabled::earliest(liveness);
         // SAFETY: this installed Machine retains its original side pool.
@@ -376,7 +448,7 @@ fn settle<'d, ID, I>(
     step: oneshot::Progress<side::Ticket<'d, ID>>,
 ) where
     ID: Identity,
-    I: dope_net::link::egress::data::raw::StableOwner<'d> + 'd,
+    I: data::raw::StableOwner<'d> + 'd,
 {
     if let oneshot::Progress::Complete {
         authority: owner,

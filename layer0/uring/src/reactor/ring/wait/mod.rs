@@ -40,7 +40,7 @@ impl<S, T: token::Codec> Waiting<S, T> {
         probe: Identity<T>,
     ) -> Result<sq::raw::Vacancy<'a, T>, ProbeFault<T>> {
         let mapped = &mut ring.mapped;
-        match sq::raw::Queue::new(&mut mapped.sq).try_acquire_pending() {
+        match sq::raw::Queue::new(&mut mapped.sq).try_take() {
             Ok(vacancy) => Ok(vacancy),
             Err(submit) => Err(Cause::Residual {
                 probe,

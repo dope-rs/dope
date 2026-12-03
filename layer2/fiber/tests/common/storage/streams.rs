@@ -1,13 +1,19 @@
 use std::{cell::Cell, ops::ControlFlow, pin::Pin, ptr::NonNull, task::Poll};
 
+use dope::core::driver;
 use dope::core::executor::task::{
     Ready, Stream,
-    context::{PollCall, raw, wake::Waker},
+    context::{self, PollCall, wake::Waker},
     storage::fixed::schedule,
 };
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Failure(pub u8);
+
+pub enum Done {
+    Fixed,
+    Stream,
+}
 
 #[derive(Default)]
 pub struct State<'d> {
@@ -95,9 +101,9 @@ pub enum Mixed<'a, 'd> {
 
 impl<'a, 'd> Mixed<'a, 'd> {
     pub fn step<'plane, 'turn, T: Copy, Source: 'plane>(
-        selected: schedule::selected::Item<'plane, 'turn, 'd, Self, T, Source>,
-        driver: &mut dope::core::driver::Local<'d>,
-    ) -> (T, Poll<ControlFlow<Option<()>, Result<u8, Failure>>>) {
+        selected: schedule::raw::Item<'plane, 'turn, 'd, Self, T, Source>,
+        driver: &mut driver::Local<'d>,
+    ) -> (T, Poll<ControlFlow<Done, Result<u8, Failure>>>) {
         let (mut state, context, permit) = selected.into_parts(driver);
         let (result, requeue) = {
             let mut context = context;
@@ -106,11 +112,11 @@ impl<'a, 'd> Mixed<'a, 'd> {
             let result = match this.as_mut().project() {
                 MixedProjection::Fixed(fiber) => {
                     // SAFETY: Ready replaces this child before its owner can poll again.
-                    match unsafe { raw::poll(fiber, admit) }.0 {
+                    match unsafe { context::raw::poll(fiber, admit) }.0 {
                         Poll::Pending => Poll::Pending,
                         Poll::Ready(()) => {
                             this.set(Mixed::End);
-                            Poll::Ready(ControlFlow::Break(Some(())))
+                            Poll::Ready(ControlFlow::Break(Done::Fixed))
                         }
                     }
                 }
@@ -119,7 +125,7 @@ impl<'a, 'd> Mixed<'a, 'd> {
                         Poll::Pending
                     } else {
                         // SAFETY: held gates items; EOF replaces the pinned child.
-                        match unsafe { raw::poll_next(producer, admit) } {
+                        match unsafe { context::raw::poll_next(producer, admit) } {
                             Poll::Pending => Poll::Pending,
                             Poll::Ready(Some(item)) => {
                                 *held = true;
@@ -127,12 +133,12 @@ impl<'a, 'd> Mixed<'a, 'd> {
                             }
                             Poll::Ready(None) => {
                                 this.set(Mixed::End);
-                                Poll::Ready(ControlFlow::Break(None))
+                                Poll::Ready(ControlFlow::Break(Done::Stream))
                             }
                         }
                     }
                 }
-                MixedProjection::End => Poll::Ready(ControlFlow::Break(None)),
+                MixedProjection::End => Poll::Ready(ControlFlow::Break(Done::Stream)),
             };
             let requeue = context.take_requeue();
             (result, requeue)
@@ -147,19 +153,23 @@ impl<'a, 'd> Mixed<'a, 'd> {
     }
 }
 
-impl Mixed<'_, '_> {
-    pub fn resume<T: Copy, Source>(
-        entry: Option<schedule::Entry<'_, '_, Self, T, Source>>,
-    ) -> bool {
-        let Some(mut entry) = entry else { return false };
+impl<'d> Mixed<'_, 'd> {
+    pub fn resume<'slot, T: Copy, Source: 'slot>(
+        entry: Option<
+            schedule::raw::Record<'slot, 'd, Self, T, schedule::raw::Attached<'slot, 'd, Source>>,
+        >,
+    ) -> ControlFlow<()> {
+        let Some(mut entry) = entry else {
+            return ControlFlow::Break(());
+        };
         let MixedProjection::Stream { held, .. } = entry.value().project() else {
-            return false;
+            return ControlFlow::Break(());
         };
         if !*held {
-            return false;
+            return ControlFlow::Break(());
         }
         *held = false;
         entry.wake();
-        true
+        ControlFlow::Continue(())
     }
 }

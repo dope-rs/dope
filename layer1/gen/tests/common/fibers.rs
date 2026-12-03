@@ -1,10 +1,10 @@
-use std::{marker::PhantomData, rc::Rc};
+use std::{convert::Infallible, marker::PhantomData, rc::Rc};
 
 use dope_test::fibers::Yield;
 use engine::{
     core::{driver::{route, settings}, executor},
 };
-use fibers::abi::{self, Ready};
+use engine::core::executor::task::{Fiber, Ready};
 
 #[pin_project::pin_project]
 #[derive(engine::Application)]
@@ -41,13 +41,13 @@ impl Ranking {
     pub fn rank<'d>(
         &self,
         user: Vec<u8>,
-    ) -> impl abi::Fiber<'d, Output = Result<Option<usize>, ()>> + use<'d> {
+    ) -> impl Fiber<'d, Output = Result<Option<usize>, ()>> + use<'d> {
         Ready::new(Ok(Some(user.len())))
     }
 }
 
 impl<'d> executor::raw::Layout<'d> for Dummy {
-    type Scope = std::convert::Infallible;
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 

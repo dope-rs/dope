@@ -7,39 +7,54 @@ use crate::{
         scope,
         wire::{
             ingress,
-            path::{local::routes, reset},
+            path::{
+                local::{self, routes},
+                reset,
+            },
         },
     },
     errors,
-    proto::{datagram::Size, path::Peer, recovery::pmtud},
-    runtime::{self, mux, receive},
+    proto::{cid::Schedule, datagram::Size, epoch, path::Peer, recovery::pmtud},
+    runtime::{self, endpoint, mux, receive},
     security::{qkdf, relay::Ticket, secrets},
     stream, wire,
 };
-use conn::life::accept;
+use conn::{
+    life::{
+        Reconnect, accept,
+        status::{self, phase::Close},
+    },
+    machine::Reset,
+};
+use dope::core::dope_sys::io::reactor::event::Report;
 use dope::core::{
     driver::{
         self,
         life::finish::Finish,
         schedule::{app, clock},
     },
-    io::{self, datagram},
+    io::datagram,
 };
 use dope::manifold::network::datagram::packet::{Packet, Retainer};
+use dope::runtime::civil;
 use dope_sys::io::socket::route::selector;
+use ingress::events;
 use issuer::Source as _;
 use long::{retry, sequence::Sequence};
-use mux::{app::BATCH_QUANTUM, auth, handler, output};
+use mux::{app::BATCH_QUANTUM, auth, builder, handler, manage, output};
 use o3::{
     alloc,
-    base::cell::region::Identity,
+    base::{cell::region::Identity, time::Positive},
     buffer::{
         self,
-        bytes::bounded::{self, Value},
+        bytes::{
+            bounded::{self, Value},
+            scope::Owner,
+        },
         storage::{self, provided::Mutable},
         write::{Append, Sink as _},
     },
-    depot::{self, capacity, heap, queue::links},
+    depot::{self, array::copy, capacity, heap, queue::links},
     mem::{self, quota},
 };
 use output::Flush;
@@ -78,7 +93,7 @@ pub(crate) struct Binding<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> {
     pub(crate) domain: id::Domain<A::Identity, DOMAIN>,
     pub(crate) route: A::LocalRoute,
     pub(crate) issuer: A::Random,
-    pub(crate) opening_lifetime: Option<o3::base::time::Positive>,
+    pub(crate) opening_lifetime: Option<Positive>,
 }
 
 impl<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> Binding<'d, A, DOMAIN> {
@@ -103,7 +118,7 @@ impl<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> Binding<'d, A, DOMAIN> {
             if excluded.is_some_and(|excluded| value.as_slice() == excluded) {
                 continue;
             }
-            let hash = table.cid_hash.hash(value.as_slice());
+            let hash = table.cids.state().hash(value.as_slice());
             if table.find_cid(value.as_slice(), hash).is_none() {
                 return Some((value, hash));
             }
@@ -115,11 +130,11 @@ impl<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> Binding<'d, A, DOMAIN> {
 pub struct State<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
     pub(crate) binding: Binding<'d, A, DOMAIN>,
     pub(crate) table: routes::Table<'d, A, C, DOMAIN, B>,
-    pub(crate) outgoing: output::Storage,
+    pub(crate) outgoing: endpoint::raw::Storage,
     flush_bytes: usize,
     drive: drive::State,
     pub(crate) receive_workspace: conn::Workspace,
-    pub(in crate::runtime) lifecycle: mux::manage::State,
+    pub(in crate::runtime) lifecycle: manage::State,
 }
 
 pub struct Set<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
@@ -196,7 +211,7 @@ where
     ) -> Result<Option<drive::Phase>, errors::Transmit<A::Identity, DOMAIN>>
     where
         H: handler::Handler<'d, DOMAIN, B, A::Identity, Connection = C>,
-        for<'h> pin::Pin<&'h mut H>: stream::release::Sink<id::Handle<A::Identity, DOMAIN>>,
+        for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<A::Identity, DOMAIN>>,
     {
         let now = Into::<time::Instant>::into(at);
         let mut seen = 0;
@@ -231,7 +246,7 @@ where
                     } else {
                         0
                     };
-                    let queue = &self.table.queues[mux::FLUSH_QUEUE];
+                    let queue = &self.table.entries.state()[mux::FLUSH_QUEUE];
                     let Some(index) = queue.first() else {
                         break 'flush drive::Step::Idle;
                     };
@@ -245,12 +260,12 @@ where
                         .idle();
                     }
                     'group: {
-                        if self.table.queues[mux::FLUSH_QUEUE].len() < 3
+                        if self.table.entries.state()[mux::FLUSH_QUEUE].len() < 3
                             || self.outgoing.cache.gso.is_none()
                         {
                             break 'group;
                         }
-                        let (limit, bytes, path, destination) = {
+                        let (limit, bytes, path, peer) = {
                             let storage =
                                 &unsafe { self.table.entries.get_unchecked(index.get()) }.value;
                             let slot: &routes::Slot<'d, C, DOMAIN, B, A::Session> =
@@ -270,16 +285,16 @@ where
                         };
                         let room = self
                             .outgoing
-                            .gso_room(limit.saturating_add(destination.overhead()));
+                            .gso_room(limit.saturating_add(peer.overhead()));
                         if room < 4 {
                             break 'group;
                         }
                         let take = room.min(conn::MAX_BATCH_PACKETS);
-                        let mut picks = depot::array::copy::Vec::<
+                        let mut picks = copy::Vec::<
                             (links::Index, NonZero<u64>),
                             { conn::MAX_BATCH_PACKETS },
                         >::from_one((index, path));
-                        let mut next = self.table.queues[mux::FLUSH_QUEUE].first();
+                        let mut next = self.table.entries.state()[mux::FLUSH_QUEUE].first();
                         for _ in 0..conn::MAX_BATCH_PACKETS * 2 - 1 {
                             let Some(index) = next else { break };
                             let node = unsafe { self.table.entries.get_unchecked(index.get()) };
@@ -292,16 +307,13 @@ where
                             if slot.flags.first_flush {
                                 continue;
                             }
-                            let candidate =
+                            let maximum =
                                 NonZero::<usize>::from(NonZero::<u16>::from(slot.max_packet_bytes));
-                            let Some(encoded) = permit::gso_len(&slot.conn, now, candidate.get())
+                            let Some(encoded) = permit::gso_len(&slot.conn, now, maximum.get())
                             else {
                                 continue;
                             };
-                            if slot.peer_addr != destination
-                                || candidate != limit
-                                || encoded != bytes
-                            {
+                            if slot.peer_addr != peer || maximum != limit || encoded != bytes {
                                 continue;
                             }
                             let Some(pick) = picks.vacancy() else { break };
@@ -342,7 +354,7 @@ where
                                 &mut buffer,
                                 len,
                                 bytes,
-                                limit.get() + destination.overhead(),
+                                limit.get() + peer.overhead(),
                                 len,
                             ) {
                                 Err(error) => {
@@ -388,7 +400,7 @@ where
                                         }
                                         Ok(())
                                     };
-                                    flight.finish(destination.addr());
+                                    flight.finish(peer.addr());
                                     result
                                 }
                             }
@@ -401,7 +413,7 @@ where
                         }
                         break 'flush drive::Step::Driven;
                     }
-                    let peers = self.table.queues[mux::FLUSH_QUEUE].len();
+                    let peers = self.table.entries.state()[mux::FLUSH_QUEUE].len();
                     let (handle, round) = {
                         let Self {
                             table,
@@ -447,38 +459,41 @@ where
         &mut self,
         mut handler: pin::Pin<&mut H>,
         server: Option<&A::Server>,
-        retry: Option<&long::retry::Key>,
+        retry: Option<&retry::Key>,
         from: net::SocketAddr,
         input: I,
         keep: P,
         now: time::Instant,
-        epoch: crate::proto::epoch::Sample<S>,
+        epoch: epoch::Sample<S>,
     ) -> Result<(), errors::Receive>
     where
         H: handler::Handler<'d, DOMAIN, B, A::Identity, Connection = C>,
         for<'h, 'peer> pin::Pin<&'h mut H>:
-            ingress::events::Sink<id::Handle<A::Identity, DOMAIN>, &'peer net::SocketAddr>,
+            events::Sink<id::Handle<A::Identity, DOMAIN>, &'peer net::SocketAddr>,
         I: long::Buffer + buffer::raw::Store,
         for<'p> &'p mut I: Sequence,
         P: ingress::Policy<I, B>,
         for<'p> P: ingress::Policy<<&'p mut I as Sequence>::First, B>,
-        S: dope::runtime::civil::Source,
+        S: civil::Source,
     {
         if self.lifecycle.shutting_down {
             return Ok(());
         }
-        let outer_bytes = input.as_ref().len();
+        let outer = input.as_ref().len();
         let (from, input) = match self.binding.route.prefix() {
             None => (Peer::direct(from), input),
-            Some(plan) => buffer::bytes::scope::Owner::with(input, |owner| {
+            Some(plan) => Owner::with(input, |owner| {
                 match plan
                     .try_parse(owner.view())
                     .map_err(errors::Receive::Framing)?
                 {
                     selector::Frame::Direct => Ok((Peer::direct(from), owner.into_inner())),
-                    selector::Frame::Prefixed { prefix, remaining } => {
+                    selector::Frame::Prefixed {
+                        prefix,
+                        remaining: rest,
+                    } => {
                         let ticket = Ticket::try_from(prefix).map_err(errors::Receive::Relay)?;
-                        Ok((Peer::relayed(from, ticket), owner.project(remaining)))
+                        Ok((Peer::relayed(from, ticket), owner.project(rest)))
                     }
                 }
             })?,
@@ -486,7 +501,7 @@ where
         if server.is_some()
             && let Some(request) = version::Unsupported::decode(input.as_ref())
         {
-            if self.receive_reset(server, from, input.as_ref(), now)? {
+            if self.try_reset(server, from, input.as_ref(), now)? {
                 return Ok(());
             }
             if long::is_initial_size(input.as_ref().len()) {
@@ -520,7 +535,7 @@ where
                         });
                     }
                 };
-                // Decoded CIDs and the admitted prefix bound this packet by 552 bytes.
+                // SAFETY: Decoded CIDs and the admitted prefix bound this packet by 552 bytes.
                 let packet = Value::from_raw(unsafe { bounded::raw::Input::new(packet) });
                 slot.commit(output::Flight::plain(from.addr(), packet));
             }
@@ -528,10 +543,10 @@ where
         }
         let header = packets::Header::new(input.as_ref());
         let Some(bytes) = header.dcid::<A::LocalRoute>() else {
-            self.receive_reset(server, from, input.as_ref(), now)?;
+            self.try_reset(server, from, input.as_ref(), now)?;
             return Ok(());
         };
-        let hash = self.table.cid_hash.hash(bytes);
+        let hash = self.table.cids.state().hash(bytes);
         if let Some((index, local)) = self.table.find_cid(bytes, hash) {
             let storage = &unsafe { self.table.entries.get_unchecked(index.get()) }.value;
             let handle = self
@@ -546,13 +561,13 @@ where
                 handler.as_mut(),
                 local,
                 from,
-                outer_bytes,
+                outer,
                 long::Datagram::protected(input),
                 keep,
                 now,
             );
         }
-        if self.receive_reset(server, from, input.as_ref(), now)?
+        if self.try_reset(server, from, input.as_ref(), now)?
             || !packets::Header::new(input.as_ref()).is_initial()
         {
             return Ok(());
@@ -566,7 +581,7 @@ where
             return Ok(());
         }
         Identity::scope(|scope| {
-            let Some(index) = self.table.queues[mux::FREE_QUEUE].first() else {
+            let Some(index) = self.table.entries.state()[mux::FREE_QUEUE].first() else {
                 return Ok(());
             };
             let cfg = A::config(server).0;
@@ -576,7 +591,7 @@ where
             let alias = (init.dcid().into_owned(), hash);
             let dcid = alias.0;
             let gate = if init.is_single() {
-                let Some(admitted) = self.admit_address(
+                let Some(admitted) = self.admit(
                     scope.reborrow(),
                     retry,
                     cfg,
@@ -603,7 +618,7 @@ where
             let (proof, seen) = match gate {
                 ops::ControlFlow::Break(admitted) => admitted,
                 ops::ControlFlow::Continue(epoch) => {
-                    let Some(admitted) = self.admit_address(
+                    let Some(admitted) = self.admit(
                         scope.reborrow(),
                         retry,
                         cfg,
@@ -678,7 +693,7 @@ where
                 handler.as_mut(),
                 None,
                 from,
-                outer_bytes,
+                outer,
                 input,
                 keep,
                 now,
@@ -690,7 +705,7 @@ where
         })
     }
 
-    fn receive_reset(
+    fn try_reset(
         &mut self,
         server: Option<&A::Server>,
         from: Peer,
@@ -699,8 +714,7 @@ where
     ) -> Result<bool, errors::Receive> {
         let trigger = packets::Header::new(packet);
         if let Some(token) = reset::Token::from_tail(packet) {
-            let matched = self.table.detect(from, token, now);
-            if matched {
+            if matches!(self.table.detect(from, token, now), Reset::Accept) {
                 return Ok(true);
             }
         }
@@ -780,21 +794,18 @@ where
         Ok(false)
     }
 
-    fn admit_address<'scope, S: dope::runtime::civil::Source>(
+    fn admit<'scope, S: civil::Source>(
         &mut self,
         scope: Identity<'scope>,
-        retry: Option<&long::retry::Key>,
+        retry: Option<&retry::Key>,
         cfg: &options::Options,
         from: Peer,
-        epoch: crate::proto::epoch::Sample<S>,
+        epoch: epoch::Sample<S>,
         dcid: cid::Ref<'_>,
         scid: cid::Ref<'_>,
         token: &[u8],
-        datagram_len: usize,
-    ) -> Result<
-        Option<(AddressProof, Option<crate::proto::epoch::Observed<'scope>>)>,
-        errors::Receive,
-    > {
+        length: usize,
+    ) -> Result<Option<(AddressProof, Option<epoch::Observed<'scope>>)>, errors::Receive> {
         let admitted = 'gate: {
             let Some(secret) = cfg.security.retry_token_secret.as_ref() else {
                 if !token.is_empty() && token.len() != secrets::Address::WIRE_LEN {
@@ -825,11 +836,11 @@ where
             else {
                 return Ok(None);
             };
-            let Some(amp) = datagram_len.checked_mul(3) else {
+            let Some(amp) = length.checked_mul(3) else {
                 return Ok(None);
             };
             let overhead = from.overhead();
-            let Some(outer_amp) = datagram_len
+            let Some(amp_cap) = length
                 .checked_add(overhead)
                 .and_then(|bytes| bytes.checked_mul(3))
             else {
@@ -840,7 +851,7 @@ where
                 + secrets::Retry::encoded_len(dcid)
                 + retry::INTEGRITY_TAG_LEN;
             let wire_len = len + overhead;
-            if len > limit || wire_len > self.outgoing.bytes_capacity || wire_len > outer_amp {
+            if len > limit || wire_len > self.outgoing.bytes_capacity || wire_len > amp_cap {
                 return Ok(None);
             }
             let prefix = 1 + dcid.len();
@@ -919,7 +930,7 @@ where
                     requested: required,
                 });
             }
-            // The admitted packet and fixed relay prefix fit the native signed bound.
+            // SAFETY: The admitted packet and fixed relay prefix fit the native signed bound.
             let storage = Value::from_raw(unsafe { bounded::raw::Input::new(storage) });
             slot.commit(output::Flight::suffix(from.addr(), storage));
             return Ok(None);
@@ -948,7 +959,7 @@ where
         if self.lifecycle.shutting_down {
             return Err(errors::Preflight::Closed.into());
         }
-        let index = self.table.queues[mux::FREE_QUEUE]
+        let index = self.table.entries.state()[mux::FREE_QUEUE]
             .first()
             .ok_or(errors::Preflight::Capacity)?;
         let limit = self
@@ -998,7 +1009,7 @@ where
         if self.lifecycle.shutting_down {
             return Err(errors::Preflight::Closed.into());
         }
-        let index = self.table.queues[mux::FREE_QUEUE]
+        let index = self.table.entries.state()[mux::FREE_QUEUE]
             .first()
             .ok_or(errors::Preflight::Capacity)?;
         let limit = self
@@ -1041,7 +1052,7 @@ where
         ceiling: usize,
         quota: Q,
         options: options::Options,
-        again: conn::life::Reconnect,
+        again: Reconnect,
         route: R,
         now: time::Instant,
     ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Reconnect>
@@ -1072,7 +1083,7 @@ where
                 again,
             ));
         }
-        let Some(index) = self.table.queues[mux::FREE_QUEUE].first() else {
+        let Some(index) = self.table.entries.state()[mux::FREE_QUEUE].first() else {
             return Err(errors::Reconnect::retained(
                 errors::Preflight::Capacity,
                 again,
@@ -1152,13 +1163,10 @@ where
             let storage = &mut unsafe { self.table.entries.get_unchecked_mut(index.get()) }.value;
             let slot: &mut routes::Slot<'d, C, DOMAIN, B, A::Session> =
                 unsafe { mem::raw::Storage::project_mut(storage) };
-            if slot
-                .conn
-                .queue_close(conn::life::status::phase::Close::LocalApplication {
-                    error_code: errors::Code::ZERO,
-                    reason: Vec::new(),
-                })
-            {
+            if slot.conn.queue_close(Close::LocalApplication {
+                error_code: errors::Code::ZERO,
+                reason: Vec::new(),
+            }) {
                 slot.conn.mark(conn::Effects::LIFECYCLE);
             }
         }
@@ -1168,8 +1176,8 @@ where
 
     pub(crate) fn inspect(
         &self,
-        handle: conn::id::Handle<A::Identity, DOMAIN>,
-    ) -> Option<(&C, conn::life::status::View<'_, 'd, DOMAIN, B>)> {
+        handle: id::Handle<A::Identity, DOMAIN>,
+    ) -> Option<(&C, status::View<'_, 'd, DOMAIN, B>)> {
         if !handle.belongs_to(self.binding.domain) {
             return None;
         }
@@ -1214,11 +1222,7 @@ where
         }
     }
 
-    pub(crate) fn maintain_rotation(
-        &mut self,
-        schedule: &mut crate::proto::cid::Schedule,
-        now: time::Instant,
-    ) -> usize {
+    pub(crate) fn rotate(&mut self, schedule: &mut Schedule, now: time::Instant) -> usize {
         let Some(deadline) = schedule.deadline else {
             return 0;
         };
@@ -1247,7 +1251,7 @@ where
             };
             let index = unsafe { <links::Index as depot::raw::Compact>::from_raw(raw as u32) };
             self.table.settle(&mut self.binding, index, now, None);
-            started += usize::from(queued);
+            started += usize::from(matches!(queued, local::Rotation::Queued));
         }
         if end == capacity {
             schedule.cursor = 0;
@@ -1271,12 +1275,12 @@ where
     B: stream::Recv,
 {
     pub(in crate::runtime) fn try_new(
-        limits: mux::builder::Plan,
+        limits: builder::Plan,
         driver: &mut driver::Local<'d>,
         route: A::LocalRoute,
         server: Option<&A::Server>,
-    ) -> Result<(Self, Option<retry::Key>), mux::builder::Failure> {
-        use mux::builder::Failure;
+    ) -> Result<(Self, Option<retry::Key>), builder::Failure> {
+        use builder::Failure;
         let slots = limits.conns();
         let packets = capacity::Count::new(limits.queue.count().get());
         let bytes = limits.bytes();
@@ -1305,7 +1309,7 @@ where
         let mut state = Self {
             binding,
             table,
-            outgoing: output::Storage::try_new(packets, bytes).map_err(|error| {
+            outgoing: endpoint::raw::Storage::try_new(packets, bytes).map_err(|error| {
                 Failure::Output {
                     packets,
                     bytes,
@@ -1315,7 +1319,7 @@ where
             flush_bytes: 0,
             drive: drive::State::default(),
             receive_workspace: conn::Workspace::try_new().map_err(Failure::Workspace)?,
-            lifecycle: mux::manage::State::default(),
+            lifecycle: manage::State::default(),
         };
         for index in 0..slots.get() {
             // SAFETY: every fresh row is vacant and the admitted Limit excludes END.
@@ -1323,7 +1327,7 @@ where
             unsafe {
                 <routes::Table<'d, A, C, DOMAIN, B> as depot::raw::Hooks<{ mux::FREE_QUEUE }>>::chain_push(
                     &state.table,
-                    &state.table.queues[mux::FREE_QUEUE],
+                    &state.table.entries.state()[mux::FREE_QUEUE],
                     index,
                 )
             };
@@ -1343,12 +1347,12 @@ where
     }
 
     pub fn has_ready(&self) -> bool {
-        self.root.table.queues[mux::APPLICATION_QUEUE]
+        self.root.table.entries.state()[mux::APPLICATION_QUEUE]
             .first()
             .is_some()
     }
 
-    pub fn select_application(
+    pub fn select(
         self,
         handle: id::Handle<A::Identity, DOMAIN>,
     ) -> Result<Selected<'a, 'd, A, C, DOMAIN, B>, errors::Access> {
@@ -1368,7 +1372,7 @@ where
             scope::Access<'view, 'd, DOMAIN, B>,
         ) -> R,
     ) -> Option<R> {
-        let index = self.root.table.queues[mux::APPLICATION_QUEUE].first()?;
+        let index = self.root.table.entries.state()[mux::APPLICATION_QUEUE].first()?;
         let handle = {
             let storage = &unsafe { self.root.table.entries.get_unchecked(index.get()) }.value;
             let slot: &routes::Slot<'d, C, DOMAIN, B, A::Session> =
@@ -1386,7 +1390,7 @@ where
             unsafe {
                 depot::raw::Hooks::<{ mux::APPLICATION_QUEUE }>::chain_pop(
                     &set.root.table,
-                    &set.root.table.queues[mux::APPLICATION_QUEUE],
+                    &set.root.table.entries.state()[mux::APPLICATION_QUEUE],
                     index,
                 )
                 .idle();
@@ -1403,10 +1407,12 @@ where
                 let slot: &mut routes::Slot<'d, C, DOMAIN, B, A::Session> =
                     unsafe { mem::raw::Storage::project_mut(storage) };
                 let routes::Slot {
-                    conn, connection, ..
+                    conn,
+                    connection: value,
+                    ..
                 } = slot;
-                // A ready, nonclosing installed row retains its application value.
-                let app = unsafe { &mut *connection.as_mut_slice().as_mut_ptr() };
+                // SAFETY: A ready, nonclosing installed row retains its application value.
+                let app = unsafe { &mut *value.as_mut_slice().as_mut_ptr() };
                 op(handle, app, scope::Access::new(conn, brand.reborrow()))
             };
             set.root
@@ -1439,10 +1445,12 @@ where
                 let slot: &mut routes::Slot<'d, C, DOMAIN, B, A::Session> =
                     unsafe { mem::raw::Storage::project_mut(storage) };
                 let routes::Slot {
-                    conn, connection, ..
+                    conn,
+                    connection: value,
+                    ..
                 } = slot;
-                // Successful installation owns Some(C); only closing or retirement can take it.
-                let app = unsafe { &mut *connection.as_mut_slice().as_mut_ptr() };
+                // SAFETY: Successful installation owns Some(C); only closing or retirement can take it.
+                let app = unsafe { &mut *value.as_mut_slice().as_mut_ptr() };
                 op(app, scope::Access::new(conn, brand.reborrow()))
             };
             selected.root.table.settle(
@@ -1547,7 +1555,7 @@ impl<
             Ok(None) => return quota::Admission::Item(false),
             Ok(Some(drive::Phase::Notify)) => {
                 for _ in 1..usize::from(BATCH_QUANTUM.get()) {
-                    if turn.state.table.queues[mux::NOTIFY_QUEUE].is_empty() {
+                    if turn.state.table.entries.state()[mux::NOTIFY_QUEUE].is_empty() {
                         break;
                     }
                     let Some(_permit) = work.permit() else {
@@ -1611,8 +1619,8 @@ impl<
         now: time::Instant,
     ) -> ops::ControlFlow<time::Instant, Option<time::Instant>> {
         let state = &self.state.table;
-        if !state.queues[mux::NOTIFY_QUEUE].is_empty()
-            || !state.queues[mux::REAP_QUEUE].is_empty()
+        if !state.entries.state()[mux::NOTIFY_QUEUE].is_empty()
+            || !state.entries.state()[mux::REAP_QUEUE].is_empty()
             || self.state.outgoing.can_flush(state, self.state.flush_bytes)
         {
             return ops::ControlFlow::Break(now);
@@ -1680,7 +1688,7 @@ where
 
     pub(in crate::runtime) fn finish(
         mut self: pin::Pin<&mut Self>,
-        proof: &Finish<'_, 'd, impl io::Report>,
+        proof: &Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) where
         A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
     {
@@ -1696,7 +1704,7 @@ where
     H: handler::Handler<'d, DOMAIN, B, id::Driver<'d>>,
     B: receive::Input<'d>,
     for<'h, 'peer> pin::Pin<&'h mut H>:
-        ingress::events::Sink<id::Handle<id::Driver<'d>, DOMAIN>, &'peer net::SocketAddr>,
+        events::Sink<id::Handle<id::Driver<'d>, DOMAIN>, &'peer net::SocketAddr>,
 {
     pub(in crate::runtime) fn receive<
         'turn,
@@ -1709,13 +1717,8 @@ where
         keep: Retainer<'d>,
     ) {
         let len = input.len();
-        let result = B::recv(self.as_mut(), from, input, keep, now.into_raw());
-        let mut handler = self.handler_mut();
-        if H::INGRESS {
-            H::ingress(handler.as_mut(), from, len, now);
-        }
-        if let Err(error) = result {
-            H::packet_error(handler, from, error, len);
+        if let Err(error) = B::recv(self.as_mut(), from, input, keep, now.into_raw()) {
+            H::packet_error(self.handler_mut(), from, error, len);
         }
     }
 }

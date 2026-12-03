@@ -12,7 +12,7 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_test::{
-    fibers::{self, Wait},
+    fibers,
     harness::{
         GUARD,
         peer::{self, Peer},
@@ -65,20 +65,14 @@ fn eof_resumes_early_frame() {
                 let peer = Peer::at(case.inspect().local_addr())
                     .try_connect()
                     .expect("connect peer");
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(case, &admitted, 1)
-                        .expect("admitted early frame"),
-                    Wait::Reached
-                );
+                fibers::TEST
+                    .try_wait(case, &admitted, 1)
+                    .expect("admitted early frame");
                 assert_eq!(wrote.hits(), 0);
                 peer.write_all(HANDSHAKE).expect("final wire input");
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(case, &closed, 1)
-                        .expect("flushed EOF close"),
-                    Wait::Reached
-                );
+                fibers::TEST
+                    .try_wait(case, &closed, 1)
+                    .expect("flushed EOF close");
                 assert_eq!(eof.hits(), 1);
                 let want: Vec<_> = iter::once(PREFIX)
                     .chain(FRAMES[0].iter().copied())

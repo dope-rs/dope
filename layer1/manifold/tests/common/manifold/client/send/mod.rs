@@ -1,6 +1,6 @@
+use dope_core::io::socket;
 use dope_manifold::client::close::Reason;
-use dope_manifold::network::connection::egress;
-use o3::buffer::storage::Shared;
+use o3::{alloc, mem::credit::fair};
 
 mod flight;
 pub mod policy;
@@ -13,6 +13,11 @@ pub use flight::Flight;
 
 #[derive(Debug)]
 pub enum Error {
+    Allocation(alloc::Exhausted),
+    Lane(usize),
+    Capacity(fair::Cause<usize>),
+    Peer(socket::Error),
+    Endpoint(usize),
     MissingPayload,
     FlushPayload(usize),
     SentPayload(usize),
@@ -26,11 +31,4 @@ pub enum Error {
     AdmissionReady,
     AdmissionExhausted,
     AdmissionSaturated,
-}
-
-pub fn load(bytes: &[u8]) -> egress::NonEmpty<Shared> {
-    let value = Shared::try_copy(bytes).expect("shared request payload");
-    egress::NonEmpty::try_new(value)
-        .ok()
-        .expect("nonempty request payload")
 }

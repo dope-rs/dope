@@ -1,25 +1,28 @@
+use crate::common::manifold::client::Report;
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
-
-use crate::common::manifold::client::{assert_reclaimed, reached};
 
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
 use dope_core::executor::drive;
 use dope_core::{
-    driver::route::{Id, KeyTag, table::conn::Capacity},
+    driver::{
+        route::{Id, KeyTag, table::conn::Capacity},
+        settings::{self, claim},
+    },
     io::socket,
 };
 use dope_manifold::network::wire::Identity;
 use dope_manifold::network::wire::domain::Local;
 use dope_manifold::{
     app::env::Bundle,
-    client::{attempt::StreamTarget, conn::engine},
+    client::{attempt::StreamTarget, conn::engine, session::ingress, side},
     network::client::topology::plan,
-    service::{Endpoint, Revision, Snapshot, sync},
+    service::{Endpoint, Revision, Snapshot, bindings::failures, health, sync},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
+use dope_runtime::random;
 use dope_test::{
     fibers,
     harness::{
@@ -32,15 +35,14 @@ use dope_test::{
 use o3::depot::capacity;
 
 use crate::common::{
-    contract::Report,
+    contract::codec,
     manifold::client::connect::{
+        Rejected,
         open::{
-            Counts, DeferredWire, Failed, Wire,
-            deferred::Deferred,
+            Counts, Deferred, DeferredWire, Failed, Wire,
             parked::{self, Parked},
         },
-        rejected::Rejected,
-        resolve::{Addr, Net},
+        resolve::{self, Addr, Net},
     },
     scenario::case::attempt::{Attempt, Mailbox},
 };
@@ -52,7 +54,7 @@ fn reject_skips_callbacks() {
     let gate = Gate::new();
     let scoped = Rc::new(Cell::new(0));
     let audit = Rc::new(Report::default());
-    let config = dope_core::driver::settings::Config::for_profile::<Throughput>();
+    let config = settings::Config::for_profile::<Throughput>();
     let mut reports = Reports::new(config, [Id::fixed::<3>()]);
 
     ().run(
@@ -75,7 +77,7 @@ fn reject_skips_callbacks() {
                 )
                 .expect("attempt admission");
             let output = Session::run_for(core, engine, Duration::from_secs(2), |case| {
-                reached(dope_test::fibers::TEST.try_wait(case, &gate, 1), &audit)
+                fibers::TEST.try_wait(case, &gate, 1).expect("progress")
             });
             let held = !source.has_room();
             let _ = attempt.cancel();
@@ -84,16 +86,15 @@ fn reject_skips_callbacks() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert_reclaimed(&reports);
+    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
     assert_eq!(scoped.get(), 0);
-    audit.checked((0, 0));
+    assert!(matches!(audit.faults.values().as_deref(), Ok([])));
 }
 
 #[test]
-fn fatal_opens_report_once_and_preserve_progress() {
+fn fatal_opens_report_once() {
     for count in [1, 16] {
-        let runtime =
-            dope_core::driver::settings::Config::for_profile::<dope_manifold::timing::Throughput>();
+        let runtime = settings::Config::for_profile::<Throughput>();
         let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
         let gate = Gate::new();
         let audit = Rc::new(Report::default());
@@ -122,17 +123,15 @@ fn fatal_opens_report_once_and_preserve_progress() {
                         engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::prepare(
                             Local::new(()),
                             (),
-                            dope_manifold::service::bindings::failures::Root,
+                            failures::Root,
                             Failed {
                                 audit: audit.clone(),
                                 counts: Rc::clone(&counts),
                                 gate: gate.clone(),
                             },
                             source,
-                            dope_manifold::client::side::Disabled,
-                            dope_manifold::client::side::Capacities::standard(
-                                Capacity::fixed::<1>(),
-                            ),
+                            side::Disabled,
+                            side::Capacities::standard(Capacity::fixed::<1>()),
                             Default::default(),
                             None,
                             session.driver(),
@@ -167,14 +166,15 @@ fn fatal_opens_report_once_and_preserve_progress() {
             ],
             [0; 5],
         );
-        audit.checked((0, 0));
+        assert!(matches!(audit.values(),
+            Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+        ));
     }
 }
 
 #[test]
 fn fresh_open_after_idle() {
-    let runtime =
-        dope_core::driver::settings::Config::for_profile::<dope_manifold::timing::Throughput>();
+    let runtime = settings::Config::for_profile::<Throughput>();
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
     let gate = Gate::new();
     let audit = Rc::new(Report::default());
@@ -190,15 +190,15 @@ fn fresh_open_after_idle() {
                 let engine = engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::prepare(
                     Local::new(()),
                     (),
-                    dope_manifold::service::bindings::failures::Root,
+                    failures::Root,
                     Failed {
                         audit: audit.clone(),
                         counts: Rc::new(Counts::default()),
                         gate: gate.clone(),
                     },
                     source,
-                    dope_manifold::client::side::Disabled,
-                    dope_manifold::client::side::Capacities::standard(Capacity::fixed::<1>()),
+                    side::Disabled,
+                    side::Capacities::standard(Capacity::fixed::<1>()),
                     Default::default(),
                     None,
                     session.driver(),
@@ -229,7 +229,9 @@ fn fresh_open_after_idle() {
         |native| native.expect("native lifecycle"),
     );
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
-    audit.checked((0, 0));
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
 }
 
 #[test]
@@ -238,7 +240,7 @@ fn deferred_open_retries() {
     let addr = server.local_addr().expect("peer address");
     let gate = Gate::new();
     let audit = Rc::new(Report::default());
-    let config = dope_core::driver::settings::Config::for_profile::<Throughput>();
+    let config = settings::Config::for_profile::<Throughput>();
     let mut reports = Reports::new(config, [Id::fixed::<1>()]);
 
     ().run(
@@ -260,7 +262,7 @@ fn deferred_open_retries() {
                 )
                 .expect("attempt admission");
             let output = Session::run_for(core, engine, Duration::from_secs(2), |case| {
-                reached(dope_test::fibers::TEST.try_wait(case, &gate, 1), &audit)
+                fibers::TEST.try_wait(case, &gate, 1).expect("progress")
             });
             let held = !source.has_room();
             let _ = attempt.cancel();
@@ -269,9 +271,11 @@ fn deferred_open_retries() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert_reclaimed(&reports);
+    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
     assert_eq!(gate.hits(), 1);
-    audit.checked((0, 0));
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
 }
 
 #[test]
@@ -290,7 +294,7 @@ fn rejected_credit_closes() {
             let closed = Gate::new();
             let audit = Rc::new(Report::default());
             let dropped = Rc::new(Cell::new(0));
-            let config = dope_core::driver::settings::Config::for_profile::<Throughput>();
+            let config = settings::Config::for_profile::<Throughput>();
             let mut reports = Reports::new(config, [Id::fixed::<2>()]);
 
             ().run(
@@ -316,7 +320,7 @@ fn rejected_credit_closes() {
                         )
                         .expect("attempt admission");
                     let output = Session::run_for(core, engine, Duration::from_secs(2), |case| {
-                        reached(dope_test::fibers::TEST.try_wait(case, &closed, 1), &audit)
+                        fibers::TEST.try_wait(case, &closed, 1).expect("progress")
                     });
                     let held = !source.has_room();
                     let _ = attempt.cancel();
@@ -325,12 +329,14 @@ fn rejected_credit_closes() {
                 },
                 |native| native.expect("native lifecycle"),
             );
-            assert_reclaimed(&reports);
+            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
             let finish = server.finish();
             assert!(finish.is_ok(), "finish receive peer");
             assert_eq!(closed.hits(), 1);
             assert_eq!(dropped.get(), 1);
-            audit.checked((0, 0));
+            assert!(matches!(audit.values(),
+                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+            ));
         },
     )
     .expect("spawn receive peer");
@@ -358,9 +364,9 @@ fn owned_plan_reused() {
             },
         ),
     );
-    let node = crate::common::manifold::client::connect::resolve::State {
+    let node = resolve::State {
         audit: Rc::clone(&audit),
-        codec: crate::common::contract::codec::Pending,
+        codec: codec::Pending,
         ready,
         peers: &peers,
     };
@@ -371,7 +377,7 @@ fn owned_plan_reused() {
             .expect("valid retry bounds"),
     )
     .expect("valid connector plan");
-    let runtime = dope_core::driver::settings::claim::Needs::from_tree(&plan)
+    let runtime = claim::Needs::from_tree(&plan)
         .and_then(|needs| needs.resolve::<Throughput>())
         .expect("prepare service connector layout");
     let mut reclaim1 = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
@@ -382,15 +388,12 @@ fn owned_plan_reused() {
         &mut reclaim1,
         |(), _, session| {
             let wire = binding;
-            let hash = dope_runtime::random::HashState::new(
-                session.driver(),
-                dope_manifold::service::health::Domain::for_id(0),
-            );
+            let hash = random::HashState::new(session.driver(), health::Domain::for_id(0));
             let native = plan
                 .bind(wire, hash)
                 .prepare::<_, _, _, sync::Preserve, _, Bundle<Net, DeferredWire, Throughput>, 1>(
-                    dope_manifold::client::session::ingress::Plan::none(),
-                    dope_manifold::service::bindings::failures::Root,
+                    ingress::Plan::none(),
+                    failures::Root,
                     node,
                     set,
                     session.driver(),
@@ -403,13 +406,12 @@ fn owned_plan_reused() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert_eq!(
-        result.expect("service connector progress"),
-        fibers::Wait::Reached,
-    );
-    assert_reclaimed(&reclaim1);
+    result.expect("service connector progress");
+    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
 
-    audit.checked((0, 0));
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
     assert_eq!(ready.hits(), 1);
     assert_eq!(wire.opens(), 2);
     assert_eq!(resolves.get(), 1);

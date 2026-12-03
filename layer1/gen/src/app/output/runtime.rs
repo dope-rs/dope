@@ -18,6 +18,9 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
     .map(|name| app.brand.ident(name));
     let name = &app.name;
     let core = &app.core;
+    let report = quote::quote!(#core::dope_sys::io::reactor::event::Report<Event =
+        <#core::driver::retained::flight::Arena as #core::dope_sys::table::token::host::raw::Drain>::Reported
+    >);
     let life = app.brand.lifetime();
     let args = app.generics.split_for_impl().1;
     let app_life = app.brand.fresh("__app");
@@ -26,10 +29,10 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
     let bound = app.brand.generics(&bounds::lifecycle(app));
     let (head, _, clause) = bound.split_for_impl();
     let layout = app.brand.generics(&bounds::layout(app));
-    let (layout_head, _, layout_clause) = layout.split_for_impl();
+    let (params, _, bounds) = layout.split_for_impl();
     let router = Dispatch::new(app);
     let scope = router.scope();
-    let (members, dispatch) = router.generate();
+    let (members, dispatch) = router.generate(&report);
     let members = (!members.is_empty()).then(|| {
         quote::quote! { impl #head #name #args #clause { #members } }
     });
@@ -60,18 +63,20 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
         }
         _ => None,
     };
-    let park = park.map(|body| quote::quote! {
-        unsafe fn park<#app_life, #driver, #turn>(
-            mut #vapp: ::core::pin::Pin<&#app_life mut Self>,
-            #vturn: #core::driver::schedule::Turn<#turn, #life>,
-            #vdriver: &#driver mut #core::driver::life::Lifecycle<#life, impl #core::io::Report>,
-        ) where
-            #life: #driver + #turn,
-        {
-            #body
+    let park = park.map(|body| {
+        quote::quote! {
+            unsafe fn park<#app_life, #driver, #turn>(
+                mut #vapp: ::core::pin::Pin<&#app_life mut Self>,
+                #vturn: #core::driver::schedule::Turn<#turn, #life>,
+                #vdriver: &#driver mut #core::driver::life::Lifecycle<#life, impl #report>,
+            ) where
+                #life: #driver + #turn,
+            {
+                #body
+            }
         }
     });
-    let traversal = traversal(app);
+    let visit = traversal(app, &report);
     let mut setup = proc_macro2::TokenStream::new();
     let mut shutdown = proc_macro2::TokenStream::new();
     let mut finish = proc_macro2::TokenStream::new();
@@ -82,16 +87,24 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
         setup.extend(install);
         if app.lending {
             if index == 0 {
+                let release = Project::new(owner, app).map(TokenStream::new(), |recv| {
+                    quote::quote! {
+                        // SAFETY: reverse finish traversal already destroyed this provider's dependents.
+                        unsafe { <#inner as #core::executor::raw::App<#life>>::released(#recv) };
+                    }
+                });
+                end = quote::quote! { #release #end };
+            } else {
                 let field = owner.name();
-                end = quote::quote! {{
-                    // SAFETY: reverse finish traversal already destroyed this provider's dependents.
+                end = quote::quote! {
+                    #end
+                    // SAFETY: native retirement ended every use of this dependent.
                     unsafe {
-                        <#inner as #core::executor::raw::App<#life>>::released(
+                        #core::topology::lending::raw::Project::release(
                             #vapp.as_mut().project().#field,
                         );
                     }
-                    #end
-                }};
+                };
             }
             shutdown = quote::quote! { #stop #shutdown };
             finish = quote::quote! { #end #finish };
@@ -112,8 +125,8 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
     quote::quote! {
         #members
 
-        impl #layout_head #core::executor::raw::Layout<#life>
-            for #name #args #layout_clause
+        impl #params #core::executor::raw::Layout<#life>
+            for #name #args #bounds
         {
             type ParkPlan = #plan;
             type Scope = #scope;
@@ -148,12 +161,12 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
 
             #park
 
-            #traversal
+            #visit
 
             fn shutdown(
                 mut #vapp: ::core::pin::Pin<&mut Self>,
                 mut #vturn: #core::driver::schedule::Turn<'_, #life>,
-                #vdriver: &mut #core::driver::life::Lifecycle<#life, impl #core::io::Report>,
+                #vdriver: &mut #core::driver::life::Lifecycle<#life, impl #report>,
             ) {
                 #shutdown
             }
@@ -161,7 +174,7 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
             fn finish(
                 mut #vapp: ::core::pin::Pin<&mut Self>,
                 mut #vinstall: #core::driver::life::Install<'_, #life>,
-                #vfinish: &mut #core::driver::life::finish::Finish<'_, #life, impl #core::io::Report>,
+                #vfinish: &mut #core::driver::life::finish::Finish<'_, #life, impl #report>,
             ) {
                 #finish
             }
@@ -172,20 +185,20 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
                 mut #vapp: ::core::pin::Pin<&#app_life mut Self>,
                 #vtarget: #core::driver::route::Erased<#life, #core::driver::route::kind::Any>,
                 mut #vturn: #core::driver::schedule::Turn<#turn, #life>,
-                #vdriver: &#driver mut #core::driver::life::Lifecycle<#life, impl #core::io::Report>,
-            ) -> bool
+                #vdriver: &#driver mut #core::driver::life::Lifecycle<#life, impl #report>,
+            ) -> ::core::ops::ControlFlow<()>
             where
                 #life: #driver + #turn,
             {
                 let #vroute = #vtarget.route();
                 #wcall
-                false
+                ::core::ops::ControlFlow::Continue(())
             }
         }
     }
 }
 
-fn traversal(app: &Spec) -> TokenStream {
+fn traversal(app: &Spec, report: &TokenStream) -> TokenStream {
     if !app.coordinate && app.owners.is_empty() {
         return TokenStream::new();
     }
@@ -222,14 +235,14 @@ fn traversal(app: &Spec) -> TokenStream {
         fn census(
             #root: ::core::pin::Pin<&Self>,
             #counts: &mut #core::executor::raw::Census,
-        ) -> ::core::option::Option<()> {
+        ) -> ::core::result::Result<(), #core::o3::alloc::Overflow> {
             #census
-            ::core::option::Option::Some(())
+            ::core::result::Result::Ok(())
         }
 
         unsafe fn sweep<#app_life, #driver, #turn>(
             mut #root: ::core::pin::Pin<&#app_life mut Self>,
-            #sweep: &mut #core::driver::schedule::raw::Sweep<#driver, #turn, #life, impl #core::io::Report>,
+            #sweep: &mut #core::driver::schedule::raw::Sweep<#driver, #turn, #life, impl #report>,
         ) where
             #life: #driver + #turn,
         {

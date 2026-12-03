@@ -1,32 +1,36 @@
-use std::{cell::Cell, mem::MaybeUninit, time::Duration};
+use std::{cell::Cell, mem::MaybeUninit, net, time::Duration};
+use {
+    dope_core::{
+        dope_sys::io::reactor::event::{Entry, Report, kind},
+        driver::route::kind::Any,
+    },
+    o3::base::num::Epoch,
+};
 
 use dope_core::{
     driver::{
         retained::flight,
-        route::{
-            App as _, Epoch, FrameworkTag, KeyTag, Tag, Target, indices::SlotIndex, kind,
-            table::Capacity,
-        },
+        route::{App as _, FrameworkTag, KeyTag, Tag, Target, indices::SlotIndex, table::Capacity},
         settings,
     },
     executor::session,
     io::{
-        event::net::socket::{Completion, Failure, Outcome},
+        event::net::socket::Failure,
         fd::{
-            handles::{CreatedSlot, Creation, Descriptor},
+            handles::{self, Descriptor},
             outbound::Reserved,
         },
         socket::{
             self,
-            install::{self, Install, slot},
+            install::{self, Install, slot::Error},
         },
     },
 };
 use dope_test::{
-    reclaim::Reports,
+    reclaim::{Events, Reports},
     scope::{Driver, Run},
 };
-use o3::{depot::arena::slab::Vacancy, mem::slot as place};
+use o3::{depot::arena::slab::Vacancy, mem::slot};
 use socket::Prepared as _;
 
 use crate::common::{
@@ -43,10 +47,10 @@ const ONE: Capacity = settings::FileSlots::fixed::<0, 1>().outbound();
 const TWO: Capacity = settings::FileSlots::fixed::<0, 2>().outbound();
 const SIXTEEN: Capacity = settings::FileSlots::fixed::<0, 16>().outbound();
 
-fn wait_socket<'d, Report: dope_core::io::Report>(
-    session: &mut session::Session<'_, '_, 'd, (), Report>,
+fn wait_socket<'d, R: Report<Event = <Events as Report>::Event>>(
+    session: &mut session::Session<'_, '_, 'd, (), R>,
     owner: Target<'d, Route>,
-) -> Completion<'d> {
+) -> Entry<flight::Complete<'d>, kind::Socket, Result<handles::CreatedSlot<'d>, Failure>> {
     let done = Cell::new(None);
     let count = Cell::new(0);
     let mut finish = session::Completion::new();
@@ -74,14 +78,16 @@ fn wait_socket<'d, Report: dope_core::io::Report>(
     done.take().expect("socket completion")
 }
 
-fn reclaim(session: &mut session::Session<'_, '_, '_, (), impl dope_core::io::Report>) {
+fn reclaim(
+    session: &mut session::Session<'_, '_, '_, (), impl Report<Event = <Events as Report>::Event>>,
+) {
     let address = ([127, 0, 0, 1], 0).into();
     let error = (Install::bind_udp(session.driver(), address, common::DATAGRAM))
         .err()
         .expect("retiring slots remain pinned until completion");
     assert!(matches!(
         error,
-        install::Error::Slot(slot::Error::Retiring { available: 0 })
+        install::Error::Slot(Error::Retiring { available: 0 })
     ));
 
     session.drive(Flushed).expect("retired socket completion");
@@ -91,15 +97,17 @@ fn reclaim(session: &mut session::Session<'_, '_, '_, (), impl dope_core::io::Re
         "close completion releases the retired slots"
     );
     if let Ok((socket, _)) = result {
-        Descriptor::close(Descriptor::from(socket), session.scope().lifecycle());
+        session
+            .scope()
+            .lifecycle()
+            .release(Descriptor::from(socket));
     }
 }
 
 #[test]
 fn rejects_capacity_early() {
     let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<0, 1>());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     runtime.with_scope(
         |scope| {
@@ -119,9 +127,9 @@ fn rejects_capacity_early() {
                     .expect("descriptor admission must precede socket creation");
             assert!(matches!(
                 error,
-                install::Error::Slot(slot::Error::Capacity { available: 0 })
+                install::Error::Slot(Error::Capacity { available: 0 })
             ));
-            Descriptor::close(listener, scope.lifecycle());
+            scope.lifecycle().release(listener);
         },
         &mut reports,
         finish,
@@ -134,12 +142,10 @@ fn rejects_capacity_early() {
 
 #[test]
 fn failed_bind_reuses_slots() {
-    let held =
-        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("occupied address");
+    let held = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("occupied address");
     let address = held.local_addr().expect("bound address");
     let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<0, 1>());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
     runtime.with_scope(
         |scope| {
             let mut driver = scope.context();
@@ -172,7 +178,7 @@ fn rejects_foreign_creator() {
     let runtime = Runtime::quic::<2, 8>();
     let mut reports = Reports::<_>::new(
         runtime.config(),
-        [<FrameworkTag<kind::Any> as Tag>::ROUTE, Route::ID.into()],
+        [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Driver::new(runtime.config()).run(
         (),
@@ -191,11 +197,11 @@ fn rejects_foreign_creator() {
                 .targets::<Route>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL);
             let request = slots.bind(own1).expect("bind first slot");
-            let _first = Creation::try_new(&mut driver, &flights, request, stream)
+            let _first = handles::Creation::try_new(&mut driver, &flights, request, stream)
                 .expect("submit first socket creation");
-            let mut first_done = MaybeUninit::uninit();
-            let first_done =
-                place::raw::Vacant::new(&mut first_done).insert(wait_socket(&mut session, own1));
+            let mut ready_a = MaybeUninit::uninit();
+            let ready_a =
+                slot::raw::Vacant::new(&mut ready_a).insert(wait_socket(&mut session, own1));
 
             let mut driver = session.driver();
             let own2 = driver
@@ -204,34 +210,26 @@ fn rejects_foreign_creator() {
                 .bind(SlotIndex::from(1_u16), Epoch::INITIAL);
             let request = slots.bind(own2).expect("bind second slot");
             let mut second = MaybeUninit::uninit();
-            let second = place::raw::Vacant::new(&mut second).insert(
-                Creation::try_new(&mut driver, &flights, request, stream)
+            let second = slot::raw::Vacant::new(&mut second).insert(
+                handles::Creation::try_new(&mut driver, &flights, request, stream)
                     .expect("submit second socket creation"),
             );
-            let mut second_done = MaybeUninit::uninit();
-            let second_done =
-                place::raw::Vacant::new(&mut second_done).insert(wait_socket(&mut session, own2));
-            let (first_token, first_outcome) = Completion::consume(first_done);
-            let first_made = match first_outcome {
-                Outcome::Created(made) => Some(made),
-                Outcome::Failed(_) => None,
-            }
-            .expect("first socket creation");
-            let second = CreatedSlot::join(first_made, second, first_token)
+            let mut ready_b = MaybeUninit::uninit();
+            let ready_b =
+                slot::raw::Vacant::new(&mut ready_b).insert(wait_socket(&mut session, own2));
+            let (key_a, result_a) = Entry::consume(ready_a);
+            let made_a = result_a.ok().expect("first socket creation");
+            let second = handles::CreatedSlot::join(made_a, second, key_a)
                 .err()
                 .expect("different physical creation authorities must not activate");
-            let (second_token, second_outcome) = Completion::consume(second_done);
-            let second_made = match second_outcome {
-                Outcome::Created(made) => Some(made),
-                Outcome::Failed(_) => None,
-            }
-            .expect("second socket creation");
-            let second = CreatedSlot::join(second_made, second, second_token);
+            let (key_b, result_b) = Entry::consume(ready_b);
+            let made_b = result_b.ok().expect("second socket creation");
+            let second = handles::CreatedSlot::join(made_b, second, key_b);
             assert!(second.is_ok(), "second socket creation must succeed");
             drop(_first);
             drop(slots);
             if let Ok(second) = second {
-                Descriptor::close(second, session.scope().lifecycle());
+                session.scope().lifecycle().release(second);
             }
         }),
         &mut reports,
@@ -248,7 +246,7 @@ fn drop_waits_for_result() {
     let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<15, 1>());
     let mut reports = Reports::<_>::new(
         runtime.config(),
-        [<FrameworkTag<kind::Any> as Tag>::ROUTE, Route::ID.into()],
+        [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Driver::new(runtime.config()).run(
         (),
@@ -269,13 +267,14 @@ fn drop_waits_for_result() {
                     .bind(SlotIndex::ZERO, Epoch::INITIAL);
                 {
                     let request = slots.bind(owner).expect("bind outbound slot");
-                    let _create = Creation::try_new(&mut driver, &flights, request, stream)
-                        .expect("submit socket creation");
+                    let _create =
+                        handles::Creation::try_new(&mut driver, &flights, request, stream)
+                            .expect("submit socket creation");
                     assert!(matches!(slots.bind(owner), Err(Vacancy::Full)));
                 }
                 let done = wait_socket(&mut session, owner);
                 assert!(
-                    matches!(done.into_parts().1, Outcome::Failed(Failure::Retired)),
+                    matches!(done.into_parts().1, Err(Failure::Retired)),
                     "released creation authority must retire its completion"
                 );
             }
@@ -295,7 +294,7 @@ fn late_owner_joins_close() {
     let runtime = Runtime::quic::<2, 8>();
     let mut reports = Reports::<_>::new(
         runtime.config(),
-        [<FrameworkTag<kind::Any> as Tag>::ROUTE, Route::ID.into()],
+        [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Driver::new(runtime.config()).run(
         (),
@@ -315,14 +314,11 @@ fn late_owner_joins_close() {
                     .targets::<Route>()
                     .bind(SlotIndex::ZERO, Epoch::INITIAL);
                 let request = slots.bind(owner).expect("bind outbound slot");
-                let _create = Creation::try_new(&mut driver, &flights, request, stream)
+                let _create = handles::Creation::try_new(&mut driver, &flights, request, stream)
                     .expect("submit socket creation");
                 let done = wait_socket(&mut session, owner);
                 let outcome = done.into_parts().1;
-                assert!(
-                    matches!(&outcome, Outcome::Created(_)),
-                    "socket creation must succeed"
-                );
+                assert!(outcome.is_ok(), "socket creation must succeed");
                 drop(outcome);
             }
             reclaim(&mut session);
@@ -341,7 +337,7 @@ fn stale_creator_pins_slot() {
     let runtime = Runtime::quic::<2, 8>();
     let mut reports = Reports::<_>::new(
         runtime.config(),
-        [<FrameworkTag<kind::Any> as Tag>::ROUTE, Route::ID.into()],
+        [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Driver::new(runtime.config()).run(
         (),
@@ -360,15 +356,12 @@ fn stale_creator_pins_slot() {
                 .bind(SlotIndex::ZERO, Epoch::INITIAL);
             let created = {
                 let request = slots.bind(owner).expect("bind outbound slot");
-                let _create = Creation::try_new(&mut driver, &flights, request, stream)
+                let _create = handles::Creation::try_new(&mut driver, &flights, request, stream)
                     .expect("submit socket creation");
                 wait_socket(&mut session, owner).into_parts().1
             };
-            assert!(
-                matches!(&created, Outcome::Created(_)),
-                "socket creation must succeed"
-            );
-            if let Outcome::Created(created) = created {
+            assert!(created.is_ok(), "socket creation must succeed");
+            if let Ok(created) = created {
                 session.drive(Flushed).expect("submit close");
                 assert!(
                     matches!(slots.bind(owner), Err(Vacancy::Full)),
@@ -400,7 +393,7 @@ fn retiring_waits_close() {
     let runtime = Runtime::quic::<2, 8>();
     let mut reports = Reports::<_>::new(
         runtime.config(),
-        [<FrameworkTag<kind::Any> as Tag>::ROUTE, Route::ID.into()],
+        [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Driver::new(runtime.config()).run(
         (),
@@ -422,19 +415,15 @@ fn retiring_waits_close() {
                     .targets::<Route>()
                     .bind(SlotIndex::ZERO, Epoch::INITIAL);
                 let request = slots.bind(owner).expect("bind outbound slot");
-                let creating = place::raw::Vacant::new(&mut creating).insert(
-                    Creation::try_new(&mut driver, &flights, request, stream)
+                let creating = slot::raw::Vacant::new(&mut creating).insert(
+                    handles::Creation::try_new(&mut driver, &flights, request, stream)
                         .expect("submit socket creation"),
                 );
                 let done =
-                    place::raw::Vacant::new(&mut done).insert(wait_socket(&mut session, owner));
-                let (token, outcome) = Completion::consume(done);
-                let made = match outcome {
-                    Outcome::Created(made) => Some(made),
-                    Outcome::Failed(_) => None,
-                }
-                .expect("socket creation");
-                CreatedSlot::join(made, creating, token)
+                    slot::raw::Vacant::new(&mut done).insert(wait_socket(&mut session, owner));
+                let (token, outcome) = Entry::consume(done);
+                let made = outcome.ok().expect("socket creation");
+                handles::CreatedSlot::join(made, creating, token)
             };
             assert!(
                 fd.is_ok(),

@@ -3,7 +3,7 @@ pub mod common;
 use crate::common::manifold::profile::DriverOnly;
 use dope_core::driver::{
     route::{KeyTag, table::conn::Capacity},
-    settings::{Config, Domain, Progress},
+    settings::{Config, Domain, Progress, claim::Needs},
 };
 use dope_manifold::{
     app::receive,
@@ -42,17 +42,19 @@ fn receive_domains() {
 
 #[test]
 fn datagram_domains() {
-    let recv = (plan::Config::new(1, 0, 1)).expect("one receive slot must be valid");
-    assert!(DriverOnly::try_domains(plan::Plan::<KeyTag<0>>::new(recv)) == Ok(Domain::ZERO));
-
-    let held = recv.retain_recv(1);
-    assert!(DriverOnly::try_domains(plan::Plan::<KeyTag<0>>::new(held)) == Ok(Domain::ONE));
-
-    let send = (plan::Config::new(1, 1, 1)).expect("one send slot must be valid");
-    assert!(DriverOnly::try_domains(plan::Plan::<KeyTag<0>>::new(send)) == Ok(Domain::ONE));
-
-    let duplex = send.retain_recv(1);
-    assert!(
-        DriverOnly::try_domains(plan::Plan::<KeyTag<0>>::new(duplex)) == Ok(Domain::fixed::<2>())
-    );
+    let recv = plan::Config::new(1, 0, 1).expect("one receive slot");
+    let send = plan::Config::new(1, 1, 1).expect("one send slot");
+    for (config, domain) in [
+        (recv, Domain::ZERO),
+        (recv.retain_recv(1), Domain::ONE),
+        (send, Domain::ONE),
+        (send.retain_recv(1), Domain::fixed::<2>()),
+    ] {
+        let config = Needs::new()
+            .include(plan::Plan::<KeyTag<0>>::new(config).claim())
+            .expect("datagram claim")
+            .resolve::<DriverOnly>()
+            .expect("datagram settings");
+        assert!(config.domains() == domain);
+    }
 }

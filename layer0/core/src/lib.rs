@@ -1,12 +1,13 @@
 //! Ownership and lifetime contracts.
 
+use std::convert::Infallible;
+
 pub mod client;
 pub mod control;
 pub mod driver;
 pub mod executor;
 pub mod io;
 pub mod platform;
-pub mod random;
 pub mod signal;
 pub mod topology;
 
@@ -16,20 +17,24 @@ use dope_sys::{
     table::permit,
 };
 use driver::{
-    life::native::{create, host::Host},
+    life::native::{Context, Receive, host::Host},
     receive,
     result::{IoOperation, Kernel},
     schedule::ready::Stored,
+    storage::Failure,
 };
 pub use o3;
 
 type Engine = <Backend as Source<Host<Backend>>>::Backend;
-type Resources =
-    <Backend as Storage<Host<Backend>, create::Failure, (IoOperation, Kernel)>>::Cleanup;
-type Released =
-    <Backend as Storage<Host<Backend>, create::Failure, (IoOperation, Kernel)>>::Release;
+type Resources = <Backend as Storage<Context, Receive, Failure, (IoOperation, Kernel)>>::Cleanup;
+type Released = <Backend as Storage<Context, Receive, Failure, (IoOperation, Kernel)>>::Release;
 type RemoveSlot = <Backend as Removal>::Slot;
 type Permits = <Backend as permit::Source>::Queue<Stored, receive::Index>;
+use dope_sys::table::token::host;
+use driver::retained::flight::Arena;
+
+type Fault = <Arena as host::raw::Drain>::Fault;
+type Reported = <Arena as host::raw::Drain>::Reported;
 
 /// Failure from the first or second branch of a statically composed operation.
 #[derive(Debug)]
@@ -40,24 +45,17 @@ pub enum BranchError<A, B> {
     Second(B),
 }
 
-impl<A, B> From<std::convert::Infallible> for BranchError<A, B> {
-    fn from(value: std::convert::Infallible) -> Self {
+impl<A, B> From<Infallible> for BranchError<A, B> {
+    fn from(value: Infallible) -> Self {
         match value {}
     }
 }
 
 cfg_select! {
     target_os = "linux" => {
-        pub type Backend = dope_uring::Uring;
-        use dope_uring::watch;
-        mod ring;
-        use ring as completion;
+        pub use dope_uring::Backend;
     }
     target_os = "macos" => {
-        pub type Backend = dope_kqueue::Kqueue;
-        type Buffer = <Engine as dope_sys::engine::Buffer>::Token;
-        use dope_kqueue::watch;
-        mod poll;
-        use poll as completion;
+        pub use dope_kqueue::Backend;
     }
 }

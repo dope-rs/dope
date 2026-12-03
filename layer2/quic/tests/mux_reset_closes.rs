@@ -1,15 +1,15 @@
 pub mod common;
 
 use common::{
+    retry::{BIND, ENDPOINT},
     peer::{Initial, sealer},
     recovery,
     runtime::relay,
-    suite::peers::packet::{Error as PeerError, Session, params},
+    suite::peers::packet::{self, Session, params},
 };
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -26,7 +26,7 @@ use dope_quic::{
     errors,
     proto::param,
     runtime::{
-        endpoint::{self, client, server},
+        endpoint::{client, config, server},
         receive,
     },
     security::{
@@ -34,16 +34,16 @@ use dope_quic::{
         qkdf::origin,
     },
     wire::{
-        frame,
+        frame::{self, decode::Cursor},
         packet::{cid, kind, long},
     },
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{peer::{self, udp::Socket}, scenario::TIMEOUT};
 use rustls::{Side, pki_types::ServerName, quic};
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 #[test]
-fn native_client_reset_dispatch_and_retirement() {
+fn retires_client_reset() {
     for (first, collide) in [
         (0x40, false),
         (0x00, false),
@@ -58,41 +58,39 @@ fn native_client_reset_dispatch_and_retirement() {
             clients::Authority::try_new(client, ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()))
                 .expect("client authority");
         let server = Arc::new(server);
-        let parameters = param::Set::builder()
+        let params = param::Set::builder()
             .idle_ms(30_000)
             .datagram(Some(65_535))
             .cid_limit(8)
             .try_build()
             .expect("parameters");
         let plan = client::Plan::<0, receive::Adaptive>::new(
-            common::retry::BIND,
-            endpoint::config::Config {
+            BIND,
+            config::Config {
                 packet_buffer_bytes: 2048,
-                ..common::retry::ENDPOINT
+                ..ENDPOINT
             },
         )
         .expect("native client");
         let settings = Needs::from_tree(plan.as_ref())
             .expect("endpoint claim")
-            .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+            .apply_to(config::Config::driver(settings::Datagram::new(
                 settings::Buffers::try_from(32u32).expect("receive entries"),
                 Len::try_from(2048u32).expect("receive extent"),
             )))
             .expect("native receive capacity");
-        let socket = Socket::bind(common::retry::BIND).expect("server socket");
+        let socket = Socket::bind(BIND).expect("server socket");
         socket.nonblock(true);
         let address = socket.local_addr().expect("server address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let runtime = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        runtime
             .run(
-                &mut native,
                 (),
                 (),
                 |(), _, core| {
-                    let mut relay_events = relay::Events::default();
+                    let mut relay_rx = relay::Events::default();
                     let (endpoint, timeout) = {
                         let driver = core.driver();
                         let timeout = driver
@@ -101,14 +99,13 @@ fn native_client_reset_dispatch_and_retirement() {
                             .try_add(Duration::from_secs(2))
                             .expect("reset deadline");
                         (
-                            plan.bind(&mut relay_events, driver)
+                            plan.bind(&mut relay_rx, driver)
                                 .expect("client endpoint"),
                             timeout,
                         )
                     };
                     let remote = endpoint.local_addr();
-                    let mut completion = session::Completion::new();
-                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                         let mut peers: Vec<(Session, _, cid::Id)> = Vec::new();
                         let mut buffer = [0; 2048];
                         for index in
@@ -124,11 +121,11 @@ fn native_client_reset_dispatch_and_retirement() {
                                 if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                     let handle = endpoint
-                                        .connect_with(
+                                        .connect(
                                             step.now(),
                                             address,
                                             &auth,
-                                            Options::try_from(parameters.clone())
+                                            Options::try_from(params.clone())
                                                 .expect("client options"),
                                             original.as_slice().to_vec(),
                                         )
@@ -141,29 +138,29 @@ fn native_client_reset_dispatch_and_retirement() {
                             };
                             loop {
                                 match socket.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                                     result => {
                                         let (len, from) = result.expect("client flight");
                                         assert_eq!(from, remote);
                                         let wire = &mut buffer[..len];
-                                        let destination =
+                                        let dest =
                                             wire[if wire[0] & 0x80 == 0 { 1 } else { 6 }];
-                                        let selected = match destination {
-                                            0x83..=0x85 => usize::from(destination - 0x83),
-                                            0xa5..=0xa7 => usize::from(destination - 0xa5),
+                                        let selected = match dest {
+                                            0x83..=0x85 => usize::from(dest - 0x83),
+                                            0xa5..=0xa7 => usize::from(dest - 0xa5),
                                             _ => panic!("unexpected native destination CID"),
                                         };
                                         if selected == peers.len() {
                                             assert_eq!(selected, index);
-                                            let admission = long::Admission::try_new(wire)
+                                            let admitted = long::Admission::try_new(wire)
                                                 .expect("client Initial admission");
                                             assert_eq!(
-                                                admission.dcid().into_slice(),
+                                                admitted.dcid().into_slice(),
                                                 original.as_slice()
                                             );
-                                            let source = admission.scid().into_owned();
+                                            let source = admitted.scid().into_owned();
                                             let mut encoded = Vec::new();
-                                            parameters
+                                            params
                                                 .bind_server(&local, &original, None, Some(&token))
                                                 .encode(&mut encoded)
                                                 .expect("server parameters");
@@ -194,7 +191,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                             }
                                             assert!(
                                                 peer.receive_initial(
-                                                    admission, &socket, remote, None
+                                                    admitted, &socket, remote, None
                                                 )
                                                 .expect("client Initial")
                                                 .is_none()
@@ -287,8 +284,8 @@ fn native_client_reset_dispatch_and_retirement() {
                                     if let Some((mut endpoint, step)) = turn.step() {
                                         assert!(!timeout.is_due(step.now()), "reset deadline");
                                         endpoint
-                                            .with_conn(step.now(), peers[0].1, |connection| {
-                                                connection.map(drop)
+                                            .with_conn(step.now(), peers[0].1, |conn| {
+                                                conn.map(drop)
                                             })
                                             .expect("unknown token leaves the connection open");
                                     }
@@ -328,8 +325,8 @@ fn native_client_reset_dispatch_and_retirement() {
                                 let mut turn = app.turn(()).expect("matching-reset turn");
                                 let closed = if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
-                                    match endpoint.with_conn(step.now(), peers[0].1, |connection| {
-                                        connection.map(drop)
+                                    match endpoint.with_conn(step.now(), peers[0].1, |conn| {
+                                        conn.map(drop)
                                     }) {
                                         Ok(()) => false,
                                         Err(errors::Access::Closed) => true,
@@ -353,8 +350,8 @@ fn native_client_reset_dispatch_and_retirement() {
                                     if let Some((mut endpoint, step)) = turn.step() {
                                         assert!(!timeout.is_due(step.now()), "reset deadline");
                                         endpoint
-                                            .with_conn(step.now(), peers[1].1, |connection| {
-                                                connection
+                                            .with_conn(step.now(), peers[1].1, |conn| {
+                                                conn
                                                     .expect("unrelated connection")
                                                     .try_datagram(vec![7])
                                             })
@@ -368,18 +365,18 @@ fn native_client_reset_dispatch_and_retirement() {
                                 }
                                 loop {
                                     let received = match socket.recv_from(&mut buffer) {
-                                        Err(native::Error::Syscall(error)) if error.is_block() => {
+                                        Err(peer::Error::Syscall(error)) if error.is_block() => {
                                             false
                                         }
                                         result => {
                                             let (len, from) = result.expect("client DATAGRAM");
                                             assert_eq!(from, remote);
                                             let wire = &mut buffer[..len];
-                                            let destination =
+                                            let dest =
                                                 wire[if wire[0] & 0x80 == 0 { 1 } else { 6 }];
-                                            let selected = match destination {
-                                                0x83..=0x85 => usize::from(destination - 0x83),
-                                                0xa5..=0xa7 => usize::from(destination - 0xa5),
+                                            let selected = match dest {
+                                                0x83..=0x85 => usize::from(dest - 0x83),
+                                                0xa5..=0xa7 => usize::from(dest - 0xa5),
                                                 _ => panic!("unexpected native destination CID"),
                                             };
                                             let peer = &mut peers[selected].0;
@@ -394,7 +391,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                                 let mut rest = packet.body();
                                                 while let Some((&tag, tail)) = rest.split_first() {
                                                     let mut cursor =
-                                                        frame::decode::Cursor::new(tail);
+                                                        Cursor::new(tail);
                                                     match tag {
                                                         frame::TYPE_PADDING | frame::TYPE_PING => {}
                                                         frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
@@ -465,8 +462,8 @@ fn native_client_reset_dispatch_and_retirement() {
                                     if let Some((mut endpoint, step)) = turn.step() {
                                         assert!(!timeout.is_due(step.now()), "reset deadline");
                                         endpoint
-                                            .with_conn(step.now(), peers[1].1, |connection| {
-                                                connection.map(drop)
+                                            .with_conn(step.now(), peers[1].1, |conn| {
+                                                conn.map(drop)
                                             })
                                             .expect("unrelated connection stays open");
                                     }
@@ -493,7 +490,7 @@ fn native_client_reset_dispatch_and_retirement() {
                                         match endpoint.with_conn(
                                             step.now(),
                                             peers[0].1,
-                                            |connection| connection.map(drop),
+                                            |conn| conn.map(drop),
                                         ) {
                                             Err(errors::Access::Closed) => false,
                                             Err(errors::Access::InvalidHandle) => true,
@@ -544,26 +541,26 @@ fn native_client_reset_dispatch_and_retirement() {
                     .expect("native retirement")
                     .expect("application");
                     assert!(
-                        relay_events.socket_failures.is_none(),
+                        relay_rx.socket_failures.is_none(),
                         "{:?}",
-                        relay_events.socket_failures
+                        relay_rx.socket_failures
                     );
                     if first == 0x40 && !collide {
                         assert!(
                             matches!(
-                                relay_events.received.as_slice(),
+                                relay_rx.received.as_slice(),
                                 [errors::Receive::Packet(conn::Error::Crypto(
                                     crypto::Error::Decrypt(rustls::Error::DecryptError)
                                 ))]
                             ),
                             "{:?}",
-                            relay_events.received
+                            relay_rx.received
                         );
                     } else {
                         assert!(
-                            relay_events.received.is_empty(),
+                            relay_rx.received.is_empty(),
                             "{:?}",
-                            relay_events.received
+                            relay_rx.received
                         );
                     }
                 },
@@ -577,44 +574,42 @@ fn native_client_reset_dispatch_and_retirement() {
 }
 
 #[test]
-fn native_server_reset_tokens_and_authenticated_tails() {
+fn checks_reset_tails() {
     for form in 0..6 {
         let (client, server, _) = params::configs::<0x65, 8>().expect("TLS configuration");
-        let parameters = param::Set::builder()
+        let params = param::Set::builder()
             .idle_ms(30_000)
             .datagram(Some(65_535))
             .cid_limit(8)
             .try_build()
             .expect("parameters");
-        let mut peer = Session::try_new(client, &parameters).expect("TLS client");
+        let mut peer = Session::try_new(client, &params).expect("TLS client");
         let initial = peer.initial().expect("client Initial");
         let plan = server::Plan::<0, receive::Adaptive>::new(
-            common::retry::BIND,
+            BIND,
             server,
-            Options::try_from(parameters).expect("server options"),
-            common::retry::ENDPOINT,
+            Options::try_from(params).expect("server options"),
+            ENDPOINT,
         )
         .expect("native server");
         let settings = Needs::from_tree(plan.as_ref())
             .expect("endpoint claim")
-            .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+            .apply_to(config::Config::driver(settings::Datagram::new(
                 settings::Buffers::try_from(32u32).expect("receive entries"),
                 Len::try_from(2048u32).expect("receive extent"),
             )))
             .expect("native receive capacity");
-        let socket = Socket::bind(common::retry::BIND).expect("client socket");
+        let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let runtime = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        runtime
             .run(
-                &mut native,
                 (),
                 (),
                 |(), _, core| {
-                    let mut relay_events = relay::Events::default();
+                    let mut relay_rx = relay::Events::default();
                     let (endpoint, timeout) = {
                         let driver = core.driver();
                         let timeout = driver
@@ -623,40 +618,39 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                             .try_add(Duration::from_secs(2))
                             .expect("reset deadline");
                         (
-                            plan.bind(&mut relay_events, driver)
+                            plan.bind(&mut relay_rx, driver)
                                 .expect("server endpoint"),
                             timeout,
                         )
                     };
                     let remote = endpoint.local_addr();
-                    let mut completion = session::Completion::new();
-                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                         assert_eq!(
                             socket.send_to(&initial, remote).expect("Initial send"),
                             initial.len()
                         );
                         let mut buffer = [0; 2048];
-                        let mut server_id = None;
+                        let mut peer_id = None;
                         let finish = loop {
                             let finished = match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                Err(peer::Error::Syscall(error)) if error.is_block() => None,
                                 result => {
                                     let (len, from) = result.expect("server handshake flight");
                                     assert_eq!(from, remote);
-                                    let remainder = if server_id.is_none() {
+                                    let unread = if peer_id.is_none() {
                                         let packet = long::Admission::try_new(&mut buffer[..len])
                                             .expect("server Initial admission");
-                                        server_id = Some(packet.scid().into_owned());
+                                        peer_id = Some(packet.scid().into_owned());
                                         peer.receive_initial(packet, &socket, remote, None)
                                             .expect("server Initial")
                                     } else {
                                         peer.receive(&mut buffer[..len], &socket, remote, None)
                                             .expect("server handshake flight")
                                     };
-                                    assert!(remainder.is_none());
+                                    assert!(unread.is_none());
                                     match peer.finish(None) {
                                         Ok(finish) => Some(finish),
-                                        Err(PeerError::NotDone) => None,
+                                        Err(packet::Error::NotDone) => None,
                                         Err(error) => panic!("client Finished: {error:?}"),
                                     }
                                 }
@@ -687,7 +681,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                             finish.len()
                         );
                         let handle = loop {
-                            let established = {
+                            let ready = {
                                 let endpoint = app.inspect();
                                 let events = endpoint.get_ref().handler();
                                 assert!(events.received.is_empty());
@@ -709,14 +703,14 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                             if let Some((_, step)) = turn.step() {
                                 assert!(!timeout.is_due(step.now()), "reset deadline");
                             }
-                            if let Some(handle) = established {
+                            if let Some(handle) = ready {
                                 let _ = turn.finish().expect("finish established turn");
                                 break handle;
                             }
                             turn.wait((), Duration::from_millis(10))
                                 .expect("established wait");
                         };
-                        let authenticated = match form {
+                        let verified = match form {
                             4 => Some(
                                 peer.packet(&[frame::TYPE_PING])
                                     .expect("original authenticated PING"),
@@ -727,7 +721,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                             ),
                             _ => None,
                         };
-                        let token = match &authenticated {
+                        let token = match &verified {
                             Some(packet) => *packet.last_chunk::<16>().expect("original AEAD tag"),
                             None => [1; 16],
                         };
@@ -741,7 +735,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                         );
                         loop {
                             let used = match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                Err(peer::Error::Syscall(error)) if error.is_block() => false,
                                 result => {
                                     let (len, from) = result.expect("replacement CID output");
                                     assert_eq!(from, remote);
@@ -754,7 +748,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                             peer.open(short).expect("server application packet");
                                         let mut rest = packet.body();
                                         while let Some((&tag, tail)) = rest.split_first() {
-                                            let mut cursor = frame::decode::Cursor::new(tail);
+                                            let mut cursor = Cursor::new(tail);
                                             match tag {
                                                 frame::TYPE_PADDING
                                                 | frame::TYPE_PING
@@ -838,7 +832,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                         }
                         if form == 0 {
                             let other =
-                                Socket::bind(common::retry::BIND).expect("other client socket");
+                                Socket::bind(BIND).expect("other client socket");
                             other.nonblock(true);
                             let mut reset = vec![0x40; 30];
                             *reset.last_chunk_mut::<16>().expect("reset tail") = token;
@@ -864,7 +858,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                             .expect("other server Initial key");
                             loop {
                                 let received = match other.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                    Err(peer::Error::Syscall(error)) if error.is_block() => false,
                                     result => {
                                         let (len, from) = result.expect("other server response");
                                         assert_eq!(from, remote);
@@ -900,8 +894,8 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                 if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                     endpoint
-                                        .with_conn(step.now(), handle, |connection| {
-                                            connection.map(drop)
+                                        .with_conn(step.now(), handle, |conn| {
+                                            conn.map(drop)
                                         })
                                         .expect("wrong address leaves the connection open");
                                 }
@@ -913,10 +907,10 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                     .expect("address binding wait");
                             }
                         }
-                        let wire = match authenticated {
+                        let wire = match verified {
                             Some(packet) => packet,
                             None if form == 3 => {
-                                let source = server_id.expect("server CID");
+                                let source = peer_id.expect("server CID");
                                 let mut wire =
                                     vec![0x80, 0, 0, 0, 0, source.as_slice().len() as u8];
                                 wire.extend_from_slice(source.as_slice());
@@ -944,8 +938,8 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                         );
                         if form == 4 {
                             loop {
-                                let acknowledged = match socket.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                let acked = match socket.recv_from(&mut buffer) {
+                                    Err(peer::Error::Syscall(error)) if error.is_block() => false,
                                     result => {
                                         let (len, from) =
                                             result.expect("authenticated PING response");
@@ -965,7 +959,7 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                                         tail,
                                                     )) => {
                                                         let mut cursor =
-                                                            frame::decode::Cursor::new(tail);
+                                                            Cursor::new(tail);
                                                         let largest =
                                                             cursor.varint().expect("ACK largest");
                                                         cursor.skip().expect("ACK delay");
@@ -995,12 +989,12 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                 if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
                                     endpoint
-                                        .with_conn(step.now(), handle, |connection| {
-                                            connection.map(drop)
+                                        .with_conn(step.now(), handle, |conn| {
+                                            conn.map(drop)
                                         })
                                         .expect("authenticated PING leaves the connection open");
                                 }
-                                if acknowledged {
+                                if acked {
                                     let _ = turn.finish().expect("finish authenticated PING turn");
                                     break;
                                 }
@@ -1035,8 +1029,8 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                                 let mut turn = app.turn(()).expect("reset-tail outcome turn");
                                 let closed = if let Some((mut endpoint, step)) = turn.step() {
                                     assert!(!timeout.is_due(step.now()), "reset deadline");
-                                    match endpoint.with_conn(step.now(), handle, |connection| {
-                                        connection.map(drop)
+                                    match endpoint.with_conn(step.now(), handle, |conn| {
+                                        conn.map(drop)
                                     }) {
                                         Ok(()) => false,
                                         Err(errors::Access::Closed) => true,
@@ -1061,24 +1055,24 @@ fn native_server_reset_tokens_and_authenticated_tails() {
                     .expect("native retirement")
                     .expect("application");
                     assert!(
-                        relay_events.socket_failures.is_none(),
+                        relay_rx.socket_failures.is_none(),
                         "{:?}",
-                        relay_events.socket_failures
+                        relay_rx.socket_failures
                     );
                     if form == 5 {
                         assert!(
                             matches!(
-                                relay_events.received.as_slice(),
+                                relay_rx.received.as_slice(),
                                 [errors::Receive::Packet(conn::Error::Frame(_))]
                             ),
                             "{:?}",
-                            relay_events.received
+                            relay_rx.received
                         );
                     } else {
                         assert!(
-                            relay_events.received.is_empty(),
+                            relay_rx.received.is_empty(),
                             "{:?}",
-                            relay_events.received
+                            relay_rx.received
                         );
                     }
                 },

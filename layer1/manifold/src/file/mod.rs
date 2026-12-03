@@ -3,7 +3,8 @@ pub mod read;
 
 use dope_core::{
     Errno,
-    io::fs::{self, metadata},
+    dope_sys::io::file::Kind,
+    io::fs::metadata,
 };
 pub use locked::Locked;
 
@@ -11,6 +12,6 @@ pub use locked::Locked;
 pub enum LockError {
     Lock(Errno),
     Metadata(Errno),
-    NotRegular(fs::Kind),
+    NotRegular(Kind),
     Length(metadata::Negative),
 }

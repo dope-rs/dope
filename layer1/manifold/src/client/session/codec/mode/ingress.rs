@@ -33,8 +33,8 @@ use crate::{
         },
     },
     network::{
-        connection::{
-            duplex, egress,
+        conn::{
+            Rearm, egress,
             pool::{pending, recv},
             slot::types,
         },
@@ -256,13 +256,13 @@ where
         conn.discard(app.codec());
     }
     if !CHUNK && (result.is_err() || matches!(conn.continuation, Pending::Idle(_))) {
-        let closing = control.engine.operations.lifecycle.is_closing();
+        let closing = control.engine.lifecycle.is_closing();
         let ended = control.terminal.is_read_done();
-        let next = control.engine.operations.recv.resume_app(closing || ended);
+        let next = control.engine.recv.resume_app(closing || ended);
         let wake = !closing
-            && (queued && (ended || next.is_some() && !control.engine.operations.recv.is_paused())
+            && (queued && (ended || next.is_some() && !control.engine.recv.is_paused())
                 || control.terminal.is_pending() && next.is_some());
-        if next.is_some_and(duplex::Rearm::is_needed) && !queued {
+        if next.is_some_and(Rearm::is_needed) && !queued {
             rearm.queue();
         }
         if wake {
@@ -274,14 +274,14 @@ where
     }
     match &conn.continuation {
         Pending::InputReady | Pending::Ready(_) => {
-            if control.engine.operations.recv.pause_app().is_exhausted() {
+            if control.engine.recv.pause_app().is_exhausted() {
                 rearm.remove();
             }
             requests.request_next();
             pending.wake();
         }
         Pending::InputBlocked | Pending::Blocked(_) => {
-            if control.engine.operations.recv.pause_app().is_exhausted() {
+            if control.engine.recv.pause_app().is_exhausted() {
                 rearm.remove();
             }
         }
@@ -330,12 +330,10 @@ where
         let stage =
             <<N::Codec as codec::Codec>::Staging as staging::Seal>::Buf::try_from(&storage.pool)?;
         let codec = app.codec();
-        let state = codec.state(storage.budget);
         let source = codec::mode::raw::Source::new(stage);
-        let input = codec.storage(source, &state);
         Ok(phase.insert(conn::state::Attached {
             conn: session::Connection {
-                input: (input, state),
+                input: codec.input(source, storage.budget),
                 _bound: o3::base::marker::ThreadBound::NEW,
                 conn_state: N::ConnState::default(),
                 continuation: Pending::default(),
@@ -352,7 +350,10 @@ where
         let retained = receive::limits::Retention::new(1, 0)
             .capacity(capacity)
             .map_err(creation::Error::Config)?;
-        Ok((retained, o3::buffer::raw::Policy::available(storage.budget).into()))
+        Ok((
+            retained,
+            o3::buffer::raw::Policy::available(storage.budget).into(),
+        ))
     }
 
     fn receive<'turn>(

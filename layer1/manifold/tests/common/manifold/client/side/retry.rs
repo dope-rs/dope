@@ -1,23 +1,40 @@
+use dope_core::dope_sys::io::reactor::event::{Kind, Report};
 use dope_core::io::event::Dispatch;
 use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, pin::Pin, task};
 
 use dope_core::{
     driver::{
-        life,
-        route::{self, KeyTag},
-        schedule, settings,
+        life::{self, finish::Finish},
+        route::{self, KeyTag, kind::Any},
+        schedule::{self, ready},
+        settings::{self, claim::Needs, errors::Claim},
     },
-    executor::raw,
-    io,
+    executor,
 };
 use dope_manifold::client::{
     conn,
     side::{self, registry},
 };
 use dope_test::harness::signals::LocalGateRef;
-use o3::buffer::storage::Shared;
+use o3::buffer::storage::{AllocError, Shared};
 
-use crate::common::manifold::client::finish::close::observe::Events;
+use crate::common::{
+    Reported,
+    manifold::client::{self, finish::close::observe::Events},
+};
+
+fn reserve<'d>(
+    registry: &registry::Registry<'d, Shared>,
+    targets: [conn::Id<'d, KeyTag<0>>; 2],
+    bytes: &[u8],
+    ready: ready::Target<'d>,
+) -> Result<(), AllocError> {
+    for target in targets {
+        let payload = Shared::try_copy(bytes)?;
+        assert!(registry.try_reserve(target, payload, ready.into()).is_ok());
+    }
+    Ok(())
+}
 
 enum Phase {
     Waiting,
@@ -33,6 +50,7 @@ pub struct Retry<'a, 'd, M> {
     registry: &'a registry::Registry<'d, Shared>,
     events: &'a Cell<Events<'d>>,
     done: LocalGateRef<'a>,
+    audit: &'a client::Report,
     phase: Phase,
     pending: [Option<conn::Id<'d, KeyTag<0>>>; 2],
 }
@@ -43,28 +61,30 @@ impl<'a, 'd, M> Retry<'a, 'd, M> {
         registry: &'a registry::Registry<'d, Shared>,
         events: &'a Cell<Events<'d>>,
         done: LocalGateRef<'a>,
+        audit: &'a client::Report,
     ) -> Self {
         Self {
             inner,
             registry,
             events,
             done,
+            audit,
             phase: Phase::Waiting,
             pending: [None; 2],
         }
     }
 }
 
-impl<'d, M: raw::Layout<'d>> raw::Layout<'d> for Retry<'_, 'd, M> {
+impl<'d, M: executor::raw::Layout<'d>> executor::raw::Layout<'d> for Retry<'_, 'd, M> {
     type Scope = M::Scope;
     type ParkPlan = ();
 }
 
 // SAFETY: all operations retain the same installed, pinned connector. The test
 // advances its phases without polling the reactor or moving retained storage.
-unsafe impl<'d, M> raw::App<'d> for Retry<'_, 'd, M>
+unsafe impl<'d, M> executor::raw::App<'d> for Retry<'_, 'd, M>
 where
-    M: raw::App<'d, Scope = PhantomData<KeyTag<0>>, ParkPlan = ()>,
+    M: executor::raw::App<'d, Scope = PhantomData<KeyTag<0>>, ParkPlan = ()>,
 {
     const ROUTES: settings::Routes = M::ROUTES;
     const DISPATCH_ROUTES: settings::Routes = M::DISPATCH_ROUTES;
@@ -72,10 +92,7 @@ where
     const COORDS: usize = M::COORDS;
     const PARK: bool = true;
 
-    fn admit(
-        app: Pin<&Self>,
-        needs: &mut settings::claim::Needs,
-    ) -> Result<(), settings::errors::Claim> {
+    fn admit(app: Pin<&Self>, needs: &mut Needs) -> Result<(), Claim> {
         M::admit(app.project_ref().inner, needs)
     }
 
@@ -88,14 +105,14 @@ where
         M::install(app.project().inner, install);
     }
 
-    fn has_dispatch_owner(app: Pin<&Self>, route: route::Route) -> bool {
-        M::has_dispatch_owner(app.project_ref().inner, route)
+    fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
+        M::has_receiver(app.project_ref().inner, route)
     }
 
     fn finish(
         app: Pin<&mut Self>,
         install: life::Install<'_, 'd>,
-        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        finish: &mut Finish<'_, 'd, impl Report<Event = Reported>>,
     ) {
         M::finish(app.project().inner, install, finish);
     }
@@ -103,7 +120,7 @@ where
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -121,17 +138,17 @@ where
             };
             this.events.set(observed);
             if let Some(targets) = targets {
-                let ready = this.registry.ready_target().expect("side registry ready");
-                for target in targets {
-                    assert!(
-                        this.registry
-                            .try_reserve(
-                                target,
-                                Shared::try_copy(b"old").expect("initial side payload"),
-                                ready.into()
-                            )
-                            .is_ok()
-                    );
+                let Some(ready) = this.registry.ready_target() else {
+                    this.audit
+                        .faults
+                        .record(client::Error::Side(super::Error::Inactive));
+                    return;
+                };
+                if let Err(cause) = reserve(this.registry, targets, b"old", ready) {
+                    this.audit
+                        .faults
+                        .record(client::Error::Side(super::Error::Allocation(cause)));
+                    return;
                 }
                 let before = turn.app().remaining();
                 // SAFETY: both native creations remain in this installed owner.
@@ -146,17 +163,11 @@ where
                 }
                 // SAFETY: cancellation returns authority but retains both native cells.
                 unsafe { M::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
-                for target in targets {
-                    assert!(
-                        this.registry
-                            .try_reserve(
-                                target,
-                                Shared::try_copy(b"cancel").expect("replacement side payload"),
-                                ready.into()
-                            )
-                            .is_ok(),
-                        "cancelled registry slot returned"
-                    );
+                if let Err(cause) = reserve(this.registry, targets, b"cancel", ready) {
+                    this.audit
+                        .faults
+                        .record(client::Error::Side(super::Error::Allocation(cause)));
+                    return;
                 }
                 let before = turn.app().remaining();
                 // SAFETY: no CQE has been dispatched, so both native slots remain busy.
@@ -196,11 +207,10 @@ where
         owner: Pin<&mut Self>,
         done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
-        let check = matches!(this.phase, Phase::Native)
-            && matches!(done.as_ref(), io::event::Kind::Socket(_));
+        let check = matches!(this.phase, Phase::Native) && matches!(done.as_ref(), Kind::Socket(_));
         let result = M::dispatch(this.inner.as_mut(), done, turn.reborrow(), &mut *driver);
         if check {
             assert!(result.is_continue(), "native creation consumed");
@@ -224,7 +234,10 @@ where
                     assert!(
                         M::progress::<false>(
                             this.inner.as_ref(),
-                            raw::Progress::new(driver.context().regions_mut(), turn.clock()),
+                            executor::raw::Progress::new(
+                                driver.context().regions_mut(),
+                                turn.clock()
+                            ),
                             None,
                         )
                         .is_break(),
@@ -239,10 +252,10 @@ where
 
     unsafe fn activate<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        target: route::Erased<'d, route::kind::Any>,
+        target: route::Erased<'d, Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
@@ -251,22 +264,23 @@ where
             && let Some(ready) = this.registry.ready_target()
         {
             let observed = this.events.take();
-            let targets: [_; 2] = observed
-                .conn
-                .as_slice()
-                .try_into()
-                .expect("two primary targets");
+            let targets = match observed.conn.as_slice() {
+                [first, second] => Some([*first, *second]),
+                _ => None,
+            };
+            let count = observed.conn.len();
             this.events.set(observed);
-            for target in targets {
-                assert!(
-                    this.registry
-                        .try_reserve(
-                            target,
-                            Shared::try_copy(b"closed").expect("closed intake payload"),
-                            ready.into()
-                        )
-                        .is_ok()
-                );
+            let Some(targets) = targets else {
+                this.audit
+                    .faults
+                    .record(client::Error::Side(super::Error::Targets(count)));
+                return ControlFlow::Break(());
+            };
+            if let Err(cause) = reserve(this.registry, targets, b"closed", ready) {
+                this.audit
+                    .faults
+                    .record(client::Error::Side(super::Error::Allocation(cause)));
+                return ControlFlow::Break(());
             }
             {
                 let _share = turn.maint().share::<{ schedule::LIMIT }>();
@@ -299,14 +313,14 @@ where
     fn shutdown(
         app: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) {
         M::shutdown(app.project().inner, turn, &mut *driver);
     }
 
     fn progress<const STOP: bool>(
         app: Pin<&Self>,
-        view: raw::Progress<'_, '_, 'd>,
+        view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         M::progress::<STOP>(app.project_ref().inner, view, state)

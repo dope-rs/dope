@@ -1,37 +1,40 @@
 use std::mem;
 
+use dope_sys::io::reactor::event::kind::Connect;
+use dope_sys::memory::buffer::Access as _;
 use dope_sys::{
-    engine, engine::admit, io::reactor::Full, kernel, memory::buffer::raw::Release,
-    table::permit::Queue as _,
+    engine, engine::admit, io::reactor::Full, kernel, memory, table::permit::Queue as _,
 };
 
 use crate::{
     Backend, Engine,
     driver::{
-        Local, receive, result,
-        retained::{
-            flight,
-            flight::{cancel, raw},
-        },
+        Local,
+        receive::Proof,
+        result,
+        retained::{flight, flight::cancel},
         route::{indices, kind},
     },
     io::{fd::handles, socket::install::slot},
 };
 
-pub(crate) mod create;
+mod context;
 pub(in crate::driver) mod drain;
 pub(crate) mod host;
+mod receive;
 pub(crate) mod request;
+pub use context::Context;
+pub use receive::Receive;
 
 /// Exclusive native authority borrowed from one driver-local scope.
 ///
 /// Its parts can only enter native code through the same `Local` root.
 #[repr(transparent)]
-pub(crate) struct Access<'a, 'd> {
+pub(crate) struct Loan<'a, 'd> {
     local: &'a mut Local<'d>,
 }
 
-impl<'a, 'd> Access<'a, 'd> {
+impl<'a, 'd> Loan<'a, 'd> {
     pub(in crate::driver) fn new(local: &'a mut Local<'d>) -> Self {
         Self { local }
     }
@@ -73,7 +76,7 @@ impl<'a, 'd> Access<'a, 'd> {
 
     pub(crate) fn try_stop_at(
         self,
-        flight: &mut flight::Flight<'d, kind::Connect>,
+        flight: &mut flight::Flight<'d, Connect>,
         fd: &handles::Descriptor<'d>,
     ) -> Result<admit::Cancelled, cancel::Error> {
         self.cancel::<2>(flight.key(), flight.is_pending(), Some(fd.slot()))
@@ -81,7 +84,7 @@ impl<'a, 'd> Access<'a, 'd> {
 
     fn cancel<const FAMILY: u8>(
         self,
-        echo: raw::Echo,
+        echo: flight::Echo,
         pending: bool,
         slot: Option<handles::PhysicalSlot>,
     ) -> Result<admit::Cancelled, cancel::Error> {
@@ -107,13 +110,13 @@ impl<'a, 'd> Access<'a, 'd> {
             };
             // SAFETY: Local pairs this backend with its branded receive owners.
             // pop_returned transfers the unique slot after its last projection.
-            unsafe { Release::release(&mut *self.local.backend, token) };
+            unsafe { memory::raw::Release::release(&mut *self.local.backend, token) };
             count += 1;
         }
         if count != 0
             && let Ok(permit) = crate::Permits::try_acquire()
         {
-            receive::Proof::release(&permit, driver.exhausted(), driver);
+            Proof::release(&permit, driver.exhausted(), driver);
         }
     }
 
@@ -140,10 +143,10 @@ impl<'a, 'd> Access<'a, 'd> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Access<'static, 'static>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Loan<'static, 'static>>() == mem::size_of::<usize>());
 };
 
-impl AsMut<Engine> for Access<'_, '_> {
+impl AsMut<Engine> for Loan<'_, '_> {
     fn as_mut(&mut self) -> &mut Engine {
         &mut self.local.backend
     }

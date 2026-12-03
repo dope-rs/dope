@@ -1,7 +1,7 @@
-use dope::core::executor::session::Completion;
+use dope::core::driver::{settings::claim::Needs, storage::Value};
+use dope::core::executor::{Build as _, session::Session};
 use dope_test::harness::{peer::TcpScript, scenario, signals::Gate};
 
-use crate::common::runtime;
 pub mod common;
 
 use std::num::NonZero;
@@ -12,13 +12,10 @@ use dope::core::executor::drive;
 use dope::manifold::network::wire::domain;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope_fiber::{
-    BlockOn as _,
-    net::{
-        client::Plan,
-        error::read::{Edge, Local, Read},
-        read::Config,
-    },
+use dope_fiber::net::{
+    client::Plan,
+    error::read::{Edge, Local, Read},
+    read::Config,
 };
 use dope_test::{fibers, reclaim::Reports};
 use o3::buffer::Source as _;
@@ -31,7 +28,6 @@ use crate::common::network::rounds::client::fault::{
 
 #[test]
 fn retains_both_failures() {
-    let mut finish = Completion::new();
     let seen = Gate::new();
     TcpScript::with(
         |stream| {
@@ -50,17 +46,21 @@ fn retains_both_failures() {
                     bytes: NonZero::new(BUFFER_CAP as u32).expect("receive bytes"),
                 })
                 .expect("receive plan");
-            let runtime = dope::core::driver::settings::claim::Needs::from_tree(&plan)
+            let runtime = Needs::from_tree(&plan)
                 .and_then(|needs| needs.resolve::<Balanced>())
                 .expect("runtime configuration");
             let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-            dope_test::scope::Driver::new(runtime).run(
-                dope::core::driver::storage::Value::new(plan),
-                dope_test::scope::Run::new(|loan, mut sess| {
+            ().run(
+                runtime,
+                Value::new(plan),
+                (),
+                &mut reports,
+                |(), loan, core| {
                     let plan = loan.pinned().get_ref();
-                    let store =
-                        (plan.try_build(sess.driver().storage())).expect("client port storage");
+                    let store = plan
+                        .try_build(core.driver().storage())
+                        .expect("client port storage");
                     {
                         let port = store
                             .machine_in(
@@ -68,27 +68,24 @@ fn retains_both_failures() {
                                     cause: "domain-borrowed terminal failure",
                                     binding: seen.clone(),
                                 }),
-                                sess.driver(),
+                                core.driver(),
                             )
                             .expect("capacity connector must be constructed");
                         let conn = store.handle();
-                        let driven = (sess.with_quiesce(
-                            &mut finish,
+                        let driven = Session::run_for(
+                            core,
                             port,
                             scenario::TIMEOUT,
                             |app| -> Result<(), drive::Error> {
-                                let opened = app.block_on(conn.connect(addr))?;
+                                let opened = app.drive(conn.connect(addr))?;
                                 let mut io =
                                     (opened).ok().expect("capacity connection must succeed");
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(app, &seen, 1)
-                                        .expect("bounded progress"),
-                                    fibers::Wait::Reached
-                                );
+                                fibers::TEST
+                                    .try_wait(app, &seen, 1)
+                                    .expect("bounded progress");
                                 let mut bytes = 0;
                                 let error = loop {
-                                    match app.block_on(io.read())? {
+                                    match app.drive(io.read())? {
                                         Ok(lease) => {
                                             bytes += lease
                                                 .expect("wire failure must not collapse into close")
@@ -97,7 +94,7 @@ fn retains_both_failures() {
                                         Err(error) => break error,
                                     }
                                 };
-                                let closed = app.block_on(io.read())?;
+                                let closed = app.drive(io.read())?;
                                 assert!(bytes <= BUFFER_CAP);
                                 assert!(matches!(error,
                                     Read::LocalThenEdge {
@@ -118,15 +115,14 @@ fn retains_both_failures() {
                                 );
                                 Ok(())
                             },
-                        ))
+                        )
                         .expect("capacity test application must finish");
-                        ((driven).expect("capacity fiber stalled"));
+                        driven.expect("capacity fiber stalled");
                     }
 
                     server.finish().expect("capacity server must finish");
-                }),
-                &mut reports,
-                runtime::check_scope,
+                },
+                |result| result.expect("driver lifecycle"),
             );
             assert!(
                 reports

@@ -1,13 +1,11 @@
-use std::{marker, mem::size_of};
+use std::{marker, mem::size_of, num::NonZero};
 
 use mem::{lease, quota};
 use o3::mem;
 use state::lanes;
-pub use state::lanes::Domain;
 
-use crate::driver::schedule::{clock, state};
+use crate::driver::schedule::{self, Domain, clock, state};
 
-pub mod batch;
 pub mod step;
 
 #[derive(Clone, Copy)]
@@ -71,6 +69,17 @@ impl<'turn, 'd> Work<'turn, 'd> {
             inner: self.state.lanes.app.open()?,
             driver: marker::PhantomData,
         })
+    }
+
+    pub fn reserve(
+        self,
+        limit: NonZero<usize>,
+        debit: bool,
+    ) -> schedule::Capacity<mem::raw::Shared<'turn, Domain<'d>, lease::Open>> {
+        match mem::raw::Shared::reserve(&self.state.lanes.app, limit, debit) {
+            Some(quota) => schedule::Capacity::Available(quota),
+            None => schedule::Capacity::Exhausted,
+        }
     }
 
     #[must_use]

@@ -6,7 +6,6 @@ use dope_core::{
         route::{Identity, KeyTag},
         schedule::{app::Work, ready},
     },
-    io::recv,
 };
 use dope_manifold::client::close::Request as _;
 use dope_manifold::{
@@ -17,7 +16,7 @@ use dope_manifold::{
         close, conn, open as opening, session,
     },
     network::{
-        connection::egress,
+        conn::egress,
         wire::{
             self, failure, open,
             receive::{self, eof, mode::Disabled, reserve},
@@ -51,7 +50,7 @@ pub struct Ingress;
 impl receive::Policy<Fault> for Ingress {
     type Batch<'a> = std::option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         'd: 'w;
     type Native<'w, 'd>
@@ -88,7 +87,7 @@ impl receive::Policy<Fault> for Ingress {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<Fault>>::Transaction<'a, 'w, 'd, ID>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Fault>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -96,7 +95,7 @@ impl receive::Policy<Fault> for Ingress {
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(bytes.into_shared());
+        let output = Some(bytes.into());
         let wire = txn.into_wire();
         if wire.failed {
             drop(end);

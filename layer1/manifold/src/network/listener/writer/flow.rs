@@ -1,13 +1,13 @@
-use crate::network::connection::egress;
-use crate::network::connection::slot::transmit::direct::Status;
-use crate::network::connection::slot::transmit::outcome;
+use crate::network::conn::egress;
+use crate::network::conn::slot::transmit::direct::Status;
+use crate::network::conn::slot::transmit::outcome;
 use crate::network::wire;
 use crate::network::wire::send;
 use dope_core::driver::route::Identity;
 use dope_net::link::egress::data;
 use send::reclaim::Policy as _;
 
-use crate::network::listener::writer::{memory::access, state};
+use crate::network::listener::writer::{memory::direct::Motion, state};
 
 #[derive(Clone, Copy)]
 pub(in crate::network::listener) enum Flow {
@@ -21,7 +21,7 @@ pub(in crate::network::listener) enum Flow {
 }
 
 impl Flow {
-    pub(super) fn runnable(self, waiting: bool) -> bool {
+    pub(super) fn is_runnable(self, waiting: bool) -> bool {
         match self {
             Self::Done => true,
             Self::Plain | Self::Deferred => !waiting,
@@ -67,8 +67,6 @@ pub(in crate::network::listener) fn unheld<
     send: &state::Send<'d, B, K>,
     pending: egress::Pending,
 ) -> Flow {
-    use access::Motion;
-
     if sending.is_inflight() {
         return Flow::Inflight;
     }
@@ -87,4 +85,19 @@ pub(in crate::network::listener) fn unheld<
     } else {
         Flow::Clear
     }
+}
+
+pub(in crate::network::listener) fn current<
+    'w,
+    'd: 'w,
+    ID: Identity + 'w,
+    W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+>(
+    sending: &Status<'_, 'w, 'd, ID, W>,
+    send: &state::Send<'d, B, K>,
+    pending: egress::Pending,
+) -> Flow {
+    unheld(sending, send, pending).observe(sending)
 }

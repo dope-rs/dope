@@ -4,7 +4,7 @@ use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
 use dope_core::{
     driver::{self, route},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
@@ -13,7 +13,7 @@ use dope_manifold::{
         handler::{Application, failures},
     },
 };
-use dope_manifold::network::connection::egress;
+use dope_manifold::network::conn::egress;
 use dope_manifold::network::wire::Identity;
 use dope_test::harness::observe::VecCellExt as _;
 use dope_test::harness::signals::Gate;
@@ -88,22 +88,22 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Admit {
             (SECOND_REPLY.as_slice(), None),
         ] {
             let mut output_slot = std::mem::MaybeUninit::uninit();
-            let result = match conn.try_output(driver, &mut output_slot) {
+            let result = match write::raw::Output::try_new(&mut conn, driver, &mut output_slot) {
                 Ok(mut output) => {
                     let (first, rest) = header.split_at(1);
                     output.get_mut().header().write_slice(first).unwrap();
                     output.get_mut().header().write_slice(rest).unwrap();
                     match body {
-                        Some(body) => write::Output::try_publish(
-                            write::Output::stage(output, body), (), write::End::Open,
+                        Some(body) => write::raw::Output::try_publish(
+                            write::raw::Output::stage(output, body), (), write::End::Open,
                         ).ok().expect("publication"),
-                        None => write::Output::finish(output, write::End::Open),
+                        None => write::raw::Output::finish(output, write::End::Open),
                     }
                     Ok(())
                 }
                 Err(cause) => Err(cause),
             };
-            let event = Event::Write(result, conn.pending_output());
+            let event = Event::Write(result, conn.pending());
             self.events.push(event);
         }
         Outcome::CloseAfter

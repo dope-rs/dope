@@ -1,4 +1,14 @@
 use crate::common::rt::finish;
+use {
+    dope_core::{
+        dope_sys::io::reactor::{
+            complete::flags::Flow,
+            event::{Reclaimed, kind},
+        },
+        driver::route::kind::Any,
+    },
+    o3::base::num::Epoch,
+};
 
 use common::contract::reclaim::Canceled;
 use dope_core::io::{
@@ -14,6 +24,7 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker::new();
 
 use std::{
+    array,
     net::{TcpStream, UdpSocket},
     num,
     time::Duration,
@@ -22,18 +33,20 @@ use std::{
 use dope_core::{
     driver::{
         retained::flight,
-        route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
+        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex},
         settings,
         storage::Resident,
     },
-    io::event::{batch::Flow, net::accept},
+    io::event::net::accept,
 };
 use dope_test::{alloc::Tracker, reclaim::Reports};
 use o3::buffer::raw::Policy as _;
-use o3::buffer::storage::alloc as copy;
+use o3::buffer::storage::alloc::Error;
 use o3::{
     alloc, buffer,
-    buffer::{Residency as _, hold, hold::scope::Deferred, resident},
+    buffer::{
+        Residency as _, bytes::bounded::Value, hold, hold::scope::Deferred, resident, storage,
+    },
 };
 
 use crate::common::rt::Runtime;
@@ -45,19 +58,17 @@ fn copy<'d, R: buffer::Source<'d>>(source: &R, budget: &resident::Budget<'d>) {
         .try_charge(budget.available() - 2)
         .expect("reserve remaining credit");
     let result = plan.try_retain(choice);
-    let error = result.expect_err("two bytes cannot admit three");
-    assert!(
-        matches!(error, hold::Error::Copy(copy::Error::Budget(error))
-        if error.into_parts() == (num::NonZero::<usize>::MIN.saturating_add(2), 2))
-    );
+    let error = result.err().expect("two bytes cannot admit three");
+    assert!(matches!(error, hold::Error::Copy(Error::Budget(error))
+        if error.into_parts() == (num::NonZero::<usize>::MIN.saturating_add(2), 2)));
     assert_eq!(plan.len(), 3);
     drop(charge);
 
     let result = Tracker::fail_after(0, || plan.try_retain(choice));
-    let error = result.expect_err("copy allocation fails");
+    let error = result.err().expect("copy allocation fails");
     assert!(matches!(
         error,
-        hold::Error::Copy(copy::Error::Allocation(alloc::Exhausted))
+        hold::Error::Copy(Error::Allocation(alloc::Exhausted))
     ));
     assert_eq!(budget.resident(), 0);
     {
@@ -78,8 +89,7 @@ fn receive_binds_lease() {
     use std::cell::Cell;
 
     let runtime = Runtime::quic::<2, 8>();
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
     Driver::new(runtime.config()).run(
         (),
         Run::new(|_, mut session| {
@@ -101,10 +111,10 @@ fn receive_binds_lease() {
             let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
             let count = Cell::new(0);
             let buffer = Cell::new(None);
-            let mut completion = session::Completion::new();
+            let mut place = session::Completion::new();
             session
                 .with_app(
-                    &mut completion,
+                    &mut place,
                     Received {
                         sockets: [Descriptor::from(socket)],
                         targets: [target.operation::<kind::Recv>()],
@@ -123,9 +133,9 @@ fn receive_binds_lease() {
                         )
                         .expect("receive");
                         let buffer = buffer.take().expect("receive buffer");
-                        assert_eq!(buffer.as_slice(), b"typed");
+                        assert_eq!(buffer.as_ref(), b"typed");
                         copy(&buffer, &budget);
-                        let shared = buffer.into_shared();
+                        let shared = Value::<storage::Shared<_>>::from(buffer);
                         copy(&shared, &budget);
                         assert_eq!(shared.as_ref(), b"typed");
                     },
@@ -147,13 +157,12 @@ fn account_recycles_owner() {
     use std::cell::Cell;
 
     let runtime = Runtime::quic::<2, 8>();
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
     Driver::new(runtime.config()).run(
         (),
         Run::new(|_, mut session| {
             let driver = session.driver();
-            let sockets: [_; 3] = std::array::from_fn(|index| {
+            let sockets: [_; 3] = array::from_fn(|index| {
                 let (socket, address) =
                     Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
                         .expect("bind datagram");
@@ -175,14 +184,14 @@ fn account_recycles_owner() {
                 (sock2, addr2, recv2),
                 (sock3, addr3, recv3),
             ] = sockets;
-            let allocator = driver.storage().allocator();
+            let alloc = driver.storage().allocator();
             let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
             let count = Cell::new(0);
             let buffer = Cell::new(None);
-            let mut completion = session::Completion::new();
+            let mut place = session::Completion::new();
             session
                 .with_app(
-                    &mut completion,
+                    &mut place,
                     Received {
                         sockets: [sock1, sock2, sock3],
                         targets: [recv1, recv2, recv3],
@@ -201,11 +210,11 @@ fn account_recycles_owner() {
                         )
                         .expect("first receive");
                         let first = buffer.take().expect("first payload");
-                        assert_eq!(first.as_slice(), b"shared");
-                        let ptr = first.as_slice().as_ptr();
-                        let shared = first.into_shared();
+                        assert_eq!(first.as_ref(), b"shared");
+                        let ptr = first.as_ref().as_ptr();
+                        let shared = Value::<storage::Shared<_>>::from(first);
                         let bytes = shared.resident();
-                        let budget = allocator.try_budget(bytes).expect("resident budget domain");
+                        let budget = alloc.try_budget(bytes).expect("resident budget domain");
                         let held = {
                             let retained = shared
                                 .try_get(1..6, &budget)
@@ -232,7 +241,8 @@ fn account_recycles_owner() {
                             },
                         )
                         .expect("second receive");
-                        let second = buffer.take().expect("second payload").into_shared();
+                        let second =
+                            Value::<storage::Shared<_>>::from(buffer.take().expect("second payload"));
                         assert_eq!(held.as_ref(), b"are");
                         drop(held);
                         assert_eq!(budget.resident(), 0);
@@ -256,9 +266,9 @@ fn account_recycles_owner() {
                         )
                         .expect("third receive");
                         let third = buffer.take().expect("third payload");
-                        assert_eq!(third.as_slice(), b"third");
+                        assert_eq!(third.as_ref(), b"third");
                         assert_eq!(
-                            third.as_slice().as_ptr(),
+                            third.as_ref().as_ptr(),
                             ptr,
                             "the third receive reuses the exact terminally returned buffer"
                         );
@@ -274,7 +284,7 @@ fn account_recycles_owner() {
 }
 
 #[test]
-fn retained_receive_buffers_allow_accept() {
+fn accept_with_held_receive() {
     use common::{
         driver::{
             Received,
@@ -287,8 +297,7 @@ fn retained_receive_buffers_allow_accept() {
     use std::cell::Cell;
 
     let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<1, 2>());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
     Driver::new(runtime.config()).run(
         (),
         Run::new(|_, mut session| {
@@ -301,7 +310,7 @@ fn retained_receive_buffers_allow_accept() {
                 .targets::<KeyTag<1>>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL);
             driver.submit_recv(&socket, target).expect("receive");
-            let recv_target = target.operation::<kind::Recv>();
+            let recv = target.operation::<kind::Recv>();
             let listener = Listener::bind(common::LOCALHOST).expect("listener");
             let (listener, listen) =
                 Install::adopt_bound(&mut *driver, listener).expect("install listener");
@@ -324,14 +333,14 @@ fn retained_receive_buffers_allow_accept() {
             let buffer = Cell::new(None);
             let accepts = Cell::new(0);
             let accepted = Cell::new(None);
-            let mut completion = session::Completion::new();
+            let mut place = session::Completion::new();
             session
                 .with_app(
-                    &mut completion,
+                    &mut place,
                     Receiving {
                         receive: Received {
                             sockets: [Descriptor::from(socket)],
-                            targets: [recv_target],
+                            targets: [recv],
                             buffer: &buffer,
                             count: &count,
                         },
@@ -361,7 +370,7 @@ fn retained_receive_buffers_allow_accept() {
                             )
                             .expect("receive buffer");
                             let buffer = buffer.take().expect("receive buffer");
-                            assert_eq!(buffer.as_slice(), payload);
+                            assert_eq!(buffer.as_ref(), payload);
                             held[index] = Some(buffer);
                         }
                         let peer = TcpStream::connect(listen).expect("connect peer");
@@ -386,8 +395,8 @@ fn retained_receive_buffers_allow_accept() {
     );
     for event in reports.events().expect("valid reclamation") {
         assert!(matches!(event,
-            dope_core::io::Reclaimed::Recv { result: Err(error), flow: Flow::Last, .. }
-            | dope_core::io::Reclaimed::Accept {
+            Reclaimed::Recv { result: Err(error), flow: Flow::Last, .. }
+            | Reclaimed::Accept {
                 result: Err(accept::Failure::Syscall(error)), flow: Flow::Last, ..
             } if *error == dope_core::Errno::CANCELED
         ));
@@ -402,8 +411,7 @@ fn dispatch_retains_blocker() {
     use std::cell::Cell;
 
     let runtime = Runtime::quic::<2, 8>();
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
     Driver::new(runtime.config()).run(
         (),
         Run::new(|_, mut session| {
@@ -424,10 +432,10 @@ fn dispatch_retains_blocker() {
             assert_eq!(peer.send_to(b"direct", address).expect("send"), 6);
             let count = Cell::new(0);
             let buffer = Cell::new(None);
-            let mut completion = session::Completion::new();
+            let mut place = session::Completion::new();
             session
                 .with_app(
-                    &mut completion,
+                    &mut place,
                     Blocked {
                         socket: Descriptor::from(socket),
                         spare: Some(Descriptor::from(spare)),
@@ -447,7 +455,7 @@ fn dispatch_retains_blocker() {
                         assert_eq!(count.get(), 2);
                         assert!(app.inspect().spare.is_none());
                         let buffer = buffer.take().expect("replayed receive buffer");
-                        assert_eq!(buffer.as_slice(), b"direct");
+                        assert_eq!(buffer.as_ref(), b"direct");
                     },
                 )
                 .expect("receive owner retirement");

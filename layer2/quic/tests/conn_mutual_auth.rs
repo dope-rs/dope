@@ -76,7 +76,7 @@ impl<'d> Mutual<'d> {
         assert!(!this.timeout.is_due(now), "mutual-auth handshake deadline");
         if let Some((peer, auth, options, dcid)) = this.connect.take() {
             this.client
-                .connect_with(now, peer, &auth, options, dcid)
+                .connect(now, peer, &auth, options, dcid)
                 .expect("original mutual-auth connection");
         }
         if !this.server.handler().errors.is_empty() || !this.client.handler().errors.is_empty() {

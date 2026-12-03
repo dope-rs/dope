@@ -3,10 +3,11 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
+use o3::base::num::Epoch;
 use std::{cell::Cell, time::Duration};
 
 use dope_core::driver::{
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     settings,
     settings::demands::Schedule,
 };
@@ -101,10 +102,10 @@ fn preserves_sparse_rounds() {
                 let expected = indices.len() + 1;
                 let mut seen = Vec::with_capacity(expected);
                 let count = Cell::new(0);
-                let mut completion = session::Completion::new();
+                let mut place = session::Completion::new();
                 session
                     .with_app(
-                        &mut completion,
+                        &mut place,
                         Ready {
                             slots,
                             action: Action::Repeat,

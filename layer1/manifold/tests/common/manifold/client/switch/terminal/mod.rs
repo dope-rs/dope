@@ -1,19 +1,23 @@
 pub mod clean;
-pub mod eof;
+mod eof;
+pub use eof::Eof;
 pub mod failure;
-pub mod plaintext;
+pub mod plain;
 pub mod queued;
 
 use std::cell::Cell;
 
 use dope_manifold::client::{
     close,
-    session::codec::{self, storage},
+    session::codec::{self, staging::Buffered, storage},
 };
 use dope_test::harness::signals::LocalGate;
-use o3::buffer::{self, resident};
+use o3::buffer::{
+    self,
+    resident::{self, staging},
+};
 
-use crate::common::manifold::client::{Report, error, switch};
+use crate::common::manifold::client::{self, Report, switch};
 
 pub struct Terminal<I> {
     pub(crate) input: I,
@@ -40,7 +44,7 @@ impl<I> Terminal<I> {
         if actual != expected {
             self.audit
                 .faults
-                .record(error::Error::Switch(switch::Error::Phase {
+                .record(client::Error::Switch(switch::Error::Phase {
                     actual,
                     expected,
                 }));
@@ -55,7 +59,7 @@ impl<I> Terminal<I> {
         if actual != expected {
             self.audit
                 .faults
-                .record(error::Error::Switch(switch::Error::Close(actual)));
+                .record(client::Error::Switch(switch::Error::Close(actual)));
         }
         self.check_phase(self.phase.get(), phase);
         self.closed.handle().hit();
@@ -73,21 +77,17 @@ pub trait Limit {
 }
 
 impl<I: Limit> codec::Codec for Terminal<I> {
-    type Staging = codec::staging::Buffered;
+    type Staging = Buffered;
 
-    fn staging(&self) -> Result<resident::staging::Plan, resident::staging::Error> {
-        resident::staging::Plan::new(1, I::MAX)
+    fn staging(&self) -> Result<staging::Plan, staging::Error> {
+        staging::Plan::new(1, I::MAX)
     }
 
     type State<'d> = bool;
     type Storage<S> = S;
 
-    fn state<'d>(&self, _: resident::Budget<'d>) -> bool {
-        false
-    }
-
-    fn storage<'d, S>(&self, source: S, _: &bool) -> S {
-        source
+    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, bool) {
+        (source, false)
     }
 
     fn source<S: buffer::raw::Source>(storage: &S) -> &S {

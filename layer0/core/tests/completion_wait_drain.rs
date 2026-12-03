@@ -1,9 +1,10 @@
+use o3::base::num::Epoch;
 use o3::depot::queue::resident;
 
 pub mod common;
 
 use dope_core::driver::{
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::{
         self,
         ready::{

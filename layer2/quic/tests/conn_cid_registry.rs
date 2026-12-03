@@ -7,8 +7,9 @@ use common::{
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
+            Build as _,
             drive::clock::{Bound, Span},
             session,
         },
@@ -32,7 +33,7 @@ use dope_test::harness::scenario::TIMEOUT;
 use std::{rc::Rc, time::Duration};
 
 #[test]
-fn routes_distinct_cids_with_bounded_native_capacity() {
+fn routes_bounded_cids() {
     assert!(matches!(
         client::Plan::<1>::new(
             BIND,
@@ -47,7 +48,7 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
         }),
     ));
     let (signing, key) = peer::raw(0x39).expect("raw identity");
-    let authority = tls::client(key).expect("client TLS authority");
+    let auth = tls::client(key).expect("client TLS authority");
     let params = param::Set::builder()
         .idle_ms(30_000)
         .datagram(Some(65535))
@@ -87,46 +88,41 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
     )
     .expect("bounded native client plan");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(
-        source,
-        Events::settings(32, (serve.as_ref(), dial.as_ref())).expect("actual endpoint claims"),
-    );
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    source
         .run(
-            &mut native,
+            Events::settings(32, (serve.as_ref(), dial.as_ref())).expect("actual endpoint claims"),
             (),
             (),
+            &mut teardown,
             |(), _, core| {
                 let capture = Capture::default();
                 let incoming = Rc::clone(&capture.events);
-                let client_capture = Capture::<1>::default();
-                let outgoing = Rc::clone(&client_capture.events);
+                let outlog = Capture::<1>::default();
+                let outgoing = Rc::clone(&outlog.events);
                 let bound: Bound<Span> = TIMEOUT.into();
                 let (server, client) = {
                     let driver = core.driver();
                     (
                         serve.bind(capture, driver).expect("native server"),
-                        dial.bind(client_capture, driver).expect("native client"),
+                        dial.bind(outlog, driver).expect("native client"),
                     )
                 };
                 let peer = server.local_addr();
                 let shared = client.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, App { server, client }, TIMEOUT, |app| {
+                session::Session::run_for(core, App { server, client }, TIMEOUT, |app| {
                     let handles = loop {
                         let mut turn = app.turn(bound).expect("native connection admission");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            let client = &mut endpoints.client;
+                        if let Some((mut ends, step)) = turn.step() {
+                            let client = &mut ends.client;
                             let mut handles = Vec::new();
                             for ordinal in 0..4u64 {
                                 handles.push(
                                     client
-                                        .connect_with(
+                                        .connect(
                                             step.now(),
                                             peer,
-                                            &authority,
+                                            &auth,
                                             options.copy(),
                                             (ordinal + 1).to_be_bytes().to_vec(),
                                         )
@@ -134,20 +130,20 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                                 );
                             }
                             assert!(matches!(
-                                client.connect_with(
+                                client.connect(
                                     step.now(),
                                     peer,
-                                    &authority,
+                                    &auth,
                                     options.copy(),
                                     5u64.to_be_bytes().to_vec(),
                                 ),
                                 Err(errors::Connect::Capacity),
                             ));
                             assert!(matches!(
-                                client.connect_with(
+                                client.connect(
                                     step.now(),
                                     peer,
-                                    &authority,
+                                    &auth,
                                     options.copy(),
                                     vec![0; dope_quic::runtime::routing::ENTROPY_LEN - 1],
                                 ),
@@ -165,12 +161,12 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                     };
                     loop {
                         let mut turn = app.turn(bound).expect("native CID publication");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            let server_events = incoming.borrow();
-                            let ready = server_events.established.len() == 4
+                        if let Some((mut ends, step)) = turn.step() {
+                            let inlog = incoming.borrow();
+                            let ready = inlog.established.len() == 4
                                 && outgoing.borrow().established.len() == 4
-                                && server_events.established.iter().all(|handle| {
-                                    let (_, _, view) = endpoints
+                                && inlog.established.iter().all(|handle| {
+                                    let (_, _, view) = ends
                                         .server
                                         .inspect(*handle)
                                         .expect("live server handle");
@@ -178,8 +174,8 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                                 });
                             if ready {
                                 let mut cids = Vec::new();
-                                for handle in server_events.established.iter().copied() {
-                                    let (_, _, view) = endpoints
+                                for handle in inlog.established.iter().copied() {
+                                    let (_, _, view) = ends
                                         .server
                                         .inspect(handle)
                                         .expect("live server route");
@@ -193,18 +189,18 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                                 }
                                 assert_eq!(cids.len(), 16);
                                 for (ordinal, handle) in handles.iter().copied().enumerate() {
-                                    endpoints
+                                    ends
                                         .client
-                                        .with_conn(step.now(), handle, |connection| {
-                                            let mut connection =
-                                                connection.expect("live client handle");
-                                            assert!(connection.view().is_ready());
-                                            connection
+                                        .with_conn(step.now(), handle, |link| {
+                                            let mut link =
+                                                link.expect("live client handle");
+                                            assert!(link.view().is_ready());
+                                            link
                                                 .try_datagram(vec![ordinal as u8])
                                                 .expect("connection datagram");
                                         });
                                 }
-                                drop(server_events);
+                                drop(inlog);
                                 let _ = turn.finish().expect("finish CID publication turn");
                                 break;
                             }
@@ -214,7 +210,7 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                     }
                     let streams = loop {
                         let mut turn = app.turn(bound).expect("native CID delivery");
-                        if let Some((mut endpoints, step)) = turn.step() {
+                        if let Some((mut ends, step)) = turn.step() {
                             let events = incoming.borrow();
                             if events.datagrams.len() == 4 {
                                 let mut streams = Vec::new();
@@ -234,18 +230,18 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                                         .iter()
                                         .find(|(_, data)| data.as_slice() == [ordinal])
                                         .expect("matching server connection");
-                                    let id = endpoints.server.with_conn(
+                                    let id = ends.server.with_conn(
                                         step.now(),
                                         *handle,
-                                        |connection| {
-                                            let mut connection =
-                                                connection.expect("live server stream");
+                                        |link| {
+                                            let mut link =
+                                                link.expect("live server stream");
                                             let stream =
-                                                connection.open_uni().expect("stream credit");
-                                            connection
+                                                link.open_uni().expect("stream credit");
+                                            link
                                                 .send(stream, &[7; 128 * 1024])
                                                 .expect("shared stream payload");
-                                            connection.finish(stream).expect("shared stream FIN");
+                                            link.finish(stream).expect("shared stream FIN");
                                             stream.id()
                                         },
                                     );
@@ -261,7 +257,7 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                     };
                     loop {
                         let mut turn = app.turn(bound).expect("native shared stream progress");
-                        if let Some((mut endpoints, step)) = turn.step() {
+                        if let Some((mut ends, step)) = turn.step() {
                             let events = outgoing.borrow();
                             let received = streams.iter().enumerate().all(|(ordinal, (_, id))| {
                                 events.streams.iter().any(|(handle, event)| {
@@ -271,16 +267,16 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                             });
                             if received {
                                 for (ordinal, (_, id)) in streams.iter().enumerate() {
-                                    endpoints.client.with_conn(
+                                    ends.client.with_conn(
                                         step.now(),
                                         handles[ordinal],
-                                        |connection| {
-                                            let mut connection =
-                                                connection.expect("stream destination");
-                                            let stream = connection
+                                        |link| {
+                                            let mut link =
+                                                link.expect("stream destination");
+                                            let stream = link
                                                 .resolve_recv(*id)
                                                 .expect("receive direction");
-                                            let bytes = connection
+                                            let bytes = link
                                                 .recv_buffer(stream)
                                                 .expect("received stream prefix");
                                             assert!(!bytes.is_empty());
@@ -289,10 +285,10 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                                     );
                                 }
                                 drop(events);
-                                endpoints
+                                ends
                                     .client
-                                    .with_conn(step.now(), handles[0], |connection| {
-                                        connection
+                                    .with_conn(step.now(), handles[0], |link| {
+                                        link
                                             .expect("retiring client")
                                             .close(Code::ZERO, Vec::new());
                                     });
@@ -303,14 +299,14 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                         turn.wait(bound, Duration::from_millis(1))
                             .expect("shared stream progress wait");
                     }
-                    let replacement = loop {
+                    let replace = loop {
                         let mut turn = app.turn(bound).expect("native connection retirement");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            if endpoints.client.inspect(handles[0]).is_none()
-                                && endpoints.server.inspect(streams[0].0).is_none()
+                        if let Some((mut ends, step)) = turn.step() {
+                            if ends.client.inspect(handles[0]).is_none()
+                                && ends.server.inspect(streams[0].0).is_none()
                             {
-                                assert_eq!(endpoints.client.len(), 3);
-                                assert_eq!(endpoints.server.len(), 3);
+                                assert_eq!(ends.client.len(), 3);
+                                assert_eq!(ends.server.len(), 3);
                                 assert_eq!(
                                     outgoing
                                         .borrow()
@@ -331,7 +327,7 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                                 );
                                 for handle in handles.iter().copied().skip(1) {
                                     assert!(
-                                        endpoints
+                                        ends
                                             .client
                                             .inspect(handle)
                                             .expect("other live connection")
@@ -339,27 +335,27 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                                             .is_ready()
                                     );
                                 }
-                                let replacement = endpoints
+                                let replace = ends
                                     .client
-                                    .connect_with(
+                                    .connect(
                                         step.now(),
                                         peer,
-                                        &authority,
+                                        &auth,
                                         options.copy(),
                                         5u64.to_be_bytes().to_vec(),
                                     )
                                     .expect("reclaimed connection slot");
-                                assert_ne!(replacement, handles[0]);
+                                assert_ne!(replace, handles[0]);
                                 assert_eq!(
-                                    endpoints.client.with_conn(
+                                    ends.client.with_conn(
                                         step.now(),
                                         handles[0],
-                                        |connection| { connection.map(|_| ()) }
+                                        |link| { link.map(|_| ()) }
                                     ),
                                     Err(errors::Access::InvalidHandle),
                                 );
                                 let _ = turn.finish().expect("finish replacement admission");
-                                break replacement;
+                                break replace;
                             }
                         }
                         turn.wait(bound, Duration::from_millis(1))
@@ -367,14 +363,14 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                     };
                     loop {
                         let mut turn = app.turn(bound).expect("native replacement CID publication");
-                        if let Some((mut endpoints, step)) = turn.step() {
+                        if let Some((mut ends, step)) = turn.step() {
                             let events = incoming.borrow();
                             if events.established.len() == 5
                                 && outgoing.borrow().established.len() == 5
                             {
                                 let handle =
                                     *events.established.last().expect("replacement server");
-                                let (_, _, view) = endpoints
+                                let (_, _, view) = ends
                                     .server
                                     .inspect(handle)
                                     .expect("replacement server route");
@@ -383,7 +379,7 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                                     for (_, cid) in view.local_cid_entries() {
                                         for other in events.established.iter().copied().take(4) {
                                             if other != streams[0].0 {
-                                                let (_, _, live) = endpoints
+                                                let (_, _, live) = ends
                                                     .server
                                                     .inspect(other)
                                                     .expect("other live CID owner");
@@ -394,13 +390,13 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                                             }
                                         }
                                     }
-                                    assert_eq!(endpoints.server.len(), 4);
-                                    assert_eq!(endpoints.client.len(), 4);
-                                    endpoints.client.with_conn(
+                                    assert_eq!(ends.server.len(), 4);
+                                    assert_eq!(ends.client.len(), 4);
+                                    ends.client.with_conn(
                                         step.now(),
-                                        replacement,
-                                        |connection| {
-                                            connection
+                                        replace,
+                                        |link| {
+                                            link
                                                 .expect("replacement client")
                                                 .try_datagram(vec![4])
                                                 .expect("replacement datagram");
@@ -458,10 +454,7 @@ fn routes_distinct_cids_with_bounded_native_capacity() {
                         .all(|(stored, event)| stored == event)
                 );
             },
-            &mut teardown,
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("native driver retirement");
+            |result| result.expect("native driver retirement"),
+        );
     teardown.verify().expect("exact endpoint retirement");
 }

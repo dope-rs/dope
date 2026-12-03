@@ -1,11 +1,12 @@
 use std::{cell, num::NonZero, ops};
 
 use o3::{
-    alloc,
+    alloc::{self, array},
     base::{marker::ThreadBound, num},
 };
 use outbound::Index;
 pub(crate) use outbound::{Close, Closures, Create, Creation, Outbound, Solo};
+use resident::retire::Release;
 
 use crate::{
     driver::{
@@ -22,7 +23,7 @@ mod resident;
 pub(crate) mod retire;
 
 pub(crate) struct Domain {
-    resident: resident::Store,
+    pub(in crate::io::fd) resident: resident::Store,
     accept: table::Capacity,
     closed: cell::Cell<retire::Completed>,
     outbound: Table,
@@ -58,7 +59,7 @@ impl Domain {
     }
 
     pub(crate) fn release(&self, id: identity::Identity<'_>) {
-        self.resident.release(id).cancel();
+        Release::new(&self.resident, id).cancel();
     }
 
     pub(crate) fn set_target(&self, id: identity::Identity<'_>, target: route::Token) {
@@ -90,17 +91,17 @@ impl Domain {
         *self.outbound.mapping.extent()
     }
 
-    fn release_slot(&self, slot: handles::OutboundSlot) {
+    pub(in crate::io::fd) fn release_slot(&self, slot: handles::OutboundSlot) {
         let owner = slot.owner();
         self.resident
-            .lifecycle(slot.physical())
+            .lifecycle(slot.into())
             .set(states::SlotState::route(states::Phase::MAPPED, owner));
         let cell = &self.outbound.routes[owner.raw() as usize];
         if let Some(mut lease) = cell.get()
-            && let State::Retired(remaining) = lease.state
+            && let State::Retired(left) = lease.state
         {
-            if let Some(remaining) = NonZero::new(remaining.get() - 1) {
-                lease.state = State::Retired(remaining);
+            if let Some(left) = NonZero::new(left.get() - 1) {
+                lease.state = State::Retired(left);
                 cell.set(Some(lease));
             } else {
                 Outbound::from(self).reclaim(owner, lease);
@@ -132,7 +133,7 @@ enum State {
 }
 
 pub(crate) struct Table {
-    mapping: alloc::array::raw::Block<cell::Cell<Index>, Capacity>,
+    mapping: array::raw::Block<cell::Cell<Index>, Capacity>,
     prefix: cell::Cell<Prefix>,
     routes: [cell::Cell<Option<Lease>>; route::CAPACITY],
 }
@@ -150,7 +151,7 @@ impl Lease {
 impl Table {
     fn try_new(layout: settings::FileSlots) -> Result<Self, alloc::Error> {
         let start = layout.accept().raw();
-        let mapping = alloc::array::raw::Block::try_new(layout.outbound(), ())?.init(|offset| {
+        let mapping = array::raw::Block::try_new(layout.outbound(), ())?.init(|offset| {
             // SAFETY: offset < outbound and accept + outbound is the admitted table length.
             cell::Cell::new(Index(unsafe { SlotIndex::encode(start + offset as u32) }))
         });

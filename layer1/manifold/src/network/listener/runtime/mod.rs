@@ -3,7 +3,7 @@ pub(in crate::network::listener) use schedule::Schedule;
 pub(in crate::network::listener) mod accept;
 pub(super) mod control;
 pub(super) mod install;
-pub(super) mod policy;
+pub(super) mod policies;
 pub(super) mod prepared;
 mod schedule;
 

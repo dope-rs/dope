@@ -3,19 +3,20 @@ pub mod common;
 use common::{
     peer::{Initial, sealer},
     recovery,
+    retry::{BIND, ENDPOINT, Events},
     suite::peers::{
-        packet::{Error as PeerError, Session, params},
+        packet::{self, Session, params},
         tls::Authentication,
     },
 };
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
         executor::{
+            Build as _,
             drive::clock::{Bound, Span},
             session,
         },
@@ -30,76 +31,80 @@ use dope_quic::{
     },
     errors,
     proto::param,
-    runtime::endpoint::{self, server},
+    runtime::endpoint::{self, config::Config, server},
     security::{
         crypto::{self, Key, op},
         qkdf::origin,
     },
     wire::{
-        frame,
+        frame::{self, decode::Cursor},
         packet::{cid, kind, long},
+        varint::VarInt,
     },
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{
+    peer::{Error, udp::Socket},
+    scenario::TIMEOUT,
+};
 use rustls::{Side, crypto::aws_lc_rs::cipher_suite, pki_types::ServerName, quic};
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 #[test]
-fn native_recovery_and_key_phases() {
+fn recovers_key_phases() {
     for (packets, suite) in [
         (2, cipher_suite::TLS13_AES_128_GCM_SHA256),
         (3, cipher_suite::TLS13_AES_256_GCM_SHA384),
         (1, cipher_suite::TLS13_CHACHA20_POLY1305_SHA256),
     ] {
-        let (client, mut server_tls, _) = params::configs::<0x39, 16>().expect("TLS configuration");
-        sealer::suite(&mut server_tls, suite).expect("native cipher suite");
+        let (client, mut srvtls, _) = params::configs::<0x39, 16>().expect("TLS configuration");
+        sealer::suite(&mut srvtls, suite).expect("native cipher suite");
         let auth = clients::Authority::try_new(
             client.clone(),
             ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()),
         )
         .expect("client authority");
-        let raw_server = Arc::new(server_tls.clone());
-        server_tls.send_tls13_tickets = 1;
-        let parameters = param::Set::builder()
+        let rawsrv = Arc::new(srvtls.clone());
+        srvtls.send_tls13_tickets = 1;
+        let params = param::Set::builder()
             .idle_ms(if packets == 1 { 0 } else { 30_000 })
             .datagram(Some(65_535))
             .try_build()
             .expect("transport parameters");
         let options = Options::builder()
-            .params(parameters.clone())
+            .params(params.clone())
             .try_build()
             .expect("server journal capacity");
         let plan = server::Plan::<0>::new(
-            common::retry::BIND,
-            server_tls,
+            BIND,
+            srvtls,
             options,
-            endpoint::config::Config {
+            Config {
                 max_conns: 2,
-                ..common::retry::ENDPOINT
+                ..ENDPOINT
             },
         )
         .expect("native endpoint");
         let settings = Needs::from_tree(plan.as_ref())
             .expect("endpoint claim")
-            .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+            .apply_to(Config::driver(settings::Datagram::new(
                 settings::Buffers::try_from(32u32).expect("receive entries"),
                 Len::try_from(2048u32).expect("receive extent"),
             )))
             .expect("native receive capacity");
-        let socket = Socket::bind(common::retry::BIND).expect("peer socket");
+        let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
         let address = socket.local_addr().expect("peer address");
         let original = cid::Id::try_from([0x42; 8]).expect("original CID");
         let local = cid::Id::try_from([0x71; 9]).expect("raw server CID");
         let mut encoded = Vec::new();
-        parameters
+        params
             .bind_server(&local, &original, None, None)
             .encode(&mut encoded)
             .expect("server transport parameters");
-        let mut server_peer =
-            Session::try_server(raw_server, local, original, encoded).expect("raw server");
-        let mut client_peer = Session::try_new(client, &parameters).expect("raw client");
-        let initial_key: Key<kind::Initial, origin::Peer, op::Open> = Key::try_new(
+        let mut srvpeer =
+            Session::try_server(rawsrv, local, original, encoded).expect("raw server");
+        let mut clipeer = Session::try_new(client, &params).expect("raw client");
+        let initkey: Key<kind::Initial, origin::Peer, op::Open> = Key::try_new(
             sealer::INITIAL
                 .expect("native Initial suite")
                 .keys(original.as_slice(), Side::Server, quic::Version::V1)
@@ -107,30 +112,30 @@ fn native_recovery_and_key_phases() {
         )
         .expect("client Initial key");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation.run(
-            &mut native, (), (),
+        source.run(
+            settings,
+            (),
+            (),
+            &mut teardown,
             |(), _, core| {
                 let bound: Bound<Span> = Duration::from_secs(30).into();
                 let endpoint = plan.bind(Authentication::default(), core.driver())
                     .expect("installed endpoint");
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     let mut buffer = [0; 2048];
-                    let client_handle = loop {
+                    let clikey = loop {
                         let mut turn = app.turn(bound).expect("connect turn");
                         if let Some((mut endpoint, step)) = turn.step() {
                             let options = if packets == 2 {
-                                Options::builder().params(parameters.clone()).crypto::<1>()
+                                Options::builder().params(params.clone()).crypto::<1>()
                                     .packet::<2>().try_build()
                             } else {
-                                Options::builder().params(parameters.clone()).crypto::<1>()
+                                Options::builder().params(params.clone()).crypto::<1>()
                                     .try_build()
                             }.expect("client journal capacities");
-                            let handle = endpoint.connect_with(
+                            let handle = endpoint.connect(
                                 step.now(), address, &auth, options, original.as_slice().to_vec(),
                             ).expect("client connection");
                             let _ = turn.finish().expect("finish connect turn");
@@ -139,10 +144,10 @@ fn native_recovery_and_key_phases() {
                         turn.wait(bound, Duration::from_millis(10)).expect("connect wait");
                     };
                     let mut initial = Vec::new();
-                    let mut original_body = None;
+                    let mut firstbuf = None;
                     while initial.len() < packets {
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("client Initial");
                                 assert_eq!(from, remote);
@@ -150,7 +155,7 @@ fn native_recovery_and_key_phases() {
                                 let packet = long::Admission::try_new(&mut buffer[..len])
                                     .expect("Initial admission");
                                 assert_eq!(packet.dcid().into_slice(), original.as_slice());
-                                let (packet, failure) = packet.decrypt(&initial_key)
+                                let (packet, failure) = packet.decrypt(&initkey)
                                     .expect("authenticated Initial");
                                 assert!(failure.is_none(), "{failure:?}");
                                 let mut packet = packet.into_inner();
@@ -159,11 +164,11 @@ fn native_recovery_and_key_phases() {
                                         .expect("Initial range");
                                     assert_eq!(opened.number(), initial.len() as u64);
                                     if initial.is_empty() {
-                                        original_body = Some(opened.body().to_vec());
+                                        firstbuf = Some(opened.body().to_vec());
                                     } else if initial.len() == 1 {
                                         assert_eq!(
                                             opened.body(),
-                                            original_body.as_ref().expect("original CRYPTO").as_slice(),
+                                            firstbuf.as_ref().expect("original CRYPTO").as_slice(),
                                         );
                                     } else {
                                         assert_eq!(opened.body().first(), Some(&frame::TYPE_PING));
@@ -181,7 +186,7 @@ fn native_recovery_and_key_phases() {
                         }
                         let mut turn = app.turn(bound).expect("Initial PTO turn");
                         if let Some((endpoint, _)) = turn.step() {
-                            let (_, _, view) = endpoint.inspect(client_handle)
+                            let (_, _, view) = endpoint.inspect(clikey)
                                 .expect("client retained");
                             assert!(view.unacked(Epoch::Initial) >= initial.len() as _);
                             if initial.len() == packets {
@@ -199,18 +204,18 @@ fn native_recovery_and_key_phases() {
                         }
                         turn.wait(bound, Duration::from_millis(10)).expect("Initial PTO wait");
                     }
-                    drop(original_body);
+                    drop(firstbuf);
                     for mut packet in initial.into_iter().rev() {
-                        let admission = long::Admission::try_new(packet.as_mut_slice())
+                        let admitted = long::Admission::try_new(packet.as_mut_slice())
                             .expect("retained Initial admission");
-                        assert!(server_peer.receive_initial(admission, &socket, remote, None)
+                        assert!(srvpeer.receive_initial(admitted, &socket, remote, None)
                             .expect("retained client CRYPTO").is_none());
                     }
                     if packets == 1 {
                         loop {
                             let mut turn = app.turn(bound).expect("Initial ACK fallback turn");
                             if let Some((endpoint, _)) = turn.step() {
-                                let (_, _, view) = endpoint.inspect(client_handle)
+                                let (_, _, view) = endpoint.inspect(clikey)
                                     .expect("unvalidated client");
                                 assert!(!view.is_ready());
                                 assert!(!view.is_confirmed());
@@ -228,17 +233,17 @@ fn native_recovery_and_key_phases() {
                         }
                         loop {
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("unvalidated Initial probe");
                                     assert_eq!(from, remote);
-                                    let admission = long::Admission::try_new(&mut buffer[..len])
+                                    let admitted = long::Admission::try_new(&mut buffer[..len])
                                         .expect("fallback Initial admission");
-                                    assert!(server_peer.receive_initial(
-                                        admission, &socket, remote, None,
+                                    assert!(srvpeer.receive_initial(
+                                        admitted, &socket, remote, None,
                                     ).expect("authenticated fallback Initial").is_none());
                                     let endpoint = app.inspect();
-                                    let (_, _, view) = endpoint.get_ref().inspect(client_handle)
+                                    let (_, _, view) = endpoint.get_ref().inspect(clikey)
                                         .expect("fallback client retained");
                                     assert!(!view.is_ready());
                                     assert!(!view.is_confirmed());
@@ -254,11 +259,11 @@ fn native_recovery_and_key_phases() {
                         }
                     }
                     if packets == 2 {
-                        server_peer.send(&socket, address).expect("retained server flight");
+                        srvpeer.send(&socket, address).expect("retained server flight");
                         let mut flight = [None, None];
                         while flight.iter().any(Option::is_none) {
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("retained server ciphertext");
                                     if from == address {
@@ -270,7 +275,7 @@ fn native_recovery_and_key_phases() {
                                         flight[slot] = Some(buffer[..len].to_vec());
                                     } else {
                                         assert_eq!(from, remote);
-                                        assert!(server_peer.receive(
+                                        assert!(srvpeer.receive(
                                             &mut buffer[..len], &socket, address, None,
                                         ).expect("client Initial progress").is_none());
                                     }
@@ -284,11 +289,11 @@ fn native_recovery_and_key_phases() {
                             }
                             turn.wait(bound, Duration::from_millis(10)).expect("server flight capture wait");
                         }
-                        let [initial, handshake] = flight;
+                        let [initial, handshk] = flight;
                         let initial = initial.expect("server Initial ciphertext");
-                        let handshake = handshake.expect("server Handshake ciphertext");
-                        assert_eq!(socket.send_to(&handshake, remote)
-                            .expect("Handshake before Initial"), handshake.len());
+                        let handshk = handshk.expect("server Handshake ciphertext");
+                        assert_eq!(socket.send_to(&handshk, remote)
+                            .expect("Handshake before Initial"), handshk.len());
                         assert_eq!(socket.send_to(&initial, remote)
                             .expect("server Initial only"), initial.len());
                         let read: Key<kind::Initial, origin::Peer, op::Open> = Key::try_new(
@@ -298,7 +303,7 @@ fn native_recovery_and_key_phases() {
                         let mut probes = 0;
                         loop {
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("first Handshake PTO");
                                     if from == address {
@@ -317,14 +322,14 @@ fn native_recovery_and_key_phases() {
                                         }
                                     } else {
                                         assert_eq!(from, remote);
-                                        let handshake = buffer[0] & 0xf0 == 0xe0;
-                                        assert!(server_peer.receive(
+                                        let handshk = buffer[0] & 0xf0 == 0xe0;
+                                        assert!(srvpeer.receive(
                                             &mut buffer[..len], &socket, address, None,
                                         ).expect("client Handshake probe").is_none());
-                                        if handshake {
+                                        if handshk {
                                             probes += 1;
                                             let endpoint = app.inspect();
-                                            let (_, _, view) = endpoint.get_ref().inspect(client_handle)
+                                            let (_, _, view) = endpoint.get_ref().inspect(clikey)
                                                 .expect("client after first Handshake publication");
                                             assert_eq!(view.unacked(Epoch::Initial), 0);
                                         }
@@ -333,7 +338,7 @@ fn native_recovery_and_key_phases() {
                             }
                             let mut turn = app.turn(bound).expect("first Handshake PTO turn");
                             if let Some((endpoint, _)) = turn.step() {
-                                let (_, _, view) = endpoint.inspect(client_handle)
+                                let (_, _, view) = endpoint.inspect(clikey)
                                     .expect("client probe ACK consumption");
                                 if probes >= 2 && view.unacked(Epoch::Handshake) == 0 {
                                     let _ = turn.finish().expect("finish first Handshake PTO");
@@ -345,18 +350,18 @@ fn native_recovery_and_key_phases() {
                         drop(read);
                         let mut seal = sealer::Raw::initial(original.as_slice(), Side::Server, number)
                             .expect("retired Initial key");
-                        let ping = Initial::new(server_peer.target.as_slice(), local.as_slice(), number)
+                        let ping = Initial::new(srvpeer.target.as_slice(), local.as_slice(), number)
                             .seal_with(&[frame::TYPE_PING], &mut seal).expect("retired Initial PING");
                         assert_eq!(socket.send_to(&ping, remote)
                             .expect("retired Initial input"), ping.len());
-                        assert_eq!(socket.send_to(&handshake, remote)
-                            .expect("retained Handshake delivery"), handshake.len());
+                        assert_eq!(socket.send_to(&handshk, remote)
+                            .expect("retained Handshake delivery"), handshk.len());
                     } else {
-                        server_peer.send(&socket, remote).expect("server TLS flight");
+                        srvpeer.send(&socket, remote).expect("server TLS flight");
                     }
                     loop {
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("client handshake");
                                 if from != address {
@@ -364,20 +369,20 @@ fn native_recovery_and_key_phases() {
                                     if packets == 2 {
                                         assert_ne!(buffer[0] & 0xf0, 0xc0, "Initial keys were retired");
                                     }
-                                    let retry = packets == 2 && !server_peer.tls.is_handshaking()
+                                    let retry = packets == 2 && !srvpeer.tls.is_handshaking()
                                         && buffer[0] & 0xf0 == 0xe0;
-                                    let acknowledge = if packets == 2 { address } else { remote };
-                                    if let Some(short) = server_peer.receive(
-                                        &mut buffer[..len], &socket, acknowledge, None,
+                                    let doack = if packets == 2 { address } else { remote };
+                                    if let Some(short) = srvpeer.receive(
+                                        &mut buffer[..len], &socket, doack, None,
                                     ).expect("client TLS packet") {
-                                        let _ = server_peer.open(short).expect("client application packet");
+                                        let _ = srvpeer.open(short).expect("client application packet");
                                     }
-                                    server_peer.send(&socket, remote).expect("server TLS progress");
+                                    srvpeer.send(&socket, remote).expect("server TLS progress");
                                     if retry {
                                         let endpoint = app.inspect();
                                         let endpoint = endpoint.get_ref();
                                         assert!(endpoint.handler().errors.is_empty());
-                                        let (_, _, view) = endpoint.inspect(client_handle)
+                                        let (_, _, view) = endpoint.inspect(clikey)
                                             .expect("retained handshake probe");
                                         assert!(view.is_ready());
                                         assert!(!view.is_confirmed());
@@ -393,8 +398,8 @@ fn native_recovery_and_key_phases() {
                             let endpoint = app.inspect();
                             let endpoint = endpoint.get_ref();
                             assert!(endpoint.handler().errors.is_empty());
-                            packets != 2 && !server_peer.tls.is_handshaking()
-                                && endpoint.inspect(client_handle)
+                            packets != 2 && !srvpeer.tls.is_handshaking()
+                                && endpoint.inspect(clikey)
                                     .is_some_and(|(_, _, view)| view.is_ready())
                         };
                         let mut turn = app.turn(bound).expect("client handshake turn");
@@ -405,10 +410,10 @@ fn native_recovery_and_key_phases() {
                         }
                         turn.wait(bound, Duration::from_millis(10)).expect("client handshake wait");
                     }
-                    let first_app_number = if packets == 1 {
+                    let appnum = if packets == 1 {
                         loop {
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("Handshake ACK input");
                                     if from == address {
@@ -416,12 +421,12 @@ fn native_recovery_and_key_phases() {
                                             .expect("retained Handshake ACK"), len);
                                     } else {
                                         assert_eq!(from, remote);
-                                        if let Some(short) = server_peer.receive(
+                                        if let Some(short) = srvpeer.receive(
                                             &mut buffer[..len], &socket, remote, None,
                                         ).expect("unconfirmed Handshake input") {
-                                            let packet = server_peer.open(short)
+                                            let packet = srvpeer.open(short)
                                                 .expect("unconfirmed control packet");
-                                            let largest = dope_quic::wire::varint::VarInt::try_from(packet.number().get())
+                                            let largest = VarInt::try_from(packet.number().get())
                                                 .expect("control packet number");
                                             drop(packet);
                                             let packed = largest.pack();
@@ -429,7 +434,7 @@ fn native_recovery_and_key_phases() {
                                             let mut ack = [0; 12];
                                             ack[0] = frame::TYPE_ACK;
                                             ack[1..1 + width].copy_from_slice(packed.as_ref());
-                                            let reply = server_peer.packet(&ack[..width + 4])
+                                            let reply = srvpeer.packet(&ack[..width + 4])
                                                 .expect("control acknowledgement");
                                             assert_eq!(socket.send_to(&reply, remote)
                                                 .expect("control ACK send"), reply.len());
@@ -439,7 +444,7 @@ fn native_recovery_and_key_phases() {
                             }
                             let mut turn = app.turn(bound).expect("Handshake ACK turn");
                             if let Some((endpoint, _)) = turn.step() {
-                                let (_, _, view) = endpoint.inspect(client_handle)
+                                let (_, _, view) = endpoint.inspect(clikey)
                                     .expect("unconfirmed client");
                                 assert!(view.is_ready());
                                 assert!(!view.is_confirmed());
@@ -454,8 +459,8 @@ fn native_recovery_and_key_phases() {
                         loop {
                             let mut turn = app.turn(bound).expect("unconfirmed DATAGRAM turn");
                             if let Some((mut endpoint, step)) = turn.step() {
-                                endpoint.with_conn(step.now(), client_handle, |connection| {
-                                    connection.expect("unconfirmed client")
+                                endpoint.with_conn(step.now(), clikey, |link| {
+                                    link.expect("unconfirmed client")
                                         .try_datagram(b"pending".to_vec())
                                         .expect("unconfirmed DATAGRAM admission");
                                 });
@@ -467,7 +472,7 @@ fn native_recovery_and_key_phases() {
                         }
                         let number = loop {
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("unconfirmed application output");
                                     if from == address {
@@ -475,10 +480,10 @@ fn native_recovery_and_key_phases() {
                                             .expect("remaining Handshake ACK"), len);
                                     } else {
                                         assert_eq!(from, remote);
-                                        if let Some(short) = server_peer.receive(
+                                        if let Some(short) = srvpeer.receive(
                                             &mut buffer[..len], &socket, remote, None,
                                         ).expect("unconfirmed application packet") {
-                                            let packet = server_peer.open(short)
+                                            let packet = srvpeer.open(short)
                                                 .expect("authenticated unconfirmed application packet");
                                             break packet.number().get();
                                         }
@@ -492,7 +497,7 @@ fn native_recovery_and_key_phases() {
                         loop {
                             let mut turn = app.turn(bound).expect("unconfirmed PTO turn");
                             if let Some((endpoint, _)) = turn.step() {
-                                let (_, _, view) = endpoint.inspect(client_handle)
+                                let (_, _, view) = endpoint.inspect(clikey)
                                     .expect("unconfirmed flight");
                                 assert!(!view.is_confirmed());
                                 if view.tx_queued() == 0 && view.unacked(Epoch::Application) != 0 {
@@ -507,21 +512,21 @@ fn native_recovery_and_key_phases() {
                     } else {
                         None
                     };
-                    let done = server_peer.packet(&[frame::TYPE_HANDSHAKE_DONE])
+                    let done = srvpeer.packet(&[frame::TYPE_HANDSHAKE_DONE])
                         .expect("HANDSHAKE_DONE");
                     assert_eq!(socket.send_to(&done, remote).expect("handshake confirmation"), done.len());
                     loop {
-                        if first_app_number.is_none() {
+                        if appnum.is_none() {
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("confirmation output");
                                     if from != address {
                                         assert_eq!(from, remote);
-                                        if let Some(short) = server_peer.receive(
+                                        if let Some(short) = srvpeer.receive(
                                             &mut buffer[..len], &socket, remote, None,
                                         ).expect("client confirmation packet") {
-                                            let _ = server_peer.open(short)
+                                            let _ = srvpeer.open(short)
                                                 .expect("client application acknowledgement");
                                         }
                                     }
@@ -530,7 +535,7 @@ fn native_recovery_and_key_phases() {
                         }
                         let mut turn = app.turn(bound).expect("confirmation turn");
                         if let Some((endpoint, step)) = turn.step() {
-                            let (_, _, view) = endpoint.inspect(client_handle)
+                            let (_, _, view) = endpoint.inspect(clikey)
                                 .expect("retained confirmed client");
                             if view.is_confirmed()
                                 && (packets != 2 || endpoint.deadline(step.now())
@@ -538,7 +543,7 @@ fn native_recovery_and_key_phases() {
                             {
                                 assert!(view.is_ready());
                                 assert_eq!(view.unacked(Epoch::Handshake), 0);
-                                if first_app_number.is_some() {
+                                if appnum.is_some() {
                                     assert_ne!(view.unacked(Epoch::Application), 0);
                                     assert!(view.next_timer().is_some());
                                 }
@@ -549,21 +554,21 @@ fn native_recovery_and_key_phases() {
                         turn.wait(bound, Duration::from_millis(10)).expect("confirmation wait");
                     }
 
-                    if let Some(number) = first_app_number {
-                        let largest = dope_quic::wire::varint::VarInt::try_from(number)
+                    if let Some(number) = appnum {
+                        let largest = VarInt::try_from(number)
                             .expect("unconfirmed packet number");
                         let packed = largest.pack();
                         let width = packed.as_ref().len();
                         let mut ack = [0; 12];
                         ack[0] = frame::TYPE_ACK;
                         ack[1..1 + width].copy_from_slice(packed.as_ref());
-                        let reply = server_peer.packet(&ack[..width + 4])
+                        let reply = srvpeer.packet(&ack[..width + 4])
                             .expect("pending application acknowledgement");
                         assert_eq!(socket.send_to(&reply, remote)
                             .expect("pending application ACK"), reply.len());
                         loop {
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("pending application retirement");
                                     if from == address {
@@ -571,12 +576,12 @@ fn native_recovery_and_key_phases() {
                                             .expect("remaining Handshake ACK"), len);
                                     } else {
                                     assert_eq!(from, remote);
-                                    if let Some(short) = server_peer.receive(
+                                    if let Some(short) = srvpeer.receive(
                                         &mut buffer[..len], &socket, remote, None,
                                     ).expect("pending application input") {
-                                        let packet = server_peer.open(short)
+                                        let packet = srvpeer.open(short)
                                             .expect("pending application response");
-                                        let largest = dope_quic::wire::varint::VarInt::try_from(packet.number().get())
+                                        let largest = VarInt::try_from(packet.number().get())
                                             .expect("application packet number");
                                         drop(packet);
                                         let packed = largest.pack();
@@ -584,7 +589,7 @@ fn native_recovery_and_key_phases() {
                                         let mut ack = [0; 12];
                                         ack[0] = frame::TYPE_ACK;
                                         ack[1..1 + width].copy_from_slice(packed.as_ref());
-                                        let reply = server_peer.packet(&ack[..width + 4])
+                                        let reply = srvpeer.packet(&ack[..width + 4])
                                             .expect("application acknowledgement");
                                         assert_eq!(socket.send_to(&reply, remote)
                                             .expect("application ACK send"), reply.len());
@@ -594,7 +599,7 @@ fn native_recovery_and_key_phases() {
                             }
                             let mut turn = app.turn(bound).expect("pending application ACK turn");
                             if let Some((endpoint, _)) = turn.step() {
-                                let (_, _, view) = endpoint.inspect(client_handle)
+                                let (_, _, view) = endpoint.inspect(clikey)
                                     .expect("confirmed client");
                                 assert!(view.is_confirmed());
                                 if view.unacked(Epoch::Application) == 0 {
@@ -612,10 +617,10 @@ fn native_recovery_and_key_phases() {
                         loop {
                             let mut turn = app.turn(bound).expect("journal queue turn");
                             if let Some((mut endpoint, step)) = turn.step() {
-                                endpoint.with_conn(step.now(), client_handle, |connection| {
-                                    let mut connection = connection.expect("constrained client");
+                                endpoint.with_conn(step.now(), clikey, |link| {
+                                    let mut link = link.expect("constrained client");
                                     for byte in [0x31, 0x32] {
-                                        connection.try_datagram(vec![byte; 1_150])
+                                        link.try_datagram(vec![byte; 1_150])
                                             .expect("queued journal datagram");
                                     }
                                 });
@@ -627,15 +632,15 @@ fn native_recovery_and_key_phases() {
                         for expected in [0x31, 0x32] {
                             loop {
                                 match socket.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                    Err(Error::Syscall(error)) if error.is_block() => {}
                                     result => {
                                         let (len, from) = result.expect("journal output");
                                         if from != address {
                                             assert_eq!(from, remote);
-                                            if let Some(short) = server_peer.receive(
+                                            if let Some(short) = srvpeer.receive(
                                                 &mut buffer[..len], &socket, remote, None,
                                             ).expect("journal packet") {
-                                                let opened = server_peer.open(short)
+                                                let opened = srvpeer.open(short)
                                                     .expect("journal application packet");
                                                 let number = opened.number().get();
                                                 let mut rest = opened.body();
@@ -647,7 +652,7 @@ fn native_recovery_and_key_phases() {
                                                     if tag != frame::TYPE_ACK && tag != frame::TYPE_ACK_ECN {
                                                         break;
                                                     }
-                                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                                    let mut cursor = Cursor::new(tail);
                                                     let largest = cursor.varint().expect("ACK largest");
                                                     cursor.skip().expect("ACK delay");
                                                     let count = cursor.varint().expect("ACK ranges");
@@ -668,7 +673,7 @@ fn native_recovery_and_key_phases() {
                                                     loop {
                                                         let mut turn = app.turn(bound).expect("journal pressure turn");
                                                         if let Some((endpoint, step)) = turn.step() {
-                                                            let (_, _, view) = endpoint.inspect(client_handle)
+                                                            let (_, _, view) = endpoint.inspect(clikey)
                                                                 .expect("journal retains client");
                                                             assert!(view.is_ready());
                                                             assert_eq!(view.tx_queued(), 1);
@@ -685,14 +690,14 @@ fn native_recovery_and_key_phases() {
                                                     }
                                                 }
                                                 if elicits {
-                                                    let largest = dope_quic::wire::varint::VarInt::try_from(number)
+                                                    let largest = VarInt::try_from(number)
                                                         .expect("authenticated packet number");
                                                     let packed = largest.pack();
                                                     let width = packed.as_ref().len();
                                                     let mut ack = [0; 12];
                                                     ack[0] = frame::TYPE_ACK;
                                                     ack[1..1 + width].copy_from_slice(packed.as_ref());
-                                                    let reply = server_peer.packet(&ack[..width + 4])
+                                                    let reply = srvpeer.packet(&ack[..width + 4])
                                                         .expect("journal acknowledgement");
                                                     assert_eq!(socket.send_to(&reply, remote)
                                                         .expect("journal ACK send"), reply.len());
@@ -715,19 +720,19 @@ fn native_recovery_and_key_phases() {
                             }
                         }
                         let endpoint = app.inspect();
-                        let (_, _, view) = endpoint.get_ref().inspect(client_handle)
+                        let (_, _, view) = endpoint.get_ref().inspect(clikey)
                             .expect("journal client remains live");
                         assert_eq!(view.tx_queued(), 0);
                     }
 
-                    let wire = client_peer.initial().expect("second client Initial");
+                    let wire = clipeer.initial().expect("second client Initial");
                     assert_eq!(socket.send_to(&wire, remote).expect("second Initial send"), wire.len());
-                    let mut first_initial = None;
-                    let mut first_handshake = None;
+                    let mut initpkt = None;
+                    let mut handpkt = None;
                     let mut finished = None;
                     let finish = loop {
                         let result = match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => None,
+                            Err(Error::Syscall(error)) if error.is_block() => None,
                             result => {
                                 let (len, from) = result.expect("server CRYPTO flight");
                                 if from == address {
@@ -735,52 +740,52 @@ fn native_recovery_and_key_phases() {
                                 } else {
                                     assert_eq!(from, remote);
                                     let wire = &mut buffer[..len];
-                                    let to_client = if wire[0] & 0x80 == 0 {
+                                    let outbound = if wire[0] & 0x80 == 0 {
                                         wire.get(1..1 + local.as_slice().len()) == Some(local.as_slice())
                                     } else {
                                         wire.get(6..6 + local.as_slice().len()) == Some(local.as_slice())
                                     };
-                                    if to_client {
-                                        if let Some(short) = server_peer.receive(wire, &socket, remote, None)
+                                    if outbound {
+                                        if let Some(short) = srvpeer.receive(wire, &socket, remote, None)
                                             .expect("first client packet")
                                         {
-                                            let _ = server_peer.open(short).expect("first client application packet");
+                                            let _ = srvpeer.open(short).expect("first client application packet");
                                         }
                                         None
                                     } else {
                                         let initial = wire[0] & 0xf0 == 0xc0;
-                                        let handshake = wire[0] & 0xf0 == 0xe0;
-                                        let initial_probe = initial && finished.is_some();
+                                        let handshk = wire[0] & 0xf0 == 0xe0;
+                                        let initping = initial && finished.is_some();
                                         if initial {
                                             assert!(len >= 1200, "server Initial packet floor");
-                                            if let Some(original) = first_initial.take().filter(|_| initial_probe) {
+                                            if let Some(original) = initpkt.take().filter(|_| initping) {
                                                 assert_ne!(wire, original.as_slice());
-                                            } else if !initial_probe {
-                                                first_initial = Some(wire.to_vec());
+                                            } else if !initping {
+                                                initpkt = Some(wire.to_vec());
                                             }
                                         }
-                                        let retransmitted = handshake && finished.is_some() && len > 69;
-                                        if handshake && first_handshake.is_none() {
+                                        let resent = handshk && finished.is_some() && len > 69;
+                                        if handshk && handpkt.is_none() {
                                             assert!(len > 69, "server CRYPTO exceeds the PING-only wire bound");
-                                            first_handshake = Some(wire.to_vec());
+                                            handpkt = Some(wire.to_vec());
                                         }
-                                        if retransmitted {
-                                            assert!(first_initial.is_none(), "server Initial PTO preceded Handshake PTO");
-                                            let original = first_handshake.take().expect("original Handshake");
+                                        if resent {
+                                            assert!(initpkt.is_none(), "server Initial PTO preceded Handshake PTO");
+                                            let original = handpkt.take().expect("original Handshake");
                                             assert_ne!(wire, original.as_slice());
                                         }
-                                        let acknowledge = if (initial || handshake) && !initial_probe && !retransmitted {
+                                        let doack = if (initial || handshk) && !initping && !resent {
                                             address
                                         } else { remote };
-                                        assert!(client_peer.receive(wire, &socket, acknowledge, None)
+                                        assert!(clipeer.receive(wire, &socket, doack, None)
                                             .expect("server TLS packet").is_none());
-                                        if retransmitted {
+                                        if resent {
                                             Some(finished.take().expect("retained client Finished"))
                                         } else {
                                             if finished.is_none() {
-                                                match client_peer.finish(None) {
+                                                match clipeer.finish(None) {
                                                     Ok(packet) => finished = Some(packet),
-                                                    Err(PeerError::NotDone) => {}
+                                                    Err(packet::Error::NotDone) => {}
                                                     Err(error) => panic!("TLS completion: {error:?}"),
                                                 }
                                             }
@@ -805,44 +810,44 @@ fn native_recovery_and_key_phases() {
                     };
                     assert_eq!(socket.send_to(&finish, remote).expect("client Finished"), finish.len());
                     drop(finish);
-                    let server_handle = {
-                        let mut confirmation = None;
+                    let srvkey = {
+                        let mut confirm = None;
                         let mut ticket: Option<(u64, Vec<u8>, Option<u64>)> = None;
-                        let mut acknowledgements = Vec::new();
-                        'confirmation: loop {
+                        let mut acks = Vec::new();
+                        'confirm: loop {
                             let ready = app.inspect().get_ref().handler().ready
-                                .filter(|handle| *handle != client_handle);
+                                .filter(|handle| *handle != clikey);
                             if ready.is_some() {
                                 match socket.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                    Err(Error::Syscall(error)) if error.is_block() => {}
                                     result => {
                                         let (len, from) = result.expect("server confirmation");
                                         if from != address {
                                             assert_eq!(from, remote);
                                             let wire = &mut buffer[..len];
-                                            let to_client = if wire[0] & 0x80 == 0 {
+                                            let outbound = if wire[0] & 0x80 == 0 {
                                                 wire.get(1..1 + local.as_slice().len()) == Some(local.as_slice())
                                             } else {
                                                 wire.get(6..6 + local.as_slice().len()) == Some(local.as_slice())
                                             };
-                                            if to_client {
-                                                if let Some(short) = server_peer.receive(wire, &socket, remote, None)
+                                            if outbound {
+                                                if let Some(short) = srvpeer.receive(wire, &socket, remote, None)
                                                     .expect("first client packet")
                                                 {
-                                                    let _ = server_peer.open(short).expect("first client application packet");
+                                                    let _ = srvpeer.open(short).expect("first client application packet");
                                                 }
-                                            } else if let Some(short) = client_peer.receive(wire, &socket, remote, None)
+                                            } else if let Some(short) = clipeer.receive(wire, &socket, remote, None)
                                                 .expect("confirmed server packet")
                                             {
-                                                let packet = client_peer.open(short).expect("server application packet");
+                                                let packet = clipeer.open(short).expect("server application packet");
                                                 let number = packet.number().get();
-                                                acknowledgements.push(number);
+                                                acks.push(number);
                                                 let mut rest = packet.body();
                                                 while let Some((&tag, tail)) = rest.split_first() {
-                                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                                    let mut cursor = Cursor::new(tail);
                                                     match tag {
                                                         frame::TYPE_HANDSHAKE_DONE => {
-                                                            confirmation = Some(number);
+                                                            confirm = Some(number);
                                                         }
                                                         frame::TYPE_PADDING | frame::TYPE_PING => {}
                                                         frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
@@ -868,7 +873,7 @@ fn native_recovery_and_key_phases() {
                                                         }
                                                         frame::TYPE_CRYPTO => {
                                                             let encoded = cursor.rest();
-                                                            client_peer.read_crypto(Epoch::Application, &mut cursor)
+                                                            clipeer.read_crypto(Epoch::Application, &mut cursor)
                                                                 .expect("server post-handshake crypto");
                                                             let encoded = &encoded[..encoded.len() - cursor.rest().len()];
                                                             match &mut ticket {
@@ -896,16 +901,16 @@ fn native_recovery_and_key_phases() {
                                 assert!(endpoint.get_ref().handler().errors.is_empty());
                                 assert!(endpoint.get_ref().handler().certificates.is_empty());
                             }
-                            if let (Some(_), Some((_, _, Some(_)))) = (confirmation, &ticket) {
-                                for number in acknowledgements.drain(..) {
-                                    let largest = dope_quic::wire::varint::VarInt::try_from(number)
+                            if let (Some(_), Some((_, _, Some(_)))) = (confirm, &ticket) {
+                                for number in acks.drain(..) {
+                                    let largest = VarInt::try_from(number)
                                         .expect("authenticated application packet number");
                                     let packed = largest.pack();
                                     let width = packed.as_ref().len();
                                     let mut ack = [0; 12];
                                     ack[0] = frame::TYPE_ACK;
                                     ack[1..1 + width].copy_from_slice(packed.as_ref());
-                                    let reply = client_peer.packet(&ack[..width + 4])
+                                    let reply = clipeer.packet(&ack[..width + 4])
                                         .expect("ticket acknowledgement");
                                     assert_eq!(socket.send_to(&reply, remote)
                                         .expect("ticket ACK send"), reply.len());
@@ -914,7 +919,7 @@ fn native_recovery_and_key_phases() {
                             let mut turn = app.turn(bound).expect("server ticket PTO turn");
                             if let Some((endpoint, _)) = turn.step()
                                 && let (Some(handle), Some(_), Some((_, _, Some(_)))) =
-                                    (ready, confirmation, &ticket)
+                                    (ready, confirm, &ticket)
                             {
                                 let (events, _, view) = endpoint.inspect(handle)
                                     .expect("server after ticket acknowledgements");
@@ -922,7 +927,7 @@ fn native_recovery_and_key_phases() {
                                 assert!(events.certificates.is_empty());
                                 if view.unacked(Epoch::Application) == 0 {
                                     let _ = turn.finish().expect("finish server ticket PTO");
-                                    break 'confirmation handle;
+                                    break 'confirm handle;
                                 }
                             }
                             turn.wait(bound, Duration::from_millis(10)).expect("server ticket PTO wait");
@@ -930,20 +935,20 @@ fn native_recovery_and_key_phases() {
                     };
 
                     for (peer, handle) in [
-                        (&mut server_peer, client_handle),
-                        (&mut client_peer, server_handle),
+                        (&mut srvpeer, clikey),
+                        (&mut clipeer, srvkey),
                     ] {
-                        let old_first = peer.packet(&[frame::TYPE_DATAGRAM, 0]).expect("old first");
-                        let old_lower = peer.packet(&[frame::TYPE_DATAGRAM, 1]).expect("old lower");
-                        if handle == client_handle {
+                        let oldhead = peer.packet(&[frame::TYPE_DATAGRAM, 0]).expect("old first");
+                        let oldlow = peer.packet(&[frame::TYPE_DATAGRAM, 1]).expect("old lower");
+                        if handle == clikey {
                             loop {
                                 let mut turn = app.turn(bound).expect("local key update turn");
                                 if let Some((mut endpoint, step)) = turn.step() {
-                                    endpoint.with_conn(step.now(), handle, |connection| {
-                                        let mut connection = connection.expect("established client");
-                                        connection.update_keys(step.now()).expect("first local key update");
+                                    endpoint.with_conn(step.now(), handle, |link| {
+                                        let mut link = link.expect("established client");
+                                        link.update_keys(step.now()).expect("first local key update");
                                         assert!(matches!(
-                                            connection.update_keys(step.now()), Err(conn::Error::KeyUpdate)
+                                            link.update_keys(step.now()), Err(conn::Error::KeyUpdate)
                                         ));
                                     });
                                     let _ = turn.finish().expect("finish local key update");
@@ -953,20 +958,20 @@ fn native_recovery_and_key_phases() {
                             }
                         }
                         let old_key = peer.update_key(None).expect("new peer generation");
-                        let new_lower = peer.packet(&[frame::TYPE_DATAGRAM, 2]).expect("new lower");
+                        let newlow = peer.packet(&[frame::TYPE_DATAGRAM, 2]).expect("new lower");
                         let new_key = peer.update_key(Some(old_key)).expect("retained old generation");
-                        let old_higher = peer.packet(&[frame::TYPE_DATAGRAM, 3]).expect("old higher");
+                        let oldhigh = peer.packet(&[frame::TYPE_DATAGRAM, 3]).expect("old higher");
                         drop(peer.update_key(Some(new_key)).expect("restore new generation"));
-                        let new_higher = peer.packet(&[frame::TYPE_DATAGRAM, 4]).expect("new higher");
-                        let prior_errors = app.inspect().get_ref().handler().errors.len();
-                        for wire in [old_first, new_higher, new_lower, old_lower, old_higher] {
+                        let newhigh = peer.packet(&[frame::TYPE_DATAGRAM, 4]).expect("new higher");
+                        let prior = app.inspect().get_ref().handler().errors.len();
+                        for wire in [oldhead, newhigh, newlow, oldlow, oldhigh] {
                             assert_eq!(socket.send_to(&wire, remote).expect("reordered ciphertext"), wire.len());
                         }
                         let mut received = Vec::new();
                         loop {
                             let failed = {
                                 let endpoint = app.inspect();
-                                let errors = &endpoint.get_ref().handler().errors[prior_errors..];
+                                let errors = &endpoint.get_ref().handler().errors[prior..];
                                 match errors {
                                     [] => false,
                                     [errors::Receive::Packet(conn::Error::Crypto(
@@ -977,14 +982,14 @@ fn native_recovery_and_key_phases() {
                             };
                             let mut turn = app.turn(bound).expect("key phase receive turn");
                             if let Some((mut endpoint, step)) = turn.step() {
-                                endpoint.with_conn(step.now(), handle, |connection| {
-                                    let mut connection = connection.expect("retained connection");
-                                    while let Some(bytes) = connection.recv_datagram() {
+                                endpoint.with_conn(step.now(), handle, |link| {
+                                    let mut link = link.expect("retained connection");
+                                    while let Some(bytes) = link.recv_datagram() {
                                         received.push(bytes);
                                     }
-                                    assert!(connection.view().is_ready());
+                                    assert!(link.view().is_ready());
                                     if packets == 2 {
-                                        assert!(connection.view().is_valid());
+                                        assert!(link.view().is_valid());
                                     }
                                 });
                             }
@@ -1001,8 +1006,8 @@ fn native_recovery_and_key_phases() {
                     app.run(TIMEOUT).map(|_| ())
                 }).expect("native retirement").expect("application");
             },
-            &mut teardown,
-        ).as_ref().map_err(|error| error.cause()).expect("driver retirement");
+            |result| result.expect("driver retirement"),
+        );
         teardown.verify().expect("endpoint retirement");
     }
 }

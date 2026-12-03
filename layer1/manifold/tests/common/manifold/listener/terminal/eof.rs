@@ -1,13 +1,13 @@
-use dope_manifold::network::connection::egress::{self, exec::Fallible};
+use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::write::Sink as _;
 use std::{cell::Cell, convert, mem::MaybeUninit, pin::Pin, rc::Rc, time::Duration};
 
 use dope_core::{
     driver::{self, route::Identity, schedule::ready::task::owner::Identity as _},
     io::socket,
-    random::Seed,
+    driver::Seed,
 };
-use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_manifold::network::conn::slot::types::CloseGate;
 use dope_manifold::network::wire::receive::scoped;
 use dope_manifold::network::wire::{open, terminal};
 use dope_manifold::{
@@ -62,6 +62,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Scoped<true>;
+    const TIMING: handler::Timing = handler::Timing::Timeout(Duration::from_millis(10));
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(State::First)
@@ -69,10 +70,6 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
-    }
-
-    fn timing(&self) -> handler::Timing {
-        handler::Timing::Timeout(Duration::from_millis(10))
     }
 
     fn timeout(
@@ -87,7 +84,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         }
         if matches!(*state, State::Pending) && self.release.hits() != 0 {
             *state = State::Released;
-            conn.wake_target().wake();
+            conn.control().wake_target().wake();
         }
         handler::Timeout::Continue(handler::Deadline::Ensure(driver.driver_ref().clock().now()))
     }
@@ -116,13 +113,13 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         *state = State::Eof;
         if !CONTROL {
             let mut slot = MaybeUninit::uninit();
-            let result = match conn.try_prefix(driver, &mut slot) {
+            let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
                 Ok(mut output) => {
                     if let Err(cause) = output.get_mut().header().write_slice(b"after") {
                         (this.observe)(Observation::Prefix(cause));
                         return;
                     }
-                    write::Output::finish(output, write::End::Open);
+                    write::raw::Output::finish(output, write::End::Open);
                     Ok(())
                 }
                 Err(cause) => Err(cause),
@@ -180,7 +177,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         if matches!(*state, State::First) {
             *state = State::Pending;
             (this.observe)(Observation::Deadline(
-                conn.try_ensure_deadline(driver.driver_ref().clock().now()),
+                conn.try_ensure(driver.driver_ref().clock().now()),
             ));
             let (lane, epoch) = conn.id().parts();
             this.events.push(Event::Generation(lane, epoch));
@@ -188,13 +185,13 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
                 this.events
                     .push(Event::Deferred(head.input().as_ref().to_vec()));
                 let mut slot = MaybeUninit::uninit();
-                let result = match conn.try_prefix(driver, &mut slot) {
+                let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
                     Ok(mut output) => {
                         if let Err(cause) = output.get_mut().header().write_slice(b"before") {
                             (this.observe)(Observation::Prefix(cause));
                             return Ok(Outcome::Failed(receive::Failure::Contract));
                         }
-                        write::Output::finish(output, write::End::Open);
+                        write::raw::Output::finish(output, write::End::Open);
                         Ok(())
                     }
                     Err(cause) => Err(cause),

@@ -1,22 +1,23 @@
 use std::{marker, mem};
 
-use crate::network::connection::pool::change;
+use crate::network::conn::pool::change;
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
     settings::{self, Domain, DomainSum, claim, errors},
 };
 use dope_runtime::random;
+use dope_net::link::egress::data;
 use o3::base::time::Positive;
 use session::{
     codec::{self, staging},
-    ingress::{Source, origin},
+    ingress::{self, Source, origin},
 };
 
 use crate::{
     app::{creation, env},
-    client::{session, side, side::registry},
-    network::client,
+    client::{conn::engine::Machine, session, side, side::registry},
+    network::{client, wire},
     service,
     service::{discover, sync},
 };
@@ -109,7 +110,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
 {
     pub fn prepare<'w, N, S, H, R, I, E, const ENDPOINTS: usize>(
         self,
-        limits: session::ingress::Plan<S>,
+        limits: ingress::Plan<S>,
         failure: H,
         app: N,
         set: service::Snapshot<
@@ -118,7 +119,24 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         >,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        client::Pool<'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS, side::Disabled, H>,
+        Machine<
+            'w,
+            'd,
+            ID,
+            N,
+            service::Pool<
+                'd,
+                ID,
+                <E as env::Spec>::Transport,
+                R,
+                I,
+                ENDPOINTS,
+                discover::Silent<MAX>,
+            >,
+            E,
+            side::Disabled,
+            H,
+        >,
         creation::Error,
     >
     where
@@ -126,7 +144,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
         E: env::Spec,
-        E::Wire: crate::network::wire::Spec + 'd,
+        E::Wire: wire::Spec + 'd,
         E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
@@ -148,7 +166,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
 
     pub fn watch<'w, N, S, H, D, R, I, E, const ENDPOINTS: usize>(
         self,
-        limits: session::ingress::Plan<S>,
+        limits: ingress::Plan<S>,
         failure: H,
         app: N,
         set: service::Snapshot<
@@ -158,7 +176,24 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         demand: D,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Watched<D>, side::Disabled, H>,
+        Machine<
+            'w,
+            'd,
+            ID,
+            N,
+            service::Pool<
+                'd,
+                ID,
+                <E as env::Spec>::Transport,
+                R,
+                I,
+                ENDPOINTS,
+                discover::Watched<D>,
+            >,
+            E,
+            side::Disabled,
+            H,
+        >,
         creation::Error,
     >
     where
@@ -166,7 +201,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
         E: env::Spec,
-        E::Wire: crate::network::wire::Spec + 'd,
+        E::Wire: wire::Spec + 'd,
         E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
@@ -187,14 +222,23 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
             )
     }
 
-    pub fn prepare_discovery<'w, N, S, H, R, I, E, const ENDPOINTS: usize>(
+    pub fn discover<'w, N, S, H, R, I, E, const ENDPOINTS: usize>(
         self,
-        limits: session::ingress::Plan<S>,
+        limits: ingress::Plan<S>,
         failure: H,
         app: N,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, (), side::Disabled, H>,
+        Machine<
+            'w,
+            'd,
+            ID,
+            N,
+            service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS>,
+            E,
+            side::Disabled,
+            H,
+        >,
         creation::Error,
     >
     where
@@ -202,7 +246,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
         E: env::Spec,
-        E::Wire: crate::network::wire::Spec + 'd,
+        E::Wire: wire::Spec + 'd,
         E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
@@ -234,7 +278,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
 {
     pub fn prepare<'r, N, S, H, K, R, I, E, const ENDPOINTS: usize>(
         self,
-        limits: session::ingress::Plan<S>,
+        limits: ingress::Plan<S>,
         failure: H,
         app: N,
         mode: side::Enabled<&'r registry::Registry<'d, K, ID>>,
@@ -244,16 +288,21 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         >,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        client::Pool<
+        Machine<
             'd,
             'd,
             ID,
-            MAX,
             N,
-            R,
-            I,
+            service::Pool<
+                'd,
+                ID,
+                <E as env::Spec>::Transport,
+                R,
+                I,
+                ENDPOINTS,
+                discover::Silent<MAX>,
+            >,
             E,
-            ENDPOINTS,
             side::Enabled<&'r registry::Registry<'d, K, ID>>,
             H,
         >,
@@ -262,9 +311,9 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     where
         N: session::Parser<'d, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
-        K: dope_net::link::egress::data::raw::StableOwner<'d> + 'd,
+        K: data::raw::StableOwner<'d> + 'd,
         E: env::Spec,
-        E::Wire: crate::network::wire::Spec + 'd,
+        E::Wire: wire::Spec + 'd,
         E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,

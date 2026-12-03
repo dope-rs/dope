@@ -1,4 +1,5 @@
-use std::{cell::Cell, pin};
+use dope::core::dope_sys::io::reactor::event::Report;
+use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin};
 
 use dope::core::{
     driver::{
@@ -9,7 +10,6 @@ use dope::core::{
         self,
         session::{self, Session},
     },
-    io,
 };
 use dope_fiber::{
     reply,
@@ -43,16 +43,16 @@ pub(crate) fn capacity(
     )
 }
 
-pub fn layout(
+pub(crate) fn layout(
     lanes: usize,
     entries: usize,
-    [pool, per_reply]: [[usize; 3]; 2],
+    [pool, max]: [[usize; 3]; 2],
 ) -> Result<Layout, layout::Error> {
     let [data, bytes, values] = pool;
-    let [max_data, max_bytes, max_values] = per_reply;
+    let [items, size, count] = max;
     Layout::new(
         capacity(lanes, entries, data, bytes, values),
-        limit(max_data, max_bytes, max_values),
+        limit(items, size, count),
     )
 }
 
@@ -179,8 +179,8 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
 
     pub fn try_drain(
         &mut self,
-        session: &mut life::Core<'_, 'region, (), impl io::Report>,
-    ) -> session::Result<()> {
+        session: &mut life::Core<'_, 'region, (), impl Report<Event = crate::common::Reported>>,
+    ) -> Result<(), session::Error<()>> {
         Session::run_for(session, self, scenario::TIMEOUT, |_| ())
     }
 }
@@ -188,7 +188,7 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
 impl<'region, D: usage::Footprint> executor::raw::Layout<'region>
     for &mut Maintenance<'_, 'region, '_, D>
 {
-    type Scope = std::convert::Infallible;
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 
@@ -205,10 +205,10 @@ unsafe impl<'region, D: usage::Footprint> executor::raw::App<'region>
         app: pin::Pin<&Self>,
         _: executor::raw::Progress<'_, '_, 'region>,
         _: Option<&mut schedule::Waits<'region>>,
-    ) -> std::ops::ControlFlow<()> {
+    ) -> ControlFlow<()> {
         match app.arena.work() {
-            Work::Pending => std::ops::ControlFlow::Break(()),
-            Work::Idle => std::ops::ControlFlow::Continue(()),
+            Work::Pending => ControlFlow::Break(()),
+            Work::Idle => ControlFlow::Continue(()),
         }
     }
 
@@ -217,7 +217,7 @@ unsafe impl<'region, D: usage::Footprint> executor::raw::App<'region>
     unsafe fn park<'app, 'driver, 'turn>(
         app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'region>,
-        driver: &'driver mut life::Lifecycle<'region, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'region, impl Report<Event = crate::common::Reported>>,
     ) where
         'region: 'driver + 'turn,
     {

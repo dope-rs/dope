@@ -1,13 +1,23 @@
-use std::{marker, mem, net};
+use dope_core::dope_sys::io::reactor::event::kind::Send;
+use std::{
+    borrow::Borrow,
+    marker,
+    mem::{self, MaybeUninit},
+    net, ptr,
+};
 
 use dope_core::{
+    Errno,
     driver::{
         result,
-        route::{Identity, indices},
+        route::{self, Identity, indices},
     },
-    io::{datagram, datagram::source, recv, socket::msg, transfer},
+    io::{datagram, datagram::source, socket::msg, transfer},
 };
-use o3::buffer::{bytes::bounded, pool};
+use o3::{
+    buffer::{bytes::bounded, pool, resident::Charge},
+    mem::slot,
+};
 
 use crate::network::datagram::RejectCause;
 
@@ -37,13 +47,13 @@ impl From<Result<transfer::Len, dope_core::Errno>> for Outcome {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub enum Owner<'d, ID: Identity> {
     Queued(owners::Queued<'d, ID>),
-    Flight(owners::Flight<'d, ID>),
+    Flight(route::Operation<'d, <ID as route::Materialize<Send>>::With, Send>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Transfer<'d, ID: Identity> {
     pub(super) queued: owners::Queued<'d, ID>,
-    pub(super) flight: owners::Flight<'d, ID>,
+    pub(super) flight: route::Operation<'d, <ID as route::Materialize<Send>>::With, Send>,
 }
 
 impl<'d, ID: Identity> Transfer<'d, ID> {
@@ -51,7 +61,9 @@ impl<'d, ID: Identity> Transfer<'d, ID> {
         self.queued
     }
 
-    pub const fn flight(self) -> owners::Flight<'d, ID> {
+    pub const fn flight(
+        self,
+    ) -> route::Operation<'d, <ID as route::Materialize<Send>>::With, Send> {
         self.flight
     }
 }
@@ -94,6 +106,12 @@ impl Phase {
         }
     }
 
+    pub(super) fn fail(&mut self, error: result::SubmitError) {
+        if self.can_accept() {
+            *self = Self::Failed(error);
+        }
+    }
+
     pub(super) fn retirement(self) -> Outcome {
         match self {
             Self::Failed(error) => Outcome::Submit(error),
@@ -104,15 +122,16 @@ impl Phase {
 
 pub(super) struct Queued<'d, B = pool::Cursor, M: Mode = Plain> {
     pub(super) payload: Payload<B>,
-    pub(super) charge: Option<o3::buffer::resident::Charge<'d>>,
+    pub(super) charge: Option<Charge<'d>>,
     pub(super) control: M::Queued,
 }
 
 const _: () = assert!(mem::size_of::<bounded::Value<Vec<u8>>>() == mem::size_of::<Vec<u8>>());
 const _: () =
     assert!(mem::size_of::<bounded::Value<pool::Cursor>>() == mem::size_of::<pool::Cursor>());
-const _: () =
-    assert!(mem::size_of::<bounded::Value<recv::Lease<'_>>>() == mem::size_of::<recv::Lease<'_>>());
+const _: () = assert!(
+    mem::size_of::<bounded::Value<crate::Received<'_>>>() == mem::size_of::<crate::Received<'_>>()
+);
 
 const _: () = {
     assert!(mem::size_of::<Outcome>() == 8);
@@ -130,16 +149,14 @@ pub trait Mode: Sealed {
     fn prepare(control: Self::Queued) -> Self::Flight;
     fn attach<'a>(control: &'a mut Self::Flight, message: msg::Builder<'a>) -> msg::Builder<'a>;
 
-    fn is_gso(_: Self::Flight) -> bool {
-        false
+    fn failed(_: Self::Flight, error: Errno) -> Outcome {
+        Outcome::Failed(error)
     }
 }
 
 /// Destinations that preserve optional segmentation through queue admission.
 pub trait Segmented: Mode {
-    type Address;
-
-    fn address(address: &Self::Address) -> net::SocketAddr;
+    type Address: Borrow<net::SocketAddr>;
     fn control(address: Self::Address, segment: Option<datagram::GsoSegment>) -> Self::Queued;
 }
 
@@ -151,8 +168,11 @@ impl Mode for Plain {
         control.map(datagram::GsoControl::new)
     }
 
-    fn is_gso(control: Self::Flight) -> bool {
-        control.is_some()
+    fn failed(control: Self::Flight, error: Errno) -> Outcome {
+        match control {
+            Some(_) => Outcome::GsoFailed(error),
+            None => Outcome::Failed(error),
+        }
     }
 
     fn attach<'a>(
@@ -204,8 +224,11 @@ impl Mode for Sourced<source::Segmented> {
         source::Segmented::new(source, segment)
     }
 
-    fn is_gso(control: Self::Flight) -> bool {
-        control.into_parts().1.is_some()
+    fn failed(control: Self::Flight, error: Errno) -> Outcome {
+        match control.into_parts().1 {
+            Some(_) => Outcome::GsoFailed(error),
+            None => Outcome::Failed(error),
+        }
     }
 
     fn attach<'a>(
@@ -220,10 +243,6 @@ impl Mode for Sourced<source::Segmented> {
 impl Segmented for Plain {
     type Address = net::SocketAddr;
 
-    fn address(address: &Self::Address) -> net::SocketAddr {
-        *address
-    }
-
     fn control(_: Self::Address, segment: Option<datagram::GsoSegment>) -> Self::Queued {
         segment
     }
@@ -231,10 +250,6 @@ impl Segmented for Plain {
 
 impl Segmented for Sourced<source::Segmented> {
     type Address = source::Source;
-
-    fn address(address: &Self::Address) -> net::SocketAddr {
-        address.peer()
-    }
 
     fn control(address: Self::Address, segment: Option<datagram::GsoSegment>) -> Self::Queued {
         (address.control(), segment)
@@ -256,35 +271,29 @@ const _: () = {
     assert!(mem::size_of::<<Sourced as Mode>::Flight>() == mem::size_of::<source::Control>());
 };
 
-mod raw {
-    use super::{Mode, Payload, Queued};
-    use o3::{buffer::bytes::bounded, mem::slot};
-    use std::{mem::MaybeUninit, ptr};
-
-    impl<B> Payload<B> {
-        pub fn take(mut owner: slot::Occupied<'_, Self>) -> bounded::Value<B> {
-            let pointer = ptr::NonNull::from(owner.get_mut());
-            let _ = owner.into_uninit();
-            // SAFETY: the consumed slot owns this initialized field; the address has no destructor.
-            unsafe { ptr::addr_of!((*pointer.as_ptr()).value).read() }
-        }
+impl<B> Payload<B> {
+    pub fn take(mut owner: slot::Occupied<'_, Self>) -> bounded::Value<B> {
+        let pointer = ptr::NonNull::from(owner.get_mut());
+        let _ = owner.into_uninit();
+        // SAFETY: the consumed slot owns this initialized field; the address has no destructor.
+        unsafe { ptr::addr_of!((*pointer.as_ptr()).value).read() }
     }
+}
 
-    impl<'d, B, M: Mode> Queued<'d, B, M> {
-        pub(in crate::network::datagram) fn retire<'slot>(
-            mut owner: slot::Occupied<'slot, Self>,
-        ) -> slot::Occupied<'slot, Payload<B>> {
-            let pointer = ptr::NonNull::from(owner.get_mut());
-            let _ = owner.into_uninit();
-            // SAFETY: the queue detached this exact entry and the slot keeps its exclusive loan.
-            // The charge and control are consumed once; the payload keeps the remaining destructor.
-            unsafe {
-                drop(ptr::addr_of!((*pointer.as_ptr()).charge).read());
-                drop(ptr::addr_of!((*pointer.as_ptr()).control).read());
-                let payload = ptr::addr_of_mut!((*pointer.as_ptr()).payload)
-                    .cast::<MaybeUninit<Payload<B>>>();
-                slot::raw::Vacant::new(&mut *payload).assume_init()
-            }
+impl<'d, B, M: Mode> Queued<'d, B, M> {
+    pub(in crate::network::datagram) fn retire<'slot>(
+        mut owner: slot::Occupied<'slot, Self>,
+    ) -> slot::Occupied<'slot, Payload<B>> {
+        let pointer = ptr::NonNull::from(owner.get_mut());
+        let _ = owner.into_uninit();
+        // SAFETY: the queue detached this exact entry and the slot keeps its exclusive loan.
+        // The charge and control are consumed once; the payload keeps the remaining destructor.
+        unsafe {
+            drop(ptr::addr_of!((*pointer.as_ptr()).charge).read());
+            drop(ptr::addr_of!((*pointer.as_ptr()).control).read());
+            let payload =
+                ptr::addr_of_mut!((*pointer.as_ptr()).payload).cast::<MaybeUninit<Payload<B>>>();
+            slot::raw::Vacant::new(&mut *payload).assume_init()
         }
     }
 }

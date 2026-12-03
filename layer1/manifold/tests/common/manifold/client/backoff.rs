@@ -1,43 +1,47 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
 use std::{cell::Cell, net::SocketAddr, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
-    driver::{life, route, schedule, schedule::clock, settings},
-    executor::raw,
-    io,
+    driver::{
+        life::{self, finish::Finish},
+        route::{self, indices::SlotIndex, kind::Any},
+        schedule::{self, clock},
+        settings::{self, claim::Needs, errors::Claim},
+    },
+    executor,
 };
 use dope_manifold::{
     app::env::Bundle,
-    network::{client::Pool, wire::Identity},
-    service::sync::Preserve,
+    client::conn::engine::Machine,
+    network::wire::Identity,
+    service::{self, discover, sync::Preserve},
     timing::Balanced,
 };
 
 use crate::common::{
-    contract::codec,
+    Reported,
+    contract::codec::{self, errors::Truncated},
     manifold::client::finish::close::{
         members::Net,
         observe::{Events, Session},
     },
 };
 
-type Client<'d> = Pool<
+type Engine<'d> = Machine<
     'd,
     'd,
     route::KeyTag<0>,
-    2,
-    Session<'d, codec::Pending<1>, codec::errors::Truncated>,
-    Preserve,
-    SocketAddr,
+    Session<'d, codec::Pending<1>, Truncated>,
+    service::Pool<'d, route::KeyTag<0>, Net, Preserve, SocketAddr, 1, discover::Silent<2>>,
     Bundle<Net, Identity, Balanced>,
-    1,
 >;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Injection {
     Waiting,
     Queued {
-        slot: route::indices::SlotIndex,
+        slot: SlotIndex,
         control: bool,
         connection: bool,
     },
@@ -47,7 +51,7 @@ pub enum Injection {
 #[pin_project::pin_project]
 pub struct Exhausted<'a, 'd> {
     #[pin]
-    pub(crate) inner: Client<'d>,
+    pub(crate) inner: Engine<'d>,
     injected: &'a Cell<Injection>,
     due: clock::Deadline<'d>,
     events: &'a Cell<Events<'d>>,
@@ -55,7 +59,7 @@ pub struct Exhausted<'a, 'd> {
 
 impl<'a, 'd> Exhausted<'a, 'd> {
     pub fn new(
-        inner: Client<'d>,
+        inner: Engine<'d>,
         due: clock::Deadline<'d>,
         injected: &'a Cell<Injection>,
         events: &'a Cell<Events<'d>>,
@@ -69,51 +73,49 @@ impl<'a, 'd> Exhausted<'a, 'd> {
     }
 }
 
-impl<'d> raw::Layout<'d> for Exhausted<'_, 'd> {
-    type Scope = <Client<'d> as raw::Layout<'d>>::Scope;
+impl<'d> executor::raw::Layout<'d> for Exhausted<'_, 'd> {
+    type Scope = <Engine<'d> as executor::raw::Layout<'d>>::Scope;
     type ParkPlan = ();
 }
 
 // SAFETY: every operation retains the same installed, pinned connector and engine.
-unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
-    const ROUTES: settings::Routes = <Client<'d> as raw::App<'d>>::ROUTES;
-    const DISPATCH_ROUTES: settings::Routes = <Client<'d> as raw::App<'d>>::DISPATCH_ROUTES;
-    const WAKE_ROUTES: settings::Routes = <Client<'d> as raw::App<'d>>::WAKE_ROUTES;
-    const COORDS: usize = <Client<'d> as raw::App<'d>>::COORDS;
+unsafe impl<'d> executor::raw::App<'d> for Exhausted<'_, 'd> {
+    const ROUTES: settings::Routes = <Engine<'d> as executor::raw::App<'d>>::ROUTES;
+    const DISPATCH_ROUTES: settings::Routes =
+        <Engine<'d> as executor::raw::App<'d>>::DISPATCH_ROUTES;
+    const WAKE_ROUTES: settings::Routes = <Engine<'d> as executor::raw::App<'d>>::WAKE_ROUTES;
+    const COORDS: usize = <Engine<'d> as executor::raw::App<'d>>::COORDS;
     const PARK: bool = true;
 
-    fn admit(
-        app: Pin<&Self>,
-        needs: &mut settings::claim::Needs,
-    ) -> Result<(), settings::errors::Claim> {
-        raw::App::admit(app.project_ref().inner, needs)
+    fn admit(app: Pin<&Self>, needs: &mut Needs) -> Result<(), Claim> {
+        executor::raw::App::admit(app.project_ref().inner, needs)
     }
 
     unsafe fn released(app: Pin<&mut Self>) {
         // SAFETY: the projected owner has the same completed client lifetimes.
-        unsafe { raw::App::released(app.project().inner) };
+        unsafe { executor::raw::App::released(app.project().inner) };
     }
 
     fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
-        raw::App::install(app.project().inner, install);
+        executor::raw::App::install(app.project().inner, install);
     }
 
-    fn has_dispatch_owner(app: Pin<&Self>, route: route::Route) -> bool {
-        raw::App::has_dispatch_owner(app.project_ref().inner, route)
+    fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
+        executor::raw::App::has_receiver(app.project_ref().inner, route)
     }
 
     fn finish(
         app: Pin<&mut Self>,
         install: life::Install<'_, 'd>,
-        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        finish: &mut Finish<'_, 'd, impl Report<Event = Reported>>,
     ) {
-        raw::App::finish(app.project().inner, install, finish);
+        executor::raw::App::finish(app.project().inner, install, finish);
     }
 
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -122,12 +124,10 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
             Injection::Waiting if *this.due <= turn.clock().now() => {
                 let observed = Events::snapshot(this.events);
                 let retired = observed.closed[0].0;
-                let live = observed
-                    .conn
-                    .into_iter()
-                    .find(|conn| *conn != retired)
-                    .expect("retained connection");
-                assert!(this.inner.as_mut().wake(live));
+                let Some(live) = observed.conn.into_iter().find(|conn| *conn != retired) else {
+                    return;
+                };
+                assert!(this.inner.as_mut().try_wake(live).is_ok());
                 let slot = live.lane().slot();
                 this.injected.set(Injection::Queued {
                     slot,
@@ -136,22 +136,26 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
                 });
                 let _share = turn.maint().share::<{ schedule::LIMIT }>();
                 assert_eq!(turn.maint().remaining(), 1);
-                let _permit = turn.maint().permit().expect("activation share");
+                assert!(turn.maint().permit().is_some(), "activation share");
                 // SAFETY: projection retains the installed connector and its loans.
-                unsafe { raw::App::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
+                unsafe {
+                    executor::raw::App::park(this.inner.as_mut(), turn.reborrow(), &mut *driver)
+                };
             }
             Injection::Queued {
                 control,
-                connection,
+                connection: conn,
                 ..
             } => {
-                assert!(control && connection, "both ready targets were consumed");
+                assert!(control && conn, "both ready targets were consumed");
                 let before = turn.maint().remaining();
                 {
                     let _share = turn.maint().share::<{ schedule::LIMIT }>();
                     assert_eq!(turn.maint().remaining(), 1);
                     // SAFETY: the exact installed owner receives one real maintenance permit.
-                    unsafe { raw::App::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
+                    unsafe {
+                        executor::raw::App::park(this.inner.as_mut(), turn.reborrow(), &mut *driver)
+                    };
                     assert_eq!(turn.maint().remaining(), 0, "quiet dirty head consumed");
                 }
                 assert_eq!(turn.maint().remaining(), before - 1);
@@ -163,17 +167,19 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
             }
             _ => {
                 // SAFETY: projection retains the exact installed connector and its loans.
-                unsafe { raw::App::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
+                unsafe {
+                    executor::raw::App::park(this.inner.as_mut(), turn.reborrow(), &mut *driver)
+                };
             }
         }
     }
 
     unsafe fn activate<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        target: route::Erased<'d, route::kind::Any>,
+        target: route::Erased<'d, Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
@@ -181,34 +187,44 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
         if let Injection::Queued {
             slot,
             mut control,
-            mut connection,
+            connection: mut conn,
         } = this.injected.get()
         {
             if target.slot() == slot {
-                connection = true;
+                conn = true;
             } else {
-                assert_eq!(target.slot(), route::indices::SlotIndex::fixed::<2>());
+                assert_eq!(target.slot(), SlotIndex::fixed::<2>());
                 control = true;
             }
             let handled = {
                 let _share = turn.maint().share::<{ schedule::LIMIT }>();
                 assert_eq!(turn.maint().remaining(), 1);
-                let _permit = turn.maint().permit().expect("activation share");
+                assert!(turn.maint().permit().is_some(), "activation share");
                 // SAFETY: projection preserves the canonical target and exact installed engine.
                 unsafe {
-                    raw::App::activate(this.inner.as_mut(), target, turn.reborrow(), &mut *driver)
+                    executor::raw::App::activate(
+                        this.inner.as_mut(),
+                        target,
+                        turn.reborrow(),
+                        &mut *driver,
+                    )
                 }
             };
             this.injected.set(Injection::Queued {
                 slot,
                 control,
-                connection,
+                connection: conn,
             });
             handled
         } else {
             // SAFETY: projection preserves the canonical target and exact installed engine.
             unsafe {
-                raw::App::activate(this.inner.as_mut(), target, turn.reborrow(), &mut *driver)
+                executor::raw::App::activate(
+                    this.inner.as_mut(),
+                    target,
+                    turn.reborrow(),
+                    &mut *driver,
+                )
             }
         }
     }
@@ -217,24 +233,24 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
         app: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        raw::App::dispatch(app.project().inner, event, turn, &mut *driver)
+        executor::raw::App::dispatch(app.project().inner, event, turn, &mut *driver)
     }
 
     fn shutdown(
         app: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) {
-        raw::App::shutdown(app.project().inner, turn, &mut *driver);
+        executor::raw::App::shutdown(app.project().inner, turn, &mut *driver);
     }
 
     fn progress<const STOP: bool>(
         app: Pin<&Self>,
-        view: raw::Progress<'_, '_, 'd>,
+        view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        raw::App::progress::<STOP>(app.project_ref().inner, view, state)
+        executor::raw::App::progress::<STOP>(app.project_ref().inner, view, state)
     }
 }

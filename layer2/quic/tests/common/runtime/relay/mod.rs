@@ -118,9 +118,9 @@ impl<'d> handler::Handler<'d, 0, stream::RecvBuffer<'d>, id::Driver<'d>> for &mu
         self: Pin<&'scope mut Self>,
         _conn: Access<'scope, 'd, 0, stream::RecvBuffer<'d>>,
         handle: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<Self::Connection> {
+    ) -> Result<Self::Connection, handler::Rejected> {
         self.get_mut().created.push(handle);
-        Some(())
+        Ok(())
     }
 
     fn established<'scope>(
@@ -148,22 +148,10 @@ impl<'d> handler::Handler<'d, 0, stream::RecvBuffer<'d>, id::Driver<'d>> for &mu
         self.get_mut().accepted.push((bytes, shape));
     }
 
-    fn settled_queued(
+    fn settled(
         self: Pin<&mut Self>,
         _root: id::Domain<id::Driver<'d>, 0>,
-        _queued: <id::Driver<'d> as id::Temporal>::Queued<0>,
-        _to: SocketAddr,
-        outcome: &send::Outcome,
-        payload: &[u8],
-        _at: <id::Driver<'d> as id::Temporal>::Observation,
-    ) {
-        self.get_mut().settle(outcome, payload);
-    }
-
-    fn settled_flight(
-        self: Pin<&mut Self>,
-        _root: id::Domain<id::Driver<'d>, 0>,
-        _flight: <id::Driver<'d> as id::Temporal>::Flight<0>,
+        _queued: <id::Driver<'d> as id::Temporal>::Owner<0>,
         _to: SocketAddr,
         outcome: &send::Outcome,
         payload: &[u8],
@@ -252,8 +240,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         self: Pin<&'scope mut Self>,
         _conn: Access<'scope, 'd, ID, Vec<u8>>,
         _handle: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<Self::Connection> {
-        Some(())
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok(())
     }
 
     fn packet_error(self: Pin<&mut Self>, _from: SocketAddr, error: errors::Receive, _len: usize) {
@@ -301,7 +289,7 @@ impl Events<'_> {
         ),
         finish: impl for<'error> FnOnce(
             Result<
-                Result<session::Result<Result<(), Error>>, Error>,
+                Result<Result<Result<(), Error>, session::Error<Result<(), Error>>>, Error>,
                 creation::Cause<'error, &'error Infallible>,
             >,
         ) -> Result<(), Error>,

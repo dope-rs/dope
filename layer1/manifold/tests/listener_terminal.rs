@@ -2,8 +2,6 @@ use dope_core::{Backend, dope_sys::io::socket::option::Source as _};
 use dope_test::harness::peer::Error;
 pub mod common;
 
-use common::manifold::listener::reached;
-
 use std::{cell::Cell, rc::Rc};
 
 use common::{
@@ -60,14 +58,10 @@ fn keeps_write_failure() {
                         .try_connect()
                         .expect("peer");
                     peer.write_all(b"reject").expect("write trigger");
-                    reached(
-                        fibers::TEST.try_wait(case, &rejected, 1),
-                        rejected.hits(),
-                        1,
-                    );
+                    fibers::TEST.try_wait(case, &rejected, 1).expect("drive progress");
                     assert_eq!(retired.hits(), 0);
                     Backend::reset::<Error>(peer).expect("reset rejected connection");
-                    reached(fibers::TEST.try_wait(case, &retired, 1), retired.hits(), 1);
+                    fibers::TEST.try_wait(case, &retired, 1).expect("drive progress");
                 },
                 |native| {
                     native
@@ -118,8 +112,8 @@ fn hard_abort_wins() {
                         .with(
                             |stream| Half::try_run(stream, b"abort before eof observation"),
                             |peer| {
-                                reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
-                                reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                                fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
+                                fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
                                 assert!(
                                     peer.finish()
                                         .expect("peer finish")
@@ -188,8 +182,8 @@ fn app_failure_wins() {
                 |case| {
                     Peer::at(case.inspect().local_addr())
                         .exchange(b"clean terminal application failure".to_vec(), |peer| {
-                            reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
-                            reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                            fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
+                            fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
                             assert!(
                                 peer.finish()
                                     .expect("peer finish")
@@ -257,7 +251,7 @@ fn keeps_accept_failure() {
                     let peer = Peer::at(case.inspect().local_addr())
                         .try_read(GUARD)
                         .expect("peer");
-                    reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                    fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
                     assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
                 },
                 |native| {
@@ -311,8 +305,8 @@ fn drains_scoped_tail() {
                 |case| {
                     Peer::at(case.inspect().local_addr())
                         .exchange(b"scoped terminal".to_vec(), |peer| {
-                            reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
-                            reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                            fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
+                            fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
                             assert_eq!(
                                 peer.finish().expect("peer finish").expect("peer I/O"),
                                 b"!"
@@ -396,8 +390,8 @@ fn sends_control_first() {
                     |case| {
                         Peer::at(case.inspect().local_addr())
                             .exchange(b"application abort".to_vec(), |peer| {
-                                reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
-                                reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                                fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
+                                fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
                                 assert_eq!(
                                     peer.finish().expect("peer finish").expect("peer I/O"),
                                     b"!"
@@ -465,8 +459,8 @@ fn abandons_stalled_control() {
                 |case| {
                     Peer::at(case.inspect().local_addr())
                         .exchange(b"stalled terminal control".to_vec(), |peer| {
-                            reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
-                            reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                            fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
+                            fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
                             assert!(
                                 peer.finish()
                                     .expect("peer finish")

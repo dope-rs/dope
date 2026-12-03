@@ -1,15 +1,15 @@
 pub mod common;
 
 use dope_sys::table::permit::{Create as _, Queue as _, Source, State};
-use dope_uring::Uring;
+use dope_uring::Backend;
 
 use crate::common::ring::key::Key;
 
 #[test]
 fn grants_in_order() {
-    let permit = <<Uring as Source>::Queue<Key, u32>>::try_acquire()
+    let permit = <<Backend as Source>::Queue<Key, u32>>::try_acquire()
         .expect("native receive permits are available");
-    let registry = <<Uring as Source>::Queue<Key, u32>>::try_new(4)
+    let registry = <<Backend as Source>::Queue<Key, u32>>::try_new(4)
         .expect("the four-entry permit registry must allocate");
 
     assert!(registry.try_arm(&permit, 2, Key(12)).is_ok());
@@ -25,9 +25,9 @@ fn grants_in_order() {
 
 #[test]
 fn take_is_exact() {
-    let permit = <<Uring as Source>::Queue<Key, u32>>::try_acquire()
+    let permit = <<Backend as Source>::Queue<Key, u32>>::try_acquire()
         .expect("native receive permits are available");
-    let registry = <<Uring as Source>::Queue<Key, u32>>::try_new(1)
+    let registry = <<Backend as Source>::Queue<Key, u32>>::try_new(1)
         .expect("the one-entry permit registry must allocate");
 
     assert!(registry.try_arm(&permit, 0, Key(1)).is_ok());

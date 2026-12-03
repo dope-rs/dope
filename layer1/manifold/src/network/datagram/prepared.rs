@@ -1,17 +1,17 @@
-use std::net;
+use std::{net, num::NonZero};
+use {
+    dope_core::dope_sys::io::reactor::event::kind::{Recv, Send},
+    o3::base::num::Epoch,
+};
 
 use dope_core::{
     driver::{
         self,
         retained::flight,
-        route::{
-            self, Identity,
-            kind::{Recv, Send},
-            lease,
-        },
+        route::{self, Identity, lease, table},
         storage::Resident,
     },
-    io::socket::{self, install::Install},
+    io::socket::{Config, Reuse, install::Install},
 };
 use o3::buffer::{self, pool, resident::Budget};
 
@@ -19,8 +19,8 @@ use crate::{
     app::creation,
     network::datagram::{
         self, Source, packet,
-        send::{self, flights},
-        socket::{receive, sender},
+        send::{self, flights, pending},
+        socket,
     },
 };
 
@@ -32,7 +32,11 @@ pub struct Prepared<
     B: buffer::raw::Source = pool::Cursor,
     M: send::Mode = send::Plain,
 > {
-    pub(in crate::network::datagram) sender: sender::Sender<'d, ID, B, M, ()>,
+    pub(in crate::network::datagram) pending: pending::Pending<'d, ID, B, M>,
+    pub(in crate::network::datagram) capacity: table::Capacity,
+    pub(in crate::network::datagram) bytes: NonZero<usize>,
+    pub(in crate::network::datagram) space:
+        route::Space<'d, <ID as route::Materialize<Send>>::With>,
     pub(in crate::network::datagram) flights: flight::Need<
         (
             <ID as route::Materialize<Recv>>::With,
@@ -49,7 +53,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
         self,
         addr: net::SocketAddr,
         driver: &mut driver::Local<'d>,
-    ) -> Result<datagram::Socket<'d, ID, B, M>, creation::Error> {
+    ) -> Result<socket::raw::State<'d, ID, B, M>, creation::Error> {
         self.open(Source::Bind(addr), driver)
     }
 
@@ -57,13 +61,13 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
         self,
         source: Source<'g>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<datagram::Socket<'d, ID, B, M>, creation::Error> {
+    ) -> Result<socket::raw::State<'d, ID, B, M>, creation::Error> {
         let mut route = lease::Owner::try_reserve(driver).map_err(creation::Error::Route)?;
         let bound = match source {
             Source::Bind(addr) => Install::bind_udp(
                 route.driver(),
                 addr,
-                socket::Config::for_datagram((addr.port() != 0).then_some(socket::Reuse::Port)),
+                Config::for_datagram((addr.port() != 0).then_some(Reuse::Port)),
             ),
             Source::Adopt(lease) => Install::adopt_routed(route.driver(), lease),
         };
@@ -73,7 +77,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
         let target = fixed_fd
             .driver()
             .targets()
-            .bind(datagram::RECV_ARM_TAG, route::Epoch::INITIAL);
+            .bind(datagram::RECV_ARM_TAG, Epoch::INITIAL);
         let claim = route.into_claim();
         let floor = claim.next_epoch();
         let binding = claim.store(fixed_fd);
@@ -81,15 +85,23 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
             .storage()
             .try_flights(self.flights)
             .map_err(creation::Error::Allocation)?;
-        let (recv, send) = flights.retained_pair();
-        let receive = receive::Receive::new(target, &binding, self.retention);
-        Ok(datagram::Socket {
+        let (recv, send) = flights.split();
+        let receive = socket::Receive::new(target, &binding);
+        Ok(socket::raw::State {
             receive,
+            retention: self.retention,
             recv_flights: recv,
-            sender: self.sender.commit(send, floor),
+            sender: socket::Sender::new(
+                self.pending,
+                self.capacity,
+                self.bytes,
+                self.space,
+                send,
+                floor,
+            ),
             binding,
             bound_addr: addr,
-            priority: datagram::Step::Application,
+            priority: socket::Step::Application,
         })
     }
 

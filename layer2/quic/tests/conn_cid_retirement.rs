@@ -2,15 +2,16 @@ pub mod common;
 
 use common::{
     peer, recovery,
+    retry::{BIND, ENDPOINT, Events},
     suite::{
         mux::dispatch::ReplyEvents,
-        peers::packet::{Error as PeerError, Session, bytes},
+        peers::packet::{self, Session, bytes},
     },
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
-        executor::session,
+        driver::route::Id,
+        executor::{Build as _, session},
     },
     runtime::shutdown,
 };
@@ -18,13 +19,18 @@ use dope_quic::{
     conn::{Epoch, life::options::Options},
     proto::param,
     runtime::{endpoint::server, receive},
-    wire::{frame, varint::VarInt},
+    wire::{frame::{self, decode::Cursor}, varint::VarInt},
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{
+    peer::{Error, udp::Socket},
+    scenario::TIMEOUT,
+};
 use std::time::Duration;
 
 #[test]
-fn peer_ack_recycles_retirements() {
+fn ack_recycles_cids() {
+    use dope_tls::config::raw::Identity;
+
     let params = param::Set::builder()
         .initial_data(4096)
         .stream_uni(2048)
@@ -38,29 +44,28 @@ fn peer_ack_recycles_retirements() {
         .try_build()
         .expect("original peer options");
     let (identity, public) = peer::raw(0x60).expect("original peer identity");
-    let config = dope_tls::config::raw::Identity::client(public).expect("client TLS");
+    let config = Identity::client(public).expect("client TLS");
     let mut peer = Session::try_new(config, &params).expect("original TLS peer");
     let initial = peer.initial().expect("original Initial");
     let plan = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         identity.server().expect("server TLS"),
         options,
-        common::retry::ENDPOINT,
+        ENDPOINT,
     )
     .expect("native retirement server");
     let settings =
-        common::retry::Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
-    let active = Socket::bind(common::retry::BIND).expect("peer socket");
+        Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
+    let active = Socket::bind(BIND).expect("peer socket");
     active.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    source
         .run(
-            &mut native,
+            settings,
             (),
             (),
+            &mut teardown,
             |(), _, core| {
                 let (endpoint, timeout) = {
                     let driver = core.driver();
@@ -75,8 +80,7 @@ fn peer_ack_recycles_retirements() {
                     (endpoint, timeout)
                 };
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     assert_eq!(
                         active.send_to(&initial, remote).expect("Initial send"),
                         initial.len(),
@@ -85,7 +89,7 @@ fn peer_ack_recycles_retirements() {
                     let finished = loop {
                         let mut buffer = [0; 2048];
                         let finished = match active.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => None,
+                            Err(Error::Syscall(error)) if error.is_block() => None,
                             result => {
                                 let (len, from) = result.expect("native handshake output");
                                 assert_eq!(from, remote);
@@ -101,13 +105,13 @@ fn peer_ack_recycles_retirements() {
                                     );
                                 }
                                 match peer.finish(None) {
-                                    Err(PeerError::NotDone) => None,
+                                    Err(packet::Error::NotDone) => None,
                                     result => Some(result.expect("client Finished")),
                                 }
                             }
                         };
                         let mut turn = app.turn(()).expect("native handshake turn");
-                        if let Some((_endpoint, step)) = turn.step() {
+                        if let Some((_end, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "handshake deadline");
                         }
                         if let Some(finished) = finished {
@@ -125,7 +129,7 @@ fn peer_ack_recycles_retirements() {
                         for _ in 0..32 {
                             let mut buffer = [0; 2048];
                             match active.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                Err(Error::Syscall(error)) if error.is_block() => break,
                                 result => {
                                     let (len, from) = result.expect("native handshake output");
                                     assert_eq!(from, remote);
@@ -179,7 +183,7 @@ fn peer_ack_recycles_retirements() {
                         for _ in 0..32 {
                             let mut buffer = [0; 2048];
                             let (len, from) = match active.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                Err(Error::Syscall(error)) if error.is_block() => break,
                                 result => result.expect("native setup output"),
                             };
                             assert_eq!(from, remote);
@@ -207,8 +211,8 @@ fn peer_ack_recycles_retirements() {
                             let now = step.now();
                             assert!(!timeout.is_due(now), "setup ACK deadline");
                             assert!(endpoint.handler().errors.is_empty());
-                            endpoint.with_conn(now, handle, |connection| {
-                                let conn = connection.expect("same live connection");
+                            endpoint.with_conn(now, handle, |link| {
+                                let conn = link.expect("same live connection");
                                 let view = conn.view();
                                 view.unacked(Epoch::Initial) == 0
                                     && view.unacked(Epoch::Handshake) == 0
@@ -225,7 +229,7 @@ fn peer_ack_recycles_retirements() {
                             .expect("native setup wait");
                     }
 
-                    for (sequence, floor, expected, destination) in
+                    for (sequence, floor, expected, dest) in
                         [(2, 2, 0, 2), (1, 0, 1, 2), (3, 3, 2, 3), (67, 67, 3, 67)]
                     {
                         let wire = peer
@@ -240,7 +244,7 @@ fn peer_ack_recycles_retirements() {
                             for _ in 0..32 {
                                 let mut buffer = [0; 2048];
                                 let (len, from) = match active.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    Err(Error::Syscall(error)) if error.is_block() => break,
                                     result => result.expect("native retirement output"),
                                 };
                                 assert_eq!(from, remote);
@@ -255,7 +259,7 @@ fn peer_ack_recycles_retirements() {
                                 let number = opened.number().get();
                                 let mut rest = opened.body();
                                 while let Some((&tag, tail)) = rest.split_first() {
-                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                    let mut cursor = Cursor::new(tail);
                                     match tag {
                                         frame::TYPE_PADDING
                                         | frame::TYPE_PING
@@ -293,7 +297,7 @@ fn peer_ack_recycles_retirements() {
                                             cursor.array::<16>().expect("reset token");
                                         }
                                         frame::TYPE_RETIRE_CONNECTION_ID => {
-                                            assert_eq!(cid, [0x59, destination, 0, 0, 0, 0, 0, 0]);
+                                            assert_eq!(cid, [0x59, dest, 0, 0, 0, 0, 0, 0]);
                                             let sequence =
                                                 cursor.varint().expect("retired sequence").get();
                                             assert_eq!(sequence, expected);
@@ -325,8 +329,8 @@ fn peer_ack_recycles_retirements() {
                                 assert!(!timeout.is_due(now), "retirement deadline");
                                 assert!(endpoint.handler().errors.is_empty());
                                 !retired.is_empty()
-                                    && endpoint.with_conn(now, handle, |connection| {
-                                        let conn = connection.expect("same live connection");
+                                    && endpoint.with_conn(now, handle, |link| {
+                                        let conn = link.expect("same live connection");
                                         let view = conn.view();
                                         assert!(view.is_ready());
                                         view.unacked(Epoch::Application) == 0
@@ -348,11 +352,8 @@ fn peer_ack_recycles_retirements() {
                 .expect("native session retirement")
                 .expect("native retirement application");
             },
-            &mut teardown,
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("native driver retirement");
+            |result| result.expect("native driver retirement"),
+        );
     teardown
         .verify()
         .expect("retirement completion and cancellation");

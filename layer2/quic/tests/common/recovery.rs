@@ -1,8 +1,11 @@
+use dope::core::dope_sys::io::reactor::{
+    complete::flags::Flow,
+    event::{Reclaimed, Report},
+};
 use dope::core::{
     Errno,
     driver::{life::domain, route, settings},
     executor::Build,
-    io::{self, Reclaimed},
 };
 
 pub fn executor<B: Build>(source: B, config: settings::Config) -> domain::Generation<B::Shutdown> {
@@ -21,7 +24,7 @@ pub struct Teardown<const N: usize> {
 
 #[derive(Debug)]
 pub enum Error {
-    Unexpected(Reclaimed),
+    Unexpected(crate::common::Reported),
     Duplicate(route::Route),
     DuplicateShutdown,
     Missing(route::Route),
@@ -43,9 +46,10 @@ impl<const N: usize> Teardown<N> {
     }
 }
 
-impl<const N: usize> io::Report for Teardown<N> {
-    fn report(&mut self, event: Reclaimed) {
-        use dope::core::io::event::batch::Flow;
+impl<const N: usize> Report for Teardown<N> {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: crate::common::Reported) {
         let Ok((routes, shutdown)) = &mut self.state else {
             return;
         };

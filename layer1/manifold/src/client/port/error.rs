@@ -1,5 +1,8 @@
+use std::mem;
+
+use crate::network::conn::egress::{self, reserve::error};
 use dope_core::driver::route::Identity;
-use crate::network::connection::egress::{self, reserve::error};
+use dope_net::link::egress::Rejection;
 
 use crate::client::conn;
 
@@ -52,8 +55,15 @@ pub enum Shutdown {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Open>() == 1);
-    assert!(std::mem::size_of::<Result<(), Open>>() == 1);
-    assert!(std::mem::size_of::<Shutdown>() == 1);
-    assert!(std::mem::size_of::<Result<(), Shutdown>>() == 1);
+    assert!(mem::size_of::<Open>() == 1);
+    assert!(mem::size_of::<Result<(), Open>>() == 1);
+    assert!(mem::size_of::<Shutdown>() == 1);
+    assert!(mem::size_of::<Result<(), Shutdown>>() == 1);
 };
+
+#[derive(Debug)]
+pub enum Write {
+    Unknown,
+    Inactive,
+    Rejected(Rejection),
+}

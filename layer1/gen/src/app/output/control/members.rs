@@ -1,4 +1,4 @@
-use crate::app::{Owner, Spec, State};
+use crate::app::{Owner, Spec, State, output::project::Project};
 
 pub(super) fn iter(spec: &Spec) -> impl Iterator<Item = Member<'_>> {
     spec.owners
@@ -90,9 +90,10 @@ impl Member<'_> {
                         }
                     }
                 } else {
+                    let field = Project::new(owner, spec).field(quote::quote!(#vproj.#name), true);
                     quote::quote! {
                         #name: {
-                            let #vowner = #vproj.#name;
+                            let #vowner = #field;
                             #control
                         }
                     }

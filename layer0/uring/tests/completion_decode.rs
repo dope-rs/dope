@@ -14,7 +14,7 @@ use dope_sys::{
     },
     ring::Source,
 };
-use dope_uring::Uring;
+use dope_uring::Backend;
 use o3::base::num::bounded;
 
 use crate::common::{
@@ -23,19 +23,19 @@ use crate::common::{
     packets::{flags, outcome, rejected, token},
 };
 
-type Entry = <Uring as Source>::Entry<()>;
+type Entry = <Backend as Source>::Entry<()>;
 type Flags = <Entry as complete::Entry>::Flags;
 type Output<'a, const NAME: usize, const CONTROL: usize> =
-    <Uring as Source>::Message<'a, NAME, CONTROL>;
-type Payload = <Uring as probe::Source>::Payload;
+    <Backend as Source>::Message<'a, NAME, CONTROL>;
+type Payload = <Backend as probe::Source>::Payload;
 
 #[test]
 fn control_word() {
     use dope_sys::table::token::{self, Codec as _, Context as _, frame::Decode as _};
-    use dope_uring::Uring;
+    use dope_uring::Backend;
     use token::{Decoded, frame};
 
-    type Token = <Uring as token::Source>::Token<Host>;
+    type Token = <Backend as token::Source>::Token<Host>;
     type Frame = <Token as token::Codec>::Frame;
 
     for raw in [0, 1, 255, 1 << 56, 248 << 56, 250 << 56, 254 << 56] {

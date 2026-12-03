@@ -1,12 +1,18 @@
-use dope_core::io::event::Dispatch;
+use dope_core::dope_sys::io::reactor::event::{Kind, Report};
+use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::{self, exec::Fallible};
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{self, life, route::KeyTag, schedule, settings},
-    executor, io,
-    random::Seed,
+    driver::{
+        self, Seed,
+        life::{self, finish},
+        route::{self, KeyTag, kind},
+        schedule,
+        settings::{self, claim, errors},
+    },
+    executor,
+    io::event::{Dispatch, Retained},
 };
 use dope_manifold::{
     app::receive,
@@ -55,9 +61,9 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     fn accept(
         self: Pin<&mut Self>,
         _: &mut bool,
-        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, storage::Shared<resident::State<'d>>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, Self::Egress, (), Fallible>,
     ) -> receive::Outcome {
-        conn.wake_target().wake();
+        conn.control().wake_target().wake();
         receive::Outcome::Continue
     }
 
@@ -73,11 +79,11 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Control, storage::Shared<resident::State<'d>>, (), Fallible>,
+        conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Control, Self::Egress, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) {
         if !self.0.parked.get() {
-            conn.wake_target().wake();
+            conn.control().wake_target().wake();
         } else if *state {
             *state = false;
             while conn.work().permit().is_some() {}
@@ -88,7 +94,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut bool,
-        _: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, Self::Egress, (), Fallible>,
         chunk: R,
         _: &mut driver::Local<'d>,
     ) -> receive::Outcome
@@ -109,7 +115,7 @@ pub struct Observed<'d, M: executor::raw::Layout<'d>> {
     #[pin]
     pub(crate) listener: M,
     pub(crate) state: Rc<State>,
-    pub(crate) pending: Option<io::event::Retained<'d, M::Scope>>,
+    pub(crate) pending: Option<Retained<'d, M::Scope>>,
 }
 
 impl<'d, M: executor::raw::Layout<'d>> executor::raw::Layout<'d> for Observed<'d, M> {
@@ -129,10 +135,7 @@ where
     const COORDS: usize = M::COORDS;
     const PARK: bool = true;
 
-    fn admit(
-        app: Pin<&Self>,
-        needs: &mut settings::claim::Needs,
-    ) -> Result<(), settings::errors::Claim> {
+    fn admit(app: Pin<&Self>, needs: &mut claim::Needs) -> Result<(), errors::Claim> {
         M::admit(app.project_ref().listener, needs)
     }
 
@@ -147,10 +150,10 @@ where
 
     unsafe fn activate<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        target: driver::route::Erased<'d, driver::route::kind::Any>,
+        target: route::Erased<'d, kind::Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
@@ -158,14 +161,14 @@ where
         unsafe { M::activate(app.project().listener, target, turn, driver) }
     }
 
-    fn has_dispatch_owner(app: Pin<&Self>, route: driver::route::Route) -> bool {
-        M::has_dispatch_owner(app.project_ref().listener, route)
+    fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
+        M::has_receiver(app.project_ref().listener, route)
     }
 
     unsafe fn park<'app, 'driver, 'turn>(
         mut app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -190,7 +193,7 @@ where
     fn shutdown(
         app: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         let this = app.project();
         this.state.hold.set(false);
@@ -200,7 +203,7 @@ where
     fn finish(
         app: Pin<&mut Self>,
         install: life::Install<'_, 'd>,
-        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         M::finish(app.project().listener, install, finish);
     }
@@ -217,17 +220,17 @@ where
         owner: Pin<&mut Self>,
         done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let (received, hold) = match done.as_ref() {
-            io::event::Kind::RecvData(_) => (true, this.state.hold.get()),
-            io::event::Kind::RecvEof(_)
-            | io::event::Kind::RecvCancelled(_)
-            | io::event::Kind::RecvExhausted(_)
-            | io::event::Kind::RecvStarved(_)
-            | io::event::Kind::RecvFailed(_) => (true, false),
-            io::event::Kind::Connect(_) => (false, this.state.hold.get()),
+            Kind::RecvData(_) => (true, this.state.hold.get()),
+            Kind::RecvEof(_)
+            | Kind::RecvCancelled(_)
+            | Kind::RecvExhausted(_)
+            | Kind::RecvStarved(_)
+            | Kind::RecvFailed(_) => (true, false),
+            Kind::Connect(_) => (false, this.state.hold.get()),
             _ => (false, false),
         };
         if hold {

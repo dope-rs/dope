@@ -8,7 +8,7 @@ use dope::manifold::network::wire::terminal;
 
 use crate::{
     abi, context,
-    manifold::network::connection::identity,
+    manifold::network::conn::identity,
     net::{
         error::{self, read::Read},
         port::{result, table::Table},

@@ -8,7 +8,7 @@ use dope_quic::{
         wire::ingress::events,
     },
     errors::{self, Code},
-    runtime::mux::handler::{Handler, writable},
+    runtime::mux::handler::{self, Handler, writable},
     stream::{self, release, send::admit},
 };
 use o3::buffer::hold::{Charge, evidence};
@@ -42,8 +42,8 @@ impl<'case: 'd, 'd> Handler<'d, 1, Vec<u8>, id::Driver<'d>> for Capture<'case> {
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 1, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, 1>,
-    ) -> Option<Self::Connection> {
-        Some(())
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok(())
     }
 
     fn closing<'scope>(
@@ -94,8 +94,8 @@ impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for &mut QueuedClose
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 0, B>,
         _: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<Self::Connection> {
-        Some(())
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok(())
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
@@ -127,10 +127,10 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Initial {
         self: Pin<&'scope mut Self>,
         mut conn: Access<'scope, 'd, 0, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<Self::Connection> {
+    ) -> Result<Self::Connection, handler::Rejected> {
         conn.close(Code::ZERO, b"application detail".to_vec());
         assert_eq!(conn.view().state(), State::Closing);
-        Some(())
+        Ok(())
     }
 }
 
@@ -158,9 +158,9 @@ impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for PeerClosing<'d> 
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 0, B>,
         handle: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<Self::Connection> {
+    ) -> Result<Self::Connection, handler::Rejected> {
         self.get_mut().handle = Some(handle);
-        Some(())
+        Ok(())
     }
 
     fn closing<'scope>(
@@ -215,8 +215,8 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 0, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<Self::Connection> {
-        Some((Vec::new(), Vec::new()))
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok((Vec::new(), Vec::new()))
     }
 
     fn closing<'scope>(

@@ -1,7 +1,7 @@
 use std::{mem, ptr::NonNull};
 
 use crate::network::{
-    connection::{pool, slot::types},
+    conn::{pool, slot::types},
     wire,
 };
 use dope_core::driver::{

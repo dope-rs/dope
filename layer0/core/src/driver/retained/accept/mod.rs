@@ -1,21 +1,23 @@
 use std::{cell, mem, net, ops::ControlFlow, pin};
 
-use dope_sys::io::socket::addr::{Length, Storage};
+use dope_sys::{
+    io::reactor::{
+        complete::flags::Flow,
+        event::{self, kind},
+    },
+    io::socket::addr::{Length, Storage},
+    table::{Slots as _, reclaim::Queue as _},
+};
 
 use crate::{
     driver,
     driver::{
-        life::finish,
+        life::{self, finish},
         result,
         retained::{accept, arm, flight},
         route,
-        route::kind,
     },
-    io::{
-        event::{batch::Flow, net::accept::Failure},
-        fd::domain::retire,
-        socket,
-    },
+    io::{event::net::accept::Failure, fd::domain::retire, socket},
 };
 
 pub mod raw;
@@ -56,7 +58,7 @@ pub struct Lane<'d, Tag>
 where
     Tag: route::Tag<Class = kind::Accept>,
 {
-    state: arm::raw::State<'d, Tag>,
+    state: arm::State<'d, Tag>,
     addr: cell::UnsafeCell<Storage<Length>>,
     closed: retire::Completed,
 }
@@ -67,7 +69,7 @@ where
 {
     pub fn new(target: route::Target<'d, Tag>) -> Self {
         Self {
-            state: arm::raw::State::new(target),
+            state: arm::State::new(target),
             addr: cell::UnsafeCell::new(Storage::<Length>::empty()),
             closed: retire::Completed::EMPTY,
         }
@@ -124,7 +126,10 @@ where
         self.active
     }
 
-    pub fn stop(&mut self, driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>) {
+    pub fn stop(
+        &mut self,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::Reported>>,
+    ) {
         for lane in self.iter_mut() {
             lane.project().state.stop(driver);
         }
@@ -138,7 +143,10 @@ where
         ControlFlow::Continue(waiting)
     }
 
-    pub fn finish(&mut self, proof: &mut finish::Finish<'_, 'd, impl crate::io::Report>) {
+    pub fn finish(
+        &mut self,
+        proof: &mut finish::Finish<'_, 'd, impl event::Report<Event = crate::Reported>>,
+    ) {
         for lane in self.iter_mut() {
             lane.project().state.finish(proof);
         }
@@ -162,7 +170,7 @@ where
     Tag: route::Tag<Class = kind::Accept>,
 {
     pub fn begin(mut self) -> Option<accept::raw::Arming<'a, 'd, Tag>> {
-        if !self.lane.as_mut().project().state.start() {
+        if self.lane.as_mut().project().state.prepare().is_break() {
             return None;
         }
         Some(accept::raw::Arming::new(self))
@@ -180,7 +188,6 @@ where
             }
             arm::Disposition::Retiring => Retired::Cancelled,
         };
-        // A successful retirement consumes one live lane counted by this owner.
         *self.active -= 1;
         Retire::Done(retired)
     }
@@ -196,7 +203,6 @@ where
         let result = lane.state.apply(result);
         if let arm::Submission::Armed = result {
             *lane.closed = closed;
-            // Entry owns one distinct idle lane in this count's owned slice.
             *self.active += 1;
         }
         result
@@ -237,7 +243,7 @@ where
     pub fn can_defer(
         &self,
         failure: &Failure,
-        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::Reported>>,
     ) -> bool {
         failure.can_defer(driver)
             || (matches!(failure, Failure::Syscall(_))
@@ -256,12 +262,11 @@ const _: () = {
     const fn layout<'a, 'd: 'a>() {
         assert!(
             mem::size_of::<Lane<'d, Tag>>()
-                == mem::size_of::<(arm::raw::State<'d, Tag>, Storage<Length>, retire::Completed)>()
+                == mem::size_of::<(arm::State<'d, Tag>, Storage<Length>, retire::Completed)>()
         );
         assert!(
             mem::align_of::<Lane<'d, Tag>>()
-                == mem::align_of::<(arm::raw::State<'d, Tag>, Storage<Length>, retire::Completed)>(
-                )
+                == mem::align_of::<(arm::State<'d, Tag>, Storage<Length>, retire::Completed)>()
         );
         assert!(
             mem::size_of::<Slots<'d, Tag>>()

@@ -1,76 +1,87 @@
-pub(crate) mod events;
-pub(in crate::driver::life::native::host) mod file;
-pub(in crate::driver::life::native::host) mod files;
-pub(in crate::driver::life::native::host) mod raw;
+use std::marker;
 
-use std::mem;
+use dope_sys::{engine::register::Interest, table::token::host};
 
-use dope_sys::{
-    io::reactor::ready,
-    table::{change, change::Filter},
+use dope_sys::io::{
+    reactor::{
+        read::Source,
+        ready,
+        ready::{
+            delivery::{Decoded, entry, entry::Event as _},
+            store,
+        },
+        retry,
+    },
+    socket::Prepare,
 };
 
 use crate::driver::{
-    result::{poll, poll::Operation},
-    route::indices,
+    life::native::{
+        self, Receive,
+        host::{
+            Data, Done, Files, Pending, Pool, ReadSlot, Reader, ReadyPoll, Registry, Retry, Writes,
+        },
+    },
+    retained::flight,
 };
 
-pub(crate) type Failure = poll::Cause;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Context<N>(marker::PhantomData<N>);
 
-impl From<ready::Cause> for Failure {
-    fn from(cause: ready::Cause) -> Self {
-        match cause {
-            ready::Cause::Timeout(span) => Self::Timeout { requested: span },
-            ready::Cause::Wait(errno) => Self::System {
-                operation: Operation::Wait,
-                fault: errno,
-            },
-            ready::Cause::Changes(errno) => Self::System {
-                operation: Operation::Changes,
-                fault: errno,
-            },
-        }
-    }
+impl<N: ready::Source + Source + retry::Source> store::Context for Context<N> {
+    type Slots = files::Slots;
+    type Files = Files<N>;
+    type Read = ReadSlot<N>;
+    type Reads = Registry<N>;
+    type Pending = Pending<N>;
+    type Writes = Writes<N>;
+    type Poll = ReadyPoll<N>;
+    type Pool = Pool<N>;
 }
 
-impl ready::Failure for Failure {
-    type Index = indices::SlotIndex;
-    type Missing = poll::Missing;
-    type Operation = Operation;
-
-    fn revoke(fd: usize, filter: Filter, errno: dope_sys::Errno) -> Self {
-        Self::Revoke {
-            descriptor: fd,
-            filter,
-            errno,
-        }
-    }
-
-    fn backing(error: change::Index<Self::Index>) -> Self {
-        let (index, filter) = error.into_parts();
-        Self::Backing {
-            operation: Operation::Changes,
-            index,
-            filter,
-        }
-    }
-
-    fn missing(op: Operation, cause: poll::Missing) -> Self {
-        Self::Missing {
-            operation: op,
-            cause,
-        }
-    }
-
-    fn system(op: Operation, errno: dope_sys::Errno) -> Self {
-        Self::System {
-            operation: op,
-            fault: errno,
-        }
-    }
+impl<N> store::Exec for Context<N>
+where
+    N: ready::Source + Source + retry::Source + entry::Source + Prepare,
+{
+    type Key = flight::Echo;
+    type Reader = files::Slots;
+    type Writer = files::Slots;
+    type Event = Done<N>;
+    type Send = Data<N>;
+    type Arm<'a>
+        = Reader<'a, N>
+    where
+        Self: 'a;
+    type Retry<'a>
+        = Retry<'a, N>
+    where
+        Self: 'a;
+    type ReadPoll<'a>
+        = <N as Source>::Poll<'a, files::Slots, Receive, Done<N>, ReadyPoll<N>>
+    where
+        Self: 'a;
 }
 
-const _: () = {
-    assert!(mem::size_of::<Failure>() == 3 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Result<(), Failure>>() == mem::size_of::<Failure>());
-};
+impl<N> ready::raw::Decode for Context<N>
+where
+    N: ready::Source + Source + retry::Source + entry::Source + Prepare,
+{
+    unsafe fn decode(raw: usize) -> Decoded<flight::Echo> {
+        if raw == usize::MAX {
+            return Decoded::Shutdown(Interest::Readable);
+        }
+        if raw == usize::MAX - 1 {
+            return Decoded::Shutdown(Interest::Closed);
+        }
+        match <native::Context as host::Context>::read_key(raw as u64) {
+            Some(key) => Decoded::Public(key),
+            None => Decoded::Empty,
+        }
+    }
+
+    const SHUTDOWN: Done<N> = Done::<N>::SHUTDOWN;
+}
+
+pub(crate) mod events;
+pub(in crate::driver::life::native::host) mod file;
+pub(in crate::driver::life::native::host) mod files;

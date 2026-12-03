@@ -10,11 +10,13 @@ use dope_net::{Listen, Transport, link::egress::data};
 use crate::{
     app::{creation, env, receive},
     network::{
-        connection::{egress::exec, pool::change},
+        conn::{egress::exec, pool::change},
         listener::{
-            self, IOV_CAP, config, conn, handler,
+            self, IOV_CAP, config,
+            conn::{self, state},
+            handler,
             runtime::{self, accept},
-            writer::{self, memory},
+            writer::memory,
         },
     },
 };
@@ -37,13 +39,12 @@ where
     pub(super) pool: change::raw::Storage<
         'd,
         ID,
-        writer::Payload<B>,
+        listener::Payload<B>,
         K,
         IOV_CAP,
-        writer::Reserve<M>,
-        conn::state::Control<'d, B, K>,
+        listener::Reserve<M>,
+        state::Control<'d, B, K>,
     >,
-    pub(super) env: crate::Family<(E, ID)>,
     pub(super) owner: marker::PhantomData<fn(&'w ()) -> &'w ()>,
 }
 
@@ -90,7 +91,6 @@ where
             accept,
             writes,
             pool,
-            env,
             owner: _,
         } = self;
         let conns = config.connections();
@@ -102,7 +102,7 @@ where
             retain, bytes, wire, driver,
         )?;
         let base = lifetime.unwrap_or_else(handler::Lifetime::persistent);
-        let times = timing.unwrap_or_default().combine(A::timing(&app));
+        let times = timing.unwrap_or_default().combine(A::TIMING);
         let sched = runtime::Schedule::new();
         let mut route = Owner::try_reserve(driver).map_err(creation::Error::Route)?;
         let bound = match bound {
@@ -133,14 +133,14 @@ where
         // owns the pool through terminal completion before releasing its storage.
         let pool = unsafe { pool.bind(route) };
         Ok(listener::Listener {
-            owner: writer::Owner::try_new::<E::Timing>(pool, writes, base, times)
+            owner: listener::Owner::try_new::<E::Timing>(pool, writes, base, times)
                 .map_err(creation::Error::Heap)?,
             accept,
             bound_addr: addr,
             app,
             receive_authority: recv,
             schedule: sched,
-            env,
+            env: marker::PhantomData,
         })
     }
 }

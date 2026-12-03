@@ -5,7 +5,7 @@ use o3::{depot, depot::arena::linked::fifo::ends};
 
 use crate::{
     core::driver::route::indices,
-    manifold::{client::conn, network::connection::identity},
+    manifold::{client::conn, network::conn::identity},
     net::port::{entry, table},
 };
 

@@ -77,8 +77,8 @@ impl<'d> App<'d> {
             }
             let server = this.server.handler();
             let client = this.client.handler();
-            if server.network.observed.is_complete()
-                && client.network.observed.is_complete()
+            if server.network.is_complete()
+                && client.network.is_complete()
                 && let Some(stop) = client.stop.take()
             {
                 client.finish(stop);

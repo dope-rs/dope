@@ -9,21 +9,21 @@ use dope_sys::{
         create::{self, Create},
     },
 };
-use dope_uring::Uring;
+use dope_uring::Backend;
 use o3::base::num::bounded;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct Token(pub u64);
 
-type Owner = <Uring as Source>::Ring<Token>;
+type Owner = <Backend as Source>::Ring<Token>;
 type Setup =
     create::Error<<Owner as Create>::Setup, <Owner as Create>::Map, <Owner as Create>::Cleanup>;
 pub trait Ring {
     fn try_ring<const SQ: u32, const CQ: u32>(defer: bool) -> Result<Owner, Setup>;
 }
 
-impl Ring for Uring {
+impl Ring for Backend {
     fn try_ring<const SQ: u32, const CQ: u32>(defer: bool) -> Result<Owner, Setup> {
         try_create::<Token, SQ, CQ>(defer)
     }
@@ -31,8 +31,8 @@ impl Ring for Uring {
 
 pub fn try_create<T: complete::raw::Token, const SQ: u32, const CQ: u32>(
     defer: bool,
-) -> Result<<Uring as Source>::Ring<T>, Setup> {
-    <<Uring as Source>::Ring<T> as Create>::new(
+) -> Result<<Backend as Source>::Ring<T>, Setup> {
+    <<Backend as Source>::Ring<T> as Create>::new(
         bounded::raw::U32::<1, { u32::MAX }>::exact::<SQ>(),
         bounded::raw::U32::<1, { u32::MAX }>::exact::<CQ>(),
         defer,

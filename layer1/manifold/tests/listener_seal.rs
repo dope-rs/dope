@@ -11,7 +11,7 @@ use common::manifold::listener::{
     trace::One,
 };
 use dope_core::driver::{
-    life::{self, creation::Attempt},
+    life::{creation::Attempt, domain::Teardown},
     route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
 };
 use dope_manifold::network::wire::Identity;
@@ -23,13 +23,18 @@ use dope_manifold::{
 use dope_net::tcp::Tcp;
 use dope_runtime::{
     executor::{self, drain, session::Completion},
+    random::HashState,
     shutdown,
 };
-use dope_test::{harness::peer::Peer, reclaim::Reports};
+use dope_test::{
+    harness::{observe::Trace, peer::Peer},
+    reclaim::Reports,
+    scope::Run,
+};
 use o3::base::time::Positive;
 
 #[test]
-fn retires_listener_while_existing_connection_drains() {
+fn drains_existing() {
     for per_ip in [None, Some(PerIp::fixed::<4>())] {
         let mut config = One::config();
         config.connections = Capacity::fixed::<4>();
@@ -38,27 +43,25 @@ fn retires_listener_while_existing_connection_drains() {
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         let (source, trigger) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut attempt = Attempt::new();
-        let generation = executor::Build::try_build(source, &mut attempt, settings);
-        generation
+        let build = executor::Build::try_build(source, &mut attempt, settings);
+        build
             .as_ref()
             .map_err(|error| error.kind())
             .expect("create executor");
         {
-            let mut teardown = life::domain::Teardown::default();
+            let mut teardown = Teardown::default();
             executor::enter(
-                generation.ok().expect("executor"),
+                build.ok().expect("executor"),
                 &mut teardown,
                 (),
-                dope_test::scope::Run::new(|_, mut session| {
-                    let hash = dope_runtime::random::HashState::new(
-                        &session.driver(),
-                        listener::Domain::DEFAULT,
-                    );
+                Run::new(|_, mut session| {
+                    let hash = HashState::new(&session.driver(), listener::Domain::DEFAULT);
                     let install =
                         listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                             config, Identity,
                         );
-                    let app = seal::App::default();
+                    let writes = Trace::new();
+                    let app = seal::App::new(&writes);
                     let watch = listener::Watch::new();
                     let prepared = install
                         .prepare::<_, _, _>(hash, &mut session.driver())
@@ -83,16 +86,15 @@ fn retires_listener_while_existing_connection_drains() {
                                         fresh
                                             .set_read_timeout(Some(Duration::from_secs(2)))
                                             .expect("fresh read timeout");
-                                        match fresh.read(&mut byte) {
-                                            Ok(0) => {}
-                                            Err(error)
-                                                if matches!(
-                                                    error.kind(),
-                                                    io::ErrorKind::ConnectionReset
-                                                        | io::ErrorKind::ConnectionAborted
-                                                ) => {}
-                                            other => panic!("sealed backlog must close: {other:?}"),
-                                        }
+                                        let result = fresh.read(&mut byte);
+                                        assert!(
+                                            matches!(&result, Ok(0))
+                                                || matches!(&result, Err(error)
+                                                    if matches!(error.kind(),
+                                                        io::ErrorKind::ConnectionReset
+                                                            | io::ErrorKind::ConnectionAborted)),
+                                            "sealed backlog must close: {result:?}"
+                                        );
                                     }
                                     Err(error) => assert_eq!(
                                         error.kind(),
@@ -123,8 +125,11 @@ fn retires_listener_while_existing_connection_drains() {
                                         },
                                     )
                                     .expect("finish listener");
-                                // Native finish follows cooperative drain before the
-                                // peer waiting for the descriptor's EOF is joined.
+                                let writes = writes.values().expect("output observations");
+                                assert!(
+                                    matches!(&*writes, [Ok(()), Ok(()), Ok(())]),
+                                    "prefix writes: {writes:?}"
+                                );
                                 peer.finish().expect("peer result");
                             },
                         )

@@ -10,7 +10,7 @@ use common::runtime;
 use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::manifold::app::Host;
-use dope::manifold::network::connection::event;
+use dope::manifold::network::conn::event;
 use dope::manifold::network::wire::Identity;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;

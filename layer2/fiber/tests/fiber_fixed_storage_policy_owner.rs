@@ -1,27 +1,28 @@
+use o3::base::num::Epoch;
 use dope::core::driver::schedule::clock::Sample;
-use dope_test::reclaim::Events;
 use dope::core::executor::Build as _;
+use dope_test::reclaim::Events;
 use o3::{base::cell::region, depot::capacity::Count};
 use std::task::Poll;
 use std::{cell::Cell, num, pin, rc::Rc, time::Instant};
 
 use dope::core::driver::{
-    settings::Config,
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::ready::task::owner::{
         Capacity, Owner,
         Scope::{Any, Exact},
     },
+    settings::Config,
 };
 use dope::core::executor::task::{
     Ready,
     context::wake::RootWaker,
     storage::{
+        Scope,
         fixed::{
             local::Removal,
-            schedule::{Storage, queue::Wake, result::Selection},
+            schedule::{Pool, queue::Wake, result::Selection},
         },
-        scope::Scope,
     },
 };
 use dope_test::alloc::{self, Tracker};
@@ -47,9 +48,7 @@ fn scope_keeps_foreign() {
             &mut reports,
             |(), _, core| {
                 let (_, context, schedule) = core.split();
-                let turn = schedule.begin_at(Sample::new(
-                    Instant::now(),
-                ));
+                let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
                 let view = driver.driver_ref();
                 let targets = view.targets::<KeyTag<0>>();
@@ -58,7 +57,7 @@ fn scope_keeps_foreign() {
                     .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
                     .expect("ready slot allocation failed");
                 let parent = RootWaker::from(ready.target());
-                let plane = Storage::<'_, Ready<u8>, (), u8, Tasks>::try_owned(
+                let plane = Pool::<'_, Ready<u8>, (), u8, Tasks>::try_owned(
                     Count::new(4),
                     Capacity::new(num::NonZero::<u32>::MIN.saturating_add(1)),
                 );
@@ -170,9 +169,7 @@ fn phase_defers_self_wakes() {
             &mut reports,
             |(), _, core| {
                 let (_, context, schedule) = core.split();
-                let turn = schedule.begin_at(Sample::new(
-                    Instant::now(),
-                ));
+                let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
                 let view = driver.driver_ref();
                 let targets = view.targets::<KeyTag<0>>();
@@ -181,7 +178,7 @@ fn phase_defers_self_wakes() {
                     .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
                     .expect("ready slot allocation failed");
                 let parent = RootWaker::from(ready.target());
-                let plane = Storage::<'_, SelfWake, (), u8, Tasks>::try_owned(
+                let plane = Pool::<'_, SelfWake, (), u8, Tasks>::try_owned(
                     Count::new(2),
                     Capacity::new(num::NonZero::<u32>::MIN),
                 )
@@ -253,9 +250,7 @@ fn ingress_uses_work() {
             &mut reports,
             |(), _, core| {
                 let (_, context, schedule) = core.split();
-                let turn = schedule.begin_at(Sample::new(
-                    Instant::now(),
-                ));
+                let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
                 let view = driver.driver_ref();
                 let root = view
@@ -266,7 +261,7 @@ fn ingress_uses_work() {
                             .dispatch(),
                     )
                     .expect("ready slot");
-                let plane = Storage::<'_, WakeProbe<'_>, (), usize, Tasks>::try_owned(
+                let plane = Pool::<'_, WakeProbe<'_>, (), usize, Tasks>::try_owned(
                     Count::new(3),
                     Capacity::new(num::NonZero::new(3).expect("owner count")),
                 )

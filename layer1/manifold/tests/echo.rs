@@ -1,5 +1,5 @@
 use dope_core::io::transfer;
-use dope_manifold::network::connection::egress;
+use dope_manifold::network::conn::egress;
 use dope_net::link::egress::data;
 use dope_net::link::egress::data::raw::Payload as _;
 use o3::buffer::{self, resident, storage};

@@ -22,11 +22,14 @@ use dope_core::executor;
 use dope_manifold::network::wire::{Identity, receive::discard};
 use dope_manifold::{
     app::{env::Bundle, receive},
-    network::listener::{self, handler::Application},
+    network::listener::{
+        self,
+        handler::{Application, Timing},
+    },
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
-use dope_test::fibers::{self, Run, Wait};
+use dope_test::fibers::{self, Run};
 use dope_test::harness::{
     GUARD,
     peer::{self, Peer},
@@ -64,7 +67,7 @@ fn payload_modes() {
         let (wait, reply, closed) = outcome
             .expect("application executed")
             .expect("spawn payload peer");
-        assert_eq!(wait.expect("drive progress"), Wait::Reached);
+        wait.expect("drive progress");
         assert_eq!(
             reply.expect("finish client peer").expect("client peer"),
             PAYLOAD
@@ -86,7 +89,7 @@ fn run<I, F: for<'a> Fn(Event<'a>)>(
         Option<
             Result<
                 (
-                    Result<Wait, Run>,
+                    Result<(), Run>,
                     Result<Result<Vec<u8>, peer::Exchange>, peer::Finish>,
                     u32,
                 ),
@@ -149,7 +152,12 @@ fn partial_prefix_finishes() {
         let dropped = Cell::new(0);
         let closed = Gate::new();
         let retired = Gate::new();
-        let setup = Listener::<receive::Coupled>::new::<4>(Default::default());
+        let mut setup = Listener::<receive::Coupled>::new::<4>(Default::default());
+        setup.timing = if timeout {
+            Timing::Timeout(Duration::from_millis(100))
+        } else {
+            Timing::Disabled
+        };
         let (logic, wiring) = (
             Discard {
                 gate: closed.clone(),
@@ -205,10 +213,7 @@ fn partial_prefix_finishes() {
                                 Ok((released, trailing))
                             },
                             |peer| {
-                                assert_eq!(
-                                    fibers::TEST.try_wait(case, &retired, 1).expect("retirement"),
-                                    Wait::Reached,
-                                );
+                                fibers::TEST.try_wait(case, &retired, 1).expect("retirement");
                                 let (released, trailing) = peer
                                     .finish()
                                     .expect("finish prefix peer")

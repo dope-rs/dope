@@ -1,3 +1,4 @@
+use engine::core::dope_sys::io::reactor::event::Report;
 use engine::core::io::event::Dispatch;
 use std::{
     cell::Cell,
@@ -8,8 +9,12 @@ use std::{
 };
 
 use engine::core::{
-    driver::{self, life, route::Identity, schedule, settings},
-    executor, io,
+    driver::{
+        life::{self, finish},
+        route::{self, Identity, kind},
+        schedule, settings,
+    },
+    executor,
 };
 
 #[derive(Default)]
@@ -57,7 +62,7 @@ unsafe impl<'d, ID: Identity, M> executor::raw::App<'d> for Counter<ID, M> {
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -68,7 +73,7 @@ unsafe impl<'d, ID: Identity, M> executor::raw::App<'d> for Counter<ID, M> {
     fn shutdown(
         app: Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         let calls = &app.as_ref().get_ref().calls.shutdown;
         calls.set(calls.get() + 1);
@@ -77,7 +82,7 @@ unsafe impl<'d, ID: Identity, M> executor::raw::App<'d> for Counter<ID, M> {
     fn finish(
         app: Pin<&mut Self>,
         _: life::Install<'_, 'd>,
-        _: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        _: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         let calls = &app.as_ref().get_ref().calls.finish;
         calls.set(calls.get() + 1);
@@ -87,22 +92,22 @@ unsafe impl<'d, ID: Identity, M> executor::raw::App<'d> for Counter<ID, M> {
         _: Pin<&mut Self>,
         _: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         ops::ControlFlow::Continue(())
     }
 
     unsafe fn activate<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        _: driver::route::Erased<'d, driver::route::kind::Any>,
+        _: route::Erased<'d, kind::Any>,
         _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ops::ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
         let calls = &app.as_ref().get_ref().calls.activate;
         calls.set(calls.get() + 1);
-        true
+        ops::ControlFlow::Break(())
     }
 }

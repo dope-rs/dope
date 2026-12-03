@@ -12,11 +12,14 @@ use dope::manifold::client::session;
 use dope::manifold::network::client::topology::plan::{Layout, Spec};
 use dope::manifold::network::datagram::{plan, send};
 use dope::manifold::network::wire;
-use dope::manifold::service::{bindings, health, sync};
+use dope::manifold::service::{bindings::failures, health, sync};
 use dope::manifold::timing;
-use dope::net::tcp;
+use dope::net::{link::egress, tcp};
 use dope::runtime::random;
-use o3::{alloc, buffer::pool};
+use o3::{
+    alloc,
+    buffer::pool::{self, Pool, Width, owners::Plain, state::Uninit},
+};
 use session::ingress;
 
 use crate::{
@@ -33,10 +36,10 @@ pub enum Prepare {
     Datagram(manifold::ConfigError),
     Stream(errors::Claim),
     Egress {
-        required_entries: dope::net::link::egress::Entries,
-        available_entries: dope::net::link::egress::Entries,
-        required_resident: dope::net::link::egress::Resident,
-        available_resident: dope::net::link::egress::Resident,
+        required_entries: egress::Entries,
+        available_entries: egress::Entries,
+        required_resident: egress::Resident,
+        available_resident: egress::Resident,
     },
     Allocation(alloc::Exhausted),
     BufferLayout(pool::LayoutError),
@@ -52,10 +55,10 @@ pub struct Plan<
     R,
 > {
     report: R,
-    packets: udp::Pool,
+    packets: Pool<Uninit, Plain<Width<{ frames::MAX_QUERY_BYTES }>>>,
     datagram: plan::Plan<DatagramTag, send::Sourced>,
     stream: Layout<StreamTag, 1>,
-    egress: dope::net::link::egress::Config,
+    egress: egress::Config,
 }
 
 impl<
@@ -64,10 +67,10 @@ impl<
     const OUTBOUND: usize,
     const LANES: usize,
     const ADDRESSES: usize,
-    R: Report,
+    R,
 > Plan<DatagramTag, StreamTag, OUTBOUND, LANES, ADDRESSES, R>
 {
-    pub fn new(egress: dope::net::link::egress::Config, report: R) -> Result<Self, Prepare> {
+    pub fn new(egress: egress::Config, report: R) -> Result<Self, Prepare> {
         let bytes = OUTBOUND
             .checked_mul(frames::MAX_QUERY_BYTES)
             .ok_or(Prepare::Config(config::Error::OutboundBytes {
@@ -75,12 +78,12 @@ impl<
                 per_query: frames::MAX_QUERY_BYTES,
             }))?;
         let config = plan::Config::new(OUTBOUND, bytes, OUTBOUND).map_err(Prepare::Datagram)?;
-        let layout = pool::Width::new(OUTBOUND).map_err(Prepare::BufferLayout)?;
+        let layout = Width::new(OUTBOUND).map_err(Prepare::BufferLayout)?;
         let datagram = plan::Plan::new(config);
         let stream = Layout::new(1).map_err(Prepare::Stream)?;
-        const ENTRIES: dope::net::link::egress::Entries = dope::net::link::egress::Entries::new(1);
-        const RESIDENT: dope::net::link::egress::Resident =
-            dope::net::link::egress::Resident::new(frames::MAX_STREAM_FRAME_BYTES as u32);
+        const ENTRIES: egress::Entries = egress::Entries::new(1);
+        const RESIDENT: egress::Resident =
+            egress::Resident::new(frames::MAX_STREAM_FRAME_BYTES as u32);
         let entries = egress.entries();
         let resident = egress.bytes();
         if entries < ENTRIES || resident < RESIDENT {
@@ -91,7 +94,7 @@ impl<
                 available_resident: resident,
             });
         }
-        let packets = udp::Pool::try_from(layout).map_err(Prepare::Allocation)?;
+        let packets = Pool::try_from(layout).map_err(Prepare::Allocation)?;
         Ok(Self {
             report,
             packets,
@@ -111,6 +114,7 @@ impl<
     >
     where
         StreamTag: 'd,
+        R: Report,
     {
         let config = &storage.queries.config;
         let stream = self.stream.into_plan(
@@ -143,7 +147,7 @@ impl<
             _, _, _, _, sync::Replace, index::Server,
             env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
             { config::MAX_SERVERS },
-        >(limits, bindings::failures::Root, logic, set, peers, driver)?;
+        >(limits, failures::Root, logic, set, peers, driver)?;
         Ok(crate::Resolver { datagram, stream })
     }
 }
@@ -170,10 +174,10 @@ const _: () = {
     assert!(
         mem::size_of::<Plan<KeyTag<0>, KeyTag<1>, 1, 1, 1, fn(ReceiveError)>>()
             == mem::size_of::<(
-                udp::Pool,
+                Pool<Uninit, Plain<Width<{ frames::MAX_QUERY_BYTES }>>>,
                 plan::Plan<KeyTag<0>, send::Sourced>,
                 Layout<KeyTag<1>, 1>,
-                dope::net::link::egress::Config,
+                egress::Config,
                 fn(ReceiveError)
             )>()
     );

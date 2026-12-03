@@ -158,7 +158,7 @@ impl QueueIndex for identity::Identity<'_> {
 
 impl QueueIndex for identity::Identity<'_, handles::OutboundSlot> {
     fn queue_index(&self) -> DynamicIndex {
-        descriptor((*self).slot().physical().into())
+        descriptor(handles::PhysicalSlot::from((*self).slot()).into())
     }
 }
 
@@ -170,7 +170,7 @@ impl QueueIndex for handles::Accepted {
 
 impl QueueIndex for handles::OutboundSlot {
     fn queue_index(&self) -> DynamicIndex {
-        descriptor((*self).physical().into())
+        descriptor(handles::PhysicalSlot::from(*self).into())
     }
 }
 

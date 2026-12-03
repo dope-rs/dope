@@ -4,10 +4,10 @@ use std::{convert, pin::Pin};
 
 use dope_core::{
     driver::{self, route::Identity},
-    random::Seed,
+    driver::Seed,
 };
-use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_manifold::network::conn::egress;
+use dope_manifold::network::conn::slot::types::CloseGate;
 use dope_manifold::{
     app::receive::{self, Outcome},
     network::listener::{
@@ -55,13 +55,13 @@ impl App {
         let body = storage::Shared::<resident::State<'_>>::from(&BODY[..]);
         let measure = Tracker::begin();
         let mut output_slot = std::mem::MaybeUninit::uninit();
-        let result = match conn.try_output(driver, &mut output_slot) {
+        let result = match write::raw::Output::try_new(&mut conn, driver, &mut output_slot) {
             Ok(mut output) => {
                 let mut prefix = output.get_mut().header();
                 *state = State::Done;
                 prefix.write_byte(b'R').unwrap();
-                write::Output::try_publish(
-                    write::Output::stage(output, body),
+                write::raw::Output::try_publish(
+                    write::raw::Output::stage(output, body),
                     (),
                     write::End::Close,
                 )
@@ -108,7 +108,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
         _: &mut State,
         conn: conn::Ctx<'_, 'w, 'd, ID, wire::Identity, Output<'d>, (), Mode>,
     ) -> Outcome {
-        conn.wake_target().wake();
+        conn.control().wake_target().wake();
         Outcome::Continue
     }
 

@@ -1,10 +1,15 @@
+use dope_sys::io::reactor::event::{Entry, kind};
+use o3::mem::slot;
 use std::{mem, num::NonZero, time};
 
-use dope_sys::io::socket::option::{Kind, Value};
+use dope_sys::{
+    engine::admit,
+    io::socket::option::{Kind, Value},
+};
 
 use crate::{
-    driver,
-    driver::{life::native::request, retained::flight, route, route::kind},
+    Backend, Errno,
+    driver::{self, life::native::host::Host, retained::flight, route},
     io::{fd::handles, socket::pending},
 };
 
@@ -104,12 +109,12 @@ impl Default for Set {
 }
 
 /// Result of submitting a strongly ordered socket-tuning plan.
-pub enum Tuning<'d> {
+pub enum Tuning<'d, P = pending::raw::Owner<'d, kind::Tuning>> {
     /// All options were applied synchronously.
     Applied(handles::Descriptor<'d>),
     /// The descriptor and its exact completion/cancellation authority remain
     /// indivisible until the operation resolves.
-    Pending(pending::Tuning<'d>),
+    Pending(P),
 }
 
 impl Set {
@@ -237,50 +242,63 @@ const _: () = {
 };
 
 impl<'d> Tuning<'d> {
+    pub fn complete<'slot>(
+        owner: slot::Occupied<'slot, pending::raw::Owner<'d, kind::Tuning>>,
+        done: &Entry<flight::Complete<'d>, kind::Tuning, Result<u32, Errno>>,
+    ) -> Result<
+        (
+            slot::Occupied<'slot, handles::Descriptor<'d>>,
+            Result<(), Errno>,
+        ),
+        slot::Occupied<'slot, pending::raw::Owner<'d, kind::Tuning>>,
+    > {
+        let (fd, result) = pending::raw::Owner::complete(owner, done)?;
+        Ok((fd, result.and(Ok(()))))
+    }
+
     pub fn try_new<Tag: route::Tag + route::Select<kind::Tuning>>(
         driver: &mut driver::Local<'d>,
-        _slots: &flight::Slots<'d, Tag>,
-        _target: route::Target<'d, Tag>,
+        slots: &flight::raw::Slots<'d, Tag>,
+        target: route::Target<'d, Tag>,
         fd: handles::Descriptor<'d>,
         opts: Set,
     ) -> Result<Self, pending::Rejection<'d>> {
-        #[cfg(target_os = "linux")]
-        {
-            let Some(options) = opts.non_empty() else {
-                return Ok(Self::Applied(fd));
-            };
-            // SAFETY: the affine descriptor and typed route retain this driver's
-            // native slot, including its tuning state, until terminal completion.
-            let admitted = unsafe {
-                request::submit_options(
-                    driver,
-                    _slots,
-                    _target.operation::<kind::Tuning>(),
-                    &fd,
-                    options,
-                    None,
-                )
-            };
-            match admitted {
-                Ok(flight) => Ok(Self::Pending(pending::Tuning::new(fd, flight, ()))),
-                Err(cause) => Err(pending::Rejection::new(fd, cause)),
-            }
+        let slot = fd.slot();
+        // SAFETY: these exact driver-branded owners retain the native slot and
+        // flight until terminal completion; native admission cannot reenter slots.
+        unsafe {
+            admit::raw::Socket::<Host<Backend>, MAX_STREAM_OPTIONS>::tune(
+                &mut *driver.backend,
+                (slots, target.operation::<kind::Tuning>()),
+                (fd, driver.driver.brand),
+                slot,
+                opts.non_empty().map(NonEmpty::split),
+                &mut driver.retry,
+            )
         }
-        #[cfg(target_os = "macos")]
-        {
-            use dope_sys::io::{
-                reactor::ready::{Backend as _, store::State as _},
-                request::Source,
-            };
-            let slot = <crate::Backend as Source<request::Context>>::target(fd.slot());
-            match driver
-                .backend
-                .state()
-                .set(slot, opts.non_empty().map(kinds::Cursor::from))
-            {
-                Ok(()) => Ok(Self::Applied(fd)),
-                Err(cause) => Err(pending::Rejection::new(fd, pending::Cause::Option(cause))),
-            }
-        }
+    }
+}
+
+impl<'d> From<(handles::Descriptor<'d>, driver::Invariant<'d>)> for Tuning<'d> {
+    fn from((fd, _): (handles::Descriptor<'d>, driver::Invariant<'d>)) -> Self {
+        Self::Applied(fd)
+    }
+}
+
+impl<'d, P>
+    From<(
+        (handles::Descriptor<'d>, driver::Invariant<'d>),
+        flight::Flight<'d, kind::Tuning>,
+        P,
+    )> for Tuning<'d, pending::raw::Owner<'d, kind::Tuning, P>>
+{
+    fn from(
+        ((fd, _), flight, permit): (
+            (handles::Descriptor<'d>, driver::Invariant<'d>),
+            flight::Flight<'d, kind::Tuning>,
+            P,
+        ),
+    ) -> Self {
+        Self::Pending(pending::raw::Owner::new(fd, flight, permit))
     }
 }

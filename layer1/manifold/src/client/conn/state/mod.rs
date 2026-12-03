@@ -8,7 +8,7 @@ use crate::{
         conn::{self, closing},
     },
     network::{
-        connection::{pool, slot::transmit},
+        conn::{pool, slot::transmit},
         wire,
     },
 };

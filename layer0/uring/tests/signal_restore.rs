@@ -1,7 +1,7 @@
 use std::{mem::MaybeUninit, ptr};
 
 use dope_sys::thread::{Thread, signal::raw::Receiver as _};
-use dope_uring::Uring;
+use dope_uring::Backend;
 
 #[test]
 fn restores_mask() {
@@ -13,7 +13,7 @@ fn restores_mask() {
     );
     // SAFETY: this executable has one SIGTERM policy owner, sends no signals,
     // and starts no workers inheriting the acquired policy.
-    let receiver = unsafe { <Uring as Thread>::Receiver::try_new() }.expect("signal receiver");
+    let receiver = unsafe { <Backend as Thread>::Receiver::try_new() }.expect("signal receiver");
     let mut blocked = MaybeUninit::<libc::sigset_t>::uninit();
     // SAFETY: null input queries the acquired mask into writable storage.
     assert_eq!(

@@ -97,12 +97,16 @@ impl<'d> Timer<'d> {
         self.command(|mut cmd| {
             let Some(first) = cmd.due(now) else { return };
             let mut budget = quota::Lease::<Tag>::reserve_all(ledger);
-            let Some(mut take) = budget.take() else { return };
+            let Some(mut take) = budget.take() else {
+                return;
+            };
             let mut minimum = first;
             loop {
                 take.commit();
                 minimum.fire().resident().wake_once(self.driver);
-                let Some(next_take) = budget.take() else { break };
+                let Some(next_take) = budget.take() else {
+                    break;
+                };
                 let Some(next) = cmd.due(now) else { break };
                 take = next_take;
                 minimum = next;
@@ -198,9 +202,10 @@ impl<'d> Alarm<'d> {
         target: wake::Waker<'d>,
         start: impl FnOnce() -> Option<time::Instant>,
     ) -> task::Poll<()> {
-        self.lease.sink().0.command(|mut cmd| {
-            cmd.poll_alarm(self.lease.item(), now.into_raw(), &target, start)
-        })
+        self.lease
+            .sink()
+            .0
+            .command(|mut cmd| cmd.poll_alarm(self.lease.item(), now.into_raw(), &target, start))
     }
 
     pub fn clear(&self) {

@@ -1,14 +1,15 @@
-use std::{iter, mem, num};
+use std::{iter, num};
 
 use dope_core::{
     driver,
     driver::{
-        route::{Epoch, Identity, KeyTag, Operation, Target, indices::SlotIndex},
+        route::{Identity, KeyTag, Operation, Target, indices::SlotIndex},
         schedule::app,
         settings,
         settings::demands::Schedule,
     },
 };
+use o3::base::{marker::ThreadBound, num::Epoch};
 use settings::demands::{Overflow, slots};
 
 pub const ROUTE: u8 = 7;
@@ -19,9 +20,7 @@ pub trait Stamp {
 
 impl Stamp for num::NonZero<u64> {
     fn epoch(self) -> Epoch {
-        // SAFETY: Epoch is transparent over NonZero<u64> and a ThreadBound ZST;
-        // every nonzero stamp is valid, including the terminal generation.
-        unsafe { mem::transmute(self) }
+        Epoch::new(self, ThreadBound::NEW)
     }
 }
 

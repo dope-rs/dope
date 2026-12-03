@@ -6,7 +6,7 @@ use dope_sys::{
 };
 use o3::base::marker::ThreadBound;
 
-use crate::Uring;
+use crate::Backend;
 
 #[derive(Debug)]
 pub struct Receiver {
@@ -48,7 +48,7 @@ impl signal::raw::Receiver for Receiver {
         // SAFETY: mask contains the termination signals and -1 requests a new descriptor.
         let raw = unsafe { libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
         // SAFETY: signalfd returns a fresh descriptor or -1 with unchanged errno.
-        let fd = unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Uring, Errno>(raw) }
+        let fd = unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Backend, Errno>(raw) }
             .map_err(Acquire::SignalFd)?;
         let mut previous = mem::MaybeUninit::<libc::sigset_t>::uninit();
         // SAFETY: mask is initialized and previous is writable for one set.
@@ -78,14 +78,14 @@ impl signal::raw::Receiver for Receiver {
                 )
             };
             // SAFETY: read just returned on this thread; `ssize_t` and `c_long`
-            // are the same native signed word, pinned by `Uring::status`, and one
+            // are the same native signed word, pinned by `Backend::status`, and one
             // signalfd read fills exactly the retained siginfo ABI.
             const SIZE: libc::c_int = mem::size_of::<libc::signalfd_siginfo>() as libc::c_int;
-            let status = unsafe { Uring::status(len as libc::c_long) };
+            let status = unsafe { Backend::status(len as libc::c_long) };
             // SAFETY: one signalfd read of the retained siginfo returns exactly SIZE or -1.
             let exact = unsafe { status.admit_exact::<SIZE>() };
             // SAFETY: the read above just returned on this thread.
-            match unsafe { exact.try_admit::<Uring, Errno>() } {
+            match unsafe { exact.try_admit::<Backend, Errno>() } {
                 Ok(()) => return Ok(()),
                 Err(fault) if fault.is_intr() => continue,
                 Err(fault) => return Err(fault),

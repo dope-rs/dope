@@ -1,5 +1,6 @@
+use o3::base::num::Epoch;
 use dope::core::executor::Build as _;
-use dope::core::executor::task::{Ready, context::wake::RootWaker, storage::scope::Scope};
+use dope::core::executor::task::{Ready, context::wake::RootWaker, storage::Scope};
 use dope_test::alloc;
 use std::task::Poll;
 
@@ -9,23 +10,24 @@ pub mod common;
 use std::{mem, num::NonZero, pin, time::Instant};
 
 use dope::core::driver::{
-    settings::Config,
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::{
         clock::Sample,
         ready::task::owner::{Capacity, Generation, Lane, Owner, Scope::Exact},
     },
+    settings::Config,
 };
-use dope::core::executor::task::{
-    storage::fixed::{
-        local::Removal,
-        schedule::{Storage, result::Selection},
-    },
+use dope::core::executor::task::storage::fixed::{
+    local::Removal,
+    schedule::{Pool, result::Selection},
 };
 use dope_test::{alloc::Tracker, reclaim::Events};
 use o3::{base::cell::region, depot::capacity::Count};
 
-use crate::common::storage::policies::{self, owner::{self, Stamp}};
+use crate::common::storage::policies::{
+    self,
+    owner::{self, Stamp},
+};
 
 #[global_allocator]
 static ALLOCATOR: alloc::Tracker = Tracker::new();
@@ -52,7 +54,7 @@ fn drop_requeues_task() {
                         .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
                     let ready = ready.expect("ready slot allocation failed");
                     let parent = RootWaker::from(ready.target());
-                    let pool = Storage::<'_, Ready<()>, (), u8, owner::Tasks>::try_owned(
+                    let pool = Pool::<'_, Ready<()>, (), u8, owner::Tasks>::try_owned(
                         Count::new(1),
                         Capacity::new(NonZero::<u32>::MIN),
                     );
@@ -78,16 +80,14 @@ fn drop_requeues_task() {
                                     Selection::Idle | Selection::Yielded => false,
                                 }
                             );
-                            let selected = match plane
-                                .as_mut()
-                                .select(Exact(owner), turn.turn().app())
-                            {
-                                Selection::Ready(mut admitted) => {
-                                    assert_eq!(admitted.target(), 7);
-                                    Some(policies::poll(admitted, &mut *driver))
-                                }
-                                Selection::Idle | Selection::Yielded => None,
-                            };
+                            let selected =
+                                match plane.as_mut().select(Exact(owner), turn.turn().app()) {
+                                    Selection::Ready(mut admitted) => {
+                                        assert_eq!(admitted.target(), 7);
+                                        Some(policies::poll(admitted, &mut *driver))
+                                    }
+                                    Selection::Idle | Selection::Yielded => None,
+                                };
                             assert!(match selected {
                                 Some(outcome) => {
                                     plane.as_mut().wake(Exact(owner));
@@ -134,7 +134,7 @@ fn forgotten_keeps_order() {
                         .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
                         .expect("ready slot");
                     let parent = RootWaker::from(ready.target());
-                    let pool = Storage::<'_, Ready<()>, (), u8, owner::Tasks>::try_owned(
+                    let pool = Pool::<'_, Ready<()>, (), u8, owner::Tasks>::try_owned(
                         Count::new(3),
                         Capacity::new(NonZero::<u32>::MIN),
                     )
@@ -177,10 +177,7 @@ fn forgotten_keeps_order() {
                                     match plane.as_mut().select(Exact(owner), turn.turn().app()) {
                                         Selection::Ready(mut selected) => {
                                             assert_eq!(selected.target(), expected);
-                                            Some(policies::poll(
-                                                selected,
-                                                &mut *driver,
-                                            ))
+                                            Some(policies::poll(selected, &mut *driver))
                                         }
                                         Selection::Idle | Selection::Yielded => None,
                                     };

@@ -2,18 +2,22 @@ use std::{cell, mem};
 
 use o3::{
     alloc,
-    base::{marker::ThreadBound, num::{self, Step}},
+    base::{
+        marker::ThreadBound,
+        num::{self, Step},
+    },
 };
 
 use crate::{
     driver::{
         route,
-        route::{indices, table},
+        route::{indices, indices::SlotIndex, table},
     },
     io::fd::{domain::Index, handles, states},
 };
 
 pub(super) mod retire;
+use retire::Retirement;
 
 const STATE_BITS: u32 = 3;
 const PHASE_BITS: u32 = 2;
@@ -27,14 +31,14 @@ const LIFECYCLE_SHIFT: u32 = route::AUX_SHIFT + STATE_BITS;
 const LIFECYCLE_MASK: u64 = (u16::MAX as u64) << LIFECYCLE_SHIFT;
 const EXHAUSTED_SHIFT: u32 = LIFECYCLE_SHIFT + u16::BITS;
 const EXHAUSTED_MASK: u64 = 1_u64 << EXHAUSTED_SHIFT;
-const INFLIGHT_MASK: u64 = EXHAUSTED_MASK << 1;
-const SIDE_MASK: u64 = INFLIGHT_MASK << 1;
-const BOUND_MASK: u64 = SIDE_MASK << 1;
-const RETIREMENT_MASK: u64 = INFLIGHT_MASK | SIDE_MASK | BOUND_MASK;
+pub(super) const INFLIGHT_MASK: u64 = EXHAUSTED_MASK << 1;
+pub(super) const SIDE_MASK: u64 = INFLIGHT_MASK << 1;
+pub(super) const BOUND_MASK: u64 = SIDE_MASK << 1;
+pub(super) const RETIREMENT_MASK: u64 = INFLIGHT_MASK | SIDE_MASK | BOUND_MASK;
 const TARGET_WORDS: usize = 2;
 
 const LINK_BITS: u32 = route::SLOT_BITS + 1;
-const LINK_MASK: u64 = (1_u64 << LINK_BITS) - 1;
+pub(super) const LINK_MASK: u64 = (1_u64 << LINK_BITS) - 1;
 const EMPTY_LINK: u32 = 1_u32 << route::SLOT_BITS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,27 +50,27 @@ pub(in crate::io::fd::domain) enum Phase {
     Quiescent,
 }
 
-pub(super) struct Store {
+pub(in crate::io::fd) struct Store {
     storage: Box<[cell::Cell<u64>]>,
-    pending: Queue,
-    inflight: cell::Cell<Inflight>,
+    pub(super) pending: Queue,
+    pub(super) inflight: cell::Cell<Inflight>,
     thread: ThreadBound,
 }
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-struct Inflight(u32);
+pub(super) struct Inflight(u32);
 
-struct Entry<'a> {
-    words: Words<'a>,
-    generation: Counter<'a>,
+pub(super) struct Entry<'a> {
+    pub(super) words: Words<'a>,
+    pub(super) generation: Counter<'a>,
 }
 
-pub(super) struct Lifecycle<'a> {
+pub(in crate::io::fd) struct Lifecycle<'a> {
     meta: &'a cell::Cell<u64>,
 }
 
-struct Queue {
+pub(super) struct Queue {
     state: cell::Cell<QueueState>,
 }
 
@@ -84,19 +88,19 @@ pub(super) enum Side {
 }
 
 #[derive(Clone, Copy)]
-struct Counter<'a> {
+pub(super) struct Counter<'a> {
     word: &'a cell::Cell<u64>,
 }
 
 impl Phase {
     /// The native table retains a quarantined descriptor without a host lease.
-    const QUARANTINED: Self = Self::Quiescent;
+    pub(super) const QUARANTINED: Self = Self::Quiescent;
 
     const fn can_claim(self, lease: bool, spent: bool) -> bool {
         !lease && !spent && matches!(self, Self::Ready | Self::InFlight)
     }
 
-    const fn is_inflight(self) -> bool {
+    pub(super) const fn is_inflight(self) -> bool {
         matches!(self, Self::InFlight)
     }
 
@@ -175,7 +179,7 @@ impl Store {
         entry.dispatch()
     }
 
-    pub(super) fn lifecycle(&self, slot: handles::PhysicalSlot) -> Lifecycle<'_> {
+    pub(in crate::io::fd) fn lifecycle(&self, slot: handles::PhysicalSlot) -> Lifecycle<'_> {
         let entry = self.at(Bound::slot(slot));
         Lifecycle {
             meta: entry.words.meta(),
@@ -209,12 +213,12 @@ impl Store {
             .then_some(entry)
     }
 
-    fn entry(&self, index: indices::SlotIndex) -> Option<Entry<'_>> {
+    pub(super) fn entry(&self, index: indices::SlotIndex) -> Option<Entry<'_>> {
         let bound = Bound::try_new(index, self.capacity())?;
         Some(self.at(bound))
     }
 
-    fn at(&self, bound: Bound) -> Entry<'_> {
+    pub(super) fn at(&self, bound: Bound) -> Entry<'_> {
         let capacity = self.capacity();
         let [meta, data, word] = bound.cells(&self.storage, capacity);
         Entry {
@@ -229,33 +233,33 @@ impl Store {
 }
 
 impl Entry<'_> {
-    fn phase(&self) -> Phase {
+    pub(super) fn phase(&self) -> Phase {
         let raw = ((self.words.meta().get() & PHASE_MASK) >> route::AUX_SHIFT) as u8;
         Phase::from_bits(raw & 1 != 0, raw & 2 != 0)
     }
 
-    fn has_lease(&self) -> bool {
+    pub(super) fn has_lease(&self) -> bool {
         self.words.meta().get() & LEASE_MASK != 0
     }
 
-    fn set_phase(&self, phase: Phase) {
+    pub(super) fn set_phase(&self, phase: Phase) {
         let meta = self.words.meta().get() & !PHASE_MASK;
         self.words
             .meta()
             .set(meta | (u64::from(phase as u8) << route::AUX_SHIFT));
     }
 
-    fn set_status(&self, phase: Phase, lease: bool) {
+    pub(super) fn set_status(&self, phase: Phase, lease: bool) {
         let meta = self.words.meta().get() & !STATE_MASK;
         let state = u64::from(phase as u8) | (u64::from(lease) << PHASE_BITS);
         self.words.meta().set(meta | (state << route::AUX_SHIFT));
     }
 
-    fn is_exhausted(&self) -> bool {
+    pub(super) fn is_exhausted(&self) -> bool {
         self.words.meta().get() & EXHAUSTED_MASK != 0
     }
 
-    fn advance(&self) {
+    pub(super) fn advance(&self) {
         match self.generation.get().next() {
             Some(next) => self.generation.set(next),
             None => self
@@ -265,7 +269,7 @@ impl Entry<'_> {
         }
     }
 
-    fn retired(&self) -> Option<num::Generation> {
+    pub(super) fn retired(&self) -> Option<num::Generation> {
         if self.is_exhausted() {
             Some(self.generation.get())
         } else {
@@ -275,7 +279,7 @@ impl Entry<'_> {
         }
     }
 
-    fn recycle(&self) {
+    pub(super) fn recycle(&self) {
         self.set_status(Phase::Ready, false);
     }
 
@@ -297,7 +301,7 @@ impl Entry<'_> {
 impl Inflight {
     const EMPTY: Self = Self(0);
 
-    fn submit(self) -> Self {
+    pub(super) fn submit(self) -> Self {
         Self(self.0.wrapping_add(1))
     }
 
@@ -305,7 +309,7 @@ impl Inflight {
         Self(self.0.wrapping_sub(1))
     }
 
-    const fn is_empty(self) -> bool {
+    pub(super) const fn is_empty(self) -> bool {
         self.0 == 0
     }
 }
@@ -342,7 +346,7 @@ impl Queue {
         Some((head, side))
     }
 
-    fn commit(&self, side: Side, next: u32) {
+    pub(super) fn commit(&self, side: Side, next: u32) {
         let mut state = self.state.get();
         let head = if next == EMPTY_LINK {
             state.draining = None;
@@ -376,12 +380,12 @@ impl Lifecycle<'_> {
         self.meta.get() & EXHAUSTED_MASK != 0
     }
 
-    pub(super) fn get(&self) -> states::SlotState {
+    pub(in crate::io::fd) fn get(&self) -> states::SlotState {
         let raw = (self.meta.get() & LIFECYCLE_MASK) >> LIFECYCLE_SHIFT;
         states::SlotState::from_raw(raw as u16)
     }
 
-    pub(super) fn set(&self, state: states::SlotState) {
+    pub(in crate::io::fd) fn set(&self, state: states::SlotState) {
         let meta = self.meta.get() & !LIFECYCLE_MASK;
         self.meta
             .set(meta | (u64::from(state.raw()) << LIFECYCLE_SHIFT));
@@ -389,7 +393,7 @@ impl Lifecycle<'_> {
 }
 
 impl Counter<'_> {
-    fn get(self) -> num::Generation {
+    pub(super) fn get(self) -> num::Generation {
         num::Generation::from_raw(self.word.get() as u32)
     }
 
@@ -398,11 +402,11 @@ impl Counter<'_> {
         self.word.set(word | u64::from(value.get()));
     }
 
-    fn submitted(self) -> num::Generation {
+    pub(super) fn submitted(self) -> num::Generation {
         num::Generation::from_raw((self.word.get() >> u32::BITS) as u32)
     }
 
-    fn submit(self, value: num::Generation) {
+    pub(super) fn submit(self, value: num::Generation) {
         let word = self.word.get() & u64::from(u32::MAX);
         self.word.set(word | (u64::from(value.get()) << u32::BITS));
     }
@@ -436,3 +440,66 @@ const _: () = {
 
 mod words;
 pub(super) use words::{Bound, Words};
+
+impl Store {
+    pub(in crate::io::fd::domain) fn enqueue(&self, slot: handles::PhysicalSlot) {
+        let index = SlotIndex::from(slot);
+        let entry = self.at(Bound::slot(slot));
+        entry.set_phase(Phase::Pending);
+        entry.queue(self, index);
+    }
+
+    pub(in crate::io::fd::domain) fn pending(&self) -> Option<Retirement> {
+        let (index, side) = self.pending.front()?;
+        let entry = self.entry(index)?;
+        if entry.phase() != Phase::Pending {
+            return None;
+        }
+        let epoch = if entry.has_lease() {
+            entry.generation.get()
+        } else {
+            entry.retired()?
+        };
+        Some(Retirement::new(index, epoch, side))
+    }
+
+    /// Consumes the bound retirement independently of the current descriptor owner.
+    pub(super) fn consume(&self, token: &Retirement) -> Entry<'_> {
+        let entry = self.at(Bound::retirement(token));
+        let meta = entry.words.meta().get() & !RETIREMENT_MASK;
+        entry.words.meta().set(meta);
+        self.inflight.set(self.inflight.get().finish());
+        entry
+    }
+}
+
+impl Entry<'_> {
+    /// Defers replacement retirement until the preceding submitted echo is consumed.
+    pub(super) fn queue(&self, store: &Store, index: SlotIndex) {
+        if self.words.meta().get() & INFLIGHT_MASK == 0 {
+            store.pending.push(index, self.words.identity());
+        }
+    }
+
+    pub(super) fn promote(&self, store: &Store, index: SlotIndex) {
+        if self.phase() == Phase::Pending {
+            self.queue(store, index);
+        }
+    }
+}
+
+impl Entry<'_> {
+    pub(super) fn settle(&self) {
+        if self.has_lease() {
+            self.set_phase(Phase::Quiescent);
+        } else {
+            self.recycle();
+        }
+    }
+
+    pub(super) fn commit(&self, store: &Store, side: Side) {
+        let link = (self.words.identity().get() & LINK_MASK) as u32;
+        store.pending.commit(side, link);
+        self.settle();
+    }
+}

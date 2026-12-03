@@ -8,7 +8,7 @@ use dope_core::{
     dope_sys::thread::signal::Signal as _,
     executor::{Requested, drive::clock},
     platform::{affinity::{self, Binding, Cpu}, poll, signal, thread},
-    random,
+    driver::Seed,
 };
 use o3::{alloc, alloc::VecExt as _, base::time::Positive};
 
@@ -153,7 +153,7 @@ impl Runtime {
         let mut items = Input::new(items.into_iter(), count)?;
         let mut values =
             Builder::try_new(count.get()).map_err(execute::Cause::Allocation)?;
-        let seed = random::Seed::acquire().map_err(execute::Cause::Entropy)?;
+        let seed = Seed::acquire().map_err(execute::Cause::Entropy)?;
         let entry = Gated(entry);
         let mut last_cpu = self.head;
         let mut last = items.next(0)?;
@@ -192,7 +192,7 @@ impl Runtime {
         let count = self.count();
         let mut items = Input::new(items.into_iter(), count)?;
         let mut values = Builder::try_new(count.get())?;
-        let seed = random::Seed::acquire().map_err(execute::Cause::Entropy)?;
+        let seed = Seed::acquire().map_err(execute::Cause::Entropy)?;
         let cpus = iter::once(self.head).chain(self.tail);
         for (index, (cpu, entry)) in cpus.zip(iter::repeat_n(entry, count.get())).enumerate() {
             Task::push(&mut values, cpu, items.next(index)?, &seed, index, entry)?;
@@ -644,7 +644,7 @@ struct Task<I, E, X> {
     cpu: affinity::Cpu,
     input: I,
     peer: control::Worker,
-    seed: random::Seed,
+    seed: Seed,
     entry: E,
     output: marker::PhantomData<fn() -> X>,
 }
@@ -662,7 +662,7 @@ impl<I, E, X> Task<I, E, X> {
         values: &mut Builder<I, E, X>,
         cpu: affinity::Cpu,
         input: I,
-        seed: &random::Seed,
+        seed: &Seed,
         index: usize,
         entry: E,
     ) -> Result<(), execute::Cause<S, F>> {

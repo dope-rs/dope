@@ -1,11 +1,12 @@
 pub mod poll;
 
-use std::mem;
+use std::{convert, mem};
 
 use dope_sys::{
-    io::reactor::{Full, complete},
+    engine::ring::create,
+    io::reactor::{self, Full, complete, ready::store},
     kernel, probe,
-    ring::{layout, prepare::Feature},
+    ring::{layout, map::Map, prepare::Feature},
 };
 use o3::{alloc, buffer::pool, depot::arena::slab::Vacancy};
 
@@ -16,7 +17,7 @@ use crate::{
         result::poll::fault,
         route::{indices, table::bounds},
         settings::errors,
-        storage,
+        storage::{self, Mapping},
     },
     io::{socket, transfer},
 };
@@ -154,16 +155,10 @@ impl ProbeError {
         use dope_sys::probe::Check;
         let (probe, check) = failure.into_parts();
         let fault = match check {
-            Check::InvalidFlags(observed) => {
-                Violation::InvalidFlags(fault::Observation::new(observed))
-            }
-            Check::Rejected(observed) => Violation::Rejected(fault::Observation::new(observed)),
-            Check::Unexpected(observed) => {
-                Violation::UnexpectedResult(fault::Observation::new(observed))
-            }
-            Check::Nonterminal(observed) => {
-                Violation::NonterminalCancellation(fault::Observation::new(observed))
-            }
+            Check::InvalidFlags(observed) => Violation::InvalidFlags((&observed).into()),
+            Check::Rejected(observed) => Violation::Rejected((&observed).into()),
+            Check::Unexpected(observed) => Violation::UnexpectedResult((&observed).into()),
+            Check::Nonterminal(observed) => Violation::NonterminalCancellation((&observed).into()),
         };
         Self::new(probe, fault)
     }
@@ -215,15 +210,37 @@ impl From<Vacancy> for SubmitError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Kernel(KernelCause);
+pub struct Kernel(kernel::Diagnostic<indices::SlotIndex>);
 
 impl Kernel {
     /// Observes the exact operation and payload without exposing the native backend.
-    pub fn cause(self) -> KernelCause {
+    pub fn cause(self) -> kernel::Diagnostic<indices::SlotIndex> {
         self.0
     }
 
-    pub(crate) fn native<T: Into<KernelCause>>(cause: T) -> Self {
+    pub(crate) fn native<T: Into<kernel::Diagnostic<indices::SlotIndex>>>(cause: T) -> Self {
+        Self(cause.into())
+    }
+}
+
+impl<O> From<kernel::Errno<O>> for Kernel
+where
+    <crate::Backend as kernel::Source>::Failure<indices::SlotIndex>: From<kernel::Errno<O>>,
+{
+    fn from(cause: kernel::Errno<O>) -> Self {
+        let cause: <crate::Backend as kernel::Source>::Failure<indices::SlotIndex> = cause.into();
+        Self(cause.into())
+    }
+}
+
+impl From<convert::Infallible> for Kernel {
+    fn from(value: convert::Infallible) -> Self {
+        match value {}
+    }
+}
+
+impl From<dope_sys::Errno> for Kernel {
+    fn from(cause: dope_sys::Errno) -> Self {
         Self(cause.into())
     }
 }
@@ -251,9 +268,9 @@ pub enum CreateError {
         cause: Kernel,
     },
     Mapping(storage::Mapping),
-    Cleanup(storage::Cleanup),
+    Cleanup(storage::Cleanup<crate::Resources, storage::Failure>),
     Removal(storage::Removal),
-    Release(storage::Release),
+    Release(storage::Cleanup<crate::Released, ((IoOperation, Kernel), crate::RemoveSlot)>),
     Capability(Capability),
     Probe(ProbeError),
 }
@@ -360,5 +377,53 @@ impl From<storage::Failure> for CreateError {
     }
 }
 
-/// Exact failure phase and payload from a rejected native kernel operation.
-pub type KernelCause = kernel::Diagnostic<indices::SlotIndex>;
+impl From<store::Create> for CreateError {
+    fn from(error: store::Create) -> Self {
+        match error {
+            store::Create::Buffer(error) => CreateError::Buffer(error),
+            store::Create::Allocation(error) => CreateError::Allocation(error),
+            store::Create::Queue(error) => CreateError::Queue(error),
+            store::Create::Reactor(reactor::Create::Open(error)) => {
+                CreateError::kernel(IoOperation::ReactorCreate, Kernel::from(error))
+            }
+            store::Create::Reactor(reactor::Create::Cloexec(error)) => {
+                CreateError::ReactorCloexec(Cloexec::Set(error))
+            }
+        }
+    }
+}
+
+impl<S, M, P, C, R> From<create::Failure<S, M, P, C, R>> for CreateError
+where
+    Kernel: From<S>,
+    Mapping: From<Map<M>>,
+    Self: From<P> + From<R>,
+    crate::Resources: From<C>,
+{
+    fn from(error: create::Failure<S, M, P, C, R>) -> Self {
+        match error {
+            create::Failure::Allocation(error) => CreateError::Allocation(error),
+            create::Failure::Setup(error) => {
+                CreateError::kernel(IoOperation::ReactorCreate, Kernel::from(error))
+            }
+            create::Failure::Layout(error) => CreateError::RingLayout(error),
+            create::Failure::Mapping(error) => CreateError::Mapping(Mapping::from(error)),
+            create::Failure::Primary(error) => Self::from(error),
+            create::Failure::Cleanup(state) => CreateError::Cleanup(storage::Cleanup::new(state)),
+            create::Failure::Release(state) => Self::from(state),
+        }
+    }
+}
+
+impl<R, S, C> From<Result<(R, S), C>> for CreateError
+where
+    storage::Removal: From<(R, S)>,
+    crate::Released: From<C>,
+{
+    fn from(error: Result<(R, S), C>) -> Self {
+        match error {
+            Ok(primary) => CreateError::Removal(storage::Removal::from(primary)),
+            Err(state) => CreateError::Release(storage::Cleanup::new(state)),
+        }
+    }
+}

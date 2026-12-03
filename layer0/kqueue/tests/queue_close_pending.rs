@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{num::NonZeroUsize, os::fd::AsFd as _, time::Duration};
 
-use dope_kqueue::Kqueue;
+use dope_kqueue::Backend;
 use dope_sys::{
     Errno,
     io::{
@@ -19,7 +19,7 @@ use dope_sys::{
 use o3::mem::quota;
 
 use crate::common::{
-    Failure, reserve_budget,
+    Failure,
     slots::{
         Slots,
         inputs::{Layout, Physical},
@@ -27,8 +27,8 @@ use crate::common::{
     socket::try_pair,
 };
 
-type Poll = <Kqueue as ready::Source>::Poll<Slots, Failure>;
-type Files = <Kqueue as table::Source>::Files<Slots>;
+type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
+type Files = <Backend as table::Source>::Files<Slots>;
 
 #[test]
 fn close_clears_edits() {
@@ -48,8 +48,8 @@ fn close_clears_edits() {
     assert_eq!(files.close(first), closed::File::Closed(Ok(())));
     assert!(files.changes().is_empty());
 
-    let reused = Kqueue::duplicate::<Errno>(next.as_fd()).expect("reused descriptor");
-    let handle = Kqueue::adopt(reused).expect("replacement admission");
+    let reused = Backend::duplicate::<Errno>(next.as_fd()).expect("reused descriptor");
+    let handle = Backend::adopt(reused).expect("replacement admission");
     files.install(second, handle).expect("replacement owner");
     assert_eq!(files.raw(second), Some(raw));
     let key = NonZeroUsize::MIN;
@@ -59,7 +59,7 @@ fn close_clears_edits() {
         .arm(libc::EV_ADD | libc::EV_DISPATCH, key);
     peer.write_all(b"x").expect("replacement peer write");
     let source = quota::Ledger::new(1);
-    let mut budget = reserve_budget(&source);
+    let mut budget = quota::Lease::reserve_all(&source);
     let mut storage = Poll::storage();
     let mut events = poll
         .wait(

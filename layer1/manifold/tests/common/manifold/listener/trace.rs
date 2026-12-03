@@ -1,5 +1,5 @@
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::conn::egress::exec::Fallible;
 use std::{cell::Cell, convert, net::SocketAddr, pin::Pin, rc::Rc, task};
 
 use dope_core::{
@@ -15,7 +15,7 @@ use dope_core::{
     },
     executor::task::{Fiber, context::PollCall},
     io::socket::{Backlog, option},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{
@@ -227,7 +227,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
         _: &mut (),
         conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> Outcome {
-        conn.wake_target().wake();
+        conn.control().wake_target().wake();
         Outcome::Continue
     }
 

@@ -3,13 +3,12 @@ pub mod common;
 
 use std::{num::NonZero, rc::Rc, time::Duration};
 
-use common::manifold::listener::reached;
 use common::{
     manifold::listener::finish::lifetime::{Event, Expiry, Lifetime, Observation},
     scenario::case::Listener,
 };
 use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
-use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_manifold::network::conn::slot::types::CloseGate;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{app::env::Bundle, network::listener::handler, timing::Balanced};
 use dope_net::{link::egress, tcp::Tcp};
@@ -74,11 +73,7 @@ fn released_stays_sealed() {
                             .try_connect()
                             .expect("connect peer");
                         peer.write_all(b"REQ").expect("request");
-                        reached(
-                            fibers::TEST.try_wait(case, &retired, count),
-                            retired.hits(),
-                            count,
-                        );
+                        fibers::TEST.try_wait(case, &retired, count).expect("drive progress");
                         assert!(active.hits() > before, "activation after release");
                     }
                 },
@@ -99,13 +94,14 @@ fn released_stays_sealed() {
 #[test]
 fn persists_then_clears() {
     use dope_manifold::network::listener::conn::{Failure, deadline::Error};
+    use dope_manifold::network::listener::handler::Timing;
 
-    for (expiry, count) in [
-        (Expiry::Discard, 0),
-        (Expiry::Clear, 1),
-        (Expiry::Overflow, 1),
-        (Expiry::Disabled, 1),
-        (Expiry::Reject, 0),
+    for (expiry, timing, count) in [
+        (Expiry::Discard, Timing::Disabled, 0),
+        (Expiry::Clear, Timing::Timeout(Duration::from_millis(20)), 1),
+        (Expiry::Overflow, Timing::Timeout(Duration::MAX), 1),
+        (Expiry::Disabled, Timing::Managed, 1),
+        (Expiry::Reject, Timing::Disabled, 0),
     ] {
         let sends = matches!(expiry, Expiry::Clear);
         let closes = u32::from(matches!(
@@ -116,7 +112,8 @@ fn persists_then_clears() {
         let expire = Gate::new();
         let begun = Gate::new();
         let closed = Gate::new();
-        let setup = Listener::new::<1>(Default::default());
+        let mut setup = Listener::new::<1>(Default::default());
+        setup.timing = timing;
         let (logic, wiring) = (
             Lifetime {
                 accept: accept.clone(),
@@ -157,24 +154,12 @@ fn persists_then_clears() {
                     let peer = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("connect lifetime peer");
-                    reached(
-                        fibers::TEST.try_wait(case, &accept, 1),
-                        accept.hits(),
-                        1,
-                    );
+                    fibers::TEST.try_wait(case, &accept, 1).expect("drive progress");
                     if count != 0 {
-                        reached(
-                            fibers::TEST.try_wait(case, &expire, count),
-                            expire.hits(),
-                            count,
-                        );
+                        fibers::TEST.try_wait(case, &expire, count).expect("drive progress");
                     }
                     if closes != 0 {
-                        reached(
-                            fibers::TEST.try_wait(case, &closed, closes),
-                            closed.hits(),
-                            closes,
-                        );
+                        fibers::TEST.try_wait(case, &closed, closes).expect("drive progress");
                     } else {
                         fibers::TEST
                             .try_pause(case, Duration::from_millis(50))
@@ -240,21 +225,9 @@ fn drain_bound() {
                         let peer = Peer::at(case.inspect().local_addr())
                             .try_connect()
                             .expect("connect lifetime peer");
-                        reached(
-                            fibers::TEST.try_wait(case, &accept, 1),
-                            accept.hits(),
-                            1,
-                        );
-                        reached(
-                            fibers::TEST.try_wait(case, &begun, 1),
-                            begun.hits(),
-                            1,
-                        );
-                        reached(
-                            fibers::TEST.try_wait(case, &closed, 1),
-                            closed.hits(),
-                            1,
-                        );
+                        fibers::TEST.try_wait(case, &accept, 1).expect("drive progress");
+                        fibers::TEST.try_wait(case, &begun, 1).expect("drive progress");
+                        fibers::TEST.try_wait(case, &closed, 1).expect("drive progress");
                         assert_eq!(expire.hits(), 0);
                         assert_eq!(begun.hits(), 1);
                         let mut response = [0];
@@ -268,11 +241,7 @@ fn drain_bound() {
                         let next = Peer::at(case.inspect().local_addr())
                             .try_connect()
                             .expect("connect next peer");
-                        reached(
-                            fibers::TEST.try_wait(case, &accept, 2),
-                            accept.hits(),
-                            2,
-                        );
+                        fibers::TEST.try_wait(case, &accept, 2).expect("drive progress");
                         assert!(
                             matches!(next.peer_addr(), Ok(addr) if addr == case.inspect().local_addr())
                         );
@@ -296,10 +265,11 @@ fn past_keeps_own_bounds() {
     let begun = Gate::new();
     let closed = Gate::new();
     let events = Rc::new(Trace::new());
-    let setup = Listener::new::<1>(Default::default()).lifetime(handler::Lifetime::graceful(
+    let mut setup = Listener::new::<1>(Default::default()).lifetime(handler::Lifetime::graceful(
         Positive::from_millis::<20>(),
         Positive::from_millis::<20>(),
     ));
+    setup.timing = handler::Timing::Managed;
     let (logic, wiring) = (
         Lifetime {
             accept: accept.clone(),
@@ -331,8 +301,8 @@ fn past_keeps_own_bounds() {
                     let _peer = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("connect repeating deadline peer");
-                    reached(fibers::TEST.try_wait(case, &accept, 1), accept.hits(), 1);
-                    reached(fibers::TEST.try_wait(case, &closed, 1), closed.hits(), 1);
+                    fibers::TEST.try_wait(case, &accept, 1).expect("drive progress");
+                    fibers::TEST.try_wait(case, &closed, 1).expect("drive progress");
                     assert!(expire.hits() > 1, "application deadline was repeatedly due");
                     assert_eq!(
                         &*events.values().expect("lifetime events"),
@@ -360,10 +330,11 @@ fn past_keeps_peer_bounds() {
     let begun = Gate::new();
     let closed = Gate::new();
     let events = Rc::new(Trace::new());
-    let setup = Listener::new::<2>(Default::default()).lifetime(handler::Lifetime::graceful(
+    let mut setup = Listener::new::<2>(Default::default()).lifetime(handler::Lifetime::graceful(
         Positive::from_millis::<100>(),
         Positive::from_millis::<20>(),
     ));
+    setup.timing = handler::Timing::Managed;
     let (logic, wiring) = (
         Lifetime {
             accept: accept.clone(),
@@ -395,13 +366,13 @@ fn past_keeps_peer_bounds() {
                     let _first = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("connect earlier lifetime peer");
-                    reached(fibers::TEST.try_wait(case, &accept, 1), accept.hits(), 1);
+                    fibers::TEST.try_wait(case, &accept, 1).expect("drive progress");
                     let _second = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("connect repeating deadline peer");
-                    reached(fibers::TEST.try_wait(case, &accept, 2), accept.hits(), 2);
+                    fibers::TEST.try_wait(case, &accept, 2).expect("drive progress");
                     assert_eq!(begun.hits(), 0, "both peers precede the lifetime bounds");
-                    reached(fibers::TEST.try_wait(case, &closed, 2), closed.hits(), 2);
+                    fibers::TEST.try_wait(case, &closed, 2).expect("drive progress");
                     assert!(expire.hits() > 1, "application deadline was repeatedly due");
                     let events = events.values().expect("lifetime events");
                     let position = |event| {
@@ -433,7 +404,8 @@ fn overdue_stays_admitted() {
     let expire = Gate::new();
     let begun = Gate::new();
     let closed = Gate::new();
-    let setup = Listener::new::<1>(Default::default());
+    let mut setup = Listener::new::<1>(Default::default());
+    setup.timing = handler::Timing::Managed;
     let (logic, wiring) = (
         Lifetime {
             accept: accept.clone(),
@@ -465,8 +437,8 @@ fn overdue_stays_admitted() {
                     let _peer = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("connect overdue backlog peer");
-                    reached(fibers::TEST.try_wait(case, &accept, 1), accept.hits(), 1);
-                    reached(fibers::TEST.try_wait(case, &expire, 3), expire.hits(), 3);
+                    fibers::TEST.try_wait(case, &accept, 1).expect("drive progress");
+                    fibers::TEST.try_wait(case, &expire, 3).expect("drive progress");
                     fibers::TEST
                         .try_pause(case, Duration::from_millis(20))
                         .expect("drain application backlog");

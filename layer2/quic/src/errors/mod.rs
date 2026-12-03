@@ -1,16 +1,17 @@
 pub mod detail;
 
-use std::mem;
+use std::{convert::Infallible, mem};
 
 use conn::{id, output::transmit};
 use dope::{core::Errno, core::driver::schedule::sequence, runtime::civil};
+use dope_sys::io::socket::route::selector;
 use life::options;
 use o3::{alloc, base::time, buffer::write::consume, mem::rc};
 use options::builder;
 
 use crate::{
     conn::{self, life, stream},
-    security::crypto,
+    security::{crypto, relay},
     wire::{packet::long::retry, varint},
 };
 
@@ -117,10 +118,16 @@ pub enum Receive {
     },
     Civil(civil::Error),
     Expiry(time::Add),
-    Framing(dope_sys::io::socket::route::selector::PrefixError),
+    Framing(selector::PrefixError),
     Packet(conn::Error),
-    Relay(crate::security::relay::Reject),
+    Relay(relay::Reject),
     Retry(retry::Crypto),
+}
+
+impl From<Infallible> for Connect {
+    fn from(value: Infallible) -> Self {
+        match value {}
+    }
 }
 
 impl From<builder::Invalid> for Connect {
@@ -163,18 +170,6 @@ pub(crate) enum Preflight {
     IdentifierSpaceExhausted,
 }
 
-impl Preflight {
-    const fn error(self) -> &'static Connect {
-        match self {
-            Self::AuthorityMismatch => &Connect::AuthorityMismatch,
-            Self::InvalidConfig => &Connect::InvalidConfig,
-            Self::Capacity => &Connect::Capacity,
-            Self::Closed => &Connect::Closed,
-            Self::IdentifierSpaceExhausted => &Connect::IdentifierSpaceExhausted,
-        }
-    }
-}
-
 impl From<Preflight> for Connect {
     fn from(error: Preflight) -> Self {
         match error {
@@ -207,7 +202,13 @@ impl Reconnect {
 
     pub const fn error(&self) -> &Connect {
         match &self.0 {
-            ReconnectState::Retained(error, _) => error.error(),
+            ReconnectState::Retained(error, _) => match error {
+                Preflight::AuthorityMismatch => &Connect::AuthorityMismatch,
+                Preflight::InvalidConfig => &Connect::InvalidConfig,
+                Preflight::Capacity => &Connect::Capacity,
+                Preflight::Closed => &Connect::Closed,
+                Preflight::IdentifierSpaceExhausted => &Connect::IdentifierSpaceExhausted,
+            },
             ReconnectState::Consumed(error) => error,
         }
     }

@@ -1,10 +1,10 @@
-use crate::network::connection::event::ParkError;
+use crate::network::conn::event::ParkError;
 use crate::{
     app::{env, receive},
     network::{
-        connection::{
-            duplex,
-            egress::{self, credit},
+        conn::{
+            Rearm,
+            egress::{self, credit, flight},
             event,
             pool::{
                 pending,
@@ -19,12 +19,13 @@ use crate::{
         listener::{
             self, conn,
             handler::{self, failures},
-            writer::{self, flow, phase, state},
+            writer::{self, flow, memory::direct::advance_send, phase, state},
         },
         wire::send::reclaim,
     },
 };
-use dope_core::driver::{self, route::Identity, schedule};
+use dope_core::dope_sys::io::reactor::event::Report;
+use dope_core::driver::{self, life, route::Identity, schedule};
 use o3::depot::arena::pool::recycle;
 use std::{ops::ControlFlow, pin};
 use transmit::outcome::Retention;
@@ -41,9 +42,9 @@ pub(in crate::network::listener) enum Wake {
 pub(in crate::network::listener) fn received<'w, 'd: 'w, ID, A>(
     next: Result<receive::Outcome, event::Disposition>,
     mut app: pin::Pin<&mut A>,
-    app_state: &mut A::Conn,
+    app_conn: &mut A::Conn,
     mut scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
-    descriptors: &recycle::Store<egress::flight::Entry<{ listener::IOV_CAP }>>,
+    slots: &recycle::Store<flight::Entry<{ listener::IOV_CAP }>>,
     driver: &mut driver::Local<'d>,
 ) -> (ControlFlow<bool, Option<flow::Flow>>, bool)
 where
@@ -53,7 +54,7 @@ where
     use crate::app::receive::Outcome;
     use crate::network::wire::terminal::Receive;
 
-    let mut after_eof = false;
+    let mut ended = false;
     let step = 'apply: {
         let cause = 'wire: {
             let wake = 'wake: {
@@ -104,14 +105,16 @@ where
                             Receive::Failed(cause) => break 'wire cause,
                             Receive::Pending => break 'apply ControlFlow::Break(false),
                             Receive::Idle => {
-                                if scope.source.is_discarded() || scope.source.terminal.is_done() {
+                                if scope.source.io().is_discarded()
+                                    || scope.source.terminal.is_done()
+                                {
                                     break 'apply ControlFlow::Break(true);
                                 }
                                 scope.source.end_discard();
                                 scope.close_after();
                                 A::eof(
                                     app.as_mut(),
-                                    app_state,
+                                    app_conn,
                                     scope.reborrow(),
                                     receive::End::Read,
                                     driver,
@@ -154,7 +157,7 @@ where
                             Receive::Pending => break 'apply ControlFlow::Break(false),
                             Receive::Idle => {
                                 if finished {
-                                    A::discarded(app.as_mut(), app_state, scope.reborrow(), driver);
+                                    A::discarded(app.as_mut(), app_conn, scope.reborrow(), driver);
                                 }
                                 break 'wake Some(phase::Wake::Progress);
                             }
@@ -183,20 +186,20 @@ where
                         | event::Disposition::Drop,
                     ) => break 'apply ControlFlow::Break(false),
                 };
-                if scope.source.is_discarded() {
+                if scope.source.io().is_discarded() {
                     break 'apply ControlFlow::Break(true);
                 }
                 scope.source.end_discard();
                 scope.close_after();
-                A::eof(app.as_mut(), app_state, scope.reborrow(), end, driver);
-                after_eof = true;
+                A::eof(app.as_mut(), app_conn, scope.reborrow(), end, driver);
+                ended = true;
                 Some(phase::Wake::Io)
             };
             break 'apply ControlFlow::Continue(wake);
         };
         <A::WireFailure as failures::Policy<'w, 'd, A, ID>>::wire_failed(
             app.as_mut(),
-            app_state,
+            app_conn,
             scope.reborrow(),
             cause,
         );
@@ -205,47 +208,47 @@ where
     let step = match step {
         ControlFlow::Break(close) => ControlFlow::Break(close),
         ControlFlow::Continue(wake) => ControlFlow::Continue(match wake {
-            Some(wake) => advance(app, app_state, scope, descriptors, wake, driver),
+            Some(wake) => advance(app, app_conn, scope, slots, wake, driver),
             None => None,
         }),
     };
-    (step, after_eof)
+    (step, ended)
 }
 
 pub(in crate::network::listener) fn pending<'w, 'd: 'w, ID, A>(
     app: pin::Pin<&mut A>,
-    app_state: &mut A::Conn,
+    app_conn: &mut A::Conn,
     scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
-    recv: &mut writer::Receive<'_, 'w, 'd, ID, A>,
-    descriptors: &recycle::Store<egress::flight::Entry<{ listener::IOV_CAP }>>,
+    recv: &mut listener::Receive<'_, 'w, 'd, ID, A>,
+    slots: &recycle::Store<flight::Entry<{ listener::IOV_CAP }>>,
     driver: &mut driver::Local<'d>,
 ) -> Option<flow::Flow>
 where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
 {
-    scope.source.engine.operations.recv.pause();
-    if scope.source.terminal.is_read_done() && scope.source.engine.operations.recv.has_cancel() {
+    scope.source.engine.recv.pause();
+    if scope.source.terminal.is_read_done() && scope.source.engine.recv.has_cancel() {
         recv.rearm.queue();
     } else {
         recv.rearm.remove();
     }
     scope.source.io().ready_handle().activate();
-    advance(app, app_state, scope, descriptors, Wake::Io, driver)
+    advance(app, app_conn, scope, slots, Wake::Io, driver)
 }
 
 pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A, E>(
     root: pin::Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     let mut this = root.project();
-    let writer::Owner {
+    let listener::Owner {
         pool,
-        deadlines,
+        deadlines: timers,
         writes,
     } = this.owner;
     let Some((mut round, flights, egress, runtime, pending)) = pending::Round::new(&mut **pool)
@@ -259,12 +262,12 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
         let (output, queue) = egress.lanes.bind_mut(key);
         let close = {
             'observe: {
-                let connection = &**resident.get();
-                match connection.demand() {
+                let conn = &**resident.get();
+                match conn.demand() {
                     types::Demand::Discard | types::Demand::Close => break 'observe true,
                     types::Demand::Barrier => {}
                     types::Demand::Terminal => {
-                        let types::Connection {
+                        let types::Entry {
                             control: source,
                             state,
                         } = &mut **resident.get_mut();
@@ -273,7 +276,7 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
                             admission: _,
                         } = state;
                         let scope = conn::Ctx {
-                            schedule: source.has_owner().then_some(&mut *deadlines),
+                            schedule: source.io().has_owner().then_some(&mut *timers),
                             source,
                             state: &mut *output,
                             writes: &mut *writes,
@@ -285,7 +288,7 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
                         commit_end(app.as_mut(), scope, driver.context());
                     }
                     types::Demand::Continue => {
-                        let sending = connection.send_status();
+                        let sending = conn.send_status();
                         let unheld = flow::unheld(&sending, &output.send, queue.pending());
                         let flow = unheld.observe(&sending);
                         let flow = if handle.has_capacity() {
@@ -293,7 +296,7 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
                         } else {
                             let waiting = sending.is_waiting();
                             if !(waiting && sending.retention() == Retention::Held)
-                                && !flow.runnable(waiting)
+                                && !flow.is_runnable(waiting)
                             {
                                 break 'observe current(
                                     &mut resident,
@@ -303,20 +306,20 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
                                     queue,
                                     handle,
                                     Some(unheld),
-                                );
+                                ) == Readiness::Due;
                             }
                             flow
                         };
-                        let types::Connection {
+                        let types::Entry {
                             control: source,
                             state,
                         } = &mut **resident.get_mut();
                         let conn::State {
-                            conn: app_state,
+                            conn: app_conn,
                             admission: _,
                         } = state;
                         let scope = conn::Ctx {
-                            schedule: source.has_owner().then_some(&mut *deadlines),
+                            schedule: source.io().has_owner().then_some(&mut *timers),
                             source,
                             state: &mut *output,
                             writes: &mut *writes,
@@ -327,7 +330,7 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
                         };
                         let unheld = advance(
                             app.as_mut(),
-                            app_state,
+                            app_conn,
                             scope,
                             &egress.flights,
                             Wake::Maintenance(flow),
@@ -341,7 +344,7 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
                             queue,
                             handle,
                             unheld,
-                        );
+                        ) == Readiness::Due;
                     }
                 }
                 current(
@@ -352,18 +355,18 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
                     queue,
                     handle,
                     None,
-                )
+                ) == Readiness::Due
             }
         };
         if close {
-            writer::finish::<false, ID, A>(
+            let _ = writer::finish::<false, ID, A>(
                 resident,
                 recv,
-                std::ops::ControlFlow::Break(true),
+                ControlFlow::Break(true),
                 false,
                 app,
                 this.accept.as_mut(),
-                deadlines,
+                timers,
                 writes,
                 flights,
                 output,
@@ -391,7 +394,11 @@ pub(in crate::network::listener) fn commit_end<'scope, 'w, 'd: 'w, ID, A>(
         .pending
         .wait_send(scope.source.send_status().is_waiting());
     match finish {
-        transmit::Finalize::Armed(()) => scope.ensure_send(driver.driver_ref().clock().now()),
+        transmit::Finalize::Armed(()) => {
+            if let Some(timer) = scope.schedule.as_deref_mut() {
+                timer.ensure_send(scope.source, driver.driver_ref().clock().now());
+            }
+        }
         transmit::Finalize::Rejected(failure) => {
             let closed = scope
                 .state
@@ -402,93 +409,87 @@ pub(in crate::network::listener) fn commit_end<'scope, 'w, 'd: 'w, ID, A>(
             }
             writer::release(app, key, closed, handler::Disposition::Closed);
         }
-        transmit::Finalize::Settled | transmit::Finalize::Abandoned => scope.cancel_send(),
+        transmit::Finalize::Settled | transmit::Finalize::Abandoned => {
+            if let Some(timer) = scope.schedule.as_deref_mut() {
+                timer.cancel_send(scope.source);
+            }
+        }
     }
 }
 
 pub(in crate::network::listener) fn current<'resident, 'queue, 'w, 'd: 'w, ID, A>(
-    resident: &mut writer::Resident<'resident, 'w, 'd, ID, A>,
-    recv: &mut writer::Receive<'resident, 'w, 'd, ID, A>,
+    resident: &mut listener::Resident<'resident, 'w, 'd, ID, A>,
+    recv: &mut listener::Receive<'resident, 'w, 'd, ID, A>,
     app: pin::Pin<&A>,
     send: &state::Send<'d, A::Egress, A::EgressTag>,
-    queue: conn::Queue<'queue, 'd, A::Egress, A::EgressTag, A::EgressMode>,
+    queue: listener::Queue<'queue, 'd, A::Egress, A::EgressTag, A::EgressMode>,
     pending: pending::Handle<'_, 'd, ID>,
     unheld: Option<flow::Flow>,
-) -> bool
+) -> Readiness
 where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
 {
     let close = 'current: {
-        let connection = &**resident.get();
+        let conn = &**resident.get();
         let gate = A::close_gate(
             app.as_ref(),
-            &connection.state.conn,
-            conn::Ref::new(&connection.control),
+            &conn.state.conn,
+            conn::Ref::new(&conn.control),
         );
         let gated = <A::Input as receive::Policy>::APPLICATION_GATED
             || <A::Input as receive::Policy>::EGRESS_COUPLED;
         let close = match unheld {
             Some(flow::Flow::Inflight) => Readiness::Waiting,
-            _ => connection.close_due(gate),
+            _ => conn.close_due(gate),
         };
-        if connection.is_closing() || close == Readiness::Due && connection.terminal.is_done() {
-            break 'current close == Readiness::Due;
+        if conn.io().is_closing() || close == Readiness::Due && conn.terminal.is_done() {
+            break 'current close;
         }
-        let sending = connection.send_status();
+        let sending = conn.send_status();
         let base = match unheld {
             Some(flow) => flow,
             None => flow::unheld(&sending, send, queue.pending()),
         };
         let output = base.observe(&sending);
-        let paused = gated && A::is_blocked(
-            app.as_ref(),
-            &connection.state.conn,
-            conn::Ref::new(&connection.control),
-            if matches!(output, flow::Flow::Clear) {
-                egress::Pending::Absent
-            } else {
-                egress::Pending::Present
-            },
-        );
-        let retry = output.runnable(sending.is_waiting());
-        let finish = matches!(output, flow::Flow::Clear) && close == Readiness::Due;
+        let paused = gated
+            && A::is_blocked(
+                app.as_ref(),
+                &conn.state.conn,
+                conn::Ref::new(&conn.control),
+                if matches!(output, flow::Flow::Clear) {
+                    egress::Pending::Absent
+                } else {
+                    egress::Pending::Present
+                },
+            );
+        let retry = output.is_runnable(sending.is_waiting());
+        let finish = if matches!(output, flow::Flow::Clear) && close == Readiness::Due {
+            Readiness::Due
+        } else {
+            Readiness::Waiting
+        };
         if paused {
-            let connection = &mut **resident.get_mut();
-            if connection
-                .control
-                .engine
-                .operations
-                .recv
-                .pause_app()
-                .is_exhausted()
-            {
+            let conn = &mut **resident.get_mut();
+            if conn.control.engine.recv.pause_app().is_exhausted() {
                 recv.rearm.remove();
             }
         } else if gated
             && close == Readiness::Waiting
-            && (connection.is_app_held() || connection.terminal.is_read_done())
+            && (conn.io().is_app_held() || conn.terminal.is_read_done())
         {
-            let tail = tail::Store::pending(resident);
-            let connection = &mut **resident.get_mut();
+            let tail = tail::Store::is_pending(resident);
+            let conn = &mut **resident.get_mut();
             let queued = recv.storage.has_queued();
-            let closing = connection.control.engine.operations.lifecycle.is_closing();
-            let ended = connection.terminal.is_read_done();
-            let next = connection
-                .control
-                .engine
-                .operations
-                .recv
-                .resume_app(closing || ended);
+            let closing = conn.control.engine.lifecycle.is_closing();
+            let ended = conn.terminal.is_read_done();
+            let next = conn.control.engine.recv.resume_app(closing || ended);
             let wake = !closing
-                && ((queued
-                    && (ended
-                        || next.is_some()
-                            && !connection.control.engine.operations.recv.is_paused()))
+                && ((queued && (ended || next.is_some() && !conn.control.engine.recv.is_paused()))
                     || tail && next.is_some()
-                    || connection.terminal.is_pending() && next.is_some());
-            let ready = wake.then(|| connection.io().ready_handle());
-            if next.is_some_and(duplex::Rearm::is_needed) && !queued {
+                    || conn.terminal.is_pending() && next.is_some());
+            let ready = wake.then(|| conn.io().ready_handle());
+            if next.is_some_and(Rearm::is_needed) && !queued {
                 recv.rearm.queue();
             }
             if let Some(ready) = ready {
@@ -505,9 +506,9 @@ where
 
 pub(in crate::network::listener) fn advance<'scope, 'w, 'd: 'w, ID, A>(
     mut app: pin::Pin<&mut A>,
-    app_state: &mut A::Conn,
+    app_conn: &mut A::Conn,
     mut scope: conn::Ctx<'scope, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
-    descriptors: &recycle::Store<egress::flight::Entry<{ listener::IOV_CAP }>>,
+    slots: &recycle::Store<flight::Entry<{ listener::IOV_CAP }>>,
     wake: phase::Wake,
     driver: &mut driver::Local<'d>,
 ) -> Option<flow::Flow>
@@ -519,23 +520,32 @@ where
     let result = 'send: {
         let flow = match wake {
             phase::Wake::Maintenance(flow) => {
-                scope.ensure_send(driver.driver_ref().clock().now());
+                if let Some(timer) = scope.schedule.as_deref_mut() {
+                    timer.ensure_send(scope.source, driver.driver_ref().clock().now());
+                };
                 flow
             }
             phase::Wake::Io | phase::Wake::Progress => {
                 if matches!(wake, phase::Wake::Progress) {
-                    scope.progress(driver.driver_ref().clock().now());
+                    if let Some(timer) = scope.schedule.as_deref_mut() {
+                        timer.progress(scope.source, driver.driver_ref().clock().now());
+                    };
                 }
-                if scope.source.is_closing() {
+                if scope.source.io().is_closing() {
                     break 'send Ok(flow::Flow::Clear);
                 }
-                scope.flow(scope.queue.pending()).retry()
+                flow::current(
+                    &scope.source.send_status(),
+                    &scope.state.send,
+                    scope.queue.pending(),
+                )
+                .retry()
             }
         };
         match flow {
             flow::Flow::Inflight => Ok(flow::Flow::Inflight),
             flow::Flow::Done => Ok(flow::Flow::Done),
-            flow::Flow::Plain => match writer::memory::access::advance_send(
+            flow::Flow::Plain => match advance_send(
                 scope.source,
                 &mut scope.state.send,
                 scope.slots,
@@ -546,7 +556,11 @@ where
                 outcome::Progress::Idle
                 | outcome::Progress::Ended
                 | outcome::Progress::Discarded
-                | outcome::Progress::Rejected(_) => Ok(scope.flow(scope.queue.pending())),
+                | outcome::Progress::Rejected(_) => Ok(flow::current(
+                    &scope.source.send_status(),
+                    &scope.state.send,
+                    scope.queue.pending(),
+                )),
             },
             flow::Flow::Stalled | flow::Flow::Held | flow::Flow::Clear => {
                 let from = scope.state.send.source();
@@ -559,7 +573,11 @@ where
                     outcome::Progress::Submitted => Ok(flow::Flow::Inflight),
                     outcome::Progress::Idle
                     | outcome::Progress::Ended
-                    | outcome::Progress::Discarded => Ok(scope.flow(scope.queue.pending())),
+                    | outcome::Progress::Discarded => Ok(flow::current(
+                        &scope.source.send_status(),
+                        &scope.state.send,
+                        scope.queue.pending(),
+                    )),
                     outcome::Progress::Rejected(error) => {
                         scope.source.discard();
                         let failure = event::SendSource::from(Some(from)).failure(error);
@@ -572,19 +590,19 @@ where
                     scope.source,
                     &mut scope.state.send.descriptor,
                     scope.queue,
-                    descriptors,
+                    slots,
                     scope.slots,
                     driver,
                 ) {
-                    std::ops::ControlFlow::Break(done) => done,
-                    std::ops::ControlFlow::Continue((advance, head, mut bytes)) => {
+                    ControlFlow::Break(done) => done,
+                    ControlFlow::Continue((advance, head, mut bytes)) => {
                         let mut cursor = Some(head);
                         let (native, _) = driver.regions_mut();
                         let account = credit::Lane::new(scope.queue).account();
                         while let Some(body) =
                             scope
                                 .queue
-                                .acknowledged_front(account, &mut cursor, &mut bytes, native)
+                                .acknowledge(account, &mut cursor, &mut bytes, native)
                         {
                             writer::release_payload(
                                 app.as_mut(),
@@ -640,15 +658,19 @@ where
         && (matches!(result, flow::Flow::Inflight)
             || matches!(scope.queue.pending(), egress::Pending::Present))
     {
-        scope.ensure_send(driver.driver_ref().clock().now());
+        if let Some(timer) = scope.schedule.as_deref_mut() {
+            timer.ensure_send(scope.source, driver.driver_ref().clock().now());
+        };
     }
     let unheld = match result {
         flow::Flow::Done => {
-            scope.cancel_send();
+            if let Some(timer) = scope.schedule.as_deref_mut() {
+                timer.cancel_send(scope.source);
+            };
             let body = scope.state.send.sent(scope.writes);
             writer::release(app.as_mut(), key, body, handler::Disposition::Sent);
             if A::NOTIFY {
-                A::send(app.as_mut(), app_state, scope, driver);
+                A::send(app.as_mut(), app_conn, scope, driver);
             }
             None
         }

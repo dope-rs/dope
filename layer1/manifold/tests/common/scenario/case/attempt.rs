@@ -1,9 +1,6 @@
 use std::{marker, net};
 
-use crate::common::{
-    contract::Report,
-    manifold::client::{connect::dial::empty::Trace, error},
-};
+use crate::common::manifold::client::{self, Report, connect::dial::empty::Trace};
 use o3::{base::cell::region, buffer::storage::Shared};
 
 use dope_core::driver::{
@@ -26,7 +23,7 @@ use dope_manifold::{
         open, side,
     },
     network::{
-        connection::{egress, pool::change},
+        conn::{egress, pool::change},
         wire::{self, receive::Chunk},
     },
     service::bindings::failures,
@@ -151,7 +148,7 @@ impl<O, C, ID: Identity> storage::Create for Mailbox<O, C, ID> {
 
 pub struct Observe<'a, F> {
     pub invoke: F,
-    pub audit: &'a Report<error::Error, 16>,
+    pub audit: &'a Report,
     pub trace: &'a Trace,
 }
 
@@ -161,7 +158,7 @@ type Receipt<'a, 'source, 'd, C, O> =
 impl<'test, F> Observe<'test, F> {
     pub fn prepare<'source: 'w, 'w, 'd: 'w, C, O>(
         source: &'source mailbox::Domain<'d, tcp::Tcp, C, O>,
-        audit: &'test Report<error::Error, 16>,
+        audit: &'test Report,
         trace: &'test Trace,
         invoke: F,
         driver: &mut driver::Local<'d>,
@@ -218,7 +215,7 @@ impl<'w, 'd: 'w, F> app::Application<'w, 'd, wire::Identity> for Observe<'_, F> 
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(cause));
+        self.audit.faults.record(client::Error::Receive(cause));
     }
 
     fn quarantine(
@@ -287,7 +284,7 @@ impl<'source, 'w, 'd: 'w, C, O, F>
         cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }
 

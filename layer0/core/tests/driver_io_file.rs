@@ -1,4 +1,14 @@
 use crate::common::rt::finish;
+use {
+    dope_core::{
+        dope_sys::io::reactor::{
+            complete::flags::Flow,
+            event::{Reclaimed, kind},
+        },
+        driver::route::kind::Any,
+    },
+    o3::base::num::Epoch,
+};
 
 use common::{DATAGRAM, LOCALHOST, contract::reclaim::Canceled};
 use dope_core::io::{fd::handles::Descriptor, socket::install::Install};
@@ -20,7 +30,7 @@ use std::{cell::Cell, env::consts, net::UdpSocket, time::Duration};
 use dope_core::{
     driver::{
         result::poll::Commit,
-        route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, lease},
+        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, lease},
         schedule, settings,
     },
     executor::session,
@@ -39,7 +49,7 @@ fn reuses_odd_tail() {
         .config()
         .with_domains(settings::Domain::ONE)
         .with_files(settings::FileSlots::fixed::<0, 3>());
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Driver::new(config).run(
         (),
         Run::new(|_, mut session| {
@@ -50,14 +60,20 @@ fn reuses_odd_tail() {
             let (last, _) =
                 Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("last socket");
             let slot = last.index();
-            Descriptor::close(Descriptor::from(last), session.scope().lifecycle());
+            session.scope().lifecycle().release(Descriptor::from(last));
             session.drive(Flushed).expect("retired socket completion");
             let (reused, _) =
                 Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("reused socket");
             assert!(reused.index() == slot);
-            Descriptor::close(Descriptor::from(first), session.scope().lifecycle());
-            Descriptor::close(Descriptor::from(second), session.scope().lifecycle());
-            Descriptor::close(Descriptor::from(reused), session.scope().lifecycle());
+            session.scope().lifecycle().release(Descriptor::from(first));
+            session
+                .scope()
+                .lifecycle()
+                .release(Descriptor::from(second));
+            session
+                .scope()
+                .lifecycle()
+                .release(Descriptor::from(reused));
         }),
         &mut reports,
         finish,
@@ -81,7 +97,7 @@ fn stale_ready_is_inert() {
     let config = Runtime::quic::<2, 8>()
         .file_slots(settings::FileSlots::fixed::<0, 1>())
         .config();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Driver::new(config).run(
         (),
         Run::new(|_, mut session| {
@@ -97,7 +113,7 @@ fn stale_ready_is_inert() {
                 stale.target()
             });
             assert_eq!(alloc, (0, 0));
-            Descriptor::close(Descriptor::from(first), session.scope().lifecycle());
+            session.scope().lifecycle().release(Descriptor::from(first));
             session
                 .drive(Flushed)
                 .expect("original descriptor retirement");
@@ -115,10 +131,10 @@ fn stale_ready_is_inert() {
             });
             assert_eq!(alloc, (0, 0));
             let seen = Cell::new(0);
-            let mut completion = session::Completion::new();
+            let mut place = session::Completion::new();
             session
                 .with_app(
-                    &mut completion,
+                    &mut place,
                     Activated {
                         _fd: second.into(),
                         target: new.dispatch(),
@@ -152,8 +168,7 @@ fn stale_ready_is_inert() {
 #[test]
 fn drop_reclaims_slot() {
     let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<0, 1>());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     Driver::new(runtime.config()).run(
         (),
@@ -167,7 +182,10 @@ fn drop_reclaims_slot() {
             let (second, _) =
                 Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("second socket");
             assert!(second.index() == slot);
-            Descriptor::close(Descriptor::from(second), session.scope().lifecycle());
+            session
+                .scope()
+                .lifecycle()
+                .release(Descriptor::from(second));
         }),
         &mut reports,
         finish,
@@ -183,8 +201,7 @@ fn drop_reclaims_slot() {
 fn close_before_fd_reuse() {
     assert_eq!(consts::OS, "macos", "requires kqueue");
     let runtime = Runtime::quic::<2, 8>();
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     Driver::new(runtime.config()).run(
         (),
@@ -219,7 +236,7 @@ fn close_before_fd_reuse() {
                     "receive old"
                 );
 
-                Descriptor::close(Descriptor::from(old), driver);
+                driver.release(Descriptor::from(old));
                 assert!(!Open.contains(reused));
                 let new = Install::bind_udp(driver.context(), LOCALHOST, DATAGRAM);
                 let (new, new_addr) = new.expect("new socket");
@@ -238,10 +255,10 @@ fn close_before_fd_reuse() {
             };
             let buffer = Cell::new(None);
             let count = Cell::new(0);
-            let mut completion = session::Completion::new();
+            let mut place = session::Completion::new();
             session
                 .with_app(
-                    &mut completion,
+                    &mut place,
                     Received {
                         sockets: [Descriptor::from(new)],
                         targets: [new_key.operation::<kind::Recv>()],
@@ -259,7 +276,7 @@ fn close_before_fd_reuse() {
                         )
                         .expect("receive new");
                         let buffer = buffer.take().expect("receive completion");
-                        assert_eq!(buffer.as_slice(), b"new");
+                        assert_eq!(buffer.as_ref(), b"new");
                     },
                 )
                 .expect("new descriptor retirement");
@@ -270,9 +287,9 @@ fn close_before_fd_reuse() {
     assert!(
         matches!(
             reports.events().expect("valid reclamation"),
-            [dope_core::io::Reclaimed::Recv {
+            [Reclaimed::Recv {
                 result: Ok(32),
-                flow: dope_core::io::event::batch::Flow::More,
+                flow: Flow::More,
                 ..
             }]
         ),
@@ -283,8 +300,7 @@ fn close_before_fd_reuse() {
 #[test]
 fn close_retires_generation() {
     let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<0, 1>());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     Driver::new(runtime.config()).run(
         (),
@@ -293,7 +309,7 @@ fn close_retires_generation() {
             let old = Install::bind_udp(session.driver(), address, DATAGRAM);
             let (old, _) = old.expect("old datagram slot");
             let slot = old.index();
-            Descriptor::close(Descriptor::from(old), session.scope().lifecycle());
+            session.scope().lifecycle().release(Descriptor::from(old));
             session.drive(Flushed).expect("old generation retirement");
             let (current, addr2) = Install::bind_udp(session.driver(), address, DATAGRAM)
                 .expect("generation-reused datagram slot");
@@ -314,10 +330,10 @@ fn close_retires_generation() {
             );
             let buffer = Cell::new(None);
             let count = Cell::new(0);
-            let mut completion = session::Completion::new();
+            let mut place = session::Completion::new();
             session
                 .with_app(
-                    &mut completion,
+                    &mut place,
                     Received {
                         sockets: [Descriptor::from(current)],
                         targets: [target.operation::<kind::Recv>()],
@@ -335,7 +351,7 @@ fn close_retires_generation() {
                         )
                         .expect("current generation receive");
                         let buffer = buffer.take().expect("current generation buffer");
-                        assert_eq!(buffer.as_slice(), b"current");
+                        assert_eq!(buffer.as_ref(), b"current");
                     },
                 )
                 .expect("current generation descriptor retirement");
@@ -356,8 +372,7 @@ fn kqueue_defers_work() {
     const REGISTRATIONS: usize = schedule::LIMIT + 1;
     let runtime = Runtime::throughput()
         .file_slots(settings::FileSlots::fixed::<0, { REGISTRATIONS as u32 }>());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     runtime.with_scope(
         |scope| {
@@ -399,7 +414,7 @@ fn kqueue_defers_work() {
                 }
 
                 for socket in sockets {
-                    Descriptor::close(Descriptor::from(socket), driver);
+                    driver.release(Descriptor::from(socket));
                 }
             };
         },
@@ -418,8 +433,7 @@ fn defers_maintenance() {
         0,
         { schedule::LIMIT as u32 + 1 },
     >());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(runtime.config(), [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     runtime.with_scope(
         |scope| {

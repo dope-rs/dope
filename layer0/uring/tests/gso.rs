@@ -4,10 +4,10 @@ use dope_sys::{
     Errno,
     io::socket::{self, addr, gso, msg, msg::source::Source as _},
 };
-use dope_uring::Uring;
+use dope_uring::Backend;
 use gso::Mode as _;
 
-type Control = <Uring as gso::Source>::Mode;
+type Control = <Backend as gso::Source>::Mode;
 
 #[test]
 fn segments_datagrams() {
@@ -35,7 +35,7 @@ fn segments_datagrams() {
         // SAFETY: the header borrows the complete payload and aligned control
         // for this synchronous call; both remain owned until it returns.
         let sent = unsafe {
-            <Uring as socket::raw::Source>::sendmsg::<Errno>(fd::AsFd::as_fd(&sender), &header, 0)
+            <Backend as socket::raw::Source>::sendmsg::<Errno>(fd::AsFd::as_fd(&sender), &header, 0)
         }
         .expect("segmented sendmsg");
         assert_eq!(sent.get() as usize, payload.len());
@@ -71,22 +71,22 @@ fn segments_from_source() {
         let sender = net::UdpSocket::bind((bind, 0)).expect("send socket");
         let peer = receiver.local_addr().expect("receive address");
         let local = net::SocketAddr::new(local, sender.local_addr().expect("send address").port());
-        let (selected, mut source) = Uring::source(local, peer).expect("select source");
-        let address = addr::Internet::from_std::<Uring>(&peer);
+        let (selected, mut source) = Backend::source(local, peer).expect("select source");
+        let address = addr::Internet::from_std::<Backend>(&peer);
         let mut cap = Control::acquire().expect("native segmentation");
         let payload = [0x71; 2401];
         for size in [1200, 900] {
             let size = num::NonZero::new(size).expect("nonzero segment size");
-            let mut control = Uring::compose(source, Some(Control::control(cap, size)));
+            let mut control = Backend::compose(source, Some(Control::control(cap, size)));
             let iov = [msg::Iovec::from_slice(&payload)];
             let mut header = msg::Header::new();
             header.name(address.as_addr());
             header.bind(&iov);
-            header.control(Uring::bytes(&mut control));
+            header.control(Backend::bytes(&mut control));
             // SAFETY: the destination, payload and complete aligned ancillary
             // owner remain alive and unchanged until this synchronous send returns.
             unsafe {
-                <Uring as socket::raw::Source>::sendmsg::<Errno>(
+                <Backend as socket::raw::Source>::sendmsg::<Errno>(
                     fd::AsFd::as_fd(&sender),
                     &header,
                     0,
@@ -99,7 +99,7 @@ fn segments_from_source() {
                     receiver.recv_from(&mut packet).expect("segmented datagram");
                 assert_eq!((&packet[..received], actual), (expected, selected.get()));
             }
-            let (restored, gso) = Uring::release(control);
+            let (restored, gso) = Backend::release(control);
             let (released, actual) = gso.expect("retained segmentation").release();
             assert_eq!(actual, size);
             assert_eq!(restored.as_ref(), source.as_ref());

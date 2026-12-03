@@ -51,8 +51,8 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 0, RecvBuffer<'d>>,
         _: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<Self::Connection> {
-        Some(())
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(
@@ -81,22 +81,10 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         self.get_mut().rejected.get_or_insert(error);
     }
 
-    fn settled_queued(
+    fn settled(
         self: Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, 0>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<0>,
-        _: SocketAddr,
-        outcome: &send::Outcome,
-        _: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-        self.get_mut().settled(outcome);
-    }
-
-    fn settled_flight(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, 0>,
-        _: <id::Driver<'d> as id::Temporal>::Flight<0>,
+        _: <id::Driver<'d> as id::Temporal>::Owner<0>,
         _: SocketAddr,
         outcome: &send::Outcome,
         _: &[u8],

@@ -2,7 +2,11 @@ use o3::base::cell::region::Identity;
 
 use std::time;
 
-use crate::{client, conn, conn::id};
+use crate::{
+    client::{self, protocol::Failure},
+    conn,
+    conn::id,
+};
 
 pub(in crate::client::life) enum Retry {
     Dormant,
@@ -22,17 +26,17 @@ impl Retry {
         previous: client::AttemptState,
         restart: bool,
         seen: time::Instant,
-    ) -> Result<Self, client::protocol::Failure> {
+    ) -> Result<Self, Failure> {
         if !enabled {
             return Ok(Self::Dormant);
         }
         let attempt = previous.id(domain, slot);
         let next = previous
-            .try_successor(restart)
-            .map_err(|cause| client::protocol::Failure::Exhausted { attempt, cause })?;
+            .try_next(restart)
+            .map_err(|cause| Failure::Exhausted { attempt, cause })?;
         let delay = backoff.retry_after(next.retry_scope(scope, domain, slot));
         let at = conn::Timing::try_deadline(seen, delay)
-            .map_err(|cause| client::protocol::Failure::Timing { attempt, cause })?;
+            .map_err(|cause| Failure::Timing { attempt, cause })?;
         Ok(Self::Scheduled {
             next: next.state(),
             at,

@@ -15,7 +15,6 @@ pub mod direct;
 mod id;
 pub mod local;
 pub mod schedule;
-mod store;
 
 pub use id::Id;
 
@@ -30,7 +29,7 @@ pub enum Capacity {
 #[pin_project::pin_project(!Unpin)]
 pub struct Slab<'d, F, const N: usize, D, S: slab::Storage = slab::Inline<N>> {
     #[pin]
-    inner: store::Inner<F, D, S>,
+    pub(in crate::executor::task::storage) inner: slab::Pinned<F, D, { u32::MAX }, false, 1, S>,
     driver: marker::PhantomData<(fn(&'d ()) -> &'d (), ThreadBound)>,
 }
 
@@ -38,7 +37,7 @@ impl<'d, F, const N: usize, D> Slab<'d, F, N, D> {
     pub fn new() -> Self {
         let _ = caps::Tasks::<N>::new();
         Self {
-            inner: store::Inner::default(),
+            inner: slab::Pinned::default(),
             driver: marker::PhantomData,
         }
     }
@@ -56,15 +55,15 @@ where
         slab::HeapPlane<F, { u32::MAX }, entries::Exclusive>,
 {
     pub fn try_new() -> Result<Self, alloc::Error> {
-        Self::try_new_with_capacity(capacity::Count::MAX)
+        Self::try_with(capacity::Count::MAX)
     }
 
-    pub fn try_new_with_capacity(physical: capacity::Count) -> Result<Self, alloc::Error> {
+    pub fn try_with(physical: capacity::Count) -> Result<Self, alloc::Error> {
         let count = physical.min(capacity::Count::new(
             caps::Tasks::<N>::new().nonzero().get(),
         ));
         Ok(Self {
-            inner: store::Inner::try_new(count)?,
+            inner: slab::Pinned::try_new(count)?,
             driver: marker::PhantomData,
         })
     }
@@ -84,6 +83,6 @@ const _: () = {
     assert!(std::mem::size_of::<Capacity>() == std::mem::size_of::<u8>());
     assert!(
         std::mem::size_of::<Slab<'static, u8, 1, ()>>()
-            == std::mem::size_of::<store::Inner<u8, (), slab::Inline<1>>>()
+            == std::mem::size_of::<slab::Pinned<u8, (), { u32::MAX }, false, 1, slab::Inline<1>>>()
     );
 };

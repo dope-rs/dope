@@ -1,13 +1,13 @@
 pub mod common;
 
 use common::{
+    retry::BIND,
     peer, recovery,
     suite::mux::{Reject, install},
 };
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -56,7 +56,7 @@ fn reject_reuses_slot() {
     let (_, total) = Tracker::activity(|| {
         let (key, _) = peer::raw(0x7a).expect("server identity");
         let plan = server::Plan::<0, receive::Copied>::new(
-            common::retry::BIND,
+            BIND,
             key.server().expect("server TLS"),
             Options::default(),
             ENDPOINT,
@@ -69,15 +69,13 @@ fn reject_reuses_slot() {
                 Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
             )))
             .expect("native resources");
-        let socket = Socket::bind(common::retry::BIND).expect("peer socket");
+        let socket = Socket::bind(BIND).expect("peer socket");
         let initial = install::initial(&[0x31; 8], &[0x42; 8]).expect("Initial");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let runtime = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        runtime
             .run(
-                &mut native,
                 (),
                 (),
                 |(), _, core| {
@@ -92,8 +90,7 @@ fn reject_reuses_slot() {
                         )
                         .expect("rejecting endpoint");
                     let remote = endpoint.local_addr();
-                    let mut completion = session::Completion::new();
-                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let (first, rejected) = Tracker::activity(|| {
                             assert_eq!(

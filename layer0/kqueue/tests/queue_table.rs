@@ -6,7 +6,7 @@ use std::{
     os::fd::{AsFd as _, AsRawFd as _},
 };
 
-use dope_kqueue::Kqueue;
+use dope_kqueue::Backend;
 use dope_sys::table::{
     self, Files as _,
     change::{self, Changes as _, Interest as _, Tail as _, raw::Batch as _},
@@ -21,7 +21,7 @@ use crate::common::{
     socket::{try_exchange, try_pair},
 };
 
-type Files = <Kqueue as table::Source>::Files<Slots>;
+type Files = <Backend as table::Source>::Files<Slots>;
 type ChangeId = <<Files as table::Files<Slots>>::Changes as change::Changes>::Id;
 
 #[test]

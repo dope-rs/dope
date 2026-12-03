@@ -26,8 +26,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<Self::Connection> {
-        Some(())
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(

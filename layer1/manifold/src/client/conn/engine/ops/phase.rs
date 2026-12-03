@@ -1,4 +1,5 @@
 use crate::client::close::Request as _;
+use dope_core::dope_sys::io::reactor::event::Report;
 
 use dope_core::driver::{
     self,
@@ -16,7 +17,6 @@ use crate::{
             self, claim, closing,
             engine::{
                 self,
-                drive::cycle,
                 liveness::{self, refresh},
                 ops::{close, fail},
                 transfer::send,
@@ -26,7 +26,7 @@ use crate::{
         side::mode::Mode,
     },
     network::{
-        connection::{
+        conn::{
             egress::{self, reserve::demand},
             event,
             pool::{outbound::AddressTable, pending, recv::storage::queue::Ops as _},
@@ -41,10 +41,10 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
     recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
     addresses: &AddressTable<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-    cycle: &cycle::Cycle<'d, ID>,
+    cycle: &engine::Drive<'d, ID>,
     owner: attempt::Id<'d, ID>,
     now: clock::Moment<'d>,
-    flights: &flight::Slots<'d, ID>,
+    flights: &flight::raw::Slots<'d, ID>,
     egress: &mut egress::Storage<
         'd,
         ID,
@@ -57,7 +57,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut driver::life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     E: env::Spec,
@@ -237,7 +237,7 @@ fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
     recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
     now: clock::Moment<'d>,
-    flights: &flight::Slots<'d, ID>,
+    flights: &flight::raw::Slots<'d, ID>,
     egress: &mut egress::Storage<
         'd,
         ID,
@@ -250,7 +250,7 @@ fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut driver::life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     E: env::Spec,
@@ -295,7 +295,7 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
     mut recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
     now: clock::Moment<'d>,
-    flights: &flight::Slots<'d, ID>,
+    flights: &flight::raw::Slots<'d, ID>,
     egress: &mut egress::Storage<
         'd,
         ID,
@@ -308,7 +308,7 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut driver::life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     E: env::Spec,
@@ -325,7 +325,7 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     let key = recv.rearm.key();
     let queued = recv.storage.has_queued();
     let (lane, queue) = egress.lanes.bind_mut(key);
-    <N::Requests as send::Policy<'w, 'd, E::Wire, ID, N>>::submit_admitted::<false, DRAIN, S, E, X>(
+    <N::Requests as send::Policy<'w, 'd, E::Wire, ID, N>>::submit::<false, DRAIN, S, E, X>(
         &mut state.app,
         &mut state.controller,
         &mut **resident.get_mut(),

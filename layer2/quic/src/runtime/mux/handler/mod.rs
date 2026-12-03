@@ -2,10 +2,7 @@ use o3::base::cell::region::Identity;
 
 use std::{net::SocketAddr, pin::Pin, time};
 
-use dope::core::{
-    driver::schedule::clock,
-    io::datagram::{ReceiveError, Residency},
-};
+use dope::core::io::datagram::{ReceiveError, Residency};
 use dope::manifold::network::datagram::{RejectCause, send};
 
 use crate::conn::{id, scope, stream::BoundEvent};
@@ -43,6 +40,9 @@ pub enum Shape {
     },
 }
 
+#[derive(Debug)]
+pub struct Rejected;
+
 pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::Driver<'d>>:
     Sized
 {
@@ -58,14 +58,13 @@ pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::D
     const EARLY_REJECTED: bool = false;
     const CLOSING: bool = false;
     const SOCKET: bool = false;
-    const INGRESS: bool = false;
     const ENDPOINT: bool = false;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
         connection: scope::Access<'scope, 'd, DOMAIN, B>,
         handle: id::Handle<I, DOMAIN>,
-    ) -> Option<Self::Connection>;
+    ) -> Result<Self::Connection, Rejected>;
 
     fn established<'scope>(
         self: Pin<&'scope mut Self>,
@@ -122,8 +121,6 @@ pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::D
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, _: errors::Receive, _: usize) {}
 
-    fn ingress<'driver>(self: Pin<&mut Self>, _: SocketAddr, _: usize, _: clock::Moment<'driver>) {}
-
     fn transmit(self: Pin<&mut Self>, _: errors::Transmit<I, DOMAIN>) {}
 
     fn receive_error(self: Pin<&mut Self>, _: id::Domain<I, DOMAIN>, _: ReceiveError) {}
@@ -148,21 +145,10 @@ pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::D
     ) {
     }
 
-    fn settled_queued(
+    fn settled(
         self: Pin<&mut Self>,
         _: id::Domain<I, DOMAIN>,
-        _: I::Queued<DOMAIN>,
-        _: SocketAddr,
-        _: &send::Outcome,
-        _: &[u8],
-        _: I::Observation,
-    ) {
-    }
-
-    fn settled_flight(
-        self: Pin<&mut Self>,
-        _: id::Domain<I, DOMAIN>,
-        _: I::Flight<DOMAIN>,
+        _: I::Owner<DOMAIN>,
         _: SocketAddr,
         _: &send::Outcome,
         _: &[u8],

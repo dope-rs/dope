@@ -1,10 +1,11 @@
 pub mod common;
 
+use o3::base::num::Epoch;
 use std::{cell::Cell, time::Duration};
 
 use dope_core::{
     driver::{
-        route::{Epoch, KeyTag, indices::SlotIndex},
+        route::{KeyTag, indices::SlotIndex},
         schedule, settings,
     },
     executor::session,
@@ -21,7 +22,7 @@ use common::{
 };
 
 #[test]
-fn ready_owner_retains_turn_contracts() {
+fn ready_turn_contracts() {
     for (action, size, initial, expected) in [
         (Action::Coalesce, 2, 2, vec![0, 1]),
         (Action::Repeat, 1, 1, vec![0, 0]),
@@ -72,10 +73,10 @@ fn ready_owner_retains_turn_contracts() {
                 }
                 let mut seen = Vec::with_capacity(expected.len());
                 let count = Cell::new(0);
-                let mut completion = session::Completion::new();
+                let mut place = session::Completion::new();
                 let first = session
                     .with_app(
-                        &mut completion,
+                        &mut place,
                         Ready {
                             slots,
                             action,

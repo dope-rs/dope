@@ -1,6 +1,5 @@
 use std::{marker, net};
 
-use dope_core::io::recv;
 use o3::{
     alloc,
     base::marker::ThreadBound,
@@ -12,7 +11,7 @@ use super::Packet;
 
 /// Bounded custody of original native datagrams awaiting dispatch.
 pub struct Backlog<'d> {
-    queue: ring::Fifo<(net::SocketAddr, recv::Lease<'d>)>,
+    queue: ring::Fifo<(net::SocketAddr, crate::Received<'d>)>,
     thread: marker::PhantomData<ThreadBound>,
 }
 

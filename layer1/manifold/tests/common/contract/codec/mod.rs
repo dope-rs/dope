@@ -24,9 +24,8 @@ impl<const N: usize> Codec for Pending<N> {
         staging::Plan::new(limit, limit)
     }
 
-    fn state<'d>(&self, _: resident::Budget<'d>) {}
-    fn storage<'d, S>(&self, source: S, _: &()) -> S {
-        source
+    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
+        (source, ())
     }
     fn source<S: buffer::raw::Source>(storage: &S) -> &S {
         storage
@@ -49,9 +48,8 @@ impl Codec for Outbound {
         staging::Plan::new(1, 1)
     }
 
-    fn state<'d>(&self, _: resident::Budget<'d>) {}
-    fn storage<'d, S>(&self, source: S, _: &()) -> S {
-        source
+    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
+        (source, ())
     }
     fn source<S: buffer::raw::Source>(storage: &S) -> &S {
         storage

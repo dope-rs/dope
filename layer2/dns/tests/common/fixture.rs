@@ -1,14 +1,15 @@
+use dope::core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
 use std::{net, time};
 
 use dope::{
     core::{
         Errno,
+        dope_sys::table::closed::File,
         driver::{
-            result::poll::Close,
             route::{self, KeyTag, kind::Kind},
-            settings::{self, errors},
+            settings::{self, claim, errors},
         },
-        io::{Reclaimed, datagram::ReceiveError, event::batch::Flow},
+        io::datagram::ReceiveError,
     },
     manifold::timing::Balanced,
 };
@@ -32,7 +33,7 @@ impl dope_dns::Report for Received<'_> {
     }
 }
 
-pub fn try_prepare<const OUTBOUND: usize, const LANES: usize, const ADDRESSES: usize>(
+pub(crate) fn try_prepare<const OUTBOUND: usize, const LANES: usize, const ADDRESSES: usize>(
     config: config::Config,
     received: &mut Vec<ReceiveError>,
 ) -> Result<
@@ -45,16 +46,16 @@ pub fn try_prepare<const OUTBOUND: usize, const LANES: usize, const ADDRESSES: u
 > {
     let storage = storage::Plan::new(config).map_err(Error::Storage)?;
     let resolver = Plan::new(Default::default(), Received(received)).map_err(Error::Resolver)?;
-    let needs = settings::claim::Needs::from_tree(&resolver).map_err(Error::Claim)?;
+    let needs = claim::Needs::from_tree(&resolver).map_err(Error::Claim)?;
     let layout = needs.resolve::<Balanced>().map_err(Error::Claim)?;
     Ok((storage, resolver, layout))
 }
 
-pub(crate) fn shutdown(report: Reclaimed) -> Result<(), Reclaimed> {
+pub(crate) fn shutdown(report: crate::common::Reported) -> Result<(), crate::common::Reported> {
     match report {
         Reclaimed::Shutdown
         | Reclaimed::Close {
-            file: Close::Closed(Ok(())),
+            file: File::Closed(Ok(())),
             reactor: Ok(()),
             ..
         } => Ok(()),
@@ -62,7 +63,7 @@ pub(crate) fn shutdown(report: Reclaimed) -> Result<(), Reclaimed> {
     }
 }
 
-pub fn reclaim(report: Reclaimed) -> Result<(), Reclaimed> {
+pub(crate) fn reclaim(report: crate::common::Reported) -> Result<(), crate::common::Reported> {
     match report {
         Reclaimed::Recv {
             result: Err(Errno::CANCELED),
@@ -89,7 +90,7 @@ pub fn reclaim(report: Reclaimed) -> Result<(), Reclaimed> {
 pub const SERVER: net::SocketAddr =
     net::SocketAddr::new(net::IpAddr::V4(net::Ipv4Addr::LOCALHOST), 53);
 
-pub fn configure(servers: config::Servers, attempts: u8) -> config::Config {
+pub(crate) fn configure(servers: config::Servers, attempts: u8) -> config::Config {
     config::Config {
         bind: net::SocketAddr::from(([127, 0, 0, 1], 0)),
         servers,

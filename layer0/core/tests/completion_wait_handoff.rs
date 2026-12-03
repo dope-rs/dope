@@ -1,3 +1,4 @@
+use o3::base::num::Epoch;
 use o3::depot::queue::resident::{
     self,
     handoff::{Cancel, Grant, Reject},
@@ -9,7 +10,7 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker::new();
 
 use dope_core::driver::{
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::ready::{
         Readiness, wake,
         wake::{Drain, handoff},

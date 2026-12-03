@@ -1,6 +1,6 @@
 use std::num::{NonZero, NonZeroUsize};
 
-use dope_kqueue::Kqueue;
+use dope_kqueue::Backend;
 use dope_sys::{
     io::{
         reactor,
@@ -28,9 +28,9 @@ use crate::common::{
     socket,
 };
 
-type Entry = <Kqueue as read::Source>::Entry<Context>;
-type Registry = <Kqueue as read::Source>::Registry<Context>;
-type Queue = <Kqueue as complete::Source>::Queue<Event, NonZero<u32>>;
+type Entry = <Backend as read::Source>::Entry<Context>;
+type Registry = <Backend as read::Source>::Registry<Context>;
+type Queue = <Backend as complete::Source>::Queue<Event, NonZero<u32>>;
 type Id = <Entry as registry::Entry>::File;
 
 type Index = <Slots as change::raw::Slots>::Index;

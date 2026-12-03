@@ -1,48 +1,24 @@
 use std::{marker, mem, ops, ptr, sync::atomic};
 
 use dope_sys::{
+    engine::admit::{self, Context},
     io::{
+        self,
         reactor::{Full, complete, submit},
         socket::{addr, option, option::tuning},
     },
     kernel,
+    table::token::{Codec, host},
 };
-use o3::{
-    base::{marker::ThreadBound, num::bounded},
-    depot::capacity,
-};
+use o3::{base::num::bounded, buffer::bytes, depot::capacity};
 
 use crate::{
-    error,
-    reactor::{op::sockets, ring, sq},
+    Backend, error,
+    reactor::{
+        op::{self, buffers, messages, sockets},
+        ring, sq,
+    },
 };
-
-/// A deferred request whose host retains every encoded address.
-#[derive(Debug)]
-pub struct Deferred {
-    slot: sq::Fixed,
-    address: *const (),
-    length: addr::Socklen,
-    _thread: ThreadBound,
-}
-
-impl Deferred {
-    /// # Safety
-    /// Retain the address through completion or until this unsubmitted connect is dropped.
-    pub unsafe fn new(slot: sq::Fixed, address: addr::Addr<'_>) -> Self {
-        let (address, length) = address.parts();
-        Self {
-            slot,
-            address,
-            length,
-            _thread: ThreadBound::NEW,
-        }
-    }
-
-    pub(super) fn into_parts(self) -> (sq::Fixed, *const (), addr::Socklen) {
-        (self.slot, self.address, self.length)
-    }
-}
 
 pub struct Queue<'a, T>(&'a mut State, marker::PhantomData<fn(T) -> T>);
 
@@ -118,7 +94,7 @@ impl<'queue, T> Queue<'queue, T> {
         Self(state, marker::PhantomData)
     }
 
-    pub(crate) fn try_acquire_pending(self) -> Result<Vacancy<'queue, T>, sq::Pending> {
+    pub(crate) fn try_take(self) -> Result<Vacancy<'queue, T>, sq::Pending> {
         // SAFETY: construction binds this atomic to the live ring mapping.
         let head = unsafe { self.0.head.as_ref() }.load(atomic::Ordering::Acquire);
         let pending = self.0.cursor.tail.wrapping_sub(head);
@@ -174,7 +150,7 @@ impl<'queue, T: complete::raw::Token> submit::Queue<'queue, T> for Queue<'queue,
     }
 
     fn try_acquire(self) -> Result<Vacancy<'queue, T>, Full> {
-        match self.try_acquire_pending() {
+        match self.try_take() {
             Ok(vacancy) => Ok(vacancy),
             Err(_) => Err(Full),
         }
@@ -211,6 +187,62 @@ impl<T: complete::raw::Token> Vacancy<'_, T> {
     pub fn cancel<const ALL: bool>(self, target: T, complete: T) {
         self.0.entry().cancel::<ALL, _>(target, complete);
         self.0.advance();
+    }
+
+    unsafe fn write(self, opcode: op::Code, slot: sq::Fixed, token: T, address: u64, length: u32) {
+        let mut entry = sq::Entry::new(opcode, sq::Descriptor::Fixed(slot));
+        let fields = entry.fields();
+        fields.command.address = address;
+        fields.command.length = length;
+        fields.command.options = libc::MSG_NOSIGNAL.unsigned_abs();
+        // SAFETY: the host retains this buffer or complete message graph.
+        unsafe { submit::raw::Vacancy::push(self, sq::Borrowed::new(entry), token) };
+    }
+}
+
+impl<C, T> admit::raw::Retain<C> for Vacancy<'_, T>
+where
+    C: Context<Native = Backend, Key = <T::Context as host::Context>::Key>,
+    T: Codec,
+{
+    unsafe fn send(
+        self,
+        slot: sq::Fixed,
+        input: bytes::Prefix<'_, { i32::MAX as usize }>,
+        key: C::Key,
+    ) {
+        let bytes = input.as_slice();
+        let address = bytes.as_ptr() as u64;
+        let length = bytes.len() as u32;
+        // SAFETY: the host retains the bytes through terminal completion.
+        unsafe { self.write(buffers::SEND, slot, T::flight(key), address, length) };
+    }
+
+    unsafe fn send_msg<'a>(self, slot: sq::Fixed, message: impl io::raw::Message<'a>, key: C::Key) {
+        let address = ptr::from_ref(message.header()) as u64;
+        // SAFETY: the host retains the complete immutable message graph.
+        unsafe { self.write(messages::SEND, slot, T::flight(key), address, 1) };
+    }
+
+    unsafe fn accept(self, listener: sq::Fixed, peer: &mut addr::Storage, key: C::Key) {
+        let (address, length) = peer.prepare_output();
+        let mut entry = sockets::accept(listener);
+        let fields = entry.fields();
+        fields.command.address = ptr::from_mut(address) as u64;
+        fields.command.offset = (ptr::from_mut(length) as u64).to_ne_bytes();
+        // SAFETY: the host retains both exclusive outputs through completion.
+        unsafe { submit::raw::Vacancy::push(self, sq::Borrowed::new(entry), T::flight(key)) };
+    }
+
+    unsafe fn connect(self, slot: sq::Fixed, address: addr::Addr<'_>, key: C::Key) {
+        // SAFETY: the host retains the address through this flight.
+        let request = unsafe { crate::raw::Deferred::new(slot, address) };
+        request.submit(self, T::flight(key));
+    }
+
+    unsafe fn file(self, request: sq::Borrowed<'_>, key: C::Key) {
+        // SAFETY: the host retains every encoded file borrow through this flight's completion.
+        unsafe { submit::raw::Vacancy::push(self, request, T::flight(key)) };
     }
 }
 

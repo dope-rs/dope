@@ -1,16 +1,16 @@
 use std::{pin, time};
 
-use crate::network::connection::pool::recv::input;
-use crate::network::connection::slot::types::CloseGate;
-use dope_core::{
-    driver::{self, route::Identity, schedule::clock},
-    random::Seed,
-};
+use crate::network::conn::pool::recv::input;
+use crate::network::conn::slot::types::CloseGate;
+use dope_core::driver::{self, Seed, route::Identity, schedule::clock};
 use dope_net::link::egress::data;
 use o3::{base::time::Positive, buffer::bytes, mem::slot};
 
+use crate::network::{
+    conn::egress::{self, exec},
+    wire,
+};
 use crate::{app::receive, network::listener::conn};
-use crate::network::{connection::egress::{self, exec}, wire};
 
 pub mod failures;
 pub(in crate::network::listener) mod raw;
@@ -129,6 +129,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     const RETENTION: <Self::Input as receive::Mode<Self::Wire>>::Limit =
         <Self::Input as receive::Mode<Self::Wire>>::NONE;
     const NOTIFY: bool = false;
+    const TIMING: Timing = Timing::Disabled;
 
     fn retention(&self) -> <Self::Input as receive::Mode<Self::Wire>>::Limit {
         Self::RETENTION
@@ -193,10 +194,6 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
 
     /// Consumes the exact construction failure after admission is rolled back.
     fn build_failed(self: pin::Pin<&mut Self>, cause: Self::Build);
-
-    fn timing(&self) -> Timing {
-        Timing::default()
-    }
 
     fn deadline(self: pin::Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
         None

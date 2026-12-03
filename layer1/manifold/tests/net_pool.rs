@@ -2,7 +2,7 @@ use dope_core::executor::{Build as _, session::Session};
 use dope_core::io::{fd::outbound::Reserved, socket::option};
 pub mod common;
 
-use std::{mem::MaybeUninit, net::SocketAddr, ptr};
+use std::{cell::Cell, mem::MaybeUninit, net::SocketAddr, ptr, time::Duration};
 
 use dope_core::{
     driver::{
@@ -11,10 +11,10 @@ use dope_core::{
     },
     io::Reclaimed,
 };
-use dope_test::reclaim::Reports;
+use dope_test::reclaim::{Events, Reports};
 use o3::{buffer::storage::Shared, mem::slot};
 
-use crate::common::rt::throughput;
+use crate::common::{manifold::root::Until, oneshot::Failure, rt::throughput};
 
 type Route = KeyTag<23>;
 
@@ -31,8 +31,8 @@ fn retries_creation_cancel() {
         },
         io::socket,
     };
-    use dope_manifold::network::connection::oneshot;
-    use dope_manifold::network::connection::oneshot::{Busy, Progress, Rejection};
+    use dope_manifold::network::conn::oneshot;
+    use dope_manifold::network::conn::oneshot::{Busy, Progress, Rejection};
     use o3::base::time::Positive;
 
     if consts::OS != "linux" {
@@ -113,7 +113,7 @@ fn retries_creation_cancel() {
                         pool: &mut pool,
                         released: &mut released
                     },
-                    std::time::Duration::ZERO,
+                    Duration::ZERO,
                     |_| (),
                 ),
                 Err(session::Error::Quiesce {
@@ -154,14 +154,12 @@ fn retries_creation_cancel() {
 
 #[test]
 fn oneshot_option_failure() {
-    use std::time::Duration;
-
     use dope_core::{
         Errno,
         driver::route::indices::{Edge, SlotIndex},
         io::socket,
     };
-    use dope_manifold::network::connection::oneshot;
+    use dope_manifold::network::conn::oneshot;
     use o3::base::time::Positive;
 
     let interval = option::Period::try_from(Duration::from_secs(i32::MAX as u64))
@@ -171,7 +169,7 @@ fn oneshot_option_failure() {
         .with_queues(settings::QueueLayout::fixed::<64, 128>())
         .with_files(settings::FileSlots::fixed::<0, 2>());
     let mut reports = Reports::new(config, [Route::ROUTE]);
-    let observed = std::cell::Cell::new(None);
+    let observed = Cell::new(None);
     ().run(
         config,
         (),
@@ -214,16 +212,11 @@ fn oneshot_option_failure() {
             };
             let result = Session::run(
                 core,
-                common::oneshot::OptionFailure {
+                Failure {
                     pool: &mut pool,
                     observed: &observed,
                 },
-                |app| {
-                    app.drive_on(
-                        Duration::from_secs(5),
-                        common::manifold::root::Until(|| observed.get().is_some()),
-                    )
-                },
+                |app| app.drive_on(Duration::from_secs(5), Until(|| observed.get().is_some())),
             );
             assert!(
                 matches!(result, Ok(Ok(()))),
@@ -249,17 +242,17 @@ fn oneshot_rejects_outside() {
         driver::route::indices::{Edge, SlotIndex},
         io::socket,
     };
-    use dope_manifold::network::connection::oneshot;
-    use dope_manifold::network::connection::oneshot::{Progress, Rejection};
+    use dope_manifold::network::conn::oneshot;
+    use dope_manifold::network::conn::oneshot::{Progress, Rejection};
     use o3::base::time::Positive;
 
     {
-        let mut native_reports = dope_test::reclaim::Events(Vec::new());
+        let mut reports = Events(Vec::new());
         ().run(
             throughput(),
             (),
             (),
-            &mut native_reports,
+            &mut reports,
             |(), _, core| {
                 let (_, driver, _) = core.split();
                 let cap = settings::FileSlots::fixed::<0, 1>().outbound();
@@ -323,9 +316,9 @@ fn oneshot_rejects_outside() {
             |native| native.expect("native lifecycle"),
         );
         assert!(
-            native_reports.0.is_empty(),
+            reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
-            native_reports.0
+            reports.0
         );
     };
 }

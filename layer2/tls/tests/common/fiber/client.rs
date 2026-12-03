@@ -9,7 +9,7 @@ use dope::core::{
         settings::{claim::Needs, errors::Claim},
     },
     executor::{drive, session},
-    io::{Reclaimed, transfer::Length as _},
+    io::{transfer::Length as _},
 };
 use dope::manifold::{
     app::creation::Error,
@@ -57,10 +57,16 @@ impl<const N: usize> Case<N> {
         mut finish: impl for<'error> FnMut(
             Result<
                 Result<
-                    session::Result<
+                    Result<
                         Result<
                             Result<(Vec<u8>, Option<bool>), Either<String, consume::Error>>,
                             drive::Error,
+                        >,
+                        session::Error<
+                            Result<
+                                Result<(Vec<u8>, Option<bool>), Either<String, consume::Error>>,
+                                drive::Error,
+                            >,
                         >,
                     >,
                     Error,
@@ -70,7 +76,7 @@ impl<const N: usize> Case<N> {
         ),
     ) -> Result<
         (
-            [Result<Result<Result<Vec<Reclaimed>, reclaim::Error>, Claim>, Error>; N],
+            [Result<Result<Result<Vec<crate::common::Reported>, reclaim::Error>, Claim>, Error>; N],
             Result<Result<(), native::Error>, peer::Finish>,
         ),
         peer::Spawn,

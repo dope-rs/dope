@@ -2,10 +2,11 @@ pub mod common;
 
 use std::num::NonZero;
 
-use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::egress::metadata::arena::Store;
+use dope_manifold::network::conn::egress::NonEmpty;
+use dope_manifold::network::conn::egress::metadata::arena::Store;
+use dope_manifold::network::conn::egress::metadata::{arena::Arena, batch};
+use dope_net::link::egress;
 use dope_test::alloc::Tracker;
-use dope_manifold::network::connection::egress::metadata::{arena::Arena, batch};
 use o3::{base::cell::region, buffer::pool};
 
 use crate::common::chain::{A, B, C, D, Expected as _, Fill as _, LANE, REJECTED};
@@ -17,7 +18,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn rollback_reuses() {
     region::Token::scope(|mut token| {
         let stored = Store::try_new(
-            dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<4, 0>()),
+            egress::Config::shared(egress::Credit::fixed::<4, 0>()),
             NonZero::<usize>::MIN,
         );
         let stored = (stored).expect("required fixture outcome");
@@ -27,15 +28,12 @@ fn rollback_reuses() {
         let queue = lane.queue();
 
         let ((), alloc) = Tracker::usage(|| {
-            assert!(matches!(
-                queue.try_enqueue(&mut token, A),
-                Ok(())
-            ));
-            let plan = batch::Plan::new(dope_net::link::egress::Entries::new(2), dope_net::link::egress::Resident::new(0));
+            assert!(matches!(queue.try_enqueue(&mut token, A), Ok(())));
+            let plan = batch::Plan::new(egress::Entries::new(2), egress::Resident::new(0));
             let plan = (plan).expect("required fixture outcome");
-            let b = egress::NonEmpty::try_new(B).ok().expect("nonempty B");
-            let c = egress::NonEmpty::try_new(C).ok().expect("nonempty C");
-            let mut sink = queue.try_batch(&mut token, plan).expect("batch admission");
+            let b = NonEmpty::try_new(B).ok().expect("nonempty B");
+            let c = NonEmpty::try_new(C).ok().expect("nonempty C");
+            let mut sink = batch::Draft::try_new(queue, &mut token, plan).expect("batch admission");
             sink.try_push(b).ok().expect("first payload");
             sink.try_push(c).ok().expect("second payload");
             assert!(sink.publish().is_ok());
@@ -46,32 +44,29 @@ fn rollback_reuses() {
                 assert_eq!(value.len(), want.len());
             }
 
-            let plan = batch::Plan::new(dope_net::link::egress::Entries::new(3), dope_net::link::egress::Resident::new(0));
+            let plan = batch::Plan::new(egress::Entries::new(3), egress::Resident::new(0));
             let plan = (plan).expect("required fixture outcome");
-            let mut sink = queue.try_batch(&mut token, plan).expect("batch admission");
+            let mut sink = batch::Draft::try_new(queue, &mut token, plan).expect("batch admission");
             for value in [A, B] {
-                let load = egress::NonEmpty::try_new(value).ok().expect("nonempty owner");
+                let load = NonEmpty::try_new(value).ok().expect("nonempty owner");
                 assert!(sink.try_push(load).is_ok());
             }
             let rolled = sink.publish();
             assert!(matches!(
                 rolled,
                 Err(remaining)
-                    if remaining == dope_net::link::egress::Credit::fixed::<1, 0>()
+                    if remaining == egress::Credit::fixed::<1, 0>()
             ));
             assert!(queue.is_empty());
 
             for value in [A, B, C, D] {
-                assert!(matches!(
-                    queue.try_enqueue(&mut token, value),
-                    Ok(())
-                ));
+                assert!(matches!(queue.try_enqueue(&mut token, value), Ok(())));
             }
             let denied = queue.try_enqueue(&mut token, REJECTED);
             let Err(denied) = denied else {
                 panic!("full queue must reject admission");
             };
-            assert!(*denied.error() == LANE.capacity::<1, 0>(dope_net::link::egress::Charge::of(&REJECTED)));
+            assert!(*denied.error() == LANE.capacity::<1, 0>(egress::Charge::of(&REJECTED)));
             let denied = denied.into_parts().0;
             assert_eq!(denied.as_ptr(), REJECTED.as_ptr());
             assert_eq!(denied.len(), REJECTED.len());
@@ -88,10 +83,10 @@ fn rollback_reuses() {
 }
 
 #[test]
-fn admission_preserves_queue() {
+fn admission_keeps_queue() {
     region::Token::scope(|mut token| {
         let stored = Store::try_new(
-            dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<1, 0>()),
+            egress::Config::shared(egress::Credit::fixed::<1, 0>()),
             NonZero::<usize>::MIN,
         );
         let stored = (stored).expect("required fixture outcome");
@@ -101,9 +96,9 @@ fn admission_preserves_queue() {
         let queue = lane.queue();
 
         let ((), alloc) = Tracker::usage(|| {
-            let plan = batch::Plan::new(dope_net::link::egress::Entries::new(2), dope_net::link::egress::Resident::new(0));
+            let plan = batch::Plan::new(egress::Entries::new(2), egress::Resident::new(0));
             let plan = (plan).expect("required fixture outcome");
-            let denied = queue.try_batch(&mut token, plan);
+            let denied = batch::Draft::try_new(queue, &mut token, plan);
             let Err(cause) = denied else {
                 panic!("batch admission must reject");
             };
@@ -122,9 +117,9 @@ fn resident_once() {
         let bufs = (bufs).expect("required fixture outcome");
         let bytes = 2 * D.len();
         let stored = Store::try_new(
-            dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::new(
-                dope_net::link::egress::Entries::new(2),
-                dope_net::link::egress::Resident::new(bytes as u32),
+            egress::Config::shared(egress::Credit::new(
+                egress::Entries::new(2),
+                egress::Resident::new(bytes as u32),
             )),
             NonZero::<usize>::MIN,
         );
@@ -136,13 +131,13 @@ fn resident_once() {
 
         let ((), alloc) = Tracker::usage(|| {
             let plan =
-                batch::Plan::new(dope_net::link::egress::Entries::new(2), dope_net::link::egress::Resident::new(bytes as u32));
+                batch::Plan::new(egress::Entries::new(2), egress::Resident::new(bytes as u32));
             let plan = (plan).expect("required fixture outcome");
             let a = bufs.try_cursor(A).expect("buffer fixture");
             let b = bufs.try_cursor(B).expect("buffer fixture");
-            let a = egress::NonEmpty::try_new(a).ok().expect("nonempty A");
-            let b = egress::NonEmpty::try_new(b).ok().expect("nonempty B");
-            let mut sink = queue.try_batch(&mut token, plan).expect("batch admission");
+            let a = NonEmpty::try_new(a).ok().expect("nonempty A");
+            let b = NonEmpty::try_new(b).ok().expect("nonempty B");
+            let mut sink = batch::Draft::try_new(queue, &mut token, plan).expect("batch admission");
             sink.try_push(a).ok().expect("first payload");
             sink.try_push(b).ok().expect("second payload");
             assert!(sink.publish().is_ok());

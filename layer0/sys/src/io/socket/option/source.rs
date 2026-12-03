@@ -17,6 +17,8 @@ use crate::{
 
 /// Native socket option selection and access.
 pub trait Source: errno::Source {
+    type Listening;
+
     const KEEP_IDLE: libc::c_int;
 
     /// Makes closing this exclusively owned connection send a reset.
@@ -45,11 +47,7 @@ pub trait Source: errno::Source {
     }
 
     /// Whether one adopted descriptor is already listening.
-    fn is_listening(file: BorrowedFd<'_>) -> Result<bool, socket::ListeningError> {
-        let value = Self::get_option::<{ libc::SO_ACCEPTCONN }, Errno>(file)
-            .map_err(socket::ListeningError::Native)?;
-        Ok(value != 0)
-    }
+    fn is_listening(file: BorrowedFd<'_>) -> Result<bool, Self::Listening>;
 
     /// Admits the requested address reuse on one socket.
     fn set_reuse<E: From<Errno>>(file: BorrowedFd<'_>, reuse: socket::Reuse) -> Result<(), E> {

@@ -1,13 +1,10 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use std::{pin, task};
 
-use dope_core::{
-    driver::{
-        life,
-        route::Identity,
-        schedule,
-        schedule::{clock, ready::wake},
-    },
-    io,
+use dope_core::driver::{
+    life,
+    route::Identity,
+    schedule::{self, clock, ready::wake},
 };
 
 use dope_net::Transport;
@@ -37,7 +34,7 @@ use crate::{
 pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, N, S, E, X, F>(
     mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, X, F>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut life::Lifecycle<'d, impl io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
@@ -51,7 +48,7 @@ pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, N, S, E, X, F>(
     X: liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
     let now = driver.driver_ref().clock().now();
-    let target = machine.as_ref().backoff();
+    let target = machine.as_ref().get_ref().drive.target();
     let wake = wake::Waker::from(target);
     let task::Poll::Ready(()) = machine
         .as_mut()
@@ -63,11 +60,11 @@ pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, N, S, E, X, F>(
     else {
         return;
     };
-    {
+    if let Some(side) = X::SIDE {
         let this = machine.as_mut().project();
         this.state
             .side
-            .expire(&mut this.state.liveness, now, turn.maint(), driver);
+            .expire(side, &mut this.state.liveness, now, turn.maint(), driver);
     }
     expire_book(machine.as_mut(), now, turn, driver);
     machine.as_mut().project().state.liveness.rearm(target);
@@ -77,7 +74,7 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
     mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, X, F>>,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut life::Lifecycle<'d, impl io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,

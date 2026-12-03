@@ -27,7 +27,7 @@ use dope_manifold::{
 use dope_net::{link::egress, tcp::Tcp};
 use dope_runtime::random;
 use dope_test::{
-    fibers::{self, Wait},
+    fibers,
     harness::{
         observe::Trace,
         peer::Peer,
@@ -77,7 +77,12 @@ fn wait_keeps_deadlines() {
                 let wire = Wire::waiting(entered.clone(), release.clone());
                 let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Profile>, _>::new(
                     config, wire,
-                );
+                )
+                .with_timing(if abandon {
+                    handler::Timing::Timeout(Duration::from_millis(50))
+                } else {
+                    handler::Timing::Disabled
+                });
                 let install = if draining {
                     install.with_life(handler::Lifetime::graceful(
                         Positive::from_millis::<20>(),
@@ -198,12 +203,9 @@ fn shutdown_keeps_deadline() {
                         .try_connect()
                         .expect("connect peer");
                     peer.write_all(b"REQ").expect("write request");
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(case, &received, 1)
-                            .expect("receive request"),
-                        Wait::Reached,
-                    );
+                    fibers::TEST
+                        .try_wait(case, &received, 1)
+                        .expect("receive request");
                     peer
                 })
                 .map_err(Failure::Application)

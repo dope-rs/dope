@@ -14,8 +14,6 @@ mod raw;
 mod retry;
 pub(super) mod topology;
 
-pub(super) use due::Due;
-
 type Capacity = capacity::Limit<{ mux::MAX_CONNECTIONS }>;
 
 #[derive(Clone, Copy)]

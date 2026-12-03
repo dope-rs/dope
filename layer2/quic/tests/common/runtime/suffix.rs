@@ -1,16 +1,21 @@
+use dope::core::dope_sys::io::reactor::event::Report;
 use dope::core::io::event::Dispatch;
 use std::{cell::Cell, marker::PhantomData, net::SocketAddr, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope::core::{
     driver::{
-        self, life,
-        route::{KeyTag, Tag as _},
+        self,
+        life::{self, finish::Finish},
+        route::{self, KeyTag, Tag as _, kind},
         schedule, settings,
     },
-    executor::raw,
-    io::{self, datagram::ReceiveError, event::Selected},
+    executor,
+    io::{datagram::ReceiveError, event::Selected},
 };
-use dope::manifold::network::datagram::{self, Step, packet, send};
+use dope::manifold::network::datagram::{
+    self, packet, send,
+    socket::{self, Complete as _, Step},
+};
 use dope_quic::runtime::endpoint::Payload;
 use dope_test::harness::observe::VecCellExt as _;
 use dope_test::harness::signals::Gate;
@@ -46,7 +51,7 @@ impl Sender {
         self.settled.hit();
     }
 
-    fn send(&mut self, socket: Pin<&mut datagram::Socket<'_, KeyTag<0>, Payload<pool::Cursor>>>) {
+    fn send(&mut self, socket: Pin<&mut socket::raw::State<'_, KeyTag<0>, Payload<pool::Cursor>>>) {
         if let Some(payload) = self.pending.take()
             && let Err(rejected) = socket.queue_to(payload, self.addr)
         {
@@ -73,17 +78,17 @@ impl Sender {
 #[pin_project::pin_project]
 pub struct App<'d> {
     #[pin]
-    pub socket: datagram::Socket<'d, KeyTag<0>, Payload<pool::Cursor>>,
+    pub socket: socket::raw::State<'d, KeyTag<0>, Payload<pool::Cursor>>,
     pub sender: Sender,
 }
 
-impl<'d> raw::Layout<'d> for App<'d> {
+impl<'d> executor::raw::Layout<'d> for App<'d> {
     type Scope = PhantomData<KeyTag<0>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the installed root retains the pinned socket and every submitted owner through finish.
-unsafe impl<'d> raw::App<'d> for App<'d> {
+unsafe impl<'d> executor::raw::App<'d> for App<'d> {
     const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
     const PARK: bool = true;
@@ -92,36 +97,28 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
         owner: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let received = match event.select() {
             Selected::RecvData(member) => {
-                this.socket.as_mut().receive().data(member, &mut *driver)?
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
             }
             Selected::RecvEof(member) => {
-                this.socket.as_mut().receive().eof(member, &mut *driver)?
+                member.complete::<true>(this.socket.as_mut().receive(), &mut *driver)?
             }
-            Selected::RecvCancelled(member) => this
-                .socket
-                .as_mut()
-                .receive()
-                .cancelled(member, &mut *driver)?,
-            Selected::RecvExhausted(member) => this
-                .socket
-                .as_mut()
-                .receive()
-                .exhausted(member, &mut *driver)?,
-            Selected::RecvStarved(member) => this
-                .socket
-                .as_mut()
-                .receive()
-                .starved(member, &mut *driver)?,
-            Selected::RecvFailed(member) => this
-                .socket
-                .as_mut()
-                .receive()
-                .failed(member, &mut *driver)?,
+            Selected::RecvCancelled(member) => {
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
+            }
+            Selected::RecvExhausted(member) => {
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
+            }
+            Selected::RecvStarved(member) => {
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
+            }
+            Selected::RecvFailed(member) => {
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
+            }
             Selected::SendOwned(member) => {
                 if let Some((outcome, payload)) = this.socket.settle(member)? {
                     this.sender.settle(outcome, payload);
@@ -139,17 +136,19 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
     unsafe fn park<'app, 'driver, 'turn>(
         owner: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
         let mut this = owner.project();
-        if !this.socket.is_accepting() {
-            while let Some((_, outcome, payload)) = this.socket.as_mut().retire(turn.maint()) {
+        if !this.socket.sender().is_accepting() {
+            while let Some((_, outcome, payload)) =
+                this.socket.as_mut().sender_mut().retire(turn.maint())
+            {
                 this.sender.settle(outcome, payload);
             }
             this.sender.send(this.socket.as_mut());
-            this.socket.retry_stop(&mut *driver);
+            this.socket.receive().retry_stop(&mut *driver);
             return;
         }
         for step in this.socket.as_mut().steps(turn.app()) {
@@ -180,7 +179,7 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
 
     fn progress<const STOP: bool>(
         owner: Pin<&Self>,
-        view: raw::Progress<'_, '_, 'd>,
+        view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         owner.socket.progress(&view.regions().0, state)?;
@@ -193,28 +192,30 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
 
     unsafe fn activate<'app, 'driver, 'turn>(
         owner: Pin<&'app mut Self>,
-        target: driver::route::Erased<'d, driver::route::kind::Any>,
+        target: route::Erased<'d, kind::Any>,
         _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
         if target.route() != KeyTag::<0>::ROUTE {
-            return false;
+            return ControlFlow::Continue(());
         }
-        owner.project().socket.resume();
-        true
+        owner.project().socket.receive().resume();
+        ControlFlow::Break(())
     }
 
     fn shutdown(
         owner: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         let mut this = owner.project();
         this.socket.as_mut().stop(&mut *driver);
-        while let Some((_, outcome, payload)) = this.socket.as_mut().retire(turn.maint()) {
+        while let Some((_, outcome, payload)) =
+            this.socket.as_mut().sender_mut().retire(turn.maint())
+        {
             this.sender.settle(outcome, payload);
         }
     }
@@ -222,15 +223,15 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
     fn finish(
         owner: Pin<&mut Self>,
         _: life::Install<'_, 'd>,
-        proof: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        proof: &mut Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         let mut this = owner.project();
-        if proof.is_forced() || !this.socket.is_empty() {
-            let mut drain = this.socket.as_mut().finish_sends(proof);
+        if proof.is_forced() || !this.socket.sender().is_empty() {
+            let mut drain = this.socket.as_mut().sender_mut().finish(proof);
             while let Some((_, outcome, payload)) = drain.next() {
                 this.sender.settle(outcome, payload);
             }
         }
-        this.socket.finish_receive(proof);
+        this.socket.receive().finish(proof);
     }
 }

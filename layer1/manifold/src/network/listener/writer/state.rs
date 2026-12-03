@@ -1,27 +1,27 @@
+use crate::network::conn::egress::flight::Lease;
 use o3::buffer::storage;
 use std::{
     mem::{self, MaybeUninit},
     ptr::NonNull,
 };
 
-use crate::network::connection::{Consumed, duplex::sending, egress};
+use crate::network::conn::{Consumed, Source};
 use dope_core::driver::route::Identity;
 use dope_net::link::egress::data;
-use memory::access;
+use memory::direct::{Direct, Motion};
 use o3::{buffer::resident, mem::slot};
 
 use crate::network::listener::{self, conn, handler::Disposition, writer::memory};
 
 pub(in crate::network::listener) struct Send<'d, B: data::raw::Payload<'d>, K: Copy> {
-    pub(in crate::network::listener) descriptor:
-        Option<egress::flight::Lease<'d, { listener::IOV_CAP }>>,
+    pub(in crate::network::listener) descriptor: Option<Lease<'d, { listener::IOV_CAP }>>,
     state: State<'d, B, K>,
 }
 
 enum State<'d, B: data::raw::Payload<'d>, K: Copy> {
     Queued,
     Fixed(NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>),
-    Direct(access::Direct<'d, B, K>),
+    Direct(Direct<'d, B, K>),
     Failed(
         conn::Transmit,
         Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>>,
@@ -63,13 +63,11 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
         }
     }
 
-    pub(in crate::network::listener) fn begin(&mut self, direct: access::Direct<'d, B, K>) {
+    pub(in crate::network::listener) fn begin(&mut self, direct: Direct<'d, B, K>) {
         self.state = State::Direct(direct);
     }
 
-    pub(in crate::network::listener::writer) fn direct(
-        &mut self,
-    ) -> Option<&mut access::Direct<'d, B, K>> {
+    pub(in crate::network::listener) fn direct(&mut self) -> Option<&mut Direct<'d, B, K>> {
         match &mut self.state {
             State::Direct(direct) => Some(direct),
             State::Queued | State::Fixed(_) | State::Failed(..) => None,
@@ -134,23 +132,23 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
         body
     }
 
-    pub(in crate::network::listener::writer) fn motion(&self) -> access::Motion {
+    pub(in crate::network::listener::writer) fn motion(&self) -> Motion {
         match &self.state {
-            State::Queued | State::Fixed(_) | State::Failed(..) => access::Motion::Empty,
+            State::Queued | State::Fixed(_) | State::Failed(..) => Motion::Empty,
             State::Direct(state) => state.progress.motion(),
         }
     }
 
-    pub(in crate::network::listener::writer) const fn source(&self) -> sending::Source {
+    pub(in crate::network::listener::writer) const fn source(&self) -> Source {
         match self.state {
-            State::Queued | State::Fixed(_) => sending::Source::Queued,
-            State::Direct(_) | State::Failed(..) => sending::Source::Direct,
+            State::Queued | State::Fixed(_) => Source::Queued,
+            State::Direct(_) | State::Failed(..) => Source::Direct,
         }
     }
 }
 
 const _: () = assert!(
     mem::size_of::<Send<'static, storage::Shared<resident::State<'static>>, ()>>()
-        == mem::size_of::<access::Direct<'static, storage::Shared<resident::State<'static>>, ()>>()
-            + mem::size_of::<Option<egress::flight::Lease<'static, { listener::IOV_CAP }>>>()
+        == mem::size_of::<Direct<'static, storage::Shared<resident::State<'static>>, ()>>()
+            + mem::size_of::<Option<Lease<'static, { listener::IOV_CAP }>>>()
 );

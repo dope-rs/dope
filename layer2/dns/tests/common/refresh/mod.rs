@@ -1,13 +1,14 @@
+use dope::core::dope_sys::io::reactor::event::Report;
 use dope_test::harness::observe::VecCellExt as _;
 
 pub mod server;
 mod until;
 use std::{
     cell::Cell,
+    convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::ControlFlow,
     pin,
-    time::Duration,
 };
 
 use dope::{
@@ -17,8 +18,7 @@ use dope::{
             schedule::{Turn, Waits, clock},
             settings,
         },
-        executor::{self, drive, raw, session},
-        io,
+        executor::{self, drive, session},
         topology::lending,
     },
     manifold::{
@@ -27,14 +27,12 @@ use dope::{
     },
 };
 use dope_dns::{
-    TargetError, config,
+    TargetError,
     lookup::{Discovery, Metadata, create, error, refresh},
 };
 use o3::base::cell::region;
 use pin_project::pin_project;
 pub(crate) use until::Until;
-
-use crate::common::fixture;
 
 pub const DATAGRAM_ROUTE: u8 = 0;
 pub const STREAM_ROUTE: u8 = 1;
@@ -64,28 +62,6 @@ impl Run {
             stop_after: limit,
         }
     }
-}
-
-pub fn try_configure(
-    servers: config::Servers,
-    max: u64,
-    stale: u64,
-    delay: Option<Duration>,
-) -> Option<config::Config> {
-    let mut config = fixture::configure(servers, 1);
-    let timeout = match delay {
-        Some(delay) => delay.checked_add(Duration::from_secs(1))?,
-        None => Duration::from_millis(20),
-    };
-    config.query.attempt_timeout = timeout;
-    config.query.total_timeout = timeout;
-    config.refresh.minimum = Duration::from_millis(1);
-    config.refresh.backoff.base = Duration::from_millis(1);
-    config.refresh.backoff.max = Duration::from_millis(1);
-    config.refresh.maximum_ttl = Duration::from_millis(max);
-    config.refresh.before = Duration::from_millis(max);
-    config.refresh.stale = Duration::from_millis(stale);
-    Some(config)
 }
 
 #[pin_project]
@@ -197,14 +173,14 @@ pub const BOTH: [SocketAddr; 2] = [
     SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443),
 ];
 
-impl<'d, B> raw::Layout<'d> for Resolution<'_, '_, '_, 'd, B> {
-    type Scope = std::convert::Infallible;
+impl<'d, B> executor::raw::Layout<'d> for Resolution<'_, '_, '_, 'd, B> {
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 
 // SAFETY: this leaf holds the exact discovery through shutdown and native quiescence.
 // It submits no native operation and receives no route; its provider retains those owners.
-unsafe impl<'observe, 'app, 's: 'app, 'd: 'app, B> raw::App<'d>
+unsafe impl<'observe, 'app, 's: 'app, 'd: 'app, B> executor::raw::App<'d>
     for Resolution<'observe, 'app, 's, 'd, B>
 {
     const ROUTES: settings::Routes = settings::Routes::EMPTY;
@@ -213,7 +189,7 @@ unsafe impl<'observe, 'app, 's: 'app, 'd: 'app, B> raw::App<'d>
     unsafe fn park<'a, 'driver, 'turn>(
         mut self: pin::Pin<&'a mut Self>,
         turn: Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -235,7 +211,7 @@ unsafe impl<'observe, 'app, 's: 'app, 'd: 'app, B> raw::App<'d>
     fn shutdown(
         mut self: pin::Pin<&mut Self>,
         _: Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         self.as_mut().project().next.set(None);
     }

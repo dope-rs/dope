@@ -27,8 +27,6 @@ pub trait Request<'a>: Sized {
         offset: file::Offset,
     ) -> Self;
     fn write(file: fd::BorrowedFd<'a>, input: Self::Buffer, offset: file::Offset) -> Self;
-    /// Writes at the owned descriptor's current position, honoring `O_APPEND`.
-    fn write_current(file: fd::BorrowedFd<'a>, input: Self::Buffer) -> Self;
     fn sync(file: fd::BorrowedFd<'a>, mode: file::Sync) -> Self;
     fn rename(dir: fd::BorrowedFd<'a>, old: &'a std::ffi::CStr, new: &'a std::ffi::CStr) -> Self;
     fn unlink(dir: fd::BorrowedFd<'a>, name: &'a std::ffi::CStr) -> Self;

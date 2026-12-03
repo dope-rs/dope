@@ -19,7 +19,7 @@ use dope_sys::{
 use o3::base::num::bounded;
 
 use crate::{
-    Ring, Uring, error,
+    Ring, Backend, error,
     reactor::{
         buffers::{self, Producer},
         cq, register, ring,
@@ -28,7 +28,7 @@ use crate::{
     },
 };
 
-const GROUP: u16 = <Uring as provided::Source>::PROVIDED;
+const GROUP: u16 = <Backend as provided::Source>::PROVIDED;
 
 #[repr(transparent)]
 pub struct Ready<T, L: memory::raw::Receive> {
@@ -86,7 +86,7 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> Ready<T, L> {
     }
 
     /// Retains the idle queue's exclusive admitted submission vacancy.
-    pub fn try_idle(&mut self) -> Result<Option<sq::raw::Vacancy<'_, T>>, <Uring as Source>::Poll> {
+    pub fn try_idle(&mut self) -> Result<Option<sq::raw::Vacancy<'_, T>>, <Backend as Source>::Poll> {
         let (queue, binding) = self.prepare();
         sq::raw::Queue::new(queue)
             .try_idle(binding)

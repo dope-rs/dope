@@ -3,7 +3,7 @@ pub mod common;
 
 use std::{net::Shutdown, rc::Rc, time::Duration};
 
-use common::manifold::{client, listener::reached};
+use common::manifold::client;
 use common::{
     manifold::{
         Pattern,
@@ -51,7 +51,7 @@ fn flushes_after_plaintext() {
                 |case| {
                     Peer::at(case.inspect().local_addr())
                         .exchange(b"REQ".to_vec(), |peer| {
-                            reached(fibers::TEST.try_wait(case, &gate, 1), gate.hits(), 1);
+                            fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
                             assert_eq!(
                                 peer.finish()
                                     .expect("finish client peer")
@@ -97,7 +97,7 @@ fn fence_drains_first() {
                         .with(
                             |stream| peer::Half::try_run(stream, b"REQ"),
                             |peer| {
-                                reached(fibers::TEST.try_wait(case, &gate, 1), gate.hits(), 1);
+                                fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
                                 let mut expected = REPLY.to_vec();
                                 expected.extend_from_slice(BYE);
                                 assert_eq!(
@@ -151,7 +151,7 @@ fn write_half_keeps_receive() {
                                 Ok(response)
                             },
                             |peer| {
-                                reached(fibers::TEST.try_wait(case, &gate, 1), gate.hits(), 1);
+                                fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
                                 let mut expected = REPLY.to_vec();
                                 expected.extend_from_slice(BYE);
                                 let response =
@@ -212,7 +212,7 @@ fn drains_reply_and_eof() {
                                     Peer::try_read_all(stream)
                                 },
                                 |peer| {
-                                    reached(fibers::TEST.try_wait(case, &gate, 1), gate.hits(), 1);
+                                    fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
                                     let got = peer
                                         .finish()
                                         .expect("drain peer finish")
@@ -294,14 +294,14 @@ fn quiesces_buffered_send() {
                 },
                 |native| native.expect("native lifecycle"),
             );
-            client::assert_reclaimed(&reports);
+            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
             (result, join.finish())
         },
     )
     .expect("buffered peer start");
 
     let got = got.expect("buffered peer read");
-    reached(progress, chunk.hits(), 1);
+    progress.expect("drive progress");
     assert_eq!(got, BYE);
     assert_eq!(close.hits(), 1);
     let observed = faults.values().expect("listener observations");

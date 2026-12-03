@@ -1,14 +1,14 @@
 use std::mem;
 
 use dope_sys::{io::reactor::complete, ring::Source, table::token};
-use dope_uring::Uring;
+use dope_uring::Backend;
 
 use crate::common::cleanup;
 
-type Entry = <Uring as Source>::Entry<()>;
+type Entry = <Backend as Source>::Entry<()>;
 type Outcome = <Entry as complete::Entry>::Outcome;
 type Returned = <Outcome as complete::Outcome>::Returned;
-type Token = <Uring as token::Source>::Token<cleanup::Host>;
+type Token = <Backend as token::Source>::Token<cleanup::Host>;
 
 type Flags = <Entry as complete::Entry>::Flags;
 

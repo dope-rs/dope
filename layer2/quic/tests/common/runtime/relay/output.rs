@@ -29,9 +29,9 @@ impl<'d> handler::Handler<'d, 1, Vec<u8>, id::Driver<'d>> for Client<'d> {
         self: Pin<&'scope mut Self>,
         _conn: Access<'scope, 'd, 1, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, 1>,
-    ) -> Option<Self::Connection> {
+    ) -> Result<Self::Connection, handler::Rejected> {
         *self.project().handle = Some(handle);
-        Some(())
+        Ok(())
     }
 }
 

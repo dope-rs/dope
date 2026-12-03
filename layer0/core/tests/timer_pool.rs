@@ -3,8 +3,9 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
+use o3::base::num::Epoch;
 use dope_core::driver::{
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::ready::wake::Waker,
     settings,
 };

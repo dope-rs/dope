@@ -5,3 +5,8 @@ pub mod fibers;
 pub mod harness;
 pub mod quic;
 pub mod reclaim;
+
+use dope_core::dope_sys::table::token::host;
+use dope_core::driver::retained::flight::Arena;
+
+type Reported = <Arena as host::raw::Drain>::Reported;

@@ -2,7 +2,7 @@ use std::num;
 
 use dope_sys::{
     Cloexec, Errno, Nonblock,
-    io::socket::{Origin, Setup, SetupOrigin, addr},
+    io::socket::{Origin, Setup, SetupOrigin, addr, option},
 };
 
 use crate::{
@@ -19,7 +19,7 @@ pub enum Error {
     Slot(slot::Error),
     Receive(receive::Error),
     Adopt(adopt::Error),
-    Listening(dope_sys::io::socket::ListeningError),
+    Listening(<crate::Backend as option::Source>::Listening),
     FastOpen(num::NonZero<i32>),
     Address(socket::Error),
     LocalAddress(addr::Local<Errno>),
@@ -51,11 +51,11 @@ impl Error {
     }
 
     pub(crate) fn reuse((reuse, errno): (socket::Reuse, dope_sys::Errno)) -> Self {
-        let operation = match reuse {
+        let op = match reuse {
             socket::Reuse::Address => Operation::ReuseAddress,
             socket::Reuse::Port => Operation::ReusePort,
         };
-        Self::syscall(operation, errno)
+        Self::syscall(op, errno)
     }
 
     pub(crate) fn setup(error: Setup) -> Self {

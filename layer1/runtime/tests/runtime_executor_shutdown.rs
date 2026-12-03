@@ -4,7 +4,7 @@ use dope_core::{
     platform::thread,
 };
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
-use o3::base::time::Positive;
+use o3::base::{num::Epoch, time::Positive};
 pub mod common;
 
 use std::{cell::Cell, convert::Infallible, pin, rc::Rc, task, time};
@@ -341,7 +341,7 @@ fn shutdown_ignores_timers() {
             let driver = sess.driver().driver_ref();
             let target = driver
                 .targets::<route::KeyTag<0>>()
-                .bind(SlotIndex::ZERO, route::Epoch::INITIAL)
+                .bind(SlotIndex::ZERO, Epoch::INITIAL)
                 .dispatch();
             let ready = (driver.ready().make_slot(target)).expect("ready slot");
             let access = sess.driver();

@@ -1,25 +1,42 @@
-use dope_core::io::event::Dispatch;
-use std::task::Poll;
+use dope_core::{
+    dope_sys::io::reactor::{
+        complete::flags::Flow,
+        event::{self, Entry, kind},
+    },
+    io::event::Selected,
+};
+use std::{
+    cell::Cell, marker::PhantomData, mem, net::SocketAddr, ops::ControlFlow, pin::Pin, task::Poll,
+};
 
-use dope_core::{driver::route::Identity, io::socket::install::Install};
-use o3::alloc;
+use dope_core::{
+    Errno,
+    driver::{
+        self, life,
+        retained::flight,
+        route::{self, Identity},
+        schedule::{self, state::Guard},
+        settings,
+    },
+    executor::{self, root},
+    io::{
+        datagram,
+        event::{Dispatch, net::socket},
+        fd::handles,
+        socket::{
+            install::{self, Install, slot::Error},
+            pending,
+        },
+    },
+};
+use o3::{alloc, mem::slot};
 
-use crate::common::{contract::submit, file::Inspect};
+use crate::common::{self, contract::submit, file::Inspect};
+
 pub mod accept;
 pub mod support;
 pub mod task;
 pub mod tuning;
-
-use std::{net::SocketAddr, ops::ControlFlow};
-
-use dope_core::{
-    driver,
-    driver::{life, retained::flight, route, schedule::state::Guard},
-    io::{
-        fd::handles,
-        socket::{install, install::slot},
-    },
-};
 
 pub struct Open;
 
@@ -43,11 +60,11 @@ pub trait Scoped<'d> {
         f: impl for<'a, 'turn> FnOnce(
             &'a mut driver::Local<'d>,
             &mut Guard<'turn, 'd>,
-            flight::Slots<'d, ID>,
+            flight::raw::Slots<'d, ID>,
         ),
     ) -> Result<(), alloc::Error>;
 }
-impl<'env: 'd, 'd, Q, Report: dope_core::io::Report> Scoped<'d>
+impl<'env: 'd, 'd, Q, Report: event::Report<Event = crate::common::Reported>> Scoped<'d>
     for life::Core<'env, 'd, Q, Report>
 {
     fn run_turn<R>(
@@ -66,7 +83,7 @@ impl<'env: 'd, 'd, Q, Report: dope_core::io::Report> Scoped<'d>
         f: impl for<'a, 'turn> FnOnce(
             &'a mut driver::Local<'d>,
             &mut Guard<'turn, 'd>,
-            flight::Slots<'d, ID>,
+            flight::raw::Slots<'d, ID>,
         ),
     ) -> Result<(), alloc::Error> {
         self.run_turn(|context, turn| {
@@ -112,13 +129,13 @@ pub mod polling;
 
 pub struct Rebind;
 
-impl<'d> dope_core::executor::root::Root<'d> for Rebind {
+impl<'d> root::Root<'d> for Rebind {
     type Output = Result<(handles::Datagram<'d>, SocketAddr), install::Error>;
 
-    fn poll(context: dope_core::executor::root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
+    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
         let (_, wake, _, driver) = context.into_parts();
-        match Install::bind_udp(driver, crate::common::LOCALHOST, crate::common::DATAGRAM) {
-            Err(install::Error::Slot(slot::Error::Retiring { available: 0 })) => {
+        match Install::bind_udp(driver, common::LOCALHOST, common::DATAGRAM) {
+            Err(install::Error::Slot(Error::Retiring { available: 0 })) => {
                 wake.wake();
                 Poll::Pending
             }
@@ -129,42 +146,41 @@ impl<'d> dope_core::executor::root::Root<'d> for Rebind {
 
 pub struct Received<'a, 'd, const N: usize> {
     pub sockets: [handles::Descriptor<'d>; N],
-    pub targets: [route::Operation<'d, route::KeyTag<1>, route::kind::Recv>; N],
-    pub buffer: &'a std::cell::Cell<Option<dope_core::io::recv::Lease<'d>>>,
-    pub count: &'a std::cell::Cell<usize>,
+    pub targets: [route::Operation<'d, route::KeyTag<1>, kind::Recv>; N],
+    pub buffer: &'a Cell<Option<crate::common::Received<'d>>>,
+    pub count: &'a Cell<usize>,
 }
 
-impl<'d, const N: usize> dope_core::executor::raw::Layout<'d> for Received<'_, 'd, N> {
-    type Scope = std::marker::PhantomData<route::KeyTag<1>>;
+impl<'d, const N: usize> executor::raw::Layout<'d> for Received<'_, 'd, N> {
+    type Scope = PhantomData<route::KeyTag<1>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the exact native descriptors remain owned by the installed receiver.
 // The observation slot retains each delivered lease before the next poll.
-unsafe impl<'d, const N: usize> dope_core::executor::raw::App<'d> for Received<'_, 'd, N> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<1>>();
+unsafe impl<'d, const N: usize> executor::raw::App<'d> for Received<'_, 'd, N> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<1>>();
 
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
-            dope_core::io::event::Selected::RecvData(member) => {
+            Selected::RecvData(member) => {
                 assert!(
                     this.targets
                         .iter()
                         .any(|target| target.matches(member.get().token()))
                 );
                 let (done, _) = member.take();
-                let (_, _, data) = done.into_parts();
+                let (_, _, data) = done.into_batch();
                 assert!(this.buffer.replace(Some(data)).is_none());
                 this.count.set(this.count.get() + 1);
             }
-            dope_core::io::event::Selected::RecvExhausted(member) => {
-                assert_eq!(member.get().flow(), dope_core::io::event::batch::Flow::Last);
+            Selected::RecvExhausted(member) => {
+                assert_eq!(member.get().flow(), Flow::Last);
             }
             other => return ControlFlow::Break(other.dispatch()),
         }
@@ -173,30 +189,37 @@ unsafe impl<'d, const N: usize> dope_core::executor::raw::App<'d> for Received<'
 }
 
 pub struct Socket<'a, 'd> {
-    pub target: route::Operation<'d, route::KeyTag<7>, route::kind::Socket>,
-    pub done: &'a std::cell::Cell<Option<dope_core::io::event::net::socket::Completion<'d>>>,
-    pub count: &'a std::cell::Cell<usize>,
+    pub target: route::Operation<'d, route::KeyTag<7>, kind::Socket>,
+    pub done: &'a Cell<
+        Option<
+            Entry<
+                flight::Complete<'d>,
+                kind::Socket,
+                Result<handles::CreatedSlot<'d>, socket::Failure>,
+            >,
+        >,
+    >,
+    pub count: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for Socket<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+impl<'d> executor::raw::Layout<'d> for Socket<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<7>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the original generation retains live or abandoned creation authority;
 // this installed observer returns its exact completion for the ownership join or drop.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for Socket<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+unsafe impl<'d> executor::raw::App<'d> for Socket<'_, 'd> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
 
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
-            dope_core::io::event::Selected::Socket(member) => member,
+            Selected::Socket(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
         };
         assert!(this.target.matches(member.get().token()));
@@ -210,51 +233,51 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Socket<'_, 'd> {
 pub struct Blocked<'a, 'd> {
     pub socket: handles::Descriptor<'d>,
     pub spare: Option<handles::Descriptor<'d>>,
-    pub buffer: &'a std::cell::Cell<Option<dope_core::io::recv::Lease<'d>>>,
-    pub count: &'a std::cell::Cell<usize>,
+    pub buffer: &'a Cell<Option<crate::common::Received<'d>>>,
+    pub count: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for Blocked<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<1>>;
+impl<'d> executor::raw::Layout<'d> for Blocked<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<1>>;
     type ParkPlan = ();
 }
 
 // SAFETY: both native descriptors remain with this exact installed owner;
 // returning the occupied event keeps its buffer in the executor until replay.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for Blocked<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<1>>();
+unsafe impl<'d> executor::raw::App<'d> for Blocked<'_, 'd> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<1>>();
 
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = this.get_mut();
         this.count.set(this.count.get() + 1);
         if let Some(spare) = this.spare.take() {
-            handles::Descriptor::close(spare, driver);
+            driver.release(spare);
             let event = event.dispatch();
             let route = event.route();
-            let event = event
-                .scoped::<std::marker::PhantomData<route::KeyTag<0>>>()
-                .map(|_| ())
-                .expect_err("foreign route returns its event");
-            assert_eq!(event.route(), route);
-            let event = event
-                .scoped::<std::marker::PhantomData<route::KeyTag<1>>>()
-                .map_err(|miss| miss.route())
-                .expect("receive route");
-            return ControlFlow::Break(event);
+            let foreign = event.scoped::<PhantomData<route::KeyTag<0>>>();
+            assert!(foreign.is_err(), "foreign route returns its event");
+            if let Err(event) = foreign {
+                assert_eq!(event.route(), route);
+                let receive = event.scoped::<PhantomData<route::KeyTag<1>>>();
+                assert!(receive.is_ok(), "receive route");
+                if let Ok(event) = receive {
+                    return ControlFlow::Break(event);
+                }
+            }
+            return ControlFlow::Continue(());
         }
         let member = match event.select() {
-            dope_core::io::event::Selected::RecvData(member) => member,
+            Selected::RecvData(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
         };
         let (done, _) = member.take();
-        let (_, _, data) = done.into_parts();
-        assert_eq!(data.as_slice(), b"direct");
+        let (_, _, data) = done.into_batch();
+        assert_eq!(data.as_ref(), b"direct");
         assert!(this.buffer.replace(Some(data)).is_none());
         ControlFlow::Continue(())
     }
@@ -264,46 +287,46 @@ pub struct Shutdown<'a, 'd, const N: usize> {
     pub socket: handles::Descriptor<'d>,
     pub targets: [route::Target<'d, route::KeyTag<7>>; N],
     pub seen: &'a mut [bool; N],
-    pub total: &'a std::cell::Cell<usize>,
+    pub total: &'a Cell<usize>,
 }
 
-impl<'d, const N: usize> dope_core::executor::raw::Layout<'d> for Shutdown<'_, 'd, N> {
-    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+impl<'d, const N: usize> executor::raw::Layout<'d> for Shutdown<'_, 'd, N> {
+    type Scope = PhantomData<route::KeyTag<7>>;
     type ParkPlan = ();
 }
 
 // SAFETY: all terminal requests retain this exact descriptor and disjoint
 // target generations until the installed application finishes.
-unsafe impl<'d, const N: usize> dope_core::executor::raw::App<'d> for Shutdown<'_, 'd, N> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+unsafe impl<'d, const N: usize> executor::raw::App<'d> for Shutdown<'_, 'd, N> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
 
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
-            dope_core::io::event::Selected::Send(member) => member,
+            Selected::Send(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
         };
         let this = this.get_mut();
-        let index = this
-            .targets
-            .iter()
-            .position(|target| {
-                target
-                    .operation::<route::kind::Send>()
-                    .matches(member.get().token())
-            })
-            .expect("shutdown completion retains its target");
-        assert!(!std::mem::replace(&mut this.seen[index], true));
-        let valid = match member.get().outcome() {
-            Ok(length) => length.into_raw() == 0,
-            Err(errno) => index != 0 && errno.code().get() == libc::ENOTCONN,
-        };
-        assert!(valid, "shutdown success or repeated shutdown failure");
+        let found = this.targets.iter().enumerate().any(|(index, target)| {
+            if !target
+                .operation::<kind::Send>()
+                .matches(member.get().token())
+            {
+                return false;
+            }
+            assert!(!mem::replace(&mut this.seen[index], true));
+            let valid = match member.get().outcome() {
+                Ok(length) => length.into_raw() == 0,
+                Err(errno) => index != 0 && errno.code().get() == libc::ENOTCONN,
+            };
+            assert!(valid, "shutdown success or repeated shutdown failure");
+            true
+        });
+        assert!(found, "shutdown completion retains its target");
         this.total.set(this.total.get() + 1);
         ControlFlow::Continue(())
     }
@@ -311,52 +334,51 @@ unsafe impl<'d, const N: usize> dope_core::executor::raw::App<'d> for Shutdown<'
 
 pub struct Datagrams<'a, 'd> {
     pub socket: handles::Descriptor<'d>,
-    pub flight: flight::Flight<'d, route::kind::Recv>,
-    pub decoded: &'a std::cell::Cell<Option<dope_core::io::datagram::Decoded<'d>>>,
-    pub sequence: &'a std::cell::Cell<usize>,
+    pub flight: flight::Flight<'d, kind::Recv>,
+    pub decoded: &'a Cell<Option<datagram::Decoded<'d>>>,
+    pub sequence: &'a Cell<usize>,
     pub receives: usize,
-    pub finished: &'a std::cell::Cell<bool>,
-    pub cancel: &'a std::cell::Cell<bool>,
-    pub events: &'a std::cell::Cell<usize>,
+    pub finished: &'a Cell<bool>,
+    pub cancel: &'a Cell<bool>,
+    pub events: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for Datagrams<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+impl<'d> executor::raw::Layout<'d> for Datagrams<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<7>>;
     type ParkPlan = ();
 }
 
 // SAFETY: one original socket and receive flight stay installed across all
 // datagrams; retained buffers and cancellation refer to that exact flight.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for Datagrams<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+unsafe impl<'d> executor::raw::App<'d> for Datagrams<'_, 'd> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
     const PARK: bool = true;
 
     unsafe fn park<'app, 'driver, 'turn>(
-        this: std::pin::Pin<&'app mut Self>,
-        _: driver::schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        this: Pin<&'app mut Self>,
+        _: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<
+            'd,
+            impl event::Report<Event = crate::common::Reported>,
+        >,
     ) where
         'd: 'driver + 'turn,
     {
         let this = this.get_mut();
         if this.cancel.replace(false) {
-            this.flight
-                .try_cancel(driver.context())
-                .expect("cancel live receive");
+            assert!(
+                this.flight.try_cancel(driver.context()).is_ok(),
+                "cancel live receive"
+            );
         }
     }
 
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        use dope_core::io::{
-            datagram,
-            event::{Selected, batch::Flow},
-        };
         match event.select() {
             Selected::RecvData(member) => {
                 assert!(this.flight.matches(member.get().token()));
@@ -364,7 +386,7 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Datagrams<'_, 'd> {
                 let (done, _) = member.take();
                 assert!(
                     this.decoded
-                        .replace(Some(datagram::Decoded::decode(done.into_parts().2)))
+                        .replace(Some(datagram::Decoded::decode(done.into_batch().2)))
                         .is_none()
                 );
             }
@@ -387,39 +409,38 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Datagrams<'_, 'd> {
     }
 }
 
-pub struct RetiredDatagram<'a, 'd> {
+pub struct Retired<'a, 'd> {
     pub socket: handles::Descriptor<'d>,
-    pub flight: flight::Flight<'d, route::kind::Recv>,
-    pub observed: &'a std::cell::Cell<usize>,
+    pub flight: flight::Flight<'d, kind::Recv>,
+    pub observed: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for RetiredDatagram<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+impl<'d> executor::raw::Layout<'d> for Retired<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<7>>;
     type ParkPlan = ();
 }
 
 // SAFETY: this exact original socket and flight stay owned until native
 // terminal completion; its classified result is reclaimed exactly once.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for RetiredDatagram<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+unsafe impl<'d> executor::raw::App<'d> for Retired<'_, 'd> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
 
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
-            dope_core::io::event::Selected::RecvCancelled(member) => member,
+            Selected::RecvCancelled(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
         };
         assert!(this.flight.matches(member.get().token()));
-        assert_eq!(member.get().flow(), dope_core::io::event::batch::Flow::Last);
+        assert_eq!(member.get().flow(), Flow::Last);
         driver.received(
             member.get().token(),
             member.get().flow(),
-            Err(dope_core::Errno::CANCELED),
+            Err(Errno::CANCELED),
         );
         this.observed.set(this.observed.get() + 1);
         ControlFlow::Continue(())
@@ -428,29 +449,28 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for RetiredDatagram<'_, 'd> {
 
 pub struct FullQueue<'a, 'd> {
     pub sockets: [handles::Datagram<'d>; 8],
-    pub receives: flight::Slots<'d, route::KeyTag<0>>,
-    pub sends: flight::Slots<'d, route::KeyTag<0>>,
-    pub events: &'a std::cell::Cell<usize>,
+    pub receives: flight::raw::Slots<'d, route::KeyTag<0>>,
+    pub sends: flight::raw::Slots<'d, route::KeyTag<0>>,
+    pub events: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for FullQueue<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<0>>;
+impl<'d> executor::raw::Layout<'d> for FullQueue<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<0>>;
     type ParkPlan = ();
 }
 
 // SAFETY: all submitted static payloads, sockets and flight groups remain with
 // this installed owner through native completion or final quiescence.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for FullQueue<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<0>>();
+unsafe impl<'d> executor::raw::App<'d> for FullQueue<'_, 'd> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<0>>();
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
-            dope_core::io::event::Selected::Send(_) => this.events.set(this.events.get() + 1),
+            Selected::Send(_) => this.events.set(this.events.get() + 1),
             other => return ControlFlow::Break(other.dispatch()),
         }
         ControlFlow::Continue(())
@@ -459,34 +479,33 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for FullQueue<'_, 'd> {
 
 pub struct CancelQueue<'a, 'd> {
     pub sockets: [handles::Datagram<'d>; 16],
-    pub flights: Vec<flight::Flight<'d, route::kind::Recv>>,
-    pub events: &'a std::cell::Cell<usize>,
+    pub flights: Vec<flight::Flight<'d, kind::Recv>>,
+    pub events: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for CancelQueue<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<0>>;
+impl<'d> executor::raw::Layout<'d> for CancelQueue<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<0>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the original sockets and each cancellable flight stay installed
 // through every native terminal response and final quiescence.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for CancelQueue<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<0>>();
+unsafe impl<'d> executor::raw::App<'d> for CancelQueue<'_, 'd> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<0>>();
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
-            dope_core::io::event::Selected::RecvCancelled(member) => member,
+            Selected::RecvCancelled(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
         };
         driver.received(
             member.get().token(),
             member.get().flow(),
-            Err(dope_core::Errno::CANCELED),
+            Err(Errno::CANCELED),
         );
         this.events.set(this.events.get() + 1);
         ControlFlow::Continue(())
@@ -495,31 +514,28 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for CancelQueue<'_, 'd> {
 
 pub struct SocketQueue<'a, 'place, 'd> {
     pub idle: [handles::Datagram<'d>; 8],
-    pub started: &'a mut Vec<
-        o3::mem::slot::Occupied<'place, dope_core::io::socket::pending::Connection<'d>>,
-    >,
+    pub started: &'a mut Vec<slot::Occupied<'place, pending::raw::Owner<'d, kind::Connect, ()>>>,
     pub socket: handles::Descriptor<'d>,
-    pub events: &'a std::cell::Cell<usize>,
+    pub events: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for SocketQueue<'_, '_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<1>>;
+impl<'d> executor::raw::Layout<'d> for SocketQueue<'_, '_, 'd> {
+    type Scope = PhantomData<route::KeyTag<1>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the same original connection slots, descriptors and fixed addresses
 // remain owned while this observer drains their actual native completion routes.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for SocketQueue<'_, '_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<1>>();
+unsafe impl<'d> executor::raw::App<'d> for SocketQueue<'_, '_, 'd> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<1>>();
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
-            dope_core::io::event::Selected::Connect(_) => this.events.set(this.events.get() + 1),
+            Selected::Connect(_) => this.events.set(this.events.get() + 1),
             other => return ControlFlow::Break(other.dispatch()),
         }
         ControlFlow::Continue(())

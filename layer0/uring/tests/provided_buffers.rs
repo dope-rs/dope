@@ -2,13 +2,16 @@ pub mod common;
 
 use std::mem;
 
-use dope_sys::memory::buffer::{self, Index as _, provided};
-use dope_uring::Uring;
+use dope_sys::memory::{
+    self,
+    buffer::{self, Index as _, provided},
+};
+use dope_uring::Backend;
 
-type Buffer = <Uring as provided::Source>::Index;
+type Buffer = <Backend as provided::Source>::Index;
 
 #[test]
-fn oversized_completion_retains_slot() {
+fn completion_retains_slot() {
     use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
     use crate::common::receive::Layout;
@@ -20,10 +23,10 @@ fn oversized_completion_retains_slot() {
             raw::{Context as _, Pending as _, Token as _},
         },
     };
-    use dope_uring::Uring;
+    use dope_uring::Backend;
 
-    type Context = <Uring as provided::Source>::Context<Layout>;
-    type Producer = <Uring as provided::Source>::Producer<Layout>;
+    type Context = <Backend as provided::Source>::Context<Layout>;
+    type Producer = <Backend as provided::Source>::Producer<Layout>;
 
     let context = Context::new(Layout::fixed::<3, 16>()).expect("populated payload");
     let mut producer = Producer::new(&context).expect("ring mapping");
@@ -39,7 +42,7 @@ fn oversized_completion_retains_slot() {
     let pending = unsafe { buffer::raw::Select::select(&producer, zero) }.expect("selected slot");
     let (pending, actual, limit) = pending
         .try_complete(Len::exact::<17>())
-        .expect_err("oversized completion");
+        .err().expect("oversized completion");
     assert_eq!(actual.get(), 17);
     assert_eq!(limit.get(), 16);
     assert!(pending.index() == zero);
@@ -50,7 +53,7 @@ fn oversized_completion_retains_slot() {
     // its four-byte completion is initialized and remains uniquely retained.
     assert_eq!(unsafe { context.bytes(&done) }, &[0; 4]);
     // SAFETY: the completed token retains this producer's slot; its borrow has ended.
-    unsafe { buffer::raw::Release::release(&mut producer, done) };
+    unsafe { memory::raw::Release::release(&mut producer, done) };
     producer.flush();
     assert!(producer.try_close().is_ok());
     assert!(context.try_close().is_ok());
@@ -70,10 +73,10 @@ fn canary_retains_scalar() {
             provided,
         },
     };
-    use dope_uring::Uring;
+    use dope_uring::Backend;
 
-    type Canary = <Uring as provided::Source>::Canary<Layout>;
-    type Index = <Uring as provided::Source>::Index;
+    type Canary = <Backend as provided::Source>::Canary<Layout>;
+    type Index = <Backend as provided::Source>::Index;
 
     assert_eq!(mem::size_of::<Canary>(), 64);
     let mut first = Canary::new().expect("first canary");
@@ -116,6 +119,7 @@ fn canary_retains_scalar() {
 
 #[test]
 fn metadata_population() {
+    use dope::{core::platform::thread, runtime::process};
         use dope_sys::{
         io::{Close as _, Retry as _},
         memory::{
@@ -126,14 +130,14 @@ fn metadata_population() {
 
     use crate::common::{cleanup::schedule, receive::Layout, ring::seccomp};
 
-    type Context = <Uring as provided::Source>::Context<Layout>;
-    type Producer = <Uring as provided::Source>::Producer<Layout>;
+    type Context = <Backend as provided::Source>::Context<Layout>;
+    type Producer = <Backend as provided::Source>::Producer<Layout>;
 
-    dope::core::platform::thread::raw::scope(|| {
+    thread::raw::scope(|| {
         let context = Context::new(Layout::fixed::<2, 16>()).expect("payload population");
         seccomp::deny_populate().expect("thread-local population filter");
         let failures = schedule::try_run(|| {
-            let error = Producer::new(&context).expect_err("metadata population failure");
+            let error = Producer::new(&context).err().expect("metadata population failure");
             let (primary, cleanup) = error.close(context).into_parts();
             assert!(matches!(primary, Error::Populate { bytes, cause }
                 if bytes.get() == 32 && cause.code().get() == libc::ENOMEM));
@@ -141,7 +145,7 @@ fn metadata_population() {
             let (owner, first) = state.recover().into_parts();
             assert!(matches!(first, Error::Unmap { cause, .. }
                 if cause.code().get() == libc::ENOMEM));
-            let state = owner.try_close().expect_err("second unmap failure");
+            let state = owner.try_close().err().expect("second unmap failure");
             let (owner, second) = state.recover().into_parts();
             assert!(matches!(second, Error::Unmap { cause, .. }
                 if cause.code().get() == libc::EAGAIN));
@@ -151,7 +155,7 @@ fn metadata_population() {
         assert_eq!(failures[0].address, failures[1].address);
         assert_eq!(failures[0].length, 32);
         assert_eq!(failures[0].length, failures[1].length);
-    }, dope::runtime::process::STACK, |join| {
+    }, process::STACK, |join| {
         let result = (|| ())();
         (result, join.finish())
     })

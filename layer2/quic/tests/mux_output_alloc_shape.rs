@@ -5,12 +5,15 @@ use common::{
     retry::{self, BIND, ENDPOINT},
     runtime::gso::Events,
 };
-use dope::runtime::shutdown;
+use dope::{
+    core::{driver::route::Id, io::Reclaimed},
+    runtime::shutdown,
+};
 use dope_quic::runtime::{
     endpoint::{self, client, config::Config},
     mux::builder,
 };
-use dope_test::alloc::Tracker;
+use dope_test::{alloc::Tracker, reclaim::Reports};
 
 #[test]
 fn retains_output_failure() {
@@ -30,7 +33,7 @@ fn retains_output_failure() {
         let settings = retry::Events::settings(16, plan.as_ref()).expect("native claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let executor = recovery::executor(source, settings);
-        let mut report = ();
+        let mut report = Reports::new(settings, [Id::fixed::<1>()]);
         let returned = executor.run(
             (),
             (),
@@ -62,6 +65,9 @@ fn retains_output_failure() {
             .as_ref()
             .map_err(|error| error.cause())
             .expect("native retirement retains the original bind result");
+        for event in report.events().expect("native retirement") {
+            assert!(matches!(event, Reclaimed::Shutdown), "{event:?}");
+        }
         match budget {
             None => {
                 result.as_ref().expect("startup allocation baseline");

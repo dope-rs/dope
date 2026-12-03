@@ -213,7 +213,7 @@ impl Set {
             };
             let next = num::NonZero::<u64>::MIN.saturating_add(sequence.get());
             let Some((index, vacant)) =
-                routes::Index::iter()
+                routes::Ordinal::iter()
                     .zip(&mut self.slots)
                     .find_map(|(index, slot)| {
                         let vacant = slot.cid.vacant()?;
@@ -245,7 +245,7 @@ struct Issuance {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::conn) enum Rotation {
+pub(crate) enum Rotation {
     Queued,
     Unavailable,
 }
@@ -318,7 +318,7 @@ impl State {
         &self,
     ) -> impl Iterator<Item = (Announcement, Publication, ControlKey)> {
         let prior = self.cids.watermark();
-        routes::Index::iter()
+        routes::Ordinal::iter()
             .zip(&self.cids.slots)
             .filter_map(move |(index, slot)| {
                 let cid = slot.cid.get()?;
@@ -332,7 +332,7 @@ impl State {
         &mut self,
     ) -> impl Iterator<Item = (Announcement, Publication, &mut ControlKey)> {
         let prior = self.cids.watermark();
-        routes::Index::iter()
+        routes::Ordinal::iter()
             .zip(&mut self.cids.slots)
             .filter_map(move |(index, slot)| {
                 let cid = slot.cid.get_mut()?;
@@ -395,7 +395,7 @@ impl State {
         if self.initial.as_slice().is_empty() || sequence > self.cids.largest_sent {
             return Err(conn::Error::ProtocolViolation);
         }
-        for (index, slot) in routes::Index::iter().zip(&mut self.cids.slots) {
+        for (index, slot) in routes::Ordinal::iter().zip(&mut self.cids.slots) {
             let Some(retired) = slot.cid.occupied() else {
                 continue;
             };

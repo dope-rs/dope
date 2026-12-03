@@ -2,16 +2,16 @@ use core::driver;
 use dope::core;
 use driver::schedule::clock;
 use o3::mem::Rejected;
-use std::pin;
+use std::{ops, pin};
 
 use crate::client;
 use crate::client::auth;
 use crate::client::protocol;
-use crate::conn::scope;
+use crate::conn::{id, life::options, scope};
 use crate::errors;
 use crate::proto::datagram;
 use crate::runtime::endpoint::{control, owner};
-use crate::runtime::mux::{handler::writable, router};
+use crate::runtime::mux::{auth::Mode, handler::writable, router};
 use crate::runtime::routing;
 
 /// One-pointer coordination view retaining the owner and TLS lifetimes.
@@ -24,7 +24,7 @@ pub struct Control<
     P,
     B,
     A = auth::Owned,
-    C = crate::conn::life::options::Options,
+    C = options::Options,
     R = routing::Plain,
 > where
     'd: 'step,
@@ -36,6 +36,24 @@ pub struct Control<
     R: routing::PeerRoute,
 {
     inner: pin::Pin<&'step mut client::Dialer<'pool, 'd, ID, P, B, A, C, R>>,
+}
+
+impl<'step, 'pool, 'd, const ID: u8, P, B, A, C, R> ops::Deref
+    for Control<'step, 'pool, 'd, ID, P, B, A, C, R>
+where
+    'd: 'step,
+    P: protocol::Protocol<'d>,
+    B: client::Backoff,
+    A: auth::Mode,
+    A::Binding: owner::Binding<'d, ID>,
+    C: client::ConfigSource,
+    R: routing::PeerRoute,
+{
+    type Target = client::Dialer<'pool, 'd, ID, P, B, A, C, R>;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref().get_ref()
+    }
 }
 
 /// One admitted pooled-output position with logical client slot routing.
@@ -65,7 +83,7 @@ impl<'pool, 'd, const ID: u8, P, B, M> Pooled<'_, 'pool, 'd, ID, P, B, M>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    M: crate::runtime::mux::auth::Mode<'d, ID, Identity = crate::conn::id::Driver<'d>>,
+    M: Mode<'d, ID, Identity = id::Driver<'d>>,
 {
     /// Borrows protocol state while retaining this admitted output position.
     pub fn protocol(&self) -> &P {
@@ -109,10 +127,6 @@ where
         Self { inner }
     }
 
-    pub fn protocol(&self) -> &P {
-        self.inner.as_ref().get_ref().protocol()
-    }
-
     pub fn connections<'view>(
         &'view mut self,
     ) -> (
@@ -137,30 +151,10 @@ where
         (bridge.into_ref().get_ref().lifecycle(), state)
     }
 
-    /// Returns the first permanent failure retained by this installed client.
-    pub fn failure(&self) -> Option<protocol::Failure> {
-        self.inner.as_ref().get_ref().failure()
-    }
-
     /// Consumes the coalesced retry hint without granting send capacity.
     pub fn take(&mut self) -> writable::Receipt {
-        self.inner.as_mut().project().endpoint.handler_mut().take()
-    }
-
-    pub fn path_stats(&self, slot: client::SlotId) -> Option<client::PathStats> {
-        self.inner.as_ref().get_ref().path_stats(slot)
-    }
-
-    pub fn active(&self) -> usize {
-        self.inner.as_ref().get_ref().active_len()
-    }
-
-    pub fn total(&self) -> usize {
-        self.inner.as_ref().get_ref().len()
-    }
-
-    pub fn live(&self) -> usize {
-        self.inner.as_ref().get_ref().live_len()
+        let mux = self.inner.as_mut().project().endpoint.project().mux;
+        mux.handler_mut().take()
     }
 
     /// Prevents every future connection attempt while retaining live
@@ -183,7 +177,19 @@ where
         slot: client::SlotId,
         data: Vec<u8>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        self.inner.as_mut().try_send(slot, data, now)
+        let now = now.into_raw();
+        let mux = self.inner.as_mut().project().endpoint.project().mux.project();
+        let Some(handle) = mux.handler.as_ref().get_ref().lifecycle().handle(slot) else {
+            return Err(errors::SendFailure::Closed(data));
+        };
+        let state = mux.state;
+        match state.try_datagram(handle, data, now) {
+            Err(errors::SendFailure::Closed(data)) => {
+                let _ = state.try_close(handle, now);
+                Err(errors::SendFailure::Closed(data))
+            }
+            result => result,
+        }
     }
 
     pub fn with_conn<T>(
@@ -212,16 +218,28 @@ where
             .with_conn(handle, now.into_raw(), op)
     }
 
-    /// Consumes at most one native datagram for an admitted application turn.
-    /// Push mode, an empty ready queue, or a closing source returns `Ok(None)`.
-    /// A stale source returns `InvalidHandle`, loses its ready membership, and
-    /// retains its payloads until native connection cleanup. A live source with
-    /// more payloads rejoins the ready queue's tail under the same generation.
-    pub fn recv_datagram(
+    /// Consumes at most one datagram; Push, empty, or closing returns `Ok(None)`.
+    /// Stale sources yield `InvalidHandle`, lose readiness, and retain payloads for native cleanup.
+    /// Live sources with more payloads rejoin the ready tail under the same generation.
+    pub fn datagram(
         &mut self,
         now: clock::Moment<'d>,
     ) -> Result<Option<(client::AttemptId, P::Receive)>, errors::Access> {
-        self.inner.as_mut().recv_datagram(now)
+        if P::DATAGRAMS == protocol::Datagrams::Push {
+            return Ok(None);
+        }
+        let mux = self
+            .inner
+            .as_mut()
+            .project()
+            .endpoint
+            .project()
+            .mux
+            .project();
+        let (bridge, state) = (mux.handler, mux.state);
+        state
+            .table
+            .datagram(&mut state.binding, bridge, now.into_raw())
     }
 
     /// Consumes one native stream event after its connection's connect callback.
@@ -231,7 +249,21 @@ where
         &mut self,
         now: clock::Moment<'d>,
     ) -> Result<Option<(client::AttemptId, protocol::Stream<P::Receive>)>, errors::Access> {
-        self.inner.as_mut().recv_stream(now)
+        if P::STREAMS == protocol::Streams::Push {
+            return Ok(None);
+        }
+        let mux = self
+            .inner
+            .as_mut()
+            .project()
+            .endpoint
+            .project()
+            .mux
+            .project();
+        let (bridge, state) = (mux.handler, mux.state);
+        state
+            .table
+            .pull_stream(&mut state.binding, bridge, now.into_raw())
     }
 
     /// Acquires one output position before selecting a logical client slot.
@@ -257,14 +289,29 @@ where
         slot: client::SlotId,
         packet: datagram::Packet<'pool>,
     ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>> {
-        self.inner.as_mut().try_packet(slot, packet, now)
+        let now = now.into_raw();
+        let mut endpoint = self.inner.as_mut().project().endpoint;
+        let Some(handle) = endpoint.as_ref().get_ref().handler().lifecycle().handle(slot) else {
+            return Err(errors::SendFailure::Closed(packet));
+        };
+        let sender = match endpoint.as_mut().try_sender(now) {
+            Ok(sender) => Sender::new(sender),
+            Err(control::SendError::Full) => {
+                return Err(errors::SendFailure::Full(packet));
+            }
+            Err(control::SendError::Closed) => {
+                let _ = endpoint.project().mux.project().state.try_close(handle, now);
+                return Err(errors::SendFailure::Closed(packet));
+            }
+        };
+        sender.try_send(slot, packet).map_err(Rejected::discard)
     }
 }
 
 impl<'step, 'pool, 'd, const ID: u8, P, B, A, C, R> Control<'step, 'pool, 'd, ID, P, B, A, C, R>
 where
     'd: 'step,
-    P: protocol::Control<'d>,
+    P: client::raw::Control<'d>,
     B: client::Backoff,
     A: auth::Mode,
     A::Binding: owner::Binding<'d, ID>,
@@ -274,7 +321,7 @@ where
     pub fn split<'view>(
         &'view mut self,
     ) -> (
-        <P as protocol::Control<'d>>::View<'view>,
+        <P as client::raw::Control<'d>>::View<'view>,
         &'view client::Lifecycle<'d, ID, B>,
         &'view mut router::State<
             'd,
@@ -293,14 +340,16 @@ where
             .mux
             .project();
         let (bridge, state) = (mux.handler, mux.state);
-        let (protocol, lifecycle) = bridge.split();
+        let (protocol, life) = bridge.split();
         // SAFETY: both fields belong to the exact installed, pinned dialer.
-        let protocol = unsafe { <P as protocol::Control<'d>>::root(protocol) };
-        (protocol, lifecycle, state)
+        let protocol = unsafe { <P as client::raw::Control<'d>>::root(protocol) };
+        (protocol, life, state)
     }
 
-    pub fn protocol_mut(&mut self) -> <P as protocol::Control<'d>>::View<'_> {
+    pub fn protocol_mut(&mut self) -> <P as client::raw::Control<'d>>::View<'_> {
+        let mux = self.inner.as_mut().project().endpoint.project().mux;
+        let protocol = mux.handler_mut().split().0;
         // SAFETY: this control retains the exact installed dialer's pinned protocol.
-        unsafe { <P as protocol::Control<'d>>::root(self.inner.as_mut().protocol_mut()) }
+        unsafe { <P as client::raw::Control<'d>>::root(protocol) }
     }
 }

@@ -1,3 +1,4 @@
+use dope_sys::io::reactor::event;
 use std::pin;
 
 use crate::{
@@ -5,7 +6,7 @@ use crate::{
         life,
         schedule::{Turn, state::lanes},
     },
-    executor, io,
+    executor,
 };
 
 pub struct Sweep<'driver, 'turn, 'd, Report> {
@@ -17,7 +18,9 @@ pub struct Sweep<'driver, 'turn, 'd, Report> {
     pub(crate) coord: u32,
 }
 
-impl<'driver, 'turn, 'd: 'driver + 'turn, Report: io::Report> Sweep<'driver, 'turn, 'd, Report> {
+impl<'driver, 'turn, 'd: 'driver + 'turn, Report: event::Report<Event = crate::Reported>>
+    Sweep<'driver, 'turn, 'd, Report>
+{
     pub(crate) unsafe fn leaf<A: executor::raw::App<'d>>(&mut self, app: pin::Pin<&mut A>) {
         let peers = self.parks;
         let ahead = self.ahead;

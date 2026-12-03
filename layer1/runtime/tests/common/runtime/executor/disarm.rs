@@ -1,9 +1,12 @@
-use std::{cell::Cell, pin::Pin};
+use dope_core::dope_sys::io::reactor::event::Report;
+use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
     Errno,
-    driver::{life, settings},
-    io,
+    driver::{
+        life::{self, finish},
+        schedule, settings,
+    },
 };
 use dope_core::{client, executor, topology::lending};
 
@@ -15,7 +18,7 @@ pub struct Observer<'a, const COORDS: usize> {
 }
 
 impl<'d, const COORDS: usize> executor::raw::Layout<'d> for Observer<'_, COORDS> {
-    type Scope = std::convert::Infallible;
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 
@@ -26,30 +29,30 @@ unsafe impl<'d, const COORDS: usize> executor::raw::App<'d> for Observer<'_, COO
     const COORDS: usize = COORDS;
     const PARK: bool = true;
 
-    fn install(app: Pin<&mut Self>, _: dope_core::driver::life::Install<'_, 'd>) {
+    fn install(app: Pin<&mut Self>, _: life::Install<'_, 'd>) {
         record(app.events, 1);
     }
 
     fn progress<const STOP: bool>(
         app: Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
-        waits: Option<&mut dope_core::driver::schedule::Waits<'d>>,
-    ) -> std::ops::ControlFlow<()> {
+        waits: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         if let Some(waits) = waits
             && STOP
             && app.stalled
         {
             waits.event(view.regions().0.proof());
         }
-        std::ops::ControlFlow::Continue(())
+        ControlFlow::Continue(())
     }
 
     /// # Safety
     /// The runtime retains this exact installed owner and its admitted park plan.
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        _: dope_core::driver::schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -60,16 +63,16 @@ unsafe impl<'d, const COORDS: usize> executor::raw::App<'d> for Observer<'_, COO
 
     fn shutdown(
         app: Pin<&mut Self>,
-        _: dope_core::driver::schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         record(app.events, 2);
     }
 
     fn finish(
         app: Pin<&mut Self>,
-        _: dope_core::driver::life::Install<'_, 'd>,
-        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        _: life::Install<'_, 'd>,
+        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         record(app.events, 3);
         finish.fail_disarm(app.cause);

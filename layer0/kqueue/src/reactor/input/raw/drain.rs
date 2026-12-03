@@ -15,7 +15,7 @@ use dope_sys::{
 };
 
 use crate::{
-    Kqueue,
+    Backend,
     reactor::input::{Call, File, entry::Action},
     store::{
         buffer::{Buffer, Pool},
@@ -90,7 +90,7 @@ where
                     });
                 }
                 Err(accepted) => accept::Error::Capacity {
-                    close: Kqueue::close(Kqueue::into_fd(accepted)),
+                    close: Backend::close(Backend::into_fd(accepted)),
                 },
             },
         };

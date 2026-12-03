@@ -1,7 +1,7 @@
 use std::{mem, num::NonZero};
 
 use dope_sys::{Errno, kernel::raw::Code};
-use dope_uring::Uring;
+use dope_uring::Backend;
 
 /// # Safety
 /// Own registered ring zero on this thread; publish `count` SQEs and retain
@@ -23,7 +23,7 @@ pub unsafe fn submit(count: NonZero<u32>) -> Result<u32, Errno> {
     };
     if result < 0 {
         // SAFETY: the failed enter left this thread's positive errno unchanged.
-        Err(unsafe { Code::last::<Uring>() }.into())
+        Err(unsafe { Code::last::<Backend>() }.into())
     } else {
         Ok(result as u32)
     }

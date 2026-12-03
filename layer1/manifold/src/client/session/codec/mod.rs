@@ -17,9 +17,11 @@ pub trait Codec {
 
     fn staging(&self) -> <Self::Staging as staging::Policy>::Spec;
 
-    fn state<'d>(&self, budget: resident::Budget<'d>) -> Self::State<'d>;
-
-    fn storage<'d, S>(&self, source: S, state: &Self::State<'d>) -> Self::Storage<S>;
+    fn input<'d, S>(
+        &self,
+        source: S,
+        budget: resident::Budget<'d>,
+    ) -> (Self::Storage<S>, Self::State<'d>);
 
     fn source<S: buffer::raw::Source>(storage: &Self::Storage<S>) -> &S;
 

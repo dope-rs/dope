@@ -1,44 +1,52 @@
 use std::{cell::Cell, num::NonZero};
 
-use dope::core::driver;
 use dope::core::driver::route::KeyTag;
-use dope::core::io::socket;
-use dope::manifold::app::receive;
-use dope::manifold::client::attempt::queue::mailbox::Domain;
-use dope::manifold::client::open as opening;
-use dope::manifold::client::{app, attempt, close, conn};
-use dope::manifold::network::connection::egress;
-use dope::manifold::network::wire::{self, Identity};
+use dope::core::driver::schedule::ready;
+use dope::core::{Errno, driver};
+use dope::manifold::app::receive::{self, limits::Retention};
+use dope::manifold::client::app::{self, connect, failure, request, resume};
+use dope::manifold::client::attempt::queue::mailbox::{self, Domain};
+use dope::manifold::client::{attempt, close, conn, open};
+use dope::manifold::network::conn::egress;
+use dope::manifold::network::wire::{Identity, receive::Chunk};
 use dope::net::tcp::Tcp;
-use dope_fiber::reply::{self, recv::Accepted};
+use dope_fiber::reply::{
+    self, Storage, layout,
+    recv::{Accepted, attach},
+    usage::Usage,
+};
 use dope_test::harness::{observe::Trace, signals::Gate};
-use o3::{base::cell::region, buffer::storage::Shared};
+use o3::{alloc, base::cell::region, buffer::storage::Shared, mem::slot};
 
-use super::support;
+use crate::common::storage::replies::support;
 
 #[derive(Debug)]
-pub enum Error {
+pub enum Error<'d> {
     Connect(attempt::ConnectFault),
-    Exhausted(opening::Exhaustion),
-    Receive(dope::core::Errno),
+    Exhausted(open::Exhaustion),
+    Receive(Errno),
+    Layout(layout::Error),
+    Storage(alloc::Error),
+    Register(attach::Error),
+    Settle(mailbox::Error<'d>),
     Input,
     Send,
 }
 
-pub struct Session<'a> {
+pub struct Session<'a, 'd> {
     pub connected: &'a Gate,
     pub checked: &'a Cell<bool>,
-    pub errors: &'a Trace<Error, 4>,
+    pub errors: &'a Trace<Error<'d>, 4>,
 }
 
-impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_> {
+impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_, 'd> {
     type ConnState = ();
-    type Continuation = app::resume::Complete;
+    type Continuation = resume::Complete;
     type Receipt = ();
-    type Connect = app::connect::Full;
-    type Failure = app::failure::Observed;
+    type Connect = connect::Full;
+    type Failure = failure::Observed;
     type Send = Shared;
-    type Requests = app::request::Disabled;
+    type Requests = request::Disabled;
 
     fn sent(
         &mut self,
@@ -51,7 +59,7 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_> {
 
     fn cancel(
         &mut self,
-        _: o3::mem::slot::Occupied<'_, Shared>,
+        _: slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         self.errors.record(Error::Send);
@@ -59,11 +67,11 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_> {
 
     fn io_fail(
         &mut self,
-        error: dope::core::Errno,
+        error: Errno,
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: driver::schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
@@ -103,13 +111,13 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_> {
     }
 }
 
-impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Session<'_> {
-    const RETENTION: receive::limits::Retention = receive::limits::Retention::NONE;
+impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Session<'_, 'd> {
+    const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        _: wire::receive::Chunk<'w, 'd, Identity>,
+        _: Chunk<'w, 'd, Identity>,
         _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
@@ -120,30 +128,37 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Session<'_> {
 
 impl<'source, 'w, 'd: 'w>
     app::Connected<'w, 'd, Identity, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>
-    for Session<'_>
+    for Session<'_, 'd>
 {
     fn connect(
         &mut self,
-        key: attempt::Completion<'_, 'd, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>,
-        _: socket::Addr,
-        lifetime: conn::Lifetime<'d, KeyTag<0>>,
+        opened: conn::Activation<'_, 'd, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>,
         _: &mut (),
         _: &conn::Closing,
-        _: driver::schedule::ready::Target<'d>,
         _: egress::Queue<'_, 'd, Shared>,
         driver: &mut driver::Local<'d>,
     ) {
+        let (key, _, lifetime, _) = opened.into_parts();
         let conn = lifetime.connection();
         if conn.index().into_usize() == 1 {
             let token = driver.region_token();
             for lanes in [1, 2] {
-                let layout =
-                    support::layout(lanes, lanes, [[lanes; 3], [1; 3]]).expect("reply layout");
-                let arena =
-                    reply::Storage::<(), reply::usage::Usage>::try_new(layout, token.proof())
-                        .expect("reply storage")
-                        .try_arena::<(), ()>()
-                        .expect("reply arena");
+                let layout = match support::layout(lanes, lanes, [[lanes; 3], [1; 3]]) {
+                    Ok(layout) => layout,
+                    Err(cause) => {
+                        self.errors.record(Error::Layout(cause));
+                        continue;
+                    }
+                };
+                let arena = match Storage::<(), Usage>::try_new(layout, token.proof())
+                    .and_then(Storage::try_arena::<(), ()>)
+                {
+                    Ok(arena) => arena,
+                    Err(cause) => {
+                        self.errors.record(Error::Storage(cause));
+                        continue;
+                    }
+                };
                 match arena.try_lane(reply::LaneIndex::from_conn(conn.lane())) {
                     Err(error) => {
                         assert_eq!(lanes, 1);
@@ -158,17 +173,19 @@ impl<'source, 'w, 'd: 'w>
                     Ok(lane) => {
                         assert_eq!(lanes, 2);
                         lane.activate(token);
-                        let response = lane
-                            .register(token, [Accepted::Payload], ())
-                            .expect("reply");
+                        let response = match lane.register(token, [Accepted::Payload], ()) {
+                            Ok(response) => response,
+                            Err(cause) => {
+                                self.errors.record(Error::Register(cause));
+                                continue;
+                            }
+                        };
                         assert_eq!(lane.depth(token).get(), 1);
                         assert_eq!(
                             arena
                                 .try_lane(reply::LaneIndex::ZERO)
-                                .expect("first lane")
-                                .depth(token)
-                                .get(),
-                            0
+                                .map(|first| first.depth(token).get()),
+                            Ok(0)
                         );
                         response.retire();
                     }
@@ -177,34 +194,36 @@ impl<'source, 'w, 'd: 'w>
             self.checked.set(true);
         }
         self.connected.hit();
-        let ((), waiter) = key.try_settle(()).expect("attempt settlement");
-        if let Some(waiter) = waiter {
-            waiter.wake();
+        match key.try_settle(()) {
+            Ok(((), Some(waiter))) => waiter.wake(),
+            Ok(((), None)) => {}
+            Err((cause, ())) => self.errors.record(Error::Settle(cause)),
         }
     }
 }
 
 impl<'source, 'w, 'd: 'w>
     app::Exhausted<'w, 'd, Identity, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>
-    for Session<'_>
+    for Session<'_, 'd>
 {
     fn exhaust(
         &mut self,
         key: attempt::Completion<'_, 'd, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>,
-        cause: opening::Exhaustion,
+        cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Error::Exhausted(cause));
-        let ((), waiter) = key.try_settle(()).expect("attempt settlement");
-        if let Some(waiter) = waiter {
-            waiter.wake();
+        match key.try_settle(()) {
+            Ok(((), Some(waiter))) => waiter.wake(),
+            Ok(((), None)) => {}
+            Err((cause, ())) => self.errors.record(Error::Settle(cause)),
         }
     }
 }
 
 impl<'source, 'w, 'd: 'w>
     app::Failed<'w, 'd, Identity, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>
-    for Session<'_>
+    for Session<'_, 'd>
 {
     fn failed(
         &mut self,
@@ -213,9 +232,10 @@ impl<'source, 'w, 'd: 'w>
         _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Error::Connect(cause));
-        let ((), waiter) = key.try_settle(()).expect("attempt settlement");
-        if let Some(waiter) = waiter {
-            waiter.wake();
+        match key.try_settle(()) {
+            Ok(((), Some(waiter))) => waiter.wake(),
+            Ok(((), None)) => {}
+            Err((cause, ())) => self.errors.record(Error::Settle(cause)),
         }
     }
 }

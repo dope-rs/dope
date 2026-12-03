@@ -1,11 +1,13 @@
 use dope::core::{driver::schedule::clock, io::datagram::ReceiveError};
 use dope::manifold::network::datagram::{RejectCause, send};
 use dope_quic::{
-    conn::{id, scope::Access},
+    conn::{id, scope::Access, wire::ingress::events},
     errors,
-    runtime::mux::handler,
+    runtime::mux::handler::{self, writable},
+    stream::release,
 };
 use dope_tls::config::Ext as _;
+use o3::buffer::hold::evidence;
 use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
@@ -16,12 +18,11 @@ use std::{net::SocketAddr, pin::Pin};
 pub struct Events<'d> {
     pub received_error: Option<errors::Receive>,
     pub transmitted: Option<errors::Transmit<id::Driver<'d>, 0>>,
-    pub receive_error: Option<dope::core::io::datagram::ReceiveError>,
-    pub rejected: Option<dope::manifold::network::datagram::RejectCause>,
+    pub receive_error: Option<ReceiveError>,
+    pub rejected: Option<RejectCause>,
     pub failed: Option<(send::Outcome, usize)>,
     pub established: Vec<id::Handle<id::Driver<'d>, 0>>,
     pub certificates: usize,
-    pub received: usize,
     pub sent: usize,
 }
 
@@ -44,17 +45,16 @@ impl Events<'_> {
 
 impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events<'d> {
     type Connection = ();
-    type Writable = handler::writable::Off;
+    type Writable = writable::Off;
     const ESTABLISHED: bool = true;
     const SOCKET: bool = true;
-    const INGRESS: bool = true;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 0, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<()> {
-        Some(())
+    ) -> Result<(), handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(
@@ -65,10 +65,6 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events<'d> {
         _: clock::Moment<'d>,
     ) {
         self.get_mut().established.push(handle);
-    }
-
-    fn ingress<'driver>(self: Pin<&mut Self>, _: SocketAddr, _: usize, _: clock::Moment<'driver>) {
-        self.get_mut().received += 1;
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
@@ -87,22 +83,10 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events<'d> {
         self.get_mut().rejected.get_or_insert(error);
     }
 
-    fn settled_queued(
+    fn settled(
         self: Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, 0>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<0>,
-        _: SocketAddr,
-        outcome: &send::Outcome,
-        payload: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-        self.get_mut().settle(outcome, payload);
-    }
-
-    fn settled_flight(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, 0>,
-        _: <id::Driver<'d> as id::Temporal>::Flight<0>,
+        _: <id::Driver<'d> as id::Temporal>::Owner<0>,
         _: SocketAddr,
         outcome: &send::Outcome,
         payload: &[u8],
@@ -112,14 +96,11 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events<'d> {
     }
 }
 
-impl<'d> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, 0>>
-    for Pin<&mut &mut Events<'d>>
-{
-    type Mode = o3::buffer::hold::evidence::Off;
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Events<'d>> {
+    type Mode = evidence::Off;
 }
 
-impl<'d, 'peer>
-    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+impl<'d, 'peer> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
     for Pin<&mut &mut Events<'d>>
 {
     fn certificate(

@@ -1,10 +1,10 @@
+use dope::core::dope_sys::io::reactor::event;
 use std::{cell::Cell, mem, net::SocketAddr, task::Poll};
 
 use dope::{
     core::{
         driver::{life, route::KeyTag, schedule::clock::Deadline},
         executor::{root, session::Session},
-        io,
     },
     manifold::service::discover::{self, RefreshAt as _},
 };
@@ -164,7 +164,14 @@ impl<'d> root::Root<'d> for Until<'_, '_> {
 }
 
 impl<'peer> Server<'peer> {
-    pub fn run<'env: 'd, 'life, 's: 'life, 'd: 's, R: Report, N: io::Report>(
+    pub fn run<
+        'env: 'd,
+        'life,
+        's: 'life,
+        'd: 's,
+        R: Report,
+        N: event::Report<Event = crate::common::Reported>,
+    >(
         self,
         owner: Resolver<
             'life,

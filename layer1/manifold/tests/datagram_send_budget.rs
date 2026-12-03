@@ -1,7 +1,8 @@
+use o3::base::num::Epoch;
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
-use std::{net, num::NonZero, time::Duration};
+use std::{cell::Cell, net, num::NonZero, time::Duration};
 
 use common::{
     manifold::datagram::{
@@ -12,7 +13,7 @@ use common::{
     scenario,
 };
 use dope_core::driver::route::{
-    Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts,
+    FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts,
 };
 use dope_manifold::network::datagram::{group::Plan, plan, plan::Config};
 use dope_test::{
@@ -27,6 +28,8 @@ fn charges_complete_slot() {
     const PAYLOAD_BYTES: u32 = 2048;
 
     let rejected = Gate::new();
+    let sent = Gate::new();
+    let errors = Cell::new(Vec::new());
     let config = scenario::quic::<4096, PAYLOAD_BYTES>();
     let bytes = config.receive().buffer_len();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
@@ -54,11 +57,12 @@ fn charges_complete_slot() {
                         client,
                         upstream: client,
                         received: Gate::new(),
+                        errors: &errors,
                     },
                     group::Case::Budget {
                         rejected: rejected.clone(),
                     },
-                    Gate::new(),
+                    sent.clone(),
                     Gate::new(),
                     driver,
                 )
@@ -68,17 +72,16 @@ fn charges_complete_slot() {
             assert!(matches!(sender.send_to(&[], addr), Ok(0)));
 
             let outcome = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &rejected, 1)
-                        .expect("progress wait"),
-                    fibers::Wait::Reached
-                );
+                let progress = fibers::TEST.try_wait(app, &rejected, 1);
+                assert_eq!(errors.take(), []);
+                progress.expect("progress wait");
             });
+            assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
         },
         |native| native.expect("native lifecycle"),
     );
+    assert_eq!(sent.hits(), 0);
     assert!(
         reports
             .matches_one(&Receive::<KeyTag<0>>(Parts::new(
@@ -91,6 +94,7 @@ fn charges_complete_slot() {
 
 #[test]
 fn completion_releases() {
+    let errors = Cell::new(Vec::new());
     let receiver =
         net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("receiver bind failed");
     let addr = receiver.local_addr().expect("receiver address unavailable");
@@ -129,19 +133,18 @@ fn completion_releases() {
                         released: released.clone(),
                         received: received.clone(),
                     }),
+                    &errors,
                     driver,
                 )
                 .expect("endpoint bind failed")
             };
 
             let outcome = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &released, 1)
-                        .expect("progress wait"),
-                    fibers::Wait::Reached
-                );
+                let progress = fibers::TEST.try_wait(app, &released, 1);
+                assert_eq!(errors.take(), []);
+                progress.expect("progress wait");
             });
+            assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
         },
         |native| native.expect("native lifecycle"),

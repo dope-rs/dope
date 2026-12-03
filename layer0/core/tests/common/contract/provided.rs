@@ -1,3 +1,4 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
 use std::{cell, mem};
 
@@ -22,7 +23,10 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Forgotten<'_, 'd> {
         this: std::pin::Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: dope_core::driver::schedule::Turn<'_, 'd>,
-        driver: &mut dope_core::driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        driver: &mut dope_core::driver::life::Lifecycle<
+            'd,
+            impl Report<Event = crate::common::Reported>,
+        >,
     ) -> std::ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         use dope_core::io::transfer::Length as _;
         use o3::buffer::Residency as _;
@@ -32,9 +36,9 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Forgotten<'_, 'd> {
             other => return std::ops::ControlFlow::Break(other.dispatch()),
         };
         let (done, _) = member.take();
-        let (_, _, owner) = done.into_parts();
-        assert_eq!(owner.as_slice(), b"retained");
-        let shared = owner.into_shared();
+        let (_, _, owner) = done.into_batch();
+        assert_eq!(owner.as_ref(), b"retained");
+        let shared: crate::common::Shared<'_> = owner.into();
         let resident = shared.resident();
         assert!(resident >= shared.len().into_raw());
         let budget = driver

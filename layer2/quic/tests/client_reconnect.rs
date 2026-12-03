@@ -1,10 +1,10 @@
 pub mod common;
 
 use common::{
-    peer, recovery,
+    peer::raw, recovery,
     retry::{
-        BIND, CLIENT_ROUTE, Causal, Close, ENDPOINT, Events, ImmediateRoute, Pooled, Routed,
-        SERVER_ROUTE,
+        BIND, CLIENT_ROUTE, Causal, Close, ENDPOINT, Events, Pooled, Routed, SERVER_ROUTE,
+        Violation, Zero,
         traces::{Backoff, CausalConfig, CauseBackoff, Config, History, Immediate},
     },
     suite::peers::{
@@ -16,7 +16,7 @@ use common::{
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -25,13 +25,13 @@ use dope::{
     runtime::shutdown,
 };
 use dope_quic::{
-    client::{self, EndpointSpec, PooledSpec, SlotId, build},
+    client::{self, EndpointSpec, PooledSpec, SlotId, auth, build},
     conn::{
         life::{options::Options, tls::clients},
         stream::SendOutcome,
     },
     errors,
-    proto::{cid, param},
+    proto::{cid::Rotation, param},
     runtime::{
         endpoint::{client::Plan, config, server},
         receive, routing,
@@ -41,10 +41,10 @@ use dope_quic::{
         qkdf::origin,
     },
     stream::send,
-    wire::packet::{cid as wire_cid, kind, long},
+    wire::packet::{cid, kind, long},
 };
 use dope_test::harness::{
-    observe::VecCellExt as _, peer as native, peer::udp::Socket, scenario::TIMEOUT,
+    observe::VecCellExt as _, peer::{self, udp::Socket}, scenario::TIMEOUT,
 };
 use rustls::pki_types::ServerName;
 use std::{net::Ipv4Addr, sync::Arc};
@@ -52,7 +52,7 @@ use std::{num::NonZero, time::Duration};
 
 #[test]
 fn immediate_reuses_slot() {
-    let (signing, public) = peer::raw(0x39).expect("raw identity");
+    let (signing, public) = raw(0x39).expect("raw identity");
     let cert = signing.server().expect("server configuration");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -61,7 +61,7 @@ fn immediate_reuses_slot() {
         .expect("transport parameters");
     let trace = History::default();
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let serve = server::Plan::<SERVER_ROUTE, receive::Copied>::from_params(
+    let serve = server::Plan::<SERVER_ROUTE, Violation, receive::Copied>::from_params(
         BIND,
         cert,
         params.clone(),
@@ -69,16 +69,14 @@ fn immediate_reuses_slot() {
     )
     .expect("server endpoint");
     let dial = Plan::<CLIENT_ROUTE>::new(BIND, ENDPOINT).expect("client endpoint");
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(64, (serve.as_ref(), dial.as_ref())).expect("endpoint claims"),
     );
     let mut teardown =
         recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -125,12 +123,11 @@ fn immediate_reuses_slot() {
                 assert!(client.smoothed_rtt(SlotId::from_index(0)).is_none());
                 assert!(client.path_stats(SlotId::from_index(0)).is_none());
                 assert!(client.path_stats(SlotId::from_index(1)).is_none());
-                let mut report = session::Completion::new();
-                core.with_quiesce(&mut report, Causal { server, client }, TIMEOUT, |app| {
+                session::Session::run_for(core, Causal { server, client }, TIMEOUT, |app| {
                     loop {
                         let mut turn = app.turn(bound).expect("causal reconnect turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            let client = &mut endpoints.client;
+                        if let Some((mut ends, step)) = turn.step() {
+                            let client = &mut ends.client;
                             client.protocol_mut().as_ref().observe();
                             let protocol = client.protocol();
                             if protocol.attempts.connected {
@@ -146,8 +143,8 @@ fn immediate_reuses_slot() {
                                             Ok(handle) => state.with_conn(
                                                 handle,
                                                 now.into_raw(),
-                                                |connection| {
-                                                    let _ = connection?;
+                                                |conn| {
+                                                    let _ = conn?;
                                                     Ok(())
                                                 },
                                             ),
@@ -157,20 +154,20 @@ fn immediate_reuses_slot() {
                                             Ok(()) | Err(errors::Access::Closed) => {}
                                             Err(error) => errors
                                                 .violations
-                                                .push(common::retry::Violation::Current(error)),
+                                                .push(Violation::Current(error)),
                                         }
                                     }
                                     None => errors
                                         .violations
-                                        .push(common::retry::Violation::MissingCurrent),
+                                        .push(Violation::MissingCurrent),
                                 }
                                 if let Some(previous) = previous {
                                     let result = match life
                                         .resolve(state.domain().identity(), previous)
                                     {
                                         Ok(handle) => {
-                                            state.with_conn(handle, now.into_raw(), |connection| {
-                                                let _ = connection?;
+                                            state.with_conn(handle, now.into_raw(), |conn| {
+                                                let _ = conn?;
                                                 Ok(())
                                             })
                                         }
@@ -179,7 +176,7 @@ fn immediate_reuses_slot() {
                                     if result != Err(errors::Access::InvalidHandle) {
                                         errors
                                             .violations
-                                            .push(common::retry::Violation::Previous(result));
+                                            .push(Violation::Previous(result));
                                     }
                                     exact.set(true);
                                 }
@@ -252,7 +249,7 @@ fn immediate_reuses_slot() {
 
 #[test]
 fn borrowed_attempt_context() {
-    let (_, public) = peer::raw(0x3a).expect("raw identity");
+    let (_, public) = raw(0x3a).expect("raw identity");
     let trace = History::default();
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let limits = config::Config {
@@ -261,19 +258,17 @@ fn borrowed_attempt_context() {
         outgoing_bytes_capacity: 16 * 1024,
         packet_buffer_slots: 8,
         packet_buffer_bytes: 2048,
-        cid_rotation: cid::Rotation::disabled(),
+        cid_rotation: Rotation::disabled(),
         opening_lifetime: None,
     };
     let dial = Plan::<CLIENT_ROUTE>::new(BIND, limits).expect("bounded client endpoint");
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(8, dial.as_ref()).expect("endpoint claims"),
     );
     let mut teardown = recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -308,8 +303,7 @@ fn borrowed_attempt_context() {
                     .expect("bound client");
                     (client, timeout, bound)
                 };
-                let mut report = session::Completion::new();
-                core.with_quiesce(&mut report, client, TIMEOUT, |app| {
+                session::Session::run_for(core, client, TIMEOUT, |app| {
                     loop {
                         let mut turn = app.turn(bound).expect("borrowed attempt turn");
                         if let Some((mut client, step)) = turn.step()
@@ -368,7 +362,7 @@ fn borrowed_attempt_context() {
 
 #[test]
 fn pool_recycles() {
-    let (signing, public) = peer::raw(0x4a).expect("raw identity");
+    let (signing, public) = raw(0x4a).expect("raw identity");
     let cert = signing.server().expect("server configuration");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -380,7 +374,7 @@ fn pool_recycles() {
         NonZero::<usize>::MIN,
     );
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let serve = server::Plan::<SERVER_ROUTE, receive::Copied>::from_params(
+    let serve = server::Plan::<SERVER_ROUTE, Violation, receive::Copied>::from_params(
         BIND,
         cert,
         params.clone(),
@@ -388,15 +382,14 @@ fn pool_recycles() {
     )
     .expect("server endpoint");
     let dial = Plan::<CLIENT_ROUTE>::new(BIND, ENDPOINT).expect("client endpoint");
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(64, (serve.as_ref(), dial.as_ref())).expect("endpoint claims"),
     );
     let mut teardown =
         recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
-    let mut native = domain::Teardown::default();
-    generation.run(
-        &mut native, (), (),
+    runtime.run(
+        (), (),
         |(), _, core| {
             let events = Events::new(stop);
             let streams = events.streams.clone();
@@ -423,12 +416,11 @@ fn pool_recycles() {
                 ).bind(dial, driver).expect("bound pooled client");
                 (server, client, timeout, bound)
             };
-            let mut report = session::Completion::new();
-            core.with_quiesce(&mut report, Pooled { server, client }, TIMEOUT, |app| {
+            session::Session::run_for(core, Pooled { server, client }, TIMEOUT, |app| {
                 loop {
                     let mut turn = app.turn(bound).expect("pooled reconnect turn");
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let client = &mut endpoints.client;
+                    if let Some((mut ends, step)) = turn.step() {
+                        let client = &mut ends.client;
                         client.protocol_mut().as_ref().observe();
                         if timeout.is_due(step.now()) {
                             client.protocol_mut().stop_timeout();
@@ -443,7 +435,7 @@ fn pool_recycles() {
                                     }
                                 }
                                 stats => errors.violations.push(
-                                    common::retry::Violation::Path(
+                                    Violation::Path(
                                         stats.map(|stats| (stats.srtt, stats.cwnd)),
                                     ),
                                 ),
@@ -500,15 +492,15 @@ fn pool_recycles() {
 }
 
 #[test]
-fn route_cache_keeps_the_issuing_shard() {
+fn keeps_issuing_shard() {
     let (client, server, _) =
         params::configs::<0x77, 64>().expect("original routed TLS configuration");
-    let authority =
+    let auth =
         clients::Authority::try_new(client, ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()))
             .expect("original routed authority");
-    let pool = clients::Pool::new(authority, NonZero::<usize>::MIN);
+    let pool = clients::Pool::new(auth, NonZero::<usize>::MIN);
     let server = Arc::new(server);
-    let parameters = Authority::params().expect("original routed parameters");
+    let params = Authority::params().expect("original routed parameters");
     let mut issued: Vec<[u8; routing::ENTROPY_LEN]> = Vec::with_capacity(6);
     for (lane, fill, early) in [(1_u8, 1_u8, false), (0, 0x66, false), (1, 0x68, true)] {
         let input = Routed {
@@ -522,7 +514,7 @@ fn route_cache_keeps_the_issuing_shard() {
         let slot = SlotId::from_index(u32::from(input.route.index()));
         let mut local = [fill; routing::CONNECTION_ID_LEN];
         local[0] = input.route.index();
-        let local = wire_cid::Id::try_from(local).expect("original issuing server CID");
+        let local = cid::Id::try_from(local).expect("original issuing server CID");
         let socket = Socket::bind(BIND).expect("routed server socket");
         socket.nonblock(true);
         let peer = socket.local_addr().expect("routed server address");
@@ -535,31 +527,28 @@ fn route_cache_keeps_the_issuing_shard() {
         )
         .expect("two routed slots");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(
+        let runtime = recovery::executor(
             source,
             Events::settings(32, plan.as_ref()).expect("actual two-slot claim"),
         );
         let mut teardown = recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        runtime
             .run(
-                &mut native,
                 (),
                 (),
                 |(), _, core| {
-                    let mut authentication = Authentication::<CLIENT_ROUTE>::default();
+                    let mut verify = Authentication::<CLIENT_ROUTE>::default();
                     let bound: Bound<Span> = Duration::from_secs(2).into();
                     let client = build::Builder::<
-                    _, client::auth::Pooled<'_>, _, _, routing::Shard,
+                    _, auth::Pooled<'_>, _, _, routing::Shard,
                 >::pooled_dense(
                     vec![peer], &pool, routing::Count::try_from(2_u16).expect("two shards"),
-                    input, &mut authentication, ImmediateRoute,
+                    input, &mut verify, Zero,
                     client::Config { event_budget: 64, retry_budget: 64 },
                 ).expect("one path and two shards")
                     .bind(plan, core.driver()).expect("installed routed dialer");
                     let remote = client.local_addr();
-                    let mut completion = session::Completion::new();
-                    let outcome = core.with_quiesce(&mut completion, client, TIMEOUT, |app| {
+                    let outcome = session::Session::run_for(core, client, TIMEOUT, |app| {
                         loop {
                             let mut turn = app.turn(bound)?;
                             let opened = if let Some((mut client, step)) = turn.step() {
@@ -569,10 +558,10 @@ fn route_cache_keeps_the_issuing_shard() {
                                 assert!(client.failure().is_none(), "{:?}", client.failure());
                                 assert!(client.protocol().errors.is_empty());
                                 assert!(client.protocol().certificates.is_empty());
-                                client.with_conn(step.now(), slot, |connection| {
-                                    let mut conn = match connection {
+                                client.with_conn(step.now(), slot, |conn| {
+                                    let mut conn = match conn {
                                         Err(errors::Access::Closed) => return false,
-                                        connection => connection.expect("same routed slot"),
+                                        conn => conn.expect("same routed slot"),
                                     };
                                     {
                                         let view = conn.view();
@@ -615,10 +604,10 @@ fn route_cache_keeps_the_issuing_shard() {
                             turn.wait(bound, Duration::from_millis(10))?;
                         }
 
-                        let (mut server, early_key) = loop {
+                        let (mut server, earlykey) = loop {
                             let mut buffer = [0; 2048];
                             let initial = match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                Err(peer::Error::Syscall(error)) if error.is_block() => None,
                                 result => {
                                     let (len, from) = result.expect("native routed Initial");
                                     assert_eq!(from, remote);
@@ -637,7 +626,7 @@ fn route_cache_keeps_the_issuing_shard() {
                                     assert!(!issued.contains(&entropy));
                                     issued.push(entropy);
                                     let mut encoded = Vec::new();
-                                    parameters
+                                    params
                                         .bind_server(&local, &original, None, None)
                                         .encode(&mut encoded)
                                         .expect("original server parameters");
@@ -692,11 +681,11 @@ fn route_cache_keeps_the_issuing_shard() {
                             turn.wait(bound, Duration::from_millis(10))?;
                         };
 
-                        let mut delivered = 0;
+                        let mut recv = 0;
                         loop {
                             let mut buffer = [0; 2048];
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(peer::Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("native routed client flight");
                                     assert_eq!(from, remote);
@@ -705,12 +694,12 @@ fn route_cache_keeps_the_issuing_shard() {
                                         server
                                             .read_early(
                                                 &mut buffer[..len],
-                                                early_key.as_ref().expect("original early key"),
+                                                earlykey.as_ref().expect("original early key"),
                                                 b"lane",
-                                                &mut delivered,
+                                                &mut recv,
                                             )
                                             .expect("original four early bytes");
-                                        if delivered == 4 {
+                                        if recv == 4 {
                                             assert!(server.tls.is_handshaking());
                                             server
                                                 .send(&socket, remote)
@@ -720,7 +709,7 @@ fn route_cache_keeps_the_issuing_shard() {
                                         let _ = server
                                             .receive(&mut buffer[..len], &socket, remote, None)
                                             .expect("original routed handshake input");
-                                        if !early || delivered == 4 {
+                                        if !early || recv == 4 {
                                             server
                                                 .send(&socket, remote)
                                                 .expect("original server flight");
@@ -736,8 +725,8 @@ fn route_cache_keeps_the_issuing_shard() {
                                 assert!(client.failure().is_none(), "{:?}", client.failure());
                                 assert!(client.protocol().errors.is_empty());
                                 assert!(client.protocol().certificates.is_empty());
-                                client.with_conn(step.now(), slot, |connection| {
-                                    let conn = connection.expect("same live routed connection");
+                                client.with_conn(step.now(), slot, |conn| {
+                                    let conn = conn.expect("same live routed connection");
                                     let view = conn.view();
                                     if !view.is_confirmed() || server.tls.is_handshaking() {
                                         return false;
@@ -747,7 +736,7 @@ fn route_cache_keeps_the_issuing_shard() {
                                         assert!(!view.is_early(), "foreign shard remains fresh");
                                     } else if early {
                                         assert!(view.is_early());
-                                        assert_eq!(delivered, 4);
+                                        assert_eq!(recv, 4);
                                     }
                                     true
                                 })
@@ -764,19 +753,19 @@ fn route_cache_keeps_the_issuing_shard() {
                         app.run(TIMEOUT).map(|_| ())
                     });
                     assert!(
-                        authentication.failed.is_none(),
+                        verify.failed.is_none(),
                         "{:?}",
-                        authentication.failed
+                        verify.failed
                     );
                     assert!(
-                        authentication.errors.is_empty(),
+                        verify.errors.is_empty(),
                         "{:?}",
-                        authentication.errors
+                        verify.errors
                     );
                     assert!(
-                        authentication.certificates.is_empty(),
+                        verify.certificates.is_empty(),
                         "{:?}",
-                        authentication.certificates
+                        verify.certificates
                     );
                     outcome
                         .expect("native routed retirement")

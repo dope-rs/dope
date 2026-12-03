@@ -1,21 +1,18 @@
+use dope_core::dope_sys::io::reactor::event::{Report, kind};
 use std::{net, pin};
 
+use crate::network::conn::pool;
 use dope_core::{
     Backend,
     dope_sys::io::socket::accept::Source,
     driver::{
-        self,
-        life::finish,
+        life::{self, finish},
         retained::flight,
-        route::{self, Identity, indices, kind, table},
+        route::{self, Identity, indices, table},
         schedule::{self, clock},
     },
-    io::{
-        fd::handles,
-        socket::option,
-    },
+    io::{fd::handles, socket::option},
 };
-use crate::network::connection::pool;
 use dope_runtime::random;
 use o3::{alloc, base::time::Positive};
 type Route<ID> = <ID as route::Materialize<kind::Accept>>::With;
@@ -27,7 +24,7 @@ use table::conn::Capacity;
 
 use crate::{
     app::{creation, env::quota::PerIp},
-    network::listener::AcceptError,
+    network::listener::{AcceptError, Watch},
 };
 
 pub(in crate::network::listener) mod mode;
@@ -49,7 +46,6 @@ const MAX_ONESHOT_LANES: usize = {
         schedule::LIMIT
     }
 };
-// Bound persistent exhaustion to 100 retry batches per second without a timer slot.
 const RETRY_DELAY: Positive = Positive::from_millis::<10>();
 const _: () = assert!(MAX_ONESHOT_LANES <= u16::MAX as usize);
 #[pin_project::pin_project(!Unpin)]
@@ -57,7 +53,7 @@ pub(in crate::network::listener) struct Accept<
     'n,
     'd,
     ID: Identity,
-    F = flight::Slots<'d, Route<ID>>,
+    F = flight::raw::Slots<'d, Route<ID>>,
 > {
     #[pin]
     pub(in crate::network::listener) fd: Option<handles::Descriptor<'d>>,
@@ -66,7 +62,7 @@ pub(in crate::network::listener) struct Accept<
     capacity: Capacity,
     options: option::Set,
     quota: Quota<'d, ID>,
-    pub(in crate::network::listener) watch: &'n crate::network::listener::Watch<'d>,
+    pub(in crate::network::listener) watch: &'n Watch<'d>,
     pub(in crate::network::listener) retry: Option<clock::Deadline<'d>>,
 }
 
@@ -91,7 +87,7 @@ impl<'d, ID: Identity> Prepared<'d, ID> {
         self,
         fd: handles::Descriptor<'d>,
         opts: option::Set,
-        watch: &'n crate::network::listener::Watch<'d>,
+        watch: &'n Watch<'d>,
     ) -> Result<Binding<'n, 'd, ID>, alloc::Error> {
         let Prepared { capacity, quota } = self;
         let total = table::Capacity::from(capacity);
@@ -126,7 +122,7 @@ impl<'d, ID: Identity> Prepared<'d, ID> {
 impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID, ()> {
     pub(in crate::network::listener) fn commit(
         self,
-        flights: flight::Slots<'d, Route<ID>>,
+        flights: flight::raw::Slots<'d, Route<ID>>,
     ) -> Accept<'n, 'd, ID> {
         let Self {
             fd,
@@ -162,7 +158,7 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
 
     pub(in crate::network::listener) fn stop_accept(
         mut self: pin::Pin<&mut Self>,
-        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let this = self.as_mut().project();
         *this.retry = None;
@@ -172,9 +168,6 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
 
     pub(in crate::network::listener) fn retire(self: pin::Pin<&mut Self>) {
         if self.mode.is_stopped() && self.mode.in_flight() == 0 {
-            // Every exact accept borrow has ended; cancellation submission alone
-            // leaves a live flight and cannot release this pinned descriptor.
-            // Drop queues native close for the driver's bounded maintenance.
             drop(self.project().fd.get_mut().take());
         }
     }
@@ -182,7 +175,7 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
     fn defer(
         mut self: pin::Pin<&mut Self>,
         now: clock::Moment<'d>,
-        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         if self.mode.is_stopped() {
             return;
@@ -193,7 +186,7 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
 
     pub(in crate::network::listener) fn pause(
         self: pin::Pin<&mut Self>,
-        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         if let mode::Mode::Multishot { arm, .. } = self.project().mode {
             arm.stop(driver);
@@ -206,7 +199,7 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
 
     pub(in crate::network::listener) fn finish(
         self: pin::Pin<&mut Self>,
-        proof: &mut finish::Finish<'_, 'd, impl dope_core::io::Report>,
+        proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let this = self.project();
         *this.retry = None;

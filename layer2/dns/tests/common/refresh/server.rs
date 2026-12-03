@@ -1,28 +1,14 @@
 use std::{
     net::{Ipv6Addr, SocketAddr},
     num::TryFromIntError,
-    time::Duration,
+    task::Poll,
 };
 
-use dope::{
-    core::executor::{Build as _, session::Session},
-    manifold::service::discover::{self, RefreshAt as _},
-};
-use dope_dns::config;
-use dope_dns::{Target, lookup::refresh::Transport};
 use dope_test::harness::peer::{self, TcpAcceptor, udp};
-use dope_test::{
-    harness::{observe::VecCellExt as _, scenario::TIMEOUT},
-    reclaim::Events,
-};
-use std::cell::Cell;
 
-use crate::common::refresh::{
-    self, ADDRESSES, Advance, LANES, OUTBOUND, Resolution, Run, Until, try_configure,
-};
 use crate::common::{
     cookies::Client,
-    fixture,
+    socket,
     stream::{Connection, Event},
 };
 
@@ -92,7 +78,7 @@ impl Stub {
         }
     }
 
-    pub fn missing_cookie(mut self) -> Self {
+    pub fn no_cookie(mut self) -> Self {
         self.cookie = Cookie::Missing;
         self
     }
@@ -100,100 +86,6 @@ impl Stub {
     pub fn renew_cookie(mut self) -> Self {
         self.cookie = Cookie::Renew(0);
         self
-    }
-
-    pub fn run(
-        self,
-        max: u64,
-        stale: u64,
-        stop_at: usize,
-        delay: Option<Duration>,
-    ) -> Result<Run, Failure> {
-        let allow_failures = self.drop != 0;
-        let server = Server::new(self)?;
-        let servers = config::Servers::try_new([server.addr()]).expect("refresh servers");
-        let config = try_configure(servers, max, stale, delay).expect("refresh timeout");
-        let run = Run::new(allow_failures, stop_at);
-        let mut received = Vec::new();
-        let (storage, plan, layout) =
-            fixture::try_prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
-                .expect("refresh layout");
-        let mut reports = Events::default();
-        let outcome = ().run(
-            layout,
-            storage,
-            plan,
-            &mut reports,
-            |plan, storage, core| {
-                let owner = plan
-                    .bind(storage.pinned().get_ref(), core.driver())
-                    .map_err(refresh::Failure::Install)?;
-                let target =
-                    Target::parse("service.example:443").map_err(refresh::Failure::Target)?;
-                let now = core.driver().driver_ref().clock().now();
-                let (result, ()) = Session::lend(core, owner, |core, head| {
-                    let resolver = head.root_client();
-                    let mut session = match Session::admit(core, head, Some(now.into())) {
-                        Ok(session) => session,
-                        Err(done) => return (done, ()),
-                    };
-                    let mut query = match resolver
-                        .discovery::<Transport>(session.driver().state_token(), target)
-                    {
-                        Ok(query) => query,
-                        Err(error) => return (session.reject(error), ()),
-                    };
-                    query.refresh_at(now, discover::Reason::Startup);
-                    let next = Cell::new(Some(now.into()));
-                    let app = Resolution {
-                        discovery: query,
-                        run: &run,
-                        next: &next,
-                    };
-                    let done = session.with_at_for(app, TIMEOUT, |app| {
-                        let mut server = server;
-                        let mut delay = delay;
-                        let mut now = dope::core::driver::schedule::clock::Deadline::from(now);
-                        while run.resolved.len() < run.stop_after {
-                            let fixed = app
-                                .drive_on((now, TIMEOUT), Until::new(&run.changes, &mut server))
-                                .map_err(Advance::Drive)?;
-                            if let Some(error) = run.fault.take() {
-                                return Err(error);
-                            }
-                            if let Some((reply, peer)) = fixed.map_err(Advance::Signal)? {
-                                let delay = delay.take().ok_or(Advance::Signal(Failure::Alias))?;
-                                now = now.try_add(delay).map_err(Advance::Clock)?;
-                                server.send(&reply, peer).map_err(Advance::Signal)?;
-                                continue;
-                            }
-                            if run.resolved.len() < run.stop_after {
-                                let due = next.get().ok_or(Advance::Deadline)?;
-                                if due <= now {
-                                    return Err(Advance::Deadline);
-                                }
-                                now = due;
-                            }
-                        }
-                        Ok(())
-                    });
-                    (done, ())
-                });
-                result
-                    .map_err(refresh::Failure::from)?
-                    .map_err(refresh::Failure::Advance)
-            },
-            |result| result.expect("refresh scope"),
-        );
-        for report in reports.0 {
-            fixture::reclaim(report).expect("refresh reclaim");
-        }
-        outcome.expect("refresh application");
-        assert!(
-            received.is_empty(),
-            "unexpected DNS receive failure: {received:?}"
-        );
-        Ok(run)
     }
 
     fn question(query: &[u8]) -> Option<Question> {
@@ -285,7 +177,7 @@ impl Stub {
     fn reply(&mut self, query: &[u8]) -> Result<Option<Reply>, Failure> {
         let question = Self::question(query);
         let kind = question.map(|q| q.kind);
-        let challenge = if self.generation == 0 || matches!(self.cookie, Cookie::Present) {
+        let renew = if self.generation == 0 || matches!(self.cookie, Cookie::Present) {
             false
         } else {
             let q = question.ok_or(Failure::Cookie)?;
@@ -333,7 +225,7 @@ impl Stub {
                 .map(Reply::Send));
             }
         }
-        let mut reply = if challenge {
+        let mut reply = if renew {
             let q = question.ok_or(Failure::Cookie)?;
             let (out, cookie) = Self::begin(query, q, 0x8187, 0, q.end).ok_or(Failure::Cookie)?;
             let mut reply = Self::finish(out, cookie);
@@ -368,7 +260,7 @@ impl Stub {
         {
             *reply.last_chunk_mut::<8>().ok_or(Failure::Cookie)? = *RENEWED_COOKIE;
         }
-        if reply.is_some() && self.rotate && !challenge {
+        if reply.is_some() && self.rotate && !renew {
             self.seen |= match kind {
                 Some(1) => 1,
                 Some(28) => 2,
@@ -398,8 +290,8 @@ pub struct Server<'peer> {
 }
 
 impl<'peer> Server<'peer> {
-    fn new(stub: Stub) -> Result<Self, Failure> {
-        let (addr, tcp, udp) = crate::common::socket::bind().map_err(Failure::Io)?;
+    pub(crate) fn new(stub: Stub) -> Result<Self, Failure> {
+        let (addr, tcp, udp) = socket::bind().map_err(Failure::Io)?;
         let tcp = TcpAcceptor::try_adopt(tcp).map_err(Failure::Io)?;
         let udp = udp::Socket::try_adopt(udp).map_err(Failure::Io)?;
         udp.nonblock(true);
@@ -416,7 +308,7 @@ impl<'peer> Server<'peer> {
         self.addr
     }
 
-    pub(super) fn send(&self, reply: &[u8], peer: SocketAddr) -> Result<(), Failure> {
+    pub(crate) fn send(&self, reply: &[u8], peer: SocketAddr) -> Result<(), Failure> {
         self.udp
             .send_to(reply, peer)
             .map(|_| ())
@@ -445,9 +337,9 @@ impl<'peer> Server<'peer> {
         }
         if let Some(stream) = &mut self.stream {
             match stream.poll()? {
-                std::task::Poll::Ready(Event::Query(query)) => stream.reply(query)?,
-                std::task::Poll::Ready(Event::Closed(_)) => self.stream = None,
-                std::task::Poll::Ready(Event::Written) | std::task::Poll::Pending => {}
+                Poll::Ready(Event::Query(query)) => stream.reply(query)?,
+                Poll::Ready(Event::Closed(_)) => self.stream = None,
+                Poll::Ready(Event::Written) | Poll::Pending => {}
             }
         }
         Ok(None)

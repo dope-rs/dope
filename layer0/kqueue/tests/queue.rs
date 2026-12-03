@@ -2,13 +2,14 @@ use crate::common::slots::inputs::Layout;
 pub mod common;
 
 use std::{
-    fs,
+    env, fs,
     num::NonZeroUsize,
     os::fd::{AsFd as _, AsRawFd as _},
     time,
 };
 
-use dope_kqueue::Kqueue;
+use dope_kqueue::Backend;
+use dope_test::harness::support::file::Directory;
 use dope_sys::{
     Errno,
     io::reactor::ready::{self, Poll as _, delivery::Event as _},
@@ -18,13 +19,13 @@ use dope_sys::{
 use o3::mem::quota;
 
 use crate::common::{
-    Failure, reserve_budget,
+    Failure,
     slots::Slots,
     socket::{try_pair, try_pairs},
 };
 
-type Poll = <Kqueue as ready::Source>::Poll<Slots, Failure>;
-type Files = <Kqueue as table::Source>::Files<Slots>;
+type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
+type Files = <Backend as table::Source>::Files<Slots>;
 
 #[test]
 fn owns_cloexec_fd() {
@@ -79,7 +80,7 @@ fn returns_ready_events() {
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
     let source = quota::Ledger::new(1);
-    let mut budget = reserve_budget(&source);
+    let mut budget = quota::Lease::reserve_all(&source);
     assert!(
         queue
             .wait(
@@ -145,7 +146,7 @@ fn rejects_large_timeout() {
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
     let source = quota::Ledger::new(0);
-    let mut budget = reserve_budget(&source);
+    let mut budget = quota::Lease::reserve_all(&source);
     assert!(matches!(
         queue.wait(
             &mut files,
@@ -165,7 +166,7 @@ fn retains_pending_events() {
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
     let source = quota::Ledger::new(0);
-    let mut budget = reserve_budget(&source);
+    let mut budget = quota::Lease::reserve_all(&source);
     let mut pairs = try_pairs(&mut queue, &mut files).expect("registered socket pairs");
     for (_, write) in &mut pairs {
         write
@@ -217,13 +218,13 @@ fn retains_pending_events() {
 #[test]
 fn captures_before_call() {
     let closed = unsafe { libc::close(-1) };
-    let fd_fault = Kqueue::try_get()
+    let fd_fault = Backend::try_get()
         .expect("errno slot")
         .expect("failed close");
-    Kqueue::clear();
-    assert_eq!(Kqueue::try_get(), Ok(None));
+    Backend::clear();
+    assert_eq!(Backend::try_get(), Ok(None));
     let missing = unsafe { libc::access(c"".as_ptr(), libc::F_OK) };
-    let path = Kqueue::try_get()
+    let path = Backend::try_get()
         .expect("errno slot")
         .expect("failed access");
 
@@ -238,10 +239,10 @@ fn flag_updates_keep_status() {
     use dope_sys::{Cloexec, Nonblock, io::fd::Fd};
 
     let file = fs::File::open("/dev/null").expect("native descriptor");
-    Kqueue::set::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_APPEND)
+    Backend::set::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_APPEND)
         .expect("initial status flag");
-    Kqueue::try_update::<Nonblock>(file.as_fd()).expect("nonblocking status");
-    Kqueue::update::<Nonblock>(file.as_fd()).expect("retrying nonblocking status");
+    Backend::try_update::<Nonblock>(file.as_fd()).expect("nonblocking status");
+    Backend::update::<Nonblock>(file.as_fd()).expect("retrying nonblocking status");
     // SAFETY: the command reads scalar status flags from this live descriptor.
     let status = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     assert!(status >= 0, "native status flags");
@@ -249,13 +250,13 @@ fn flag_updates_keep_status() {
         status & (libc::O_APPEND | libc::O_NONBLOCK),
         libc::O_APPEND | libc::O_NONBLOCK,
     );
-    <Kqueue as Fd>::remove::<Nonblock>(file.as_fd()).expect("blocking status");
+    <Backend as Fd>::remove::<Nonblock>(file.as_fd()).expect("blocking status");
     // SAFETY: the command reads scalar status flags from this live descriptor.
     let status = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     assert!(status >= 0, "native status flags");
     assert_eq!(status & (libc::O_APPEND | libc::O_NONBLOCK), libc::O_APPEND);
-    Kqueue::set::<{ libc::F_SETFD }, Errno>(file.as_fd(), 0).expect("clear descriptor flag");
-    Kqueue::try_update::<Cloexec>(file.as_fd()).expect("close on exec");
+    Backend::set::<{ libc::F_SETFD }, Errno>(file.as_fd(), 0).expect("clear descriptor flag");
+    Backend::try_update::<Cloexec>(file.as_fd()).expect("close on exec");
     // SAFETY: the command reads scalar descriptor flags from this live descriptor.
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
     assert!(flags >= 0, "native descriptor flags");
@@ -269,24 +270,22 @@ fn mkdir_keeps_failure() {
         kernel,
     };
 
-    let nonce = time::SystemTime::now()
-        .duration_since(time::UNIX_EPOCH)
-        .expect("fixture clock")
-        .as_nanos();
-    let temp = common::Directory::try_new(&std::env::temp_dir(), "mkdir", nonce)
-        .expect("isolated directory");
-    let mut path = temp.c_path().to_bytes().to_vec();
+    let temp = Directory::try_with(&env::temp_dir(), "mkdir", |result| {
+        result.expect("fixture directory cleanup")
+    })
+    .expect("isolated directory");
+    let mut path = temp.as_ref().to_bytes().to_vec();
     path.extend_from_slice(b"/child");
     let path = std::ffi::CString::new(path).expect("child path");
-    Kqueue::mkdir::<Errno>(&path, Mode::new(0o700)).expect("create directory");
+    Backend::mkdir::<Errno>(&path, Mode::new(0o700)).expect("create directory");
     assert!(
-        Kqueue::stat::<Errno>(&path)
+        Backend::stat::<Errno>(&path)
             .expect("directory metadata")
             .kind()
             .is_dir()
     );
-    let failure = Kqueue::mkdir::<kernel::Errno<()>>(&path, Mode::new(0o700));
-    Kqueue::clear();
+    let failure = Backend::mkdir::<kernel::Errno<()>>(&path, Mode::new(0o700));
+    Backend::clear();
     assert_eq!(failure, Err(Errno::ALREADY_EXISTS.into()));
     fs::remove_dir(temp.path().join("child")).expect("child directory cleanup");
 }
@@ -295,14 +294,12 @@ fn mkdir_keeps_failure() {
 fn keeps_buffered_entries() {
     use dope_sys::io::file::Dir;
 
-    let nonce = time::SystemTime::now()
-        .duration_since(time::UNIX_EPOCH)
-        .expect("fixture clock")
-        .as_nanos();
-    let temp = common::Directory::try_new(&std::env::temp_dir(), "entries", nonce)
-        .expect("isolated directory");
+    let temp = Directory::try_with(&env::temp_dir(), "entries", |result| {
+        result.expect("fixture directory cleanup")
+    })
+    .expect("isolated directory");
     fs::write(temp.path().join("data"), b"").expect("entry fixture");
-    let mut dir = Dir::<Kqueue>::open::<Errno>(temp.c_path()).expect("open directory");
+    let mut dir = Dir::<Backend>::open::<Errno>(temp.as_ref()).expect("open directory");
     let first = {
         let (_, mut entries) = dir.entries();
         entries

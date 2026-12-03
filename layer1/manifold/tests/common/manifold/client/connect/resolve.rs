@@ -13,7 +13,7 @@ use dope_manifold::{
         conn, open,
         session::{self, response::work},
     },
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
 };
 use dope_net::Transport;
 use dope_test::harness::{
@@ -28,7 +28,7 @@ use o3::{
 
 use crate::common::{
     contract::codec,
-    manifold::client::{Report, connect, error},
+    manifold::client::{self, Report, connect},
 };
 
 pub struct Addr {
@@ -119,7 +119,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for State<'_> {
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(client::Error::Receive(error));
     }
 
     fn quarantine(
@@ -180,7 +180,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for State<'_> {
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -191,7 +191,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for State<'_> {
         cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }
 

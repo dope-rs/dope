@@ -8,7 +8,7 @@ use libc::c_int;
 use o3::base::num::bounded;
 
 use crate::{
-    Uring, error,
+    Backend, error,
     reactor::{register, ring, sq},
 };
 
@@ -51,7 +51,7 @@ impl Fd {
         };
         // SAFETY: io_uring_setup returns -1 or transfers one live c_int descriptor;
         // failure reads its unchanged errno before any other native call.
-        unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Uring, _>(result as RawFd) }.map(Self)
+        unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Backend, _>(result as RawFd) }.map(Self)
     }
 
     pub(crate) fn register<P, const VALUE: c_int, const COUNT: u32, const OPCODE: u32>(
@@ -61,7 +61,7 @@ impl Fd {
     ) -> Result<(), kernel::Errno<error::Register<OPCODE>>> {
         self.try_register(op, payload, |status| {
             // SAFETY: op admits exactly VALUE or -1, retaining the syscall's errno.
-            unsafe { status.admit_exact::<VALUE>().try_admit::<Uring, _>() }
+            unsafe { status.admit_exact::<VALUE>().try_admit::<Backend, _>() }
         })
     }
 
@@ -87,7 +87,7 @@ impl Fd {
                 )
             };
             // SAFETY: these io_uring_register operations return -1 or a c_int count.
-            let status = unsafe { Uring::status(result) };
+            let status = unsafe { Backend::status(result) };
             match decode(status) {
                 Ok(value) => return Ok(value),
                 Err(errno) if errno.is_code(dope_sys::Errno::INTERRUPTED) => continue,
@@ -128,7 +128,7 @@ impl Fd {
     ) -> Result<bounded::raw::U32<0, { i32::MAX as u32 }>, kernel::Errno<error::Register<24>>> {
         self.try_register(ring::ffi::REGISTER_SYNC_CANCEL, payload, |status| {
             // SAFETY: synchronous cancel returns a c_int count or -1 with unchanged errno.
-            let count = unsafe { status.try_count::<Uring, kernel::Errno<error::Register<24>>>() }?;
+            let count = unsafe { status.try_count::<Backend, kernel::Errno<error::Register<24>>>() }?;
             Ok(count.bounded())
         })
     }
@@ -163,7 +163,7 @@ impl Fd {
             )
         };
         // SAFETY: io_uring_enter consumes at most the `submit` submissions it was given.
-        unsafe { Uring::status(result).try_count::<Uring, kernel::Errno<error::Enter>>() }?;
+        unsafe { Backend::status(result).try_count::<Backend, kernel::Errno<error::Enter>>() }?;
         Ok(())
     }
 }

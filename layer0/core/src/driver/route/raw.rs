@@ -70,10 +70,8 @@ pub struct Slot<'a, T, Tag: route::Tag>(Allocation<'a, T, Tag>);
 impl<'a, T, Tag: route::Tag> Slot<'a, T, Tag> {
     pub fn vacancy(
         self,
-    ) -> Result<
-        external::Vacant<'a, T, route::Epoch, Tag, entries::Interior<true>>,
-        slab::Vacancy,
-    > {
+    ) -> Result<external::Vacant<'a, T, route::Epoch, Tag, entries::Interior<true>>, slab::Vacancy>
+    {
         external::Vacant::allocated(self.0)
     }
 
@@ -87,7 +85,9 @@ impl<'a, T, Tag: route::Tag> Slot<'a, T, Tag> {
         self,
         epoch: route::Epoch,
     ) -> Result<table::Current<'a, T, Tag>, errors::Lookup<route::Epoch, Tag, ()>> {
-        Ok(table::Current(external::Occupied::try_bound(self.0, epoch)?))
+        Ok(table::Current(external::Occupied::try_bound(
+            self.0, epoch,
+        )?))
     }
 }
 

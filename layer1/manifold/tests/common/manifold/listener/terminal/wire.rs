@@ -2,7 +2,7 @@ use std::{cell::Cell, rc::Rc};
 
 use dope_core::{
     driver::{route::Identity, schedule::ready::task::owner},
-    io::{recv, socket},
+    io::socket,
 };
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::receive::{eof, mode, reserve};
@@ -181,7 +181,7 @@ pub struct Ingress;
 impl receive::Policy<Wire> for Ingress {
     type Batch<'a> = std::option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         'd: 'w;
     type Native<'w, 'd>
@@ -209,7 +209,7 @@ impl receive::Policy<Wire> for Ingress {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -217,7 +217,7 @@ impl receive::Policy<Wire> for Ingress {
         'w: 'a,
     {
         let wire = txn.into_wire();
-        wire.receive(Some(bytes.into_shared()), end)
+        wire.receive(Some(bytes.into()), end)
             .map(receive::Chunk::from_raw)
     }
 }
@@ -280,9 +280,6 @@ impl wire::Spec for Wire {
         Self: 'w,
     {
         let limit = store.bytes.available();
-        if !I::VECTORED && (limit == 0 || input.is_empty()) {
-            wire.probe.writes.push(store.bytes.write_slice(&[]));
-        }
         for part in input.take(limit) {
             wire.probe
                 .writes

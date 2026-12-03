@@ -1,5 +1,5 @@
 use dope_sys::{Errno, io::socket::accept::Source as _};
-use dope_uring::Uring;
+use dope_uring::Backend;
 
 #[test]
 fn classifies_failures() {
@@ -24,7 +24,7 @@ fn classifies_failures() {
         (libc::ECANCELED, false),
     ] {
         let error = Errno::try_from(code).expect("native errno");
-        assert_eq!(Uring::is_retryable(error), retry, "{error:?}");
-        assert_eq!(Uring::can_defer(error), code == libc::ENFILE, "{error:?}");
+        assert_eq!(Backend::is_retryable(error), retry, "{error:?}");
+        assert_eq!(Backend::can_defer(error), code == libc::ENFILE, "{error:?}");
     }
 }

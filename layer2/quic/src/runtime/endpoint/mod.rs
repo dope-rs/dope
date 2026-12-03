@@ -1,3 +1,4 @@
+use dope::core::dope_sys::io::reactor::event::Report;
 use dope::core::io::event::Dispatch;
 use std::{borrow::Borrow, convert, marker, mem, net, num, ops::ControlFlow, pin, ptr, time};
 
@@ -13,14 +14,16 @@ use dope::core::{
     },
     executor::{self, work::Cycle},
     io::{
-        self,
         datagram::{ReceiveError, Residency, payload},
         event::Selected,
     },
 };
 use dope::manifold::{
     app::creation,
-    network::datagram::{self, Step, packet, plan, send},
+    network::datagram::{
+        self, packet, plan, send,
+        socket::{self, Complete as _, Step},
+    },
 };
 use dope_sys::io::socket::route::selector::PrefixPlan;
 use o3::{
@@ -30,17 +33,19 @@ use o3::{
 use schedule::ready::task::owner::Capacity;
 
 use crate::{
-    conn::{id, wire::ingress::events},
+    conn::{id, life::status, wire::ingress::events},
     errors,
     proto::{
         cid,
         datagram::{Sealed, Size},
     },
     runtime::{
-        self,
         mux::{
             auth, builder, handler,
-            output::{gate::Gate, quantum::Quantum},
+            output::{
+                gate::Gate,
+                quantum::{Quantum, Reservation},
+            },
             router,
         },
         receive::{self, Storage},
@@ -160,7 +165,9 @@ pub(in crate::runtime) trait Schedule<'d> {
     fn has_work(_: pin::Pin<&Self>) -> bool {
         false
     }
-    fn accepted(self: pin::Pin<&mut Self>) {}
+    fn commit<'q>(self: pin::Pin<&mut Self>, grant: Reservation<'q>) -> &'q Quantum {
+        grant.commit()
+    }
 }
 
 /// Validated, receive-typed resources for exactly one endpoint route.
@@ -320,7 +327,7 @@ where
 
     #[doc(hidden)]
     pub fn residency(&self) -> Option<Residency> {
-        self.input.residency()
+        self.input.retainer().residency()
     }
 }
 
@@ -338,17 +345,30 @@ where
     pub fn len(&self) -> usize {
         self.mux.active_conns()
     }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn inspect(
+        &self,
+        handle: id::Handle<id::Driver<'d>, ID>,
+    ) -> Option<(&H, &H::Connection, status::View<'_, 'd, ID, B>)> {
+        let (app, conn) = self.mux.state.inspect(handle)?;
+        Some((self.mux.handler(), app, conn))
+    }
+
+    pub fn deadline(&self, now: clock::Moment<'d>) -> Option<time::Instant> {
+        match self.mux.schedule(now.into_raw()) {
+            ControlFlow::Break(at) => Some(at),
+            ControlFlow::Continue(at) => at,
+        }
+    }
+
     pub fn is_sealed(&self) -> bool {
         self.mux.is_sealed()
     }
-    pub fn seal(self: pin::Pin<&mut Self>) {
-        self.project().mux.seal();
-    }
     pub fn sole(&self) -> Option<id::Handle<id::Driver<'d>, ID>> {
         self.mux.sole()
-    }
-    pub(crate) fn handler_mut(self: pin::Pin<&mut Self>) -> pin::Pin<&mut H> {
-        self.project().mux.handler_mut()
     }
 }
 
@@ -360,19 +380,6 @@ where
     M: owner::Binding<'d, ID>,
     for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<id::Driver<'d>, ID>>,
 {
-    pub(in crate::runtime) fn begin(
-        self: pin::Pin<&mut Self>,
-        now: clock::Moment<'d>,
-        work: app::Work<'_, 'd>,
-    ) -> ControlFlow<()> {
-        if self.as_ref().get_ref().mux.state.lifecycle.shutting_down {
-            self.drain(now, work);
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-
     pub(in crate::runtime) fn drain(
         self: pin::Pin<&mut Self>,
         now: clock::Moment<'d>,
@@ -458,7 +465,7 @@ where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
 {
     type Buffer = B;
-    type Input = datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>;
+    type Input = socket::raw::State<'d, route::KeyTag<ID>, Payload<Q>>;
     type Scope = marker::PhantomData<route::KeyTag<ID>>;
 }
 
@@ -483,7 +490,7 @@ where
         &mut self,
         mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
         received: Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>,
-        socket: pin::Pin<&mut datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>>,
+        socket: pin::Pin<&mut socket::raw::State<'d, route::KeyTag<ID>, Payload<Q>>>,
         now: clock::Moment<'d>,
     ) where
         M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
@@ -607,8 +614,9 @@ where
                 H::accepted(this.handler.as_mut(), endpoint, owner, addr, bytes, shape);
             }
             drop(permit);
-            <Self as Schedule<'d>>::accepted(self.as_mut());
-            return quota::Admission::Item(grant.commit().is_exhausted());
+            return quota::Admission::Item(
+                <Self as Schedule<'d>>::commit(self, grant).is_exhausted(),
+            );
         };
         match error {
             datagram::RejectCause::QueueFull => return quota::Admission::Item(false),
@@ -635,7 +643,8 @@ where
     ) where
         Self: Schedule<'d, Context = Quantum>,
     {
-        if self.as_mut().begin(now, work).is_break() {
+        if self.as_ref().get_ref().mux.state.lifecycle.shutting_down {
+            self.drain(now, work);
             return;
         }
         self.as_mut().project().transport.flush.open();
@@ -726,15 +735,17 @@ where
     unsafe fn drive_socket(
         mut self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut Lifecycle<'d, impl io::Report>,
+        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
         Self: Schedule<'d, Context = Quantum>,
     {
         let now = driver.driver_ref().clock().now();
-        if !self.as_ref().project_ref().input.is_accepting() {
+        if !self.as_ref().project_ref().input.sender().is_accepting() {
             {
                 let mut this = self.as_mut().project();
-                while let Some((owner, outcome, done)) = this.input.as_mut().retire(turn.maint()) {
+                while let Some((owner, outcome, done)) =
+                    this.input.as_mut().sender_mut().retire(turn.maint())
+                {
                     this.transport.settle(
                         this.mux.as_mut(),
                         send::Owner::Queued(owner),
@@ -746,7 +757,7 @@ where
             }
             self.as_mut()
                 .drive_native(now, turn.app(), driver.context());
-            self.project().input.retry_stop(&mut *driver);
+            self.project().input.receive().retry_stop(&mut *driver);
             return;
         }
         for step in self.as_mut().project().input.steps(turn.app()) {
@@ -804,7 +815,7 @@ where
     unsafe fn park<'a, 'driver, 'turn>(
         mut owner: pin::Pin<&'a mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -817,7 +828,7 @@ where
                 .as_mut()
                 .project()
                 .state
-                .maintain_rotation(&mut host.transport.rotation, now)
+                .rotate(&mut host.transport.rotation, now)
         };
         if started != 0 {
             // SAFETY: CID maintenance leaves the same socket and storage pinned.
@@ -828,13 +839,15 @@ where
     fn shutdown(
         owner: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut Lifecycle<'d, impl io::Report>,
+        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let mut this = owner.project();
         let now = driver.driver_ref().clock().now();
         this.input.as_mut().stop(&mut *driver);
         this.transport.stop(this.mux.as_mut());
-        while let Some((owner, outcome, done)) = this.input.as_mut().retire(turn.maint()) {
+        while let Some((owner, outcome, done)) =
+            this.input.as_mut().sender_mut().retire(turn.maint())
+        {
             this.transport.settle(
                 this.mux.as_mut(),
                 send::Owner::Queued(owner),
@@ -897,48 +910,44 @@ where
         owner: pin::Pin<&'a mut Self>,
         target: route::Erased<'d, kind::Any>,
         _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        _: &'driver mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
         if target.route() != route::KeyTag::<ID>::ROUTE {
-            return false;
+            return ControlFlow::Continue(());
         }
-        owner.project().input.resume();
-        true
+        owner.project().input.receive().resume();
+        ControlFlow::Break(())
     }
 
     fn dispatch<'event>(
         owner: pin::Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        driver: &mut Lifecycle<'d, impl io::Report>,
+        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let now = driver.driver_ref().clock().now();
         let mut this = owner.project();
         let received = match event.select() {
             Selected::RecvData(member) => {
-                this.input.as_mut().receive().data(member, &mut *driver)?
+                member.complete::<false>(this.input.as_mut().receive(), &mut *driver)?
             }
-            Selected::RecvEof(member) => this.input.as_mut().receive().eof(member, &mut *driver)?,
-            Selected::RecvCancelled(member) => this
-                .input
-                .as_mut()
-                .receive()
-                .cancelled(member, &mut *driver)?,
-            Selected::RecvExhausted(member) => this
-                .input
-                .as_mut()
-                .receive()
-                .exhausted(member, &mut *driver)?,
-            Selected::RecvStarved(member) => this
-                .input
-                .as_mut()
-                .receive()
-                .starved(member, &mut *driver)?,
+            Selected::RecvEof(member) => {
+                member.complete::<true>(this.input.as_mut().receive(), &mut *driver)?
+            }
+            Selected::RecvCancelled(member) => {
+                member.complete::<false>(this.input.as_mut().receive(), &mut *driver)?
+            }
+            Selected::RecvExhausted(member) => {
+                member.complete::<false>(this.input.as_mut().receive(), &mut *driver)?
+            }
+            Selected::RecvStarved(member) => {
+                member.complete::<false>(this.input.as_mut().receive(), &mut *driver)?
+            }
             Selected::RecvFailed(member) => {
-                this.input.as_mut().receive().failed(member, &mut *driver)?
+                member.complete::<false>(this.input.as_mut().receive(), &mut *driver)?
             }
             Selected::SendOwned(member) => {
                 let owner = member.operation();
@@ -964,21 +973,21 @@ where
     fn finish(
         owner: pin::Pin<&mut Self>,
         _: Install<'_, 'd>,
-        proof: &mut Finish<'_, 'd, impl io::Report>,
+        proof: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let mut this = owner.project();
         this.transport.rotation.seal();
         this.mux.as_mut().finish(proof);
-        if proof.is_forced() || !this.input.is_empty() {
-            let mut sends = this.input.as_mut().finish_sends(proof);
+        if proof.is_forced() || !this.input.sender().is_empty() {
+            let mut sends = this.input.as_mut().sender_mut().finish(proof);
             let at = proof.clock().now();
             while let Some((owner, outcome, done)) = sends.next() {
                 this.transport
                     .settle(this.mux.as_mut(), owner, outcome, done, at);
             }
         }
-        this.input.as_mut().finish_receive(proof);
-        let resident = this.input.residency();
+        this.input.as_mut().receive().finish(proof);
+        let resident = this.input.retainer().residency();
         this.mux.as_mut().finalized(resident);
         this.mux.finish(proof);
     }
@@ -1003,7 +1012,7 @@ where
     where
         'd: 'step,
     {
-        control::Control::new(owner)
+        control::Control { endpoint: owner }
     }
 }
 
@@ -1031,26 +1040,15 @@ where
         if H::SOCKET {
             let domain = mux.as_ref().get_ref().state.domain();
             let handler = mux.as_mut().handler_mut();
-            match owner {
-                send::Owner::Queued(owner) => H::settled_queued(
-                    handler,
-                    domain,
-                    owner,
-                    done.destination,
-                    &outcome,
-                    done.as_ref(),
-                    now,
-                ),
-                send::Owner::Flight(owner) => H::settled_flight(
-                    handler,
-                    domain,
-                    owner,
-                    done.destination,
-                    &outcome,
-                    done.as_ref(),
-                    now,
-                ),
-            }
+            H::settled(
+                handler,
+                domain,
+                owner,
+                done.destination,
+                &outcome,
+                done.as_ref(),
+                now,
+            );
         }
         'reclaim: {
             let value: &Payload<Q> = Borrow::borrow(&done.value);
@@ -1076,7 +1074,7 @@ where
             };
             let state = mux.as_mut().project().state;
             if gso_fail {
-                for (position, epoch, path) in runtime::raw::participants(&mut packet) {
+                for (position, epoch, path) in raw::participants(&mut packet) {
                     let Some(row) = state.table.entries.get_mut((position.get() - 1) as usize)
                     else {
                         continue;

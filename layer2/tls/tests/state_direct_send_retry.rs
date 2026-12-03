@@ -16,7 +16,7 @@ use dope::core::executor::{drive, session};
 use dope::core::io::socket;
 use dope::manifold::app::env::Bundle;
 use dope::manifold::app::receive::Borrowed;
-use dope::manifold::network::connection::egress::Pending;
+use dope::manifold::network::conn::egress::Pending;
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::config::Config;
 use dope::manifold::network::listener::handler;
@@ -192,20 +192,14 @@ fn released_direct() {
                                 if forced { Duration::ZERO } else { TIMEOUT },
                                 |app| {
                                     let harness = fibers::Harness::new(GUARD);
-                                    assert_eq!(
-                                        harness.try_wait(app, &ready, 2)?,
-                                        fibers::Wait::Reached
-                                    );
+                                    harness.try_wait(app, &ready, 2)?;
                                     assert_eq!(writes.get(), 0);
                                     armed.set(true);
                                     for target in targets.get() {
                                         target.expect("established peer target").wake();
                                     }
                                     if forced {
-                                        assert_eq!(
-                                            harness.try_wait(app, &started, 2)?,
-                                            fibers::Wait::Reached
-                                        );
+                                        harness.try_wait(app, &started, 2)?;
                                         assert!(
                                             released.get().contains(&false),
                                             "force shutdown with an admitted owner"
@@ -213,10 +207,7 @@ fn released_direct() {
                                         assert_eq!(budget.resident(), held());
                                         forcing.set(true);
                                     } else {
-                                        assert_eq!(
-                                            harness.try_wait(app, &closes, 2)?,
-                                            fibers::Wait::Reached
-                                        );
+                                        harness.try_wait(app, &closes, 2)?;
                                     }
                                     Ok::<(), fibers::Run>(())
                                 },

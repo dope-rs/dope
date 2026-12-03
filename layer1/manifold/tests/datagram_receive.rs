@@ -1,15 +1,17 @@
+use o3::base::num::Epoch;
 use dope_core::executor::Build as _;
 use dope_core::{driver::life::creation, executor::session::Session};
 use std::convert::Infallible;
 pub mod common;
 
 use std::{
+    cell::Cell,
     net::{Ipv4Addr, UdpSocket},
     time::Duration,
 };
 
 use dope_core::{
-    driver::route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+    driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
     io::datagram::{Cause, ReceiveError},
 };
 use dope_manifold::network::datagram::plan::{Config, Plan};
@@ -40,6 +42,7 @@ fn truncation_resumes() {
 #[test]
 fn packet_return_resumes() {
     let done = Gate::new();
+    let errors = Cell::new(Vec::new());
     let runtime = Runtime::quic::<2, 1>();
     let bytes = runtime.config().receive().buffer_len();
     let mut reports =
@@ -65,6 +68,7 @@ fn packet_return_resumes() {
                         retained: None,
                         done: done.clone(),
                     }),
+                    &errors,
                     &mut driver,
                 )
                 .expect("receiver bind failed")
@@ -76,11 +80,11 @@ fn packet_return_resumes() {
             }
 
             let outcome = Session::run_for(session, receiver, Duration::from_secs(2), |app| {
-                assert_eq!(
-                    fibers::TEST.try_wait(app, &done, 1).expect("progress wait"),
-                    fibers::Wait::Reached
-                );
+                let progress = fibers::TEST.try_wait(app, &done, 1);
+                assert_eq!(errors.take(), []);
+                progress.expect("progress wait");
             });
+            assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
         },
         |native| native.expect("native lifecycle"),
@@ -102,6 +106,7 @@ fn assert_packet<const BYTES: u32>(
 ) {
     assert_eq!(payload.len().max(1), BYTES as usize);
     let gate = Gate::new();
+    let errors = Cell::new(Vec::new());
     let runtime = Runtime::quic::<2, BYTES>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
@@ -132,6 +137,7 @@ fn assert_packet<const BYTES: u32>(
                             })
                         }),
                     }),
+                    &errors,
                     &mut driver,
                 )
                 .expect("receiver bind failed")
@@ -144,11 +150,11 @@ fn assert_packet<const BYTES: u32>(
             assert!(matches!(sender.send_to(payload, addr), Ok(len) if len == payload.len()));
 
             let outcome = Session::run_for(session, receiver, Duration::from_secs(2), |app| {
-                assert_eq!(
-                    fibers::TEST.try_wait(app, &gate, 1).expect("progress wait"),
-                    fibers::Wait::Reached
-                );
+                let progress = fibers::TEST.try_wait(app, &gate, 1);
+                assert_eq!(errors.take(), []);
+                progress.expect("progress wait");
             });
+            assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
         },
         finish,

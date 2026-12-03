@@ -3,16 +3,23 @@ use dope_test::reclaim::Events;
 pub mod common;
 
 use dope::core::driver::schedule::ready::Readiness;
-use std::pin::pin;
+use std::{pin::pin, time::Instant};
 
-use dope::core::driver::route::{Epoch, KeyTag, indices::SlotIndex};
-use dope_fiber::{
+use dope::core::driver::{
+    route::{KeyTag, indices::SlotIndex},
+    schedule::clock::Sample,
+    settings::Config,
+};
+use dope::core::executor::Build as _;
+use dope::core::executor::task::{
     context::Context,
     wait::{Capacity, Error, Queue, Registration, Slot, Waiter, WakeStatus},
 };
+use dope::manifold::timing::Throughput;
 use dope_test::alloc::Tracker;
+use o3::base::num::Epoch;
 
-use crate::common::runtime;
+use dope_test::harness::observe::Trace;
 
 #[global_allocator]
 static ALLOCATOR: alloc::Tracker = Tracker::new();
@@ -21,13 +28,13 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn moves_waiter() {
     let mut reports = Events::default();
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
+    ().run(
+        Config::for_profile::<Throughput>(),
         (),
-        dope_test::scope::Run::new(|_, mut session| {
-            let site = session.driver().driver_ref();
+        (),
+        &mut reports,
+        |(), _, session| {
+            let site = session.driver_ref();
             let targets = site.targets::<KeyTag<0>>();
             let start = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
             let taken = targets
@@ -45,10 +52,8 @@ fn moves_waiter() {
             let occupant = pin!(Waiter::new());
 
             {
-                let (_, driver, schedule) = session.scope().split();
-                let turn = schedule.begin_at(dope::core::driver::schedule::clock::Sample::new(
-                    std::time::Instant::now(),
-                ));
+                let (_, driver, schedule) = session.split();
+                let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = driver.context();
                 {
                     let context = Context::new(origin.target(), turn.turn().app(), &mut *driver);
@@ -95,27 +100,27 @@ fn moves_waiter() {
                 ));
                 assert!(matches!(waiter.registration(), Registration::Vacant));
             }
-            let mut finish = dope::core::executor::session::Completion::new();
-            let woken =
-                dope_test::harness::observe::Trace::<_, 3>::try_drain(&mut finish, &mut session)
-                    .expect("ready activation");
+            let woken = Trace::<_, 3>::try_drain(session).expect("ready activation");
             assert!(woken.matches(&[start, next]).expect("activation trace"));
-        }),
-        &mut reports,
-        runtime::check_scope,
+        },
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports.0);
+    reports.assert_empty();
 }
 
 #[test]
 fn keeps_replacement_order() {
     let mut reports = Events::default();
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .with_turn(
-        |turn, driver| {
+    ().run(
+        Config::for_profile::<Throughput>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let (_, context, control) = session.split();
+            let turn = control.begin();
+            let driver = context.context();
             let site = driver.driver_ref();
             let keys = [0_u16, 1, 2].map(|index| {
                 site.targets::<KeyTag<0>>()
@@ -174,21 +179,24 @@ fn keeps_replacement_order() {
             });
             assert_eq!(hot, (0, 0));
         },
-        &mut reports,
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports.0);
+    reports.assert_empty();
 }
 
 #[test]
 fn preserves_full_source() {
     let mut reports = Events::default();
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .with_turn(
-        |turn, driver| {
+    ().run(
+        Config::for_profile::<Throughput>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let (_, context, control) = session.split();
+            let turn = control.begin();
+            let driver = context.context();
             let site = driver.driver_ref();
             let key = site
                 .targets::<KeyTag<0>>()
@@ -246,21 +254,24 @@ fn preserves_full_source() {
                 (Readiness::Ready, Readiness::Idle)
             ));
         },
-        &mut reports,
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports.0);
+    reports.assert_empty();
 }
 
 #[test]
 fn unlinks_on_drop() {
     let mut reports = Events::default();
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .with_turn(
-        |turn, driver| {
+    ().run(
+        Config::for_profile::<Throughput>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let (_, context, control) = session.split();
+            let turn = control.begin();
+            let driver = context.context();
             let site = driver.driver_ref();
             let key = site
                 .targets::<KeyTag<0>>()
@@ -302,21 +313,24 @@ fn unlinks_on_drop() {
             assert_eq!(hot, (0, 0));
             assert!(matches!(ready.take(), Readiness::Idle));
         },
-        &mut reports,
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports.0);
+    reports.assert_empty();
 }
 
 #[test]
 fn keeps_exhausted_waiter() {
     let mut reports = Events::default();
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .with_turn(
-        |turn, driver| {
+    ().run(
+        Config::for_profile::<Throughput>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let (_, context, control) = session.split();
+            let turn = control.begin();
+            let driver = context.context();
             let site = driver.driver_ref();
             let key = site
                 .targets::<KeyTag<0>>()
@@ -353,21 +367,24 @@ fn keeps_exhausted_waiter() {
             waiter.as_ref().unregister();
             assert!(matches!(slot.wake_one(work), WakeStatus::Complete));
         },
-        &mut reports,
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports.0);
+    reports.assert_empty();
 }
 
 #[test]
 fn replaces_occupied_slot() {
     let mut reports = Events::default();
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .with_turn(
-        |turn, driver| {
+    ().run(
+        Config::for_profile::<Throughput>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let (_, context, control) = session.split();
+            let turn = control.begin();
+            let driver = context.context();
             let site = driver.driver_ref();
             let targets = site.targets::<KeyTag<0>>();
             let old = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -416,8 +433,7 @@ fn replaces_occupied_slot() {
             });
             assert_eq!(hot, (0, 0));
         },
-        &mut reports,
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports.0);
+    reports.assert_empty();
 }

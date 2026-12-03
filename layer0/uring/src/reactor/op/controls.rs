@@ -18,12 +18,12 @@ pub(crate) fn poll(source: register::Source<'_>, multi: bool) -> sq::Borrowed<'_
     let mut entry = sq::Entry::new(POLL, sq::Descriptor::File(raw));
     let fields = entry.fields();
     if multi {
-        fields.length = 1;
+        fields.command.length = 1;
     }
     let interest = match source.interest {
         register::Interest::Readable => libc::POLLIN,
         register::Interest::Closed => libc::POLLRDHUP,
     };
-    fields.options = u32::from(interest.unsigned_abs()).rotate_left(ROTATE);
+    fields.command.options = u32::from(interest.unsigned_abs()).rotate_left(ROTATE);
     sq::Borrowed::new(entry)
 }

@@ -1,6 +1,7 @@
+use o3::base::num::Epoch;
 use dope::core::driver::settings::Config;
 use dope::manifold::timing::Throughput;
-use dope::core::driver::route::{Epoch, KeyTag, indices::SlotIndex};
+use dope::core::driver::route::{KeyTag, indices::SlotIndex};
 use dope::core::driver::schedule::{clock, ready::Readiness};
 use dope::core::executor::Build as _;
 use dope::core::executor::task::context::Context;

@@ -1,10 +1,8 @@
 pub mod common;
 
-use common::manifold::listener::reached;
-
 use std::{cell::Cell, rc::Rc};
 
-use dope_manifold::network::connection::egress;
+use dope_manifold::network::conn::egress;
 use dope_manifold::{
     app::{env::Bundle, receive},
     timing::Throughput,
@@ -13,7 +11,7 @@ use dope_net::tcp::Tcp;
 use dope_test::fibers;
 use dope_test::harness::{
     peer::{self, Peer},
-    signals::{Gate, Progress as _},
+    signals::Gate,
 };
 use o3::buffer::storage;
 
@@ -65,12 +63,8 @@ fn resumes_owned_plaintext() {
                                 Ok(response)
                             },
                             |peer| {
-                                reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
-                                reached(
-                                    fibers::TEST.try_wait(case, &retired, 1),
-                                    retired.hits(),
-                                    1,
-                                );
+                                fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
+                                fibers::TEST.try_wait(case, &retired, 1).expect("drive progress");
                                 assert_eq!(
                                     &peer.finish().expect("peer finish").expect("peer I/O"),
                                     OWNED_REPLY
@@ -129,8 +123,8 @@ fn retires_plaintext() {
                 |case| {
                     Peer::at(case.inspect().local_addr())
                         .exchange(b"terminal".to_vec(), |peer| {
-                            reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
-                            reached(fibers::TEST.try_wait(case, &retired, 1), retired.hits(), 1);
+                            fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
+                            fibers::TEST.try_wait(case, &retired, 1).expect("drive progress");
                             assert!(
                                 peer.finish()
                                     .expect("peer finish")

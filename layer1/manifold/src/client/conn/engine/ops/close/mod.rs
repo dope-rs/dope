@@ -1,3 +1,5 @@
+use dope_core::dope_sys::io::reactor::event::Report;
+use dope_core::driver::retained::flight;
 use std::{
     cell::Cell,
     mem::{self, MaybeUninit},
@@ -7,16 +9,12 @@ use std::{
 
 use o3::mem::slot;
 
-use dope_core::{
-    driver::{
-        self, life,
-        receive::credit::Slot,
-        result,
-        retained::flight::Slots,
-        route::Identity,
-        schedule::{self, ready},
-    },
-    io,
+use dope_core::driver::{
+    self, life,
+    receive::credit::Slot,
+    result,
+    route::Identity,
+    schedule::{self, ready},
 };
 use dope_net::{Transport, link::egress::lane};
 
@@ -35,9 +33,8 @@ use crate::{
         side::mode::Mode,
     },
     network::{
-        connection::{
-            duplex::state::Ownership,
-            egress::{self, credit, flight, metadata, reserve::demand},
+        conn::{
+            egress::{self, credit, flight::Lease, metadata, reserve::demand},
             event,
             pool::{
                 change::{self, close},
@@ -51,6 +48,7 @@ use crate::{
                 transmit,
                 types::{CloseGate, Readiness},
             },
+            state::Ownership,
         },
         wire::{
             self,
@@ -80,7 +78,7 @@ pub(in crate::client::conn::engine) fn close_entry<
     mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
     mut recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
     reason: Reason,
-    flights: &Slots<'d, ID>,
+    flights: &flight::raw::Slots<'d, ID>,
     egress: &mut egress::Storage<
         'd,
         ID,
@@ -88,12 +86,12 @@ pub(in crate::client::conn::engine) fn close_entry<
         (),
         { client::IOV_CAP },
         demand::Fallible,
-        Option<flight::Lease<'d, { client::IOV_CAP }>>,
+        Option<Lease<'d, { client::IOV_CAP }>>,
     >,
     runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut life::Lifecycle<'d, impl io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) -> Option<(
     engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
     engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
@@ -143,7 +141,7 @@ where
         let wake = if terminal {
             control.terminal.has_send()
         } else {
-            !control.is_discarded() && local.work.has_next()
+            !control.io().is_discarded() && local.work.has_next()
         };
         owner = local.owner.attempt();
         packed = closing::Closing::apply(closing.state.get_mut(), Directive::reconnect(reason));
@@ -187,7 +185,7 @@ where
                 pool: &egress.lanes.pool,
                 lane: lane::Lane::from_slot(key.lane()),
             };
-            queue.cancel_wait(driver.context().region_token());
+            credit::Lane::new(queue).cancel(driver.context().region_token());
             let rule = match &mut local.phase {
                 Some(active) => {
                     let work = turn.reborrow().app();
@@ -266,7 +264,7 @@ where
         time = None;
     }
     let (lane, queue) = egress.lanes.bind_mut(key);
-    queue.cancel_wait(driver.context().region_token());
+    credit::Lane::new(queue).cancel(driver.context().region_token());
     let result = 'retired: {
         'retained: {
             let retry = 'close: {
@@ -309,7 +307,7 @@ where
                         break 'close Some(ready);
                     }
                 }
-                match control.engine.operations.lifecycle.close.owner {
+                match control.engine.lifecycle.close.owner {
                     Ownership::Held => {
                         if local.phase.is_some()
                             && packed.preserved()
@@ -358,11 +356,11 @@ where
                             break 'close None;
                         }
                         state.liveness.clear(control, target);
-                        control.engine.operations.lifecycle.close.owner = Ownership::Released;
+                        control.engine.lifecycle.close.owner = Ownership::Released;
                     }
                     Ownership::Released => {}
                 }
-                queue.cancel_wait(driver.context().region_token());
+                credit::Lane::new(queue).cancel(driver.context().region_token());
                 if lane.is_some() {
                     break 'close None;
                 }
@@ -388,13 +386,13 @@ where
                     control.io().wake_target().wake();
                     break 'retained;
                 }
-                if control.engine.operations.sending.is_inflight() {
+                if control.engine.active.get().is_some() {
                     break 'close None;
                 }
                 let Some((native, handle, _)) = control.engine.establish.terminal() else {
                     break 'close None;
                 };
-                if control.engine.operations.recv.is_armed() {
+                if control.engine.recv.is_armed() {
                     break 'close None;
                 }
                 let active = <input::Ingress<E::Wire, Owned> as storage::raw::Mode>::credit::<
@@ -512,7 +510,7 @@ where
         if matches!(slot.close_due(CloseGate::Immediate), Readiness::Waiting) {
             return None;
         }
-        if slot.is_draining()
+        if slot.io().is_draining()
             && let Some(active) = &slot.state.phase
             && matches!(
                 app.fence(

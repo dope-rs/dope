@@ -1,7 +1,8 @@
 pub mod common;
 
 use common::{
-    peer, recovery,
+    retry::BIND,
+    peer::raw, recovery,
     suite::peers::{
         packet::Session,
         tls::{self, Authentication},
@@ -10,7 +11,6 @@ use common::{
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -27,14 +27,14 @@ use dope_quic::{
     errors::{self, Code},
     proto::{cid::Rotation, param},
     runtime::endpoint::{client, config::Config},
-    wire::{frame, packet::cid},
+    wire::{frame::{self, decode::Cursor}, packet::cid},
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{peer::{self, udp::Socket}, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
 #[test]
 fn error_keeps_terminal() {
-    let (signing, key) = peer::raw(0x61).expect("server identity");
+    let (signing, key) = raw(0x61).expect("server identity");
     let auth = tls::client(key).expect("client authority");
     let params = param::Set::default();
     let original = cid::Id::try_from([0x51; 8]).expect("original destination");
@@ -60,7 +60,7 @@ fn error_keeps_terminal() {
         cid_rotation: Rotation::disabled(),
         opening_lifetime: None,
     };
-    let plan = client::Plan::<0>::new(common::retry::BIND, config).expect("client plan");
+    let plan = client::Plan::<0>::new(BIND, config).expect("client plan");
     let settings = Needs::from_tree(plan.as_ref())
         .expect("endpoint claim")
         .apply_exact(Config::driver(settings::Datagram::new(
@@ -68,16 +68,14 @@ fn error_keeps_terminal() {
             Len::try_from(config.packet_buffer_bytes).expect("receive capacity"),
         )))
         .expect("native resources");
-    let socket = Socket::bind(common::retry::BIND).expect("wire server socket");
+    let socket = Socket::bind(BIND).expect("wire server socket");
     socket.nonblock(true);
     let peer = socket.local_addr().expect("server address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -85,14 +83,13 @@ fn error_keeps_terminal() {
                     .bind(Authentication::default(), core.driver())
                     .expect("client endpoint");
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let handle = loop {
                         let mut turn = app.turn(bound).expect("connect turn");
                         if let Some((mut endpoint, step)) = turn.step() {
                             let handle = endpoint
-                                .connect_with(
+                                .connect(
                                     step.now(),
                                     peer,
                                     &auth,
@@ -111,7 +108,7 @@ fn error_keeps_terminal() {
                     loop {
                         let mut turn = app.turn(bound).expect("handshake turn");
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("client handshake wire");
                                 assert_eq!(from, remote);
@@ -145,9 +142,9 @@ fn error_keeps_terminal() {
                         let mut turn = app.turn(bound).expect("transaction turn");
                         if let Some((mut endpoint, step)) = turn.step() {
                             let result = endpoint
-                                .with_conn(step.now(), handle, |connection| {
-                                    let mut connection = connection?;
-                                    connection.close(Code::from_u8(7), b"normal error".to_vec());
+                                .with_conn(step.now(), handle, |conn| {
+                                    let mut conn = conn?;
+                                    conn.close(Code::from_u8(7), b"normal error".to_vec());
                                     Ok::<_, errors::Access>(Err::<(), u8>(7))
                                 })
                                 .expect("original connection");
@@ -163,7 +160,7 @@ fn error_keeps_terminal() {
                     loop {
                         let turn = app.turn(bound).expect("terminal wire turn");
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("terminal datagram");
                                 assert_eq!(from, remote);
@@ -176,7 +173,7 @@ fn error_keeps_terminal() {
                                 let (&tag, tail) =
                                     opened.body().split_first().expect("terminal frame");
                                 assert_eq!(tag, 0x1d);
-                                let mut cursor = frame::decode::Cursor::new(tail);
+                                let mut cursor = Cursor::new(tail);
                                 assert_eq!(
                                     cursor.varint().expect("application close code").get(),
                                     7

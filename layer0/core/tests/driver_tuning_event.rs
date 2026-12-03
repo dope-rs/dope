@@ -1,13 +1,14 @@
 use std::{cell::Cell, io::Write as _, os::unix::net::UnixStream, time::Duration};
 
 use dope_core::{
-    driver::route::{FrameworkTag, KeyTag, Tag, kind},
+    driver::route::{FrameworkTag, KeyTag, Tag, kind::Any},
     executor::{Build as _, session::Session},
     io::{
         fd::handles::Descriptor,
         socket::{install::Install, option::Tuning},
     },
 };
+use dope_sys::io::reactor::event::{Reclaimed, kind};
 use dope_test::reclaim::Reports;
 
 use common::{
@@ -27,7 +28,7 @@ fn keeps_unrelated_event() {
     notify.set_nonblocking(true).expect("nonblocking sender");
     let config = rt::quic::<2, 8>();
     let observed = Cell::new(0);
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Notified {
         source,
         observed: &observed,
@@ -39,14 +40,16 @@ fn keeps_unrelated_event() {
         &mut reports,
         |_, _, core| {
             notify.write_all(&[1]).expect("shutdown signal");
-            let (socket, _) = Session::run(core, (), |app| {
+            let (socket, _) = match Session::run(core, (), |app| {
                 app.drive_on(Duration::from_secs(1), Bind(&observed))
                     .expect("shutdown observation")
-            })
-            .expect("observer retirement")
+            }) {
+                Ok(result) => result,
+                Err(error) => panic!("observer retirement: {:?}", error.cause()),
+            }
             .expect("bind after queued shutdown");
             assert_eq!(observed.get(), 1);
-            Descriptor::close(Descriptor::from(socket), core.split().1);
+            core.split().1.release(Descriptor::from(socket));
         },
         |native| native.expect("native retirement"),
     );
@@ -68,12 +71,9 @@ fn dropped_tuning_reuses() {
     };
     use dope_core::{
         driver::{retained::flight, route::indices::SlotIndex, settings::FileSlots},
-        io::{
-            self,
-            socket::{
-                install::{self, slot::Error},
-                option, pending,
-            },
+        io::socket::{
+            install::{self, slot::Error},
+            option,
         },
     };
     use o3::mem::slot;
@@ -82,7 +82,7 @@ fn dropped_tuning_reuses() {
     let setting = option::Buffer::try_from(4096_usize).expect("socket buffer size");
     let options = option::Set::new(Some(setting), Some(setting), None, None, None, None, None);
     let config = rt::quic::<2, 8>().with_files(FileSlots::fixed::<0, 1>());
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     ().run(
         config,
         (),
@@ -116,7 +116,7 @@ fn dropped_tuning_reuses() {
             ));
             let retired = Cell::new(0);
             let terminal = Cell::new(None);
-            let (socket, _) = Session::run(
+            let (socket, _) = match Session::run(
                 core,
                 Dropped {
                     done: &terminal,
@@ -126,8 +126,10 @@ fn dropped_tuning_reuses() {
                     app.drive_on(Duration::from_secs(1), Rebind)
                         .expect("dropped tuning retirement")
                 },
-            )
-            .expect("dropped tuning owner retirement")
+            ) {
+                Ok(result) => result,
+                Err(error) => panic!("dropped tuning owner retirement: {:?}", error.cause()),
+            }
             .expect("reuse native slot");
             assert_eq!(
                 retired.get(),
@@ -180,18 +182,18 @@ fn dropped_tuning_reuses() {
                         .expect("matching tuning completion");
                     let done = done[0].take().expect("typed tuning completion");
                     let pending = pending[0].take().expect("original tuning owner");
-                    let (socket, outcome) = pending::Tuning::complete(pending, &done)
+                    let (socket, outcome) = option::Tuning::complete(pending, &done)
                         .ok()
                         .expect("matching reused owner");
                     assert_eq!(outcome, Ok(()));
                     socket.into_inner()
                 }
             };
-            Descriptor::close(socket, core.split().1);
+            core.split().1.release(socket);
         },
         |native| native.expect("native retirement"),
     );
     for event in reports.events().expect("valid reclamation") {
-        assert!(matches!(event, io::Reclaimed::Shutdown));
+        assert!(matches!(event, Reclaimed::Shutdown));
     }
 }

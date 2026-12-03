@@ -1,10 +1,8 @@
-use std::{marker, mem};
+use std::mem::size_of;
 
-use o3::mem::quota;
+use o3::mem::{self, quota};
 
-type Invariant<'d, Lane> = marker::PhantomData<fn(&'d (), Lane) -> (&'d (), Lane)>;
-
-pub struct Domain<'d, Lane = ()>(Invariant<'d, Lane>);
+use crate::driver::schedule::Domain;
 
 #[must_use = "unused scheduler budget is returned when the budget is dropped"]
 #[repr(transparent)]
@@ -26,7 +24,7 @@ pub(in crate::driver::schedule) fn split<'turn, 'd, Lane>(
     ledger: &'turn quota::Ledger<Lane>,
     peers: usize,
     ahead: usize,
-) -> o3::mem::raw::Shared<'turn, Domain<'d>> {
+) -> mem::raw::Shared<'turn, Domain<'d>> {
     let credits = ledger.remaining();
     let allowed = if ahead == 0 {
         credits
@@ -35,12 +33,12 @@ pub(in crate::driver::schedule) fn split<'turn, 'd, Lane>(
     } else {
         usize::from(credits > peers.saturating_sub(ahead))
     };
-    o3::mem::raw::Shared::reserve_up(ledger, credits.saturating_sub(allowed))
+    mem::raw::Shared::reserve_up(ledger, credits.saturating_sub(allowed))
 }
 
 impl<'turn, 'd, Lane> Budget<'turn, 'd, Lane> {
     pub(in crate::driver::schedule) fn lease(
-        quota: &'turn o3::mem::raw::Shared<'_, Domain<'d>>,
+        quota: &'turn mem::raw::Shared<'_, Domain<'d>>,
         limit: usize,
     ) -> Self {
         Self {
@@ -66,8 +64,8 @@ impl<Lane> dope_sys::Budget for Budget<'_, '_, Lane> {
 }
 
 const _: () = {
-    let words = 2 * mem::size_of::<usize>();
-    assert!(mem::size_of::<o3::mem::raw::Shared<'static, Domain<'static>>>() == words);
-    assert!(mem::size_of::<Option<o3::mem::raw::Shared<'static, Domain<'static>>>>() == words);
-    assert!(mem::size_of::<Budget<'static, 'static, ()>>() == words);
+    let words = 2 * size_of::<usize>();
+    assert!(size_of::<mem::raw::Shared<'static, Domain<'static>>>() == words);
+    assert!(size_of::<Option<mem::raw::Shared<'static, Domain<'static>>>>() == words);
+    assert!(size_of::<Budget<'static, 'static, ()>>() == words);
 };

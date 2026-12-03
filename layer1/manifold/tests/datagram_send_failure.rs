@@ -1,12 +1,14 @@
 use dope_core::executor::{Build as _, session::Session};
+use o3::base::num::Epoch;
 pub mod common;
 
 use std::{cell::Cell, net, rc::Rc, time::Duration};
 
 use dope_core::{
+    dope_sys::io::reactor::event::kind::Send,
     driver::{
         retained::flight,
-        route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
     },
     io::socket::install::Install,
 };
@@ -38,6 +40,7 @@ fn settles_exact_owner() {
         .expect("errno");
     let settled = Gate::new();
     let received = Gate::new();
+    let errors = Cell::new(Vec::new());
     let events = Rc::new(Cell::new(Vec::new()));
     let rejected = Cell::new(None);
     let drops = Cell::new(0);
@@ -76,6 +79,7 @@ fn settles_exact_owner() {
                         received: received.clone(),
                         events: Rc::clone(&events),
                     }),
+                    &errors,
                     driver,
                 )
                 .expect("IPv4 sender bind failed")
@@ -88,52 +92,47 @@ fn settles_exact_owner() {
                     .storage()
                     .reborrow()
                     .try_flights(
-                        flight::Need::<KeyTag<0, kind::Send>>::new(flight::Capacity::fixed::<1>())
-                            .pair(
-                                flight::Need::<KeyTag<0, kind::Send>>::new(
-                                    flight::Capacity::fixed::<1>(),
-                                )
-                                .with_tail::<completion::Backing<'_>>(),
-                            ),
+                        flight::Need::<KeyTag<0, Send>>::new(flight::Capacity::fixed::<1>()).pair(
+                            flight::Need::<KeyTag<0, Send>>::new(flight::Capacity::fixed::<1>())
+                                .with_tail::<terminal::Backing<'_>>(),
+                        ),
                     )
                     .expect("shutdown flights")
-                    .retained_pair();
+                    .split();
                 (socket, flights, retained)
             };
 
             let outcome = Session::run_for(
                 core,
-                completion::Observed {
+                terminal::Observed {
                     endpoint,
                     socket,
                     flights,
                     retained,
-                    addr,
-                    drops: &drops,
+                    stage: terminal::Stage::Prepare {
+                        addr,
+                        drops: &drops,
+                    },
                     settled: &settled,
                     held: None,
-                    shutdown: None,
-                    completed: None,
                     rejected: &rejected,
                 },
                 Duration::from_secs(2),
                 |app| {
+                    let progress = fibers::TEST.try_wait(app, &settled, 3);
+                    assert_eq!(errors.take(), []);
                     assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &settled, 3)
-                            .expect("progress wait"),
-                        fibers::Wait::Reached
+                        rejected.get(),
+                        Some(Ok(true)),
+                        "native completion rejection"
                     );
+                    progress.expect("progress wait");
                 },
             );
+            assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
         },
         |native| native.expect("native lifecycle"),
-    );
-    assert_eq!(
-        rejected.get(),
-        Some(true),
-        "unrelated native send was accepted"
     );
     assert!(
         reports

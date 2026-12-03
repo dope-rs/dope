@@ -2,7 +2,7 @@ use std::{marker, mem};
 
 use o3::base::marker::ThreadBound;
 use dope_core::driver::{receive::Registration, schedule::ready};
-use crate::network::connection::duplex::receive;
+use crate::network::conn;
 
 use crate::network::wire::{self, failure};
 
@@ -98,14 +98,14 @@ pub struct State<E>(Phase<E>);
 /// Affine permission to commit the first send-side terminal value.
 pub struct Send<'a, 'd, E> {
     state: &'a mut State<E>,
-    recv: &'a mut receive::Receive<'d>,
+    recv: &'a mut conn::Receive<'d>,
     ready: ready::Handle<'d>,
 }
 
 /// Affine permission to end input or commit the first bidirectional terminal value.
 pub struct Both<'a, 'd, E> {
     state: &'a mut State<E>,
-    recv: &'a mut receive::Receive<'d>,
+    recv: &'a mut conn::Receive<'d>,
     ready: ready::Handle<'d>,
     arm: &'a mut bool,
 }
@@ -192,7 +192,7 @@ impl<E> State<E> {
     }
 
     pub(crate) fn send<'a, 'd>(
-        &'a mut self, recv: &'a mut receive::Receive<'d>, ready: ready::Handle<'d>,
+        &'a mut self, recv: &'a mut conn::Receive<'d>, ready: ready::Handle<'d>,
     ) -> Admission<Send<'a, 'd, E>> {
         if matches!(&self.0, Phase::Open | Phase::Eof | Phase::ReadClosed) {
             Admission::Open(Send { state: self, recv, ready })
@@ -202,7 +202,7 @@ impl<E> State<E> {
     }
 
     pub(crate) fn both<'a, 'd>(
-        &'a mut self, recv: &'a mut receive::Receive<'d>, ready: ready::Handle<'d>,
+        &'a mut self, recv: &'a mut conn::Receive<'d>, ready: ready::Handle<'d>,
         arm: &'a mut bool,
     ) -> Admission<Both<'a, 'd, E>> {
         if self.is_open() {

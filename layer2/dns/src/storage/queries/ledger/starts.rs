@@ -5,8 +5,8 @@ use dope::{
     manifold::{
         client::{app::request, close},
         network::{
-            connection::egress,
-            datagram::{self, send},
+            conn::egress,
+            datagram::{self, send, socket},
         },
     },
 };
@@ -67,7 +67,7 @@ impl<'ledger, 's, const N: usize> Udp<'ledger, 's, N> {
         self,
         random: &mut entropy::Datagram<'_>,
         buffer: pool::Cursor<pool::Width<{ frames::MAX_QUERY_BYTES }>>,
-        mut socket: pin::Pin<&mut datagram::Socket<'d, ID, frames::Datagram, send::Sourced>>,
+        mut socket: pin::Pin<&mut socket::raw::State<'d, ID, frames::Datagram, send::Sourced>>,
         sources: &[Source; config::MAX_SERVERS],
     ) -> Finish<Submission> {
         let Some(ready) = self.inner.take() else {

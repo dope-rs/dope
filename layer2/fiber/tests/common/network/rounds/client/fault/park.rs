@@ -3,7 +3,6 @@ use std::cell::Cell;
 use dope::core::driver::receive::credit;
 use dope::core::driver::route::Identity;
 use dope::core::driver::route::table::conn::Capacity;
-use dope::core::io::recv;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, reserve};
 use dope::manifold::network::wire::{failure, open, receive, send, terminal};
@@ -109,7 +108,7 @@ impl reserve::Try<Wire> for Receive {
 impl receive::Policy<Wire> for Receive {
     type Batch<'a> = std::option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         'd: 'w;
     type Native<'w, 'd>
@@ -139,7 +138,7 @@ impl receive::Policy<Wire> for Receive {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction<'a, 'w>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -147,7 +146,7 @@ impl receive::Policy<Wire> for Receive {
         'w: 'a,
     {
         txn.complete();
-        let output = Some(bytes.into_shared());
+        let output = Some(bytes.into());
         drop(end);
         output.map(receive::Chunk::from_raw)
     }

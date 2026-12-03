@@ -1,8 +1,6 @@
 use dope_core::executor::Build as _;
 pub mod common;
 
-use common::manifold::listener::reached;
-
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
@@ -12,14 +10,17 @@ use std::{
     time::{self, Duration},
 };
 
-use common::manifold::listener::defer::{
-    preamble::{self, FRAMES, HANDSHAKE, PREFIX},
-    script::{self, BODY_LEN},
+use common::manifold::{
+    client,
+    listener::defer::{
+        preamble::{self, FRAMES, HANDSHAKE, PREFIX},
+        script::{self, BODY_LEN},
+    },
 };
-use dope_core::executor::session::Completion;
+use dope_core::executor::session::Session;
 use dope_core::{
     driver::{
-        route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
+        route::{self, FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
         settings::claim::Needs,
     },
     io::socket::{self, option},
@@ -31,7 +32,11 @@ use dope_manifold::{
     network::listener::{self, config, topology},
     timing::Throughput,
 };
-use dope_net::tcp::{StreamConfig, Tcp};
+use dope_net::{
+    link::egress,
+    tcp::{StreamConfig, Tcp},
+};
+use dope_runtime::random;
 use dope_test::{
     alloc::Tracker,
     fibers,
@@ -65,7 +70,6 @@ fn reports_early_frames() {
         .resolve::<Throughput>()
         .expect("listener settings");
     let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    let mut completion = Completion::new();
 
     ().run(
         runtime,
@@ -91,10 +95,10 @@ fn reports_early_frames() {
                 config,
                 domain::Local::new(preamble::Runtime(preamble, false)),
             );
-            let hash = dope_runtime::random::HashState::new(
+            let hash = random::HashState::new(
                 core.driver(),
                 listener::Domain::for_listener(
-                    <KeyTag<0> as dope_core::driver::route::Identity>::ID.raw(),
+                    <KeyTag<0> as route::Identity>::ID.raw(),
                 ),
             );
             let watch = listener::Watch::new();
@@ -113,7 +117,7 @@ fn reports_early_frames() {
                 )
                 .expect("native preparation");
             let addr = native.local_addr();
-            core.with_quiesce(&mut completion, native, Duration::from_secs(2), |app| {
+            Session::run_for(core, native, Duration::from_secs(2), |app| {
                 Peer::at(addr)
                     .with(
                         |stream| {
@@ -121,7 +125,7 @@ fn reports_early_frames() {
                             Peer::try_read_all(stream)
                         },
                         |peer| {
-                            reached(fibers::TEST.try_wait(app, &gate, 1), gate.hits(), 1);
+                            fibers::TEST.try_wait(app, &gate, 1).expect("drive progress");
                             let got = peer
                                 .finish()
                                 .expect("finish client peer")
@@ -141,7 +145,7 @@ fn reports_early_frames() {
             result.expect("native lifecycle");
         },
     );
-    crate::common::manifold::client::assert_reclaimed(&reports);
+    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
 }
 
 #[test]
@@ -156,7 +160,6 @@ fn recycle_resumes_waiter() {
         .resolve::<Throughput>()
         .expect("listener settings");
     let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    let mut completion = Completion::new();
 
     ().run(
         runtime,
@@ -176,17 +179,15 @@ fn recycle_resumes_waiter() {
                 },
                 per_ip: None,
                 transport: Default::default(),
-                egress: dope_net::link::egress::Config::shared(
-                    dope_net::link::egress::Credit::fixed::<0, 0>(),
-                ),
+                egress: egress::Config::shared(egress::Credit::fixed::<0, 0>()),
             };
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                 config, Identity,
             );
-            let hash = dope_runtime::random::HashState::new(
+            let hash = random::HashState::new(
                 core.driver(),
                 listener::Domain::for_listener(
-                    <KeyTag<0> as dope_core::driver::route::Identity>::ID.raw(),
+                    <KeyTag<0> as route::Identity>::ID.raw(),
                 ),
             );
             let watch = listener::Watch::new();
@@ -205,7 +206,7 @@ fn recycle_resumes_waiter() {
                 )
                 .expect("native preparation");
             let addr = native.local_addr();
-            core.with_quiesce(&mut completion, native, Duration::from_secs(2), |app| {
+            Session::run_for(core, native, Duration::from_secs(2), |app| {
                 let peers = [(); 2].map(|()| {
                     let peer = Peer::at(addr).try_connect().expect("connect peer");
                     peer.set_nodelay(true).expect("peer nodelay");
@@ -215,14 +216,14 @@ fn recycle_resumes_waiter() {
                     peer.nonblock(true);
                     peer
                 });
-                reached(fibers::TEST.try_wait(app, &done, 2), done.hits(), 2);
+                fibers::TEST.try_wait(app, &done, 2).expect("drive progress");
                 let third = Peer::at(addr).try_connect().expect("third peer");
                 third.set_nodelay(true).expect("peer nodelay");
                 third.write_wait(Some(GUARD)).expect("peer write timeout");
                 third.write_all(b"open").expect("open wire");
                 third.shutdown(Shutdown::Write).expect("peer half-close");
                 third.nonblock(true);
-                reached(fibers::TEST.try_wait(app, &deferred, 1), deferred.hits(), 1);
+                fibers::TEST.try_wait(app, &deferred, 1).expect("drive progress");
                 assert_eq!(done.hits(), 2);
                 for peer in peers {
                     let started = time::Instant::now();
@@ -245,15 +246,15 @@ fn recycle_resumes_waiter() {
                     }
                     assert_eq!(received, BODY_LEN + 1);
                 }
-                reached(fibers::TEST.try_wait(app, &done, 3), done.hits(), 3);
-                reached(fibers::TEST.try_wait(app, &closed, 2), closed.hits(), 2);
+                fibers::TEST.try_wait(app, &done, 3).expect("drive progress");
+                fibers::TEST.try_wait(app, &closed, 2).expect("drive progress");
                 let fourth = Peer::at(addr).try_connect().expect("fourth peer");
                 fourth.set_nodelay(true).expect("peer nodelay");
                 fourth.write_wait(Some(GUARD)).expect("peer write timeout");
                 fourth.write_all(b"open").expect("open wire");
                 fourth.shutdown(Shutdown::Write).expect("peer half-close");
                 fourth.nonblock(true);
-                reached(fibers::TEST.try_wait(app, &done, 4), done.hits(), 4);
+                fibers::TEST.try_wait(app, &done, 4).expect("drive progress");
                 assert_eq!(deferred.hits(), 1);
                 for peer in [third, fourth] {
                     let started = time::Instant::now();
@@ -276,7 +277,7 @@ fn recycle_resumes_waiter() {
                     }
                     assert_eq!(received, BODY_LEN + 1);
                 }
-                reached(fibers::TEST.try_wait(app, &closed, 4), closed.hits(), 4);
+                fibers::TEST.try_wait(app, &closed, 4).expect("drive progress");
             })
             .expect("application lifecycle");
         },
@@ -284,5 +285,5 @@ fn recycle_resumes_waiter() {
             result.expect("native lifecycle");
         },
     );
-    crate::common::manifold::client::assert_reclaimed(&reports);
+    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
 }

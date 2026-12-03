@@ -23,11 +23,11 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<()> {
+    ) -> Result<(), handler::Rejected> {
         let this = self.get_mut();
         this.created += 1;
         this.handles.push(handle);
-        Some(())
+        Ok(())
     }
 
     fn close(

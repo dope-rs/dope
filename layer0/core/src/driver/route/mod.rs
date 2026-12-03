@@ -2,11 +2,15 @@ pub mod indices;
 use core::{convert::Infallible, hash, marker, mem, num};
 
 use indices::SlotIndex;
-pub use o3::base::num::Epoch;
+use o3::base::num::Epoch;
 pub(crate) use token::Brand;
 pub use token::Token;
 
-use crate::driver::route;
+use dope_sys::io::reactor::event::kind::{
+    Accept, Connect, Open, Read, Recv, Send, Socket, Sync, Tuning, Write,
+};
+
+use crate::driver::{retained::flight::Echo, route};
 
 pub mod lease;
 pub(in crate::driver) mod queues;
@@ -63,8 +67,6 @@ impl Selection for Route {
     }
 }
 
-impl kind::Sealed for Infallible {}
-
 impl Selection for Infallible {
     const FIXED: Option<Route> = None;
 
@@ -76,8 +78,6 @@ impl Selection for Infallible {
         match self {}
     }
 }
-
-impl<R: App> kind::Sealed for marker::PhantomData<R> {}
 
 impl<R: App> Selection for marker::PhantomData<R> {
     const FIXED: Option<Route> = Some(R::ROUTE);
@@ -169,6 +169,33 @@ pub trait Tag: Copy {
 /// Proves that a target tag may be materialized as one operation class.
 pub trait Select<C: kind::Class>: Tag {}
 
+impl<const ROUTE: u8> Select<Accept> for KeyTag<ROUTE, Accept> {}
+impl<const ROUTE: u8> Select<Recv> for KeyTag<ROUTE, Recv> {}
+impl<const ROUTE: u8> Select<Send> for KeyTag<ROUTE, Send> {}
+impl<const ROUTE: u8> Select<Socket> for KeyTag<ROUTE, Socket> {}
+impl<const ROUTE: u8> Select<Connect> for KeyTag<ROUTE, Connect> {}
+impl<const ROUTE: u8> Select<kind::Shutdown> for KeyTag<ROUTE, kind::Shutdown> {}
+impl<const ROUTE: u8> Select<Open> for KeyTag<ROUTE, Open> {}
+impl<const ROUTE: u8> Select<kind::OneShot> for KeyTag<ROUTE, kind::OneShot> {}
+impl<const ROUTE: u8> Select<kind::TaskQueue> for KeyTag<ROUTE, kind::TaskQueue> {}
+impl<const ROUTE: u8> Select<Tuning> for KeyTag<ROUTE, Tuning> {}
+impl<const ROUTE: u8> Select<Write> for KeyTag<ROUTE, Write> {}
+impl<const ROUTE: u8> Select<Sync> for KeyTag<ROUTE, Sync> {}
+impl<const ROUTE: u8> Select<Read> for KeyTag<ROUTE, Read> {}
+impl Select<Accept> for FrameworkTag<Accept> {}
+impl Select<Recv> for FrameworkTag<Recv> {}
+impl Select<Send> for FrameworkTag<Send> {}
+impl Select<Socket> for FrameworkTag<Socket> {}
+impl Select<Connect> for FrameworkTag<Connect> {}
+impl Select<kind::Shutdown> for FrameworkTag<kind::Shutdown> {}
+impl Select<Open> for FrameworkTag<Open> {}
+impl Select<kind::OneShot> for FrameworkTag<kind::OneShot> {}
+impl Select<kind::TaskQueue> for FrameworkTag<kind::TaskQueue> {}
+impl Select<Tuning> for FrameworkTag<Tuning> {}
+impl Select<Write> for FrameworkTag<Write> {}
+impl Select<Sync> for FrameworkTag<Sync> {}
+impl Select<Read> for FrameworkTag<Read> {}
+
 /// A route tag proven to belong to the application namespace.
 pub trait App: Tag + kind::Sealed {
     const ID: Id;
@@ -182,19 +209,19 @@ pub trait Identity:
     App<Class = kind::Any>
     + Eq
     + hash::Hash
-    + Materialize<kind::Accept>
-    + Materialize<kind::Recv>
-    + Materialize<kind::Send>
-    + Materialize<kind::Socket>
-    + Materialize<kind::Connect>
+    + Materialize<Accept>
+    + Materialize<Recv>
+    + Materialize<Send>
+    + Materialize<Socket>
+    + Materialize<Connect>
     + Materialize<kind::Shutdown>
-    + Materialize<kind::Open>
+    + Materialize<Open>
     + Materialize<kind::OneShot>
     + Materialize<kind::TaskQueue>
-    + Materialize<kind::Tuning>
-    + Materialize<kind::Write>
-    + Materialize<kind::Sync>
-    + Materialize<kind::Read>
+    + Materialize<Tuning>
+    + Materialize<Write>
+    + Materialize<Sync>
+    + Materialize<Read>
 {
 }
 
@@ -258,7 +285,7 @@ pub struct Operation<'d, T: Tag, C: kind::Class = <T as Tag>::Class> {
 }
 
 impl<'d, T: Tag, C: kind::Class> Operation<'d, T, C> {
-    pub(super) const fn new(token: Token, driver: Brand<'d, T>) -> Self {
+    pub(crate) const fn new(token: Token, driver: Brand<'d, T>) -> Self {
         Self {
             token,
             driver,
@@ -275,7 +302,12 @@ impl<'d, T: Tag, C: kind::Class> Operation<'d, T, C> {
     }
 
     pub const fn erase_route(self) -> Erased<'d, C> {
-        Erased::new(self.token, self.driver.driver).bind(kind::Witness(self.class))
+        Erased {
+            token: self.token,
+            flight: None,
+            driver: self.driver.driver,
+            class: marker::PhantomData,
+        }
     }
 
     pub(crate) const fn into_token(self) -> Token {
@@ -300,11 +332,9 @@ impl<T: Tag, C: kind::Class> hash::Hash for Operation<'_, T, C> {
 /// Logical operation target with its native flight identity when submitted.
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct Erased<'d, C: kind::Class, S: Selection = Route> {
+pub struct Erased<'d, C, S: Selection = Route> {
     pub(in crate::driver) token: Token,
-    // Completion delivery preserves the already-admitted native identity even
-    // after its arena slot is released. Logical routing remains independent.
-    pub(in crate::driver) flight: Option<super::retained::flight::raw::Echo>,
+    pub(in crate::driver) flight: Option<Echo>,
     pub(in crate::driver) driver: super::Invariant<'d>,
     pub(in crate::driver) class: marker::PhantomData<(C, S)>,
 }
@@ -318,25 +348,14 @@ impl<'d> Erased<'d, kind::Any> {
             class: marker::PhantomData,
         }
     }
-
-    pub(crate) const fn bind<C: kind::Class>(self, _: kind::Witness<C>) -> Erased<'d, C> {
-        Erased {
-            token: self.token,
-            flight: self.flight,
-            driver: self.driver,
-            class: marker::PhantomData,
-        }
-    }
 }
 
-impl<'d, C: kind::Class, S: Selection> Erased<'d, C, S> {
+impl<'d, C, S: Selection> Erased<'d, C, S> {
     pub fn matches(self, target: Self) -> bool {
         self.token == target.token
     }
 
-    pub(crate) fn matches_flight(self, target: Erased<'d, C, impl Selection>) -> bool {
-        // The shared driver brand fixes the arena; an echo is never reused and
-        // identifies one immutable target.
+    pub(crate) fn is_flight(self, target: Erased<'d, C, impl Selection>) -> bool {
         self.flight.is_some() && self.flight == target.flight
     }
 
@@ -348,14 +367,10 @@ impl<'d, C: kind::Class, S: Selection> Erased<'d, C, S> {
     }
 
     pub const fn erase_route(self) -> Erased<'d, C> {
-        self.with_marker()
+        self.with_marker(Route::FRAMEWORK)
     }
 
-    pub(crate) const fn in_scope<N: Selection>(self, _: N) -> Erased<'d, C, N> {
-        self.with_marker()
-    }
-
-    const fn with_marker<N: Selection>(self) -> Erased<'d, C, N> {
+    pub(crate) const fn with_marker<N: Selection>(self, _: N) -> Erased<'d, C, N> {
         Erased {
             token: self.token,
             flight: self.flight,
@@ -374,6 +389,12 @@ impl<'d, C: kind::Class, S: Selection> Erased<'d, C, S> {
 
     pub(crate) const fn into_token(self) -> Token {
         self.token
+    }
+}
+
+impl<C, S: Selection> From<Erased<'_, C, S>> for Token {
+    fn from(target: Erased<'_, C, S>) -> Self {
+        target.token
     }
 }
 
@@ -402,13 +423,13 @@ pub const SHUTDOWN: Control = Control::new(<kind::Shutdown as kind::Class>::CODE
 
 const _: () = {
     assert!(
-        mem::size_of::<Erased<'static, kind::Send>>()
+        mem::size_of::<Erased<'static, Send>>()
             == mem::size_of::<Token>() + mem::size_of::<usize>()
     );
-    assert!(mem::align_of::<Erased<'static, kind::Send>>() == mem::align_of::<Token>());
+    assert!(mem::align_of::<Erased<'static, Send>>() == mem::align_of::<Token>());
     assert!(
-        mem::size_of::<Mismatch<'static, KeyTag<1>, kind::Send>>()
-            == mem::size_of::<Erased<'static, kind::Send>>()
+        mem::size_of::<Mismatch<'static, KeyTag<1>, Send>>()
+            == mem::size_of::<Erased<'static, Send>>()
     );
 };
 const _: () = assert!(mem::size_of::<Id>() == mem::size_of::<u8>());
@@ -469,11 +490,7 @@ pub struct Space<'d, Tag: route::Tag> {
 }
 
 impl<'d, Tag: route::Tag> Space<'d, Tag> {
-    pub const fn bind(
-        self,
-        slot: indices::SlotIndex,
-        epoch: route::Epoch,
-    ) -> route::Target<'d, Tag> {
+    pub const fn bind(self, slot: indices::SlotIndex, epoch: Epoch) -> route::Target<'d, Tag> {
         route::Target::from_parts(table::Parts::new(slot, epoch), self.driver)
     }
 
@@ -518,7 +535,7 @@ impl<'d, Tag: route::Tag> Target<'d, Tag> {
         self.parts.slot()
     }
 
-    pub const fn epoch(self) -> route::Epoch {
+    pub const fn epoch(self) -> Epoch {
         self.parts.epoch()
     }
 

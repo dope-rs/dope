@@ -1,15 +1,14 @@
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::conn::egress::exec::Fallible;
 use std::{cell::Cell, convert::Infallible, marker::PhantomData, pin::Pin, ptr};
 
 use dope_core::{
     driver::{
-        self,
+        self, Seed,
         receive::credit,
         route::{Identity, table::conn::Capacity},
     },
-    io::{recv, socket},
-    random::Seed,
+    io::socket,
 };
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::receive::{Policy, eof, mode, reserve, scoped};
@@ -168,7 +167,7 @@ impl reserve::Try<Wire> for Receive {
 impl Policy<Wire> for Receive {
     type Batch<'input> = Pair<&'input [u8]>;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         'd: 'w;
     type Native<'w, 'd>
@@ -195,7 +194,7 @@ impl Policy<Wire> for Receive {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction,
-        _: recv::Lease<'d>,
+        _: crate::common::Received<'d>,
         _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
     where

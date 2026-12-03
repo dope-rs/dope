@@ -1,10 +1,10 @@
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::conn::egress::exec::Fallible;
 use std::{convert, pin::Pin, rc::Rc};
 
 use dope_core::{
     driver::{self, route},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::{
     app::receive::{self, Outcome, limits::Budget},

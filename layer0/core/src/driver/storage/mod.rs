@@ -23,14 +23,12 @@ mod cleanup;
 mod failure;
 mod mapping;
 pub mod path;
-mod release;
 mod removal;
 pub mod resident;
 
 pub use cleanup::Cleanup;
 pub use failure::Failure;
 pub use mapping::Mapping;
-pub use release::Release;
 pub use removal::Removal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

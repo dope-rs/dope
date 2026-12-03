@@ -8,7 +8,7 @@ use dope_sys::{Errno, io::reactor, kernel, table::change};
 use fd::{AsFd as _, AsRawFd as _};
 use o3::base::marker::ThreadBound;
 
-use crate::Kqueue;
+use crate::Backend;
 
 pub(crate) mod signal;
 
@@ -28,11 +28,11 @@ impl Queue {
         // SAFETY: raw retains that native result; failure reads its unchanged errno.
         let queue = Self(
             unsafe {
-                <OwnedFd as fd::raw::Adopt>::try_adopt::<Kqueue, Errno>(raw).map_err(Create::Open)
+                <OwnedFd as fd::raw::Adopt>::try_adopt::<Backend, Errno>(raw).map_err(Create::Open)
             }?,
             ThreadBound::NEW,
         );
-        Kqueue::set_retry::<{ libc::F_SETFD }, Errno>(queue.0.as_fd(), libc::FD_CLOEXEC)
+        Backend::set_retry::<{ libc::F_SETFD }, Errno>(queue.0.as_fd(), libc::FD_CLOEXEC)
             .map_err(Create::Cloexec)?;
         Ok(queue)
     }
@@ -70,7 +70,7 @@ impl Queue {
         };
         // SAFETY: kevent completes at most `slots`, the exact output count borrowed
         // for this call, and failure retains its unchanged errno.
-        let count = unsafe { kernel::raw::Status::new(raw).try_count::<Kqueue, Errno>() }?.get();
+        let count = unsafe { kernel::raw::Status::new(raw).try_count::<Backend, Errno>() }?.get();
         Ok(unsafe { slice::from_raw_parts(events.as_ptr().cast(), count) })
     }
 }

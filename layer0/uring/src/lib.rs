@@ -1,8 +1,8 @@
 pub use driver::tuning::Progress;
-pub use reactor::sq::raw::Deferred;
-mod uring;
+mod backend;
 use std::{convert::Infallible, mem, num};
 
+pub use backend::Backend;
 use dope_sys::{
     Errno, engine,
     engine::{
@@ -21,7 +21,7 @@ use dope_sys::{
     kernel,
     kernel::errno,
     memory,
-    memory::buffer::{self, provided},
+    memory::buffer::provided,
     probe,
     probe::{accept::Validate, cleanup::Rejection, receive, session},
     ring,
@@ -32,19 +32,17 @@ use dope_sys::{
     },
     thread::affinity,
 };
-use driver::Engine;
-use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
+use driver::engine::Engine;
+use o3::{base::num::bounded, buffer::bytes::bounded::MAX, mem::Rejected};
 use reactor::{
     buffers,
     ring::{Recover, Released, Resources},
     sq,
 };
 pub(crate) use reactor::{register::Register, ring::Ring};
-pub use uring::Uring;
 
 use crate::{
     driver::{
-        Closing,
         poll::Poll,
         token::Encoded,
         tuning::{State, Table},
@@ -68,16 +66,15 @@ mod error;
 mod system;
 
 mod sockets;
-pub mod watch;
 
-pub(crate) type Observed<T> = complete::Parts<T, cq::Outcome, cq::Flags>;
+type Observed<T> = complete::Parts<T, cq::Outcome, cq::Flags>;
 
 const _: () = {
     assert!(mem::size_of::<Observed<u64>>() == 2 * mem::size_of::<u64>());
     assert!(mem::align_of::<Observed<u64>>() == mem::align_of::<u64>());
 };
 
-type BufferBuild<L, P> = o3::mem::Rejected<Cleanup<L>, P>;
+type BufferBuild<L, P> = Rejected<Cleanup<L>, P>;
 
 type Primary = create::Primary<
     create::Cause<kernel::Errno<error::Setup>, kernel::Errno<error::Map>>,
@@ -124,7 +121,7 @@ type Created<C> = Failure<
 type Built<C, G> = (
     Engine<C>,
     buffers::raw::Context<<C as Context>::Layout>,
-    <Uring as permit::Source>::Queue<<C as Config<G>>::Key, <C as Config<G>>::Index>,
+    <Backend as permit::Source>::Queue<<C as Config<G>>::Key, <C as Config<G>>::Index>,
 );
 
-mod raw;
+pub mod raw;

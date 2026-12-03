@@ -1,7 +1,7 @@
-use dope::core::io::event::Dispatch;
+use dope::core::dope_sys::io::reactor::event::{Kind, Report};
 use std::{
     cell::Cell,
-    env, fs, mem,
+    mem,
     ops::ControlFlow,
     os::fd::{AsRawFd as _, RawFd},
     pin::Pin,
@@ -9,105 +9,35 @@ use std::{
 
 use dope::{
     core::{
-        Backend, Errno, control,
-        driver::{self, life, route::KeyTag, schedule, schedule::ready::wake::Waker, settings},
-        executor::{
-            self,
-            raw::{App, Layout},
+        Backend, Errno,
+        dope_sys::kernel,
+        driver::{
+            life::{self, finish},
+            route, schedule, settings,
         },
-        io,
+        executor,
+        io::event::Dispatch,
     },
     manifold::file::read,
 };
 use o3::{
-    buffer::{raw::Target, resident, storage::Owned, write::SpareExt},
+    buffer::{
+        self, resident, storage,
+        write::{Commit, SpareExt},
+    },
     mem::Return,
 };
 
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-#[coordinate]
-pub struct Coordinate<'a, 'p, 'd> {
-    #[pin]
-    #[app(control)]
-    pub reader: read::Reader<'p, 'd, KeyTag<41>>,
-    #[dispatcher(state)]
-    pub ticket: Option<read::Ticket<'p, 'd, read::Read<read::Release<read::Buffer<'d>>>>>,
-    #[dispatcher(state)]
-    pub input: &'a Cell<Option<read::Read<read::Release<read::Buffer<'d>>>>>,
-    #[dispatcher(state)]
-    pub output: &'a Cell<
-        Option<(
-            read::Read<read::Release<read::Buffer<'d>>>,
-            Result<io::transfer::Len, read::Error>,
-        )>,
-    >,
-    #[dispatcher(state)]
-    pub waker: &'a Cell<Option<Waker<'d>>>,
-}
+pub struct Capture<'a, 'd>(pub &'a Cell<Option<storage::Owned<resident::Budget<'d>>>>);
 
-impl<'a, 'p, 'd> Coordinate<'a, 'p, 'd> {
-    fn coordinate(this: coordinate_coord::Fields<'_, 'a, 'p, 'd>) -> control::Flow {
-        let ticket = match this.ticket.take() {
-            Some(ticket) => ticket,
-            None => {
-                let Some(request) = this.input.take() else {
-                    return control::Flow::Idle;
-                };
-                this.reader
-                    .try_request(request)
-                    .ok()
-                    .expect("admitted request")
-            }
-        };
-        match ticket.poll(None) {
-            read::Poll::Pending(ticket) => *this.ticket = Some(ticket),
-            read::Poll::Ready(output) => {
-                this.output.set(Some(output));
-                this.waker.take().expect("waiting root").wake();
-            }
-        }
-        control::Flow::Idle
-    }
-}
-
-pub fn fixture(
-    name: &str,
-) -> dope_test::harness::support::file::Directory<
-    impl FnOnce(Result<(), dope_test::harness::support::file::Error>),
-> {
-    let directory =
-        dope_test::harness::support::file::Directory::try_with(&env::temp_dir(), name, |result| {
-            result.expect("remove fixture")
-        })
-        .expect("fixture directory");
-    fs::write(directory.path().join("data"), b"abc").expect("fixture contents");
-    directory
-}
-
-pub fn open(directory: &io::fs::Dir, name: &str) -> io::fs::OpenRequest {
-    let name = io::fs::path::Component::parse_os(name.as_ref()).expect("one component");
-    io::fs::OpenRequest::new(
-        directory.confine_name(name).expect("confined name"),
-        io::fs::open::Options::new(io::fs::open::Access::Read),
-    )
-}
-
-pub fn buffer<'d>(budget: &resident::Budget<'d>) -> read::Buffer<'d> {
-    Owned::try_allocate(budget, 8).expect("charged output")
-}
-
-pub struct Capture<'a, 'd>(pub &'a Cell<Option<read::Buffer<'d>>>);
-
-impl<'d> o3::mem::Return for Capture<'_, 'd> {
-    type Item = read::Buffer<'d>;
+impl<'d> Return for Capture<'_, 'd> {
+    type Item = storage::Owned<resident::Budget<'d>>;
 
     fn return_item(self, mut item: Self::Item) {
-        item.truncate(0);
+        buffer::raw::Target::truncate(&mut item, 0);
         let mut spare = SpareExt::spare(&mut item);
         spare.fill(0);
-        spare.commit();
+        Commit::commit(spare);
         self.0.set(Some(item));
     }
 }
@@ -120,7 +50,7 @@ fn identity(fd: RawFd) -> Result<(u128, u128), Errno> {
     // one, and writes only this complete native stat storage on success.
     if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
         // SAFETY: the failed native call left this thread's errno unchanged.
-        return Err(unsafe { dope::core::dope_sys::kernel::raw::Code::last::<Backend>() }.into());
+        return Err(unsafe { kernel::raw::Code::last::<Backend>() }.into());
     }
     // SAFETY: successful fstat initialized the complete native value.
     let stat = unsafe { stat.assume_init() };
@@ -143,38 +73,39 @@ pub struct Observed<'a, M> {
     pub on_completion: Option<&'a dyn Fn() -> bool>,
 }
 
-impl<'p, 'd, ID: driver::route::Identity, R: Return<Item: Target>> Layout<'d>
+impl<'p, 'd, ID: route::Identity, R: Return<Item: buffer::raw::Target>> executor::raw::Layout<'d>
     for Observed<'_, read::Reader<'p, 'd, ID, R>>
 {
-    type Scope = <read::Reader<'p, 'd, ID, R> as Layout<'d>>::Scope;
+    type Scope = <read::Reader<'p, 'd, ID, R> as executor::raw::Layout<'d>>::Scope;
     type ParkPlan = ();
 }
 
 // SAFETY: every operation preserves the same installed owner and its loans.
 // The observation only reads its existing lifecycle capability.
-unsafe impl<'p, 'd, ID: driver::route::Identity, R: Return<Item: Target>> App<'d>
-    for Observed<'_, read::Reader<'p, 'd, ID, R>>
+unsafe impl<'p, 'd, ID: route::Identity, R: Return<Item: buffer::raw::Target>>
+    executor::raw::App<'d> for Observed<'_, read::Reader<'p, 'd, ID, R>>
 {
-    const ROUTES: settings::Routes = read::Reader::<ID, R>::ROUTES;
+    const ROUTES: settings::Routes =
+        <read::Reader<'p, 'd, ID, R> as executor::raw::App<'d>>::ROUTES;
     const PARK: bool = true;
 
     fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
-        App::install(app.project().reader, install);
+        executor::raw::App::install(app.project().reader, install);
     }
 
     unsafe fn park<'app, 'driver, 'turn>(
         mut app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
         // SAFETY: projection retains the exact installed owner and its loans.
-        unsafe { App::park(app.as_mut().project().reader, turn, &mut *driver) };
+        unsafe { executor::raw::App::park(app.as_mut().project().reader, turn, &mut *driver) };
         let this = app.as_ref().project_ref();
         let mut waits = schedule::Waits::new();
         let context = driver.context();
-        if App::progress::<false>(
+        if executor::raw::App::progress::<false>(
             this.reader,
             executor::raw::Progress::new(context.regions(), context.driver_ref().clock()),
             Some(&mut waits),
@@ -189,9 +120,9 @@ unsafe impl<'p, 'd, ID: driver::route::Identity, R: Return<Item: Target>> App<'d
     fn shutdown(
         app: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
-        App::shutdown(app.project().reader, turn, driver);
+        executor::raw::App::shutdown(app.project().reader, turn, driver);
     }
 
     fn progress<const STOP: bool>(
@@ -199,56 +130,53 @@ unsafe impl<'p, 'd, ID: driver::route::Identity, R: Return<Item: Target>> App<'d
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        App::progress::<STOP>(app.project_ref().reader, view, state)
+        executor::raw::App::progress::<STOP>(app.project_ref().reader, view, state)
     }
 
     fn finish(
         app: Pin<&mut Self>,
         install: life::Install<'_, 'd>,
-        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
-        App::finish(app.project().reader, install, finish);
+        executor::raw::App::finish(app.project().reader, install, finish);
     }
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let kind = event.as_ref();
-        let completed = match kind {
-            io::event::Kind::Read(done) => done.outcome().is_ok(),
-            io::event::Kind::Open(done) => {
-                matches!(done.outcome(), io::event::file::open::Outcome::Opened(_))
-            }
+        let complete = match kind {
+            Kind::Read(done) => done.outcome().is_ok(),
+            Kind::Open(done) => done.value().is_ok(),
             _ => false,
         };
-        let detached = completed && this.on_completion.is_some_and(|complete| complete());
+        let detached = complete && this.on_completion.is_some_and(|complete| complete());
         let retired = if detached
-            && let io::event::Kind::Open(done) = kind
-            && let io::event::file::open::Outcome::Opened(fd) = done.outcome()
+            && let Kind::Open(done) = kind
+            && let Ok(fd) = done.value()
         {
             let fd = fd.as_raw_fd();
-            let before = identity(fd).expect("successful Open owns a live descriptor");
+            let before = identity(fd);
             Some((fd, before))
         } else {
             None
         };
-        let result = App::dispatch(this.reader, event, turn, driver);
+        let result = executor::raw::App::dispatch(this.reader, event, turn, driver);
         if let Some((fd, before)) = retired {
+            let after = identity(fd);
             assert!(
-                result.is_continue(),
-                "Reader consumes the original successful Open"
+                result.is_continue()
+                    && match (before, after) {
+                        (Ok(_), Err(Errno::BAD_DESCRIPTOR)) => true,
+                        (Ok(before), Ok(after)) => before != after,
+                        _ => false,
+                    },
+                "successful Open must own a live descriptor before dispatch and release it: {before:?} -> {after:?}"
             );
-            match identity(fd) {
-                Err(cause) => assert_eq!(cause, Errno::BAD_DESCRIPTOR),
-                Ok(after) => assert_ne!(
-                    after, before,
-                    "the original unique file owner must be released, even if its descriptor number was reused"
-                ),
-            }
         }
         result
     }

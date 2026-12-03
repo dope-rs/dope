@@ -5,7 +5,6 @@ use dope_fiber::reply::{self, Progress, Work, usage};
 use dope_test::{alloc, alloc::Tracker, harness::scenario, reclaim::Events};
 use std::{array, mem::MaybeUninit, task::Poll};
 
-use crate::common::runtime;
 pub mod common;
 
 use dope_core::{executor::session::Session, io::Reclaimed};
@@ -228,7 +227,7 @@ fn drops_one_per_step() {
             result.expect("driver lifecycle");
         },
     );
-    runtime::check_reclaimed(&reports.0);
+    reports.assert_stop();
 }
 
 #[test]
@@ -291,7 +290,7 @@ fn complete_during_drain() {
             result.expect("driver lifecycle");
         },
     );
-    runtime::check_reclaimed(&reports.0);
+    reports.assert_stop();
 }
 
 #[test]
@@ -360,7 +359,7 @@ fn partial_stays_live() {
                 result.expect("driver lifecycle");
             },
         );
-        runtime::check_reclaimed(&reports.0);
+        reports.assert_stop();
     }
 }
 
@@ -436,7 +435,7 @@ fn failure_uses_budget() {
             result.expect("driver lifecycle");
         },
     );
-    runtime::check_reclaimed(&reports.0);
+    reports.assert_stop();
 
     assert_eq!(drops.count(), 3);
 }

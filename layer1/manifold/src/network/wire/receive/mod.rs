@@ -2,7 +2,7 @@ use std::marker;
 
 use dope_core::{
     driver::{receive::credit, route::Identity},
-    io::{recv, transfer},
+    io::transfer,
 };
 use mode::access;
 use o3::buffer::write::consume;
@@ -33,7 +33,7 @@ pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
     where
         W: 'w,
         'd: 'w;
-    type Eof: crate::network::connection::slot::recv::Capture<W>;
+    type Eof: crate::network::conn::slot::recv::Capture<W>;
     type Reserve: reserve::Kind<W>;
     type Credit: mode::Credit;
     type Discard: discard::Policy;
@@ -51,7 +51,7 @@ pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<W>>::Transaction<'a, 'w, 'd, ID>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -73,12 +73,12 @@ where
     where
         W: 'input;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::Shared<'d>
     where
         W: 'w,
         'd: 'w;
     type Native<'w, 'd>
-        = recv::Lease<'d>
+        = crate::Received<'d>
     where
         W: 'w,
         'd: 'w;
@@ -106,7 +106,7 @@ where
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Guard<ID, W>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -141,13 +141,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'w> Chunk<'w, 'd, W, mode::Disabled> {
     }
 }
 
-impl<'w, 'd: 'w, W> From<recv::Lease<'d>> for Chunk<'w, 'd, W, mode::Disabled>
+impl<'w, 'd: 'w, W> From<crate::Received<'d>> for Chunk<'w, 'd, W, mode::Disabled>
 where
     W: wire::Spec + 'w,
-    W::Receive: Policy<W, Cursor<'w, 'd> = recv::Shared<'d>>,
+    W::Receive: Policy<W, Cursor<'w, 'd> = crate::Shared<'d>>,
 {
-    fn from(lease: recv::Lease<'d>) -> Self {
-        Self::from_raw(lease.into_shared())
+    fn from(lease: crate::Received<'d>) -> Self {
+        Self::from_raw(lease.into())
     }
 }
 
@@ -204,13 +204,12 @@ impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> consume::Consume for Chunk
 const _: () = {
     use std::mem;
 
-    use dope_core::io::recv;
     assert!(
         mem::size_of::<Chunk<'static, 'static, wire::Identity>>()
-            == mem::size_of::<recv::Shared<'static>>()
+            == mem::size_of::<crate::Shared<'static>>()
     );
     assert!(
         mem::size_of::<Option<Chunk<'static, 'static, wire::Identity>>>()
-            == mem::size_of::<Option<recv::Shared<'static>>>()
+            == mem::size_of::<Option<crate::Shared<'static>>>()
     );
 };

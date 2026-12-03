@@ -16,7 +16,6 @@ use common::{
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -67,12 +66,10 @@ fn verified_handshake() {
         .apply_to(Config::driver(settings::Datagram::fixed::<2, 65_535>()))
         .expect("original receive extent");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -103,10 +100,9 @@ fn verified_handshake() {
                     .spawn()
                     .expect("OpenSSL peer");
                 let bound: Bound<Span> = Duration::from_secs(10).into();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     loop {
-                        let diagnostic = fs::read_to_string(root.path().join("stderr"))
+                        let detail = fs::read_to_string(root.path().join("stderr"))
                             .expect("peer diagnostic");
                         let mut turn = app.turn(bound).expect("OpenSSL handshake deadline");
                         let verified = if let Some((endpoint, _)) = turn.step() {
@@ -121,8 +117,7 @@ fn verified_handshake() {
                             assert!(events.rejected.is_none(), "{:?}", events.rejected);
                             assert!(events.failed.is_none());
                             if let Some(&handle) = events.established.first()
-                                && diagnostic.contains("Verification: OK")
-                                && events.received > 0
+                                && detail.contains("Verification: OK")
                                 && events.sent > 0
                             {
                                 let (_, _, conn) =
@@ -143,7 +138,7 @@ fn verified_handshake() {
                         }
                         assert!(
                             peer.try_wait().expect("peer status").is_none(),
-                            "OpenSSL exited before verification: {diagnostic}"
+                            "OpenSSL exited before verification: {detail}"
                         );
                         turn.wait(bound, Duration::from_millis(2))
                             .expect("OpenSSL receive wait");

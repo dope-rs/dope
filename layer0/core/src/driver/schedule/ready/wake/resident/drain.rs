@@ -24,7 +24,9 @@ pub(in crate::driver::schedule::ready::wake) fn one<'d>(
             work.defer();
             return Drain::Exhausted;
         };
-        let Some(step) = next() else { return Drain::Empty };
+        let Some(step) = next() else {
+            return Drain::Empty;
+        };
         let _permit = lease.commit();
         match step {
             Step::Idle => {}

@@ -1,41 +1,40 @@
+use crate::common::manifold::datagram::Error;
+use dope_core::dope_sys::io::reactor::event::{self, Reclaimed};
 use dope_core::io::event::Dispatch;
 use std::{
     cell::Cell, marker::PhantomData, net, num::NonZero, ops::ControlFlow, pin::Pin, task::Poll,
 };
 
-use dope_core::executor::root;
 use dope_core::{
     driver::{
-        self, life,
-        route::{KeyTag, indices::SlotIndex},
+        self,
+        life::{self, finish},
+        route::{self, KeyTag, indices::SlotIndex, kind},
         schedule, settings,
     },
-    executor::raw,
-    io::{self, datagram::ReceiveError, event::Selected},
+    executor::{self, root},
+    io::{datagram::ReceiveError, event::Selected},
+    topology::lending,
 };
 use dope_manifold::{
     app::creation,
-    network::datagram::{
-        RejectCause,
-        group::{self, Group},
-        packet::Packet,
-        send::Outcome,
-    },
+    network::datagram::{RejectCause, group, packet::Packet, send::Outcome},
 };
 use dope_test::{
     harness::{
         observe::VecCellExt,
-        peer,
+        peer::{self, udp},
         signals::{Gate, Progress as _},
     },
     reclaim::Reports,
 };
 use o3::buffer::{pool, write::Sink as _};
 
-pub struct State {
+pub struct State<'a> {
     pub client: net::SocketAddr,
     pub upstream: net::SocketAddr,
     pub received: Gate,
+    pub errors: &'a Cell<Vec<Error>>,
 }
 
 pub enum Case<'a> {
@@ -62,14 +61,16 @@ pub struct Report<'a> {
     pub dropped: &'a Gate,
 }
 
-impl io::Report for Report<'_> {
-    fn report(&mut self, event: io::Reclaimed) {
+impl event::Report for Report<'_> {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: crate::common::Reported) {
         assert_eq!(
             self.dropped.hits(),
-            u32::from(matches!(event, io::Reclaimed::Close { .. })),
+            u32::from(matches!(event, Reclaimed::Close { .. })),
             "requests finish before owner release; descriptors close afterward"
         );
-        io::Report::report(self.reports, event);
+        event::Report::report(self.reports, event);
     }
 }
 
@@ -79,9 +80,11 @@ pub struct PooledReport<'a> {
     pub pool: &'a pool::Pool,
 }
 
-impl io::Report for PooledReport<'_> {
-    fn report(&mut self, event: io::Reclaimed) {
-        let released = matches!(event, io::Reclaimed::Close { .. });
+impl event::Report for PooledReport<'_> {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: crate::common::Reported) {
+        let released = matches!(event, Reclaimed::Close { .. });
         assert_eq!(
             self.pool.available(),
             usize::from(released),
@@ -92,15 +95,15 @@ impl io::Report for PooledReport<'_> {
             u32::from(released),
             "requests finish before owner release; descriptors close afterward"
         );
-        io::Report::report(self.reports, event);
+        event::Report::report(self.reports, event);
     }
 }
 
 #[pin_project::pin_project(PinnedDrop)]
 pub struct Handler<'a, 'd> {
     #[pin]
-    sockets: Group<'d, KeyTag<0>>,
-    state: State,
+    sockets: group::raw::State<'d, KeyTag<0>>,
+    state: State<'a>,
     case: Case<'a>,
     sent: Gate,
     dropped: Gate,
@@ -111,7 +114,7 @@ impl<'a, 'd> Handler<'a, 'd> {
         plan: group::Plan<KeyTag<0>>,
         first: net::SocketAddr,
         members: net::SocketAddr,
-        state: State,
+        state: State<'a>,
         case: Case<'a>,
         sent: Gate,
         dropped: Gate,
@@ -134,24 +137,24 @@ impl<'a, 'd> Handler<'a, 'd> {
         owner: Pin<&mut Self>,
         received: Result<(net::SocketAddr, Packet<'_, 'd>), ReceiveError>,
         source: SlotIndex,
-    ) {
+    ) -> Result<(), Error> {
+        let (address, packet) = received.map_err(Error::Receive)?;
         let this = owner.project();
         let state = this.state;
         let mut access = this.sockets;
         match this.case {
             Case::Budget { rejected } => {
-                let (address, packet) = received.expect("valid datagram");
                 assert_eq!(packet.as_ref(), []);
                 let error = access
                     .queue_packet(packet, source, address)
-                    .expect_err("packet retains its complete receive slot");
+                    .err()
+                    .ok_or(Error::Accepted)?;
                 let (packet, cause) = error.into_parts();
                 assert!(matches!(cause, RejectCause::Resident { .. }));
                 assert_eq!(packet.as_ref(), []);
                 rejected.hit();
             }
             Case::Forward => {
-                let (address, packet) = received.expect("valid datagram");
                 let (slot, dest) = if source == SlotIndex::ZERO {
                     assert_eq!((address, packet.as_ref()), (state.client, &[1, 2][..]));
                     (SlotIndex::fixed::<1>(), state.upstream)
@@ -168,17 +171,17 @@ impl<'a, 'd> Handler<'a, 'd> {
                 pending,
                 slot,
             } => {
-                let (address, packet) = received.expect("valid datagram");
                 assert_eq!((source, address), (SlotIndex::ZERO, state.client));
-                let mut cursor = pool.cursor().expect("first owner");
+                let mut cursor = pool.cursor().ok_or(Error::Pool)?;
                 cursor
                     .write_slices([&[9][..], packet.as_ref()])
-                    .expect("prefixed payload fits");
+                    .map_err(Error::Write)?;
                 let pointer = cursor.as_ref().as_ptr();
                 let rejected = access
                     .as_mut()
                     .queue_pooled(cursor, SlotIndex::fixed::<2>(), state.client)
-                    .expect_err("slot outside this group");
+                    .err()
+                    .ok_or(Error::Accepted)?;
                 let (cursor, cause) = rejected.into_parts();
                 assert_eq!(
                     cause,
@@ -197,13 +200,14 @@ impl<'a, 'd> Handler<'a, 'd> {
                         .is_ok()
                 );
 
-                let mut cursor = pool.cursor().expect("second owner");
-                cursor.write_slice(&[3, 4]).expect("second payload fits");
+                let mut cursor = pool.cursor().ok_or(Error::Pool)?;
+                cursor.write_slice(&[3, 4]).map_err(Error::Write)?;
                 let pointer = cursor.as_ref().as_ptr();
                 let rejected = access
                     .as_mut()
                     .queue_pooled(cursor, *slot, state.client)
-                    .expect_err("first owner consumes admission");
+                    .err()
+                    .ok_or(Error::Accepted)?;
                 let (cursor, cause) = rejected.into_parts();
                 assert_eq!(
                     cause,
@@ -224,10 +228,9 @@ impl<'a, 'd> Handler<'a, 'd> {
                 state.received.hit();
             }
             Case::Failure { pool, .. } => {
-                let (address, packet) = received.expect("valid datagram");
                 assert_eq!((source, address), (SlotIndex::ZERO, state.client));
-                let mut cursor = pool.cursor().expect("pooled owner");
-                cursor.write_slice(packet.as_ref()).expect("payload fits");
+                let mut cursor = pool.cursor().ok_or(Error::Pool)?;
+                cursor.write_slice(packet.as_ref()).map_err(Error::Write)?;
                 assert!(
                     access
                         .as_mut()
@@ -243,11 +246,10 @@ impl<'a, 'd> Handler<'a, 'd> {
                 state.received.hit();
             }
             Case::Forced { pool } => {
-                let (address, packet) = received.expect("valid datagram");
                 assert_eq!(source, SlotIndex::ZERO);
                 assert_eq!((address, packet.as_ref()), (state.client, &[1, 2][..]));
-                let mut cursor = pool.cursor().expect("pooled owner");
-                cursor.write_slice(packet.as_ref()).expect("payload fits");
+                let mut cursor = pool.cursor().ok_or(Error::Pool)?;
+                cursor.write_slice(packet.as_ref()).map_err(Error::Write)?;
                 assert!(
                     access
                         .as_mut()
@@ -263,11 +265,12 @@ impl<'a, 'd> Handler<'a, 'd> {
                 state.received.hit();
             }
         }
+        Ok(())
     }
 
     fn sent(case: &Case<'_>, sent: &Gate, outcome: Outcome) {
         match case {
-            Case::Budget { .. } => unreachable!("send"),
+            Case::Budget { .. } => sent.hit(),
             Case::Forward => {
                 assert!(matches!(outcome, Outcome::Sent(bytes) if bytes.into_raw() == 2));
                 sent.hit();
@@ -297,16 +300,16 @@ impl PinnedDrop for Handler<'_, '_> {
     }
 }
 
-impl<'d> raw::Layout<'d> for Handler<'_, 'd> {
+impl<'d> executor::raw::Layout<'d> for Handler<'_, 'd> {
     type Scope = PhantomData<KeyTag<0>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the root retains its exact socket set through terminal CQ or quiescence.
-unsafe impl<'d> dope_core::topology::lending::raw::Resume<'d> for Handler<'_, 'd> {}
+unsafe impl<'d> lending::raw::Resume<'d> for Handler<'_, 'd> {}
 
 // SAFETY: every member remains in the same pinned group through native completion and finish.
-unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
+unsafe impl<'d> executor::raw::App<'d> for Handler<'_, 'd> {
     const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
     const PARK: bool = true;
@@ -315,22 +318,36 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
         mut owner: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.as_mut().project();
         let received = match event.select() {
-            Selected::RecvData(member) => this.sockets.as_mut().data(member, &mut *driver)?,
-            Selected::RecvEof(member) => this.sockets.as_mut().eof(member, &mut *driver)?,
-            Selected::RecvCancelled(member) => {
-                this.sockets.as_mut().cancelled(member, &mut *driver)?
-            }
-            Selected::RecvExhausted(member) => {
-                this.sockets.as_mut().exhausted(member, &mut *driver)?
-            }
-            Selected::RecvStarved(member) => this.sockets.as_mut().starved(member, &mut *driver)?,
-            Selected::RecvFailed(member) => this.sockets.as_mut().failed(member, &mut *driver)?,
+            Selected::RecvData(member) => this
+                .sockets
+                .as_mut()
+                .receive::<false, _>(member, &mut *driver)?,
+            Selected::RecvEof(member) => this
+                .sockets
+                .as_mut()
+                .receive::<true, _>(member, &mut *driver)?,
+            Selected::RecvCancelled(member) => this
+                .sockets
+                .as_mut()
+                .receive::<false, _>(member, &mut *driver)?,
+            Selected::RecvExhausted(member) => this
+                .sockets
+                .as_mut()
+                .receive::<false, _>(member, &mut *driver)?,
+            Selected::RecvStarved(member) => this
+                .sockets
+                .as_mut()
+                .receive::<false, _>(member, &mut *driver)?,
+            Selected::RecvFailed(member) => this
+                .sockets
+                .as_mut()
+                .receive::<false, _>(member, &mut *driver)?,
             Selected::SendOwned(member) => {
-                if let Some(outcome) = this.sockets.complete(member)? {
+                if let Some(outcome) = this.sockets.sender_mut().complete(member)? {
                     Self::sent(this.case, this.sent, outcome);
                 }
                 return ControlFlow::Continue(());
@@ -338,7 +355,10 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
             other => return ControlFlow::Break(other.dispatch()),
         };
         if let Some((source, received)) = received {
-            Self::packet(owner, received, source);
+            let errors = owner.as_ref().get_ref().state.errors;
+            if let Err(error) = Self::packet(owner, received, source) {
+                errors.push(error);
+            }
         }
         ControlFlow::Continue(())
     }
@@ -346,13 +366,19 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
     unsafe fn park<'app, 'driver, 'turn>(
         mut owner: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<
+            'd,
+            impl event::Report<Event = crate::common::Reported>,
+        >,
     ) where
         'd: 'driver + 'turn,
     {
         let mut this = owner.as_mut().project();
-        if !this.sockets.is_accepting() {
-            while let Some(outcome) = this.sockets.as_mut().retire(turn.maint()) {
+        if !this.sockets.sender().is_accepting() {
+            while let Some((_, outcome, payload)) =
+                this.sockets.as_mut().sender_mut().retire(turn.maint())
+            {
+                drop(payload);
                 if matches!(outcome, Outcome::Submit(_)) {
                     Self::sent(this.case, this.sent, outcome);
                 }
@@ -360,32 +386,20 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
             this.sockets.retry_stop(&mut *driver);
             return;
         }
-        let first = this.sockets.as_mut().send_first(turn.app());
-        for send in [first, !first] {
-            if send {
-                loop {
-                    // SAFETY: this installed group retains all submitted owners through finish.
-                    match unsafe { this.sockets.as_mut().send(turn.app(), &mut *driver) } {
-                        Ok(Some(_)) => {}
-                        Ok(None) => break,
-                        Err(_) => return,
-                    }
-                }
-            } else {
-                // SAFETY: each member remains pinned in this exact installed group.
-                if let Err((slot, error)) =
-                    unsafe { this.sockets.as_mut().arm(turn.app(), &mut *driver) }
-                {
-                    Self::packet(owner, Err(ReceiveError::Submit(error)), slot);
-                    return;
-                }
+        // SAFETY: the installed group retains all submitted owners through native completion.
+        if let Err((slot, error)) =
+            unsafe { this.sockets.as_mut().submit(turn.app(), &mut *driver) }
+        {
+            let errors = owner.as_ref().get_ref().state.errors;
+            if let Err(error) = Self::packet(owner, Err(ReceiveError::Submit(error)), slot) {
+                errors.push(error);
             }
         }
     }
 
     fn progress<const STOP: bool>(
         owner: Pin<&Self>,
-        view: raw::Progress<'_, '_, 'd>,
+        view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         owner.sockets.progress(&view.regions().0, state)
@@ -393,10 +407,10 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
 
     unsafe fn activate<'app, 'driver, 'turn>(
         owner: Pin<&'app mut Self>,
-        target: driver::route::Erased<'d, driver::route::kind::Any>,
+        target: route::Erased<'d, kind::Any>,
         _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        _: &'driver mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
@@ -406,11 +420,14 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
     fn shutdown(
         owner: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) {
         let mut this = owner.project();
         this.sockets.as_mut().stop(&mut *driver);
-        while let Some(outcome) = this.sockets.as_mut().retire(turn.maint()) {
+        while let Some((_, outcome, payload)) =
+            this.sockets.as_mut().sender_mut().retire(turn.maint())
+        {
+            drop(payload);
             if matches!(outcome, Outcome::Submit(_)) {
                 Self::sent(this.case, this.sent, outcome);
             }
@@ -420,22 +437,22 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
     fn finish(
         owner: Pin<&mut Self>,
         _: life::Install<'_, 'd>,
-        proof: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        proof: &mut finish::Finish<'_, 'd, impl event::Report<Event = crate::common::Reported>>,
     ) {
         let mut this = owner.project();
-        let mut sends = this.sockets.as_mut().finish_sends(proof);
+        let mut sends = this.sockets.as_mut().sender_mut().finish(proof);
         while let Some(outcome) = sends.next_drop() {
             if matches!(outcome, Outcome::Submit(_)) {
                 Self::sent(this.case, this.sent, outcome);
             }
         }
         drop(sends);
-        this.sockets.finish_receive(proof);
+        this.sockets.finish(proof);
     }
 }
 
 pub struct Read<'a> {
-    pub socket: &'a peer::udp::Socket<'a>,
+    pub socket: &'a udp::Socket<'a>,
     pub bytes: &'a mut [u8],
     pub credits: NonZero<usize>,
 }

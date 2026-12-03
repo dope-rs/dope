@@ -26,7 +26,8 @@ impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
 
 #[repr(transparent)]
 pub struct Staged<'a, T, Tag: route::Tag> {
-    inner: external::Staged<'a, T, route::Epoch, Tag, entries::Exclusive<true>, { table::PARTITIONS }>,
+    inner:
+        external::Staged<'a, T, route::Epoch, Tag, entries::Exclusive<true>, { table::PARTITIONS }>,
 }
 
 impl<'a, T, Tag: route::Tag> Staged<'a, T, Tag> {

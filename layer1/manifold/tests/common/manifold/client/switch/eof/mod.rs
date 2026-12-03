@@ -1,25 +1,24 @@
 use std::{cell::Cell, ops::ControlFlow, rc::Rc};
 
-use dope_core::{
-    driver::{
-        self,
-        route::KeyTag,
-        schedule::{self, clock, ready},
-    },
+use dope_core::driver::schedule::app::Work;
+use dope_core::driver::{
+    self,
+    route::KeyTag,
+    schedule::{self, clock, ready},
 };
 use dope_manifold::client::close::Request as _;
 use dope_manifold::{
     app::receive,
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
-        attempt, close, conn, open as opening,
+        attempt, close, conn, open,
         session::{
             self,
             response::{flow::Pending, work},
         },
     },
     network::{
-        connection::egress,
+        conn::egress,
         wire::{self, Identity},
     },
 };
@@ -30,11 +29,7 @@ use o3::{
     mem::slot,
 };
 
-use crate::common::manifold::client::{
-    Report,
-    error::{self, Error::Switch},
-    switch::Error,
-};
+use crate::common::manifold::client::{self, Error::Switch, Report, switch::Error};
 
 pub mod decode;
 use decode::{Decode, Head};
@@ -123,7 +118,7 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Eof<'d> {
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(cause));
+        self.audit.faults.record(client::Error::Receive(cause));
     }
 
     fn quarantine(
@@ -173,7 +168,7 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Eof<'d> {
 
     fn park(
         &mut self,
-        _: schedule::app::Work<'_, 'd>,
+        _: Work<'_, 'd>,
         _: &mut (
             region::Token<region::Identity<'d>>,
             region::Token<region::Identity<'d, 1>>,
@@ -339,13 +334,13 @@ impl<'w, 'd: 'w> app::Connected<'w, 'd, Identity> for Eof<'d> {
 
     fn connect(
         &mut self,
-        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        active: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut (),
         _: &conn::Closing,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
-        let (_, _, _, ready) = activation.into_parts();
+        let (_, _, _, ready) = active.into_parts();
         if self.target.get() != Some(ready) {
             self.audit.faults.record(Switch(Error::TargetMismatch));
         }
@@ -359,7 +354,7 @@ impl<'w, 'd: 'w> app::Failed<'w, 'd, Identity> for Eof<'d> {
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -367,9 +362,9 @@ impl<'w, 'd: 'w> app::Exhausted<'w, 'd, Identity> for Eof<'d> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: opening::Exhaustion,
+        cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }

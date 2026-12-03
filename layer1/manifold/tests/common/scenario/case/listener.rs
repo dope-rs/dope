@@ -16,7 +16,7 @@ use dope_core::{
 use dope_manifold::{
     app::{creation, env, env::quota, receive},
     network::{
-        connection::pool::change,
+        conn::pool::change,
         listener::{self, config, handler, topology::Layout},
         wire::domain,
     },
@@ -30,54 +30,56 @@ use crate::common::scenario::case::Failure;
 const DEFAULT_DIRECT_FLIGHTS: usize = 256;
 
 pub struct Listener<I = receive::Borrowed> {
-    per_ip: Option<quota::PerIp>,
-    connections: conn::Capacity,
-    direct_flights: Option<config::Flights>,
-    egress: egress::Config,
-    stream: tcp::StreamConfig,
-    transport: tcp::Config,
+    config: config::Prepared<tcp::Tcp>,
     pub(crate) bound: Option<socket::Listener>,
     connection_lifetime: Option<handler::Lifetime>,
+    pub(crate) timing: handler::Timing,
     input: marker::PhantomData<fn() -> I>,
 }
 
 impl<I> Listener<I> {
     pub fn new<const COUNT: usize>(spec: tcp::Config) -> Self {
+        let conns = conn::Capacity::fixed::<COUNT>();
         Self {
-            per_ip: None,
-            connections: conn::Capacity::fixed::<COUNT>(),
-            direct_flights: None,
-            egress: egress::Config::DEFAULT,
-            stream: Default::default(),
-            transport: spec,
+            config: config::Prepared {
+                connections: conns,
+                direct_flights: conns.entries().get().min(DEFAULT_DIRECT_FLIGHTS).into(),
+                bind: net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                backlog: socket::Backlog::fixed::<128>(),
+                stream: Default::default(),
+                per_ip: None,
+                transport: spec,
+                egress: egress::Config::DEFAULT,
+            },
             bound: None,
             connection_lifetime: None,
+            timing: handler::Timing::Disabled,
             input: marker::PhantomData,
         }
     }
 
     pub fn per_ip(mut self, limit: quota::PerIp) -> Self {
-        self.per_ip = Some(limit);
+        self.config.per_ip = Some(limit);
         self
     }
 
     pub fn stream(mut self, stream: tcp::StreamConfig) -> Self {
-        self.stream = stream;
+        self.config.stream = stream;
         self
     }
 
     pub fn direct(mut self, count: usize) -> Self {
-        self.direct_flights = Some(count.into());
+        self.config.direct_flights = count.into();
         self
     }
 
     pub fn minimal(mut self) -> Self {
-        self.direct_flights = Some(config::Flights::Minimum);
+        self.config.direct_flights = config::Flights::Minimum;
         self
     }
 
     pub const fn egress(mut self, config: egress::Config) -> Self {
-        self.egress = config;
+        self.config.egress = config;
         self
     }
 
@@ -86,34 +88,12 @@ impl<I> Listener<I> {
         self
     }
 
-    fn config(&self) -> config::Prepared<tcp::Tcp> {
-        let flights = match self.direct_flights {
-            Some(flights) => flights,
-            None => self
-                .connections
-                .entries()
-                .get()
-                .min(DEFAULT_DIRECT_FLIGHTS)
-                .into(),
-        };
-        config::Prepared {
-            connections: self.connections,
-            direct_flights: flights,
-            bind: net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            backlog: socket::Backlog::fixed::<128>(),
-            stream: self.stream,
-            per_ip: self.per_ip,
-            transport: self.transport,
-            egress: self.egress,
-        }
-    }
-
     pub fn settings<ID: Identity, E>(&self) -> Result<settings::Config, errors::Claim>
     where
         E: env::Spec<Transport = tcp::Tcp>,
         I: receive::Mode<E::Wire> + receive::Resources,
     {
-        Needs::from_tree(&Layout::<ID, I>::new(self.connections))?.resolve::<E::Driver>()
+        Needs::from_tree(&Layout::<ID, I>::new(self.config.connections))?.resolve::<E::Driver>()
     }
 
     pub fn into_install<'w, ID: Identity, E, W>(
@@ -123,9 +103,9 @@ impl<I> Listener<I> {
     where
         E: env::Spec<Transport = tcp::Tcp>,
     {
-        let config = self.config();
-        let mut install =
-            listener::Install::new(config, domain::Local::new(wire)).with_bound(self.bound);
+        let mut install = listener::Install::new(self.config, domain::Local::new(wire))
+            .with_bound(self.bound)
+            .with_timing(self.timing);
         if let Some(life) = self.connection_lifetime {
             install = install.with_life(life);
         }

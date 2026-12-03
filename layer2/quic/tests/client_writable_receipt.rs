@@ -9,16 +9,16 @@ use common::retry::{
     traces::Immediate,
     writable::{App, Connected, Observed, Peer, Stage},
 };
-use dope::core::driver::{life::creation::Attempt, route::Id};
+use dope::core::driver::{route::Id, storage};
 use dope::{
-    core::executor::{Executor, session},
+    core::executor::session,
     runtime::shutdown,
 };
 use dope_quic::client::{self, EndpointSpec, SlotId, build};
 use dope_quic::conn::life::options::Options;
 use dope_quic::proto::{datagram::Arena, param};
 use dope_quic::runtime::endpoint::client::Plan;
-use dope_quic::runtime::mux::handler::hook::writable::Receipt;
+use dope_quic::runtime::mux::handler::writable::Receipt;
 use dope_test::harness::scenario::TIMEOUT;
 use std::cell::{Cell, RefCell};
 use std::{rc::Rc, time::Duration};
@@ -42,29 +42,19 @@ fn retains_stage_receipt() {
     let dial = Plan::<1>::new("127.0.0.1:0".parse().expect("client address"), ENDPOINT)
         .expect("client plan");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut create = Attempt::new();
-    let executor = Executor::new(
-        &mut create,
+    let executor = recovery::executor(
+        source,
         Events::settings(8, dial.as_ref()).expect("driver settings"),
     );
-    assert!(
-        executor.is_ok(),
-        "executor: {:?}",
-        executor.as_ref().err().map(|cause| cause.kind())
-    );
-    let executor = executor
-        .ok()
-        .expect("executor admission")
-        .with_storage(Arena::try_new(2, 1200).expect("packet owners"))
-        .shutdown(source)
-        .expect("shutdown source");
+    let arena = Arena::try_new(2, 1200).expect("packet owners");
     let done = Rc::new(Cell::new(Vec::new()));
     let retry = Immediate::default();
-    let (free, retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
-        let arena = session.storage();
+    let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
+    let result = executor.run(storage::Value::new(arena), (), |(), loan, core| {
+        let arena = loan.pinned().get_ref();
         let observed = Rc::new(RefCell::new(Observed::default()));
         let (client, next, timeout) = {
-            let mut driver = session.driver();
+            let driver = core.driver();
             let now = driver.driver_ref().clock().now();
             let timeout = now.try_add(Duration::from_secs(2)).expect("deadline");
             let client = build::Builder::owned(
@@ -82,14 +72,11 @@ fn retains_stage_receipt() {
                     retry_budget: 1,
                 },
             )
-            .bind(dial, &mut driver)
+            .bind(dial, driver)
             .expect("client endpoint");
             (client, now.into(), timeout)
         };
-        let mut finish = session::Completion::new();
-        session
-            .with_quiesce(
-                &mut finish,
+        session::Session::run_for(core,
                 App {
                     client,
                     peer,
@@ -121,7 +108,8 @@ fn retains_stage_receipt() {
         assert_eq!(observed.ready, [Receipt::Ready]);
         assert_eq!(observed.idle, [Receipt::Idle; 3]);
         arena.available()
-    });
+    }, &mut teardown);
+    let free = *result.as_ref().map_err(|error| error.cause()).expect("native driver retirement");
     assert!(retry.0.get().is_none());
     let peers = peers.borrow();
     assert_eq!(peers.certificates, 0);
@@ -131,7 +119,7 @@ fn retains_stage_receipt() {
             .iter()
             .all(|(stored, current)| stored == current)
     );
-    retirement.expect("endpoint retirement");
+    teardown.verify().expect("endpoint retirement");
     let done = done.take();
     assert!(matches!(done.as_slice(), [Ok(())]), "{done:?}");
     assert_eq!(free, 2);

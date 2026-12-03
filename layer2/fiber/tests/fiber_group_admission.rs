@@ -1,10 +1,11 @@
+use o3::base::num::Epoch;
 use dope::manifold::timing::Throughput;
 use dope::core::executor::Build as _;
 use std::{cell::Cell, mem::MaybeUninit, pin::pin, time::Instant};
 
 use dope::core::driver::{
     settings::Config,
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::{self, clock::Sample},
 };
 use dope::core::executor::task::{

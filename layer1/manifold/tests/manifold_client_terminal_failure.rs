@@ -3,11 +3,14 @@ pub mod common;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-use dope_core::driver::{route::KeyTag, settings::Config};
+use dope_core::driver::{
+    route::{KeyTag, Tag},
+    settings::Config,
+};
 use dope_manifold::{app::env::Bundle, client::close, timing::Balanced};
 use dope_net::tcp::Tcp;
 use dope_test::{
-    fibers::Wait,
+    fibers,
     harness::{
         GUARD,
         observe::Trace,
@@ -19,9 +22,8 @@ use dope_test::{
 use o3::depot::capacity;
 
 use crate::common::{
-    manifold::client::{
-        assert_reclaimed,
-        switch::terminal::failure::{Cause, Event, Failure, Fault, outgoing::Outgoing},
+    manifold::client::switch::terminal::failure::{
+        Cause, Event, Failure, Fault, outgoing::Outgoing,
     },
     scenario::case::attempt::{Attempt, Mailbox},
 };
@@ -34,10 +36,7 @@ fn wire_failure_wins() {
     let events = Rc::new(Trace::new());
     let closed = signals::Gate::new();
     let config = Config::for_profile::<Balanced>();
-    let mut reports = Reports::new(
-        config,
-        [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
-    );
+    let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
     let stream = ().run(
         config,
         Mailbox::<(), ()>::new(capacity::Count::new(1)),
@@ -63,9 +62,9 @@ fn wire_failure_wins() {
                 engine,
                 Duration::from_secs(2),
                 |case| {
-                    let ready = dope_test::fibers::TEST.try_wait(case, &conn, 1);
+                    let ready = fibers::TEST.try_wait(case, &conn, 1);
                     assert!(
-                        matches!(ready, Ok(Wait::Reached)),
+                        ready.is_ok(),
                         "connect: {ready:?}; {:?}",
                         events.values().expect("terminal observations")
                     );
@@ -87,9 +86,9 @@ fn wire_failure_wins() {
                     stream.read_wait(Some(GUARD)).expect("wire-failure read deadline");
                     stream.write_wait(Some(GUARD)).expect("wire-failure write deadline");
                     stream.write_all(b"X").expect("write failing wire input");
-                    let ended = dope_test::fibers::TEST.try_wait(case, &closed, 1);
+                    let ended = fibers::TEST.try_wait(case, &closed, 1);
                     assert!(
-                        matches!(ended, Ok(Wait::Reached)),
+                        ended.is_ok(),
                         "close: {ended:?}; {:?}",
                         events.values().expect("terminal observations")
                     );
@@ -101,7 +100,7 @@ fn wire_failure_wins() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert_reclaimed(&reports);
+    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
     let events = events.values().expect("terminal observations");
     assert!(
         matches!(
@@ -140,10 +139,7 @@ fn outgoing<const LATE: bool>() {
             let closed = signals::Gate::new();
             let events = Rc::new(Trace::new());
             let config = Config::for_profile::<Balanced>();
-            let mut reports = Reports::new(
-                config,
-                [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
-            );
+            let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
             ().run(
                 config,
                 Mailbox::<(), ()>::new(capacity::Count::new(1)),
@@ -165,19 +161,16 @@ fn outgoing<const LATE: bool>() {
                         )
                         .expect("native preparation");
                     let result = Session::run_for(core, engine, Duration::from_secs(2), |case| {
-                        assert_eq!(
-                            dope_test::fibers::TEST
-                                .try_wait(case, &closed, 1)
-                                .expect("drive close"),
-                            Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(case, &closed, 1)
+                            .expect("drive close");
                     });
                     let _ = attempt.cancel();
                     result.expect("application lifecycle");
                 },
                 |native| native.expect("native lifecycle"),
             );
-            assert_reclaimed(&reports);
+            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
             let events = events.values().expect("terminal observations");
             let expected = if LATE {
                 Cause::Completion

@@ -1,11 +1,16 @@
+use dope_sys::io::reactor::{
+    complete::flags::Flow,
+    event::{self, kind},
+};
 use std::{marker, mem};
 
 use dope_sys::Errno;
 use o3::base::cell::region;
 
 use crate::{
-    driver::{self, life::Lifecycle, receive::credit, route, route::kind, schedule::clock},
-    io::{self, event::batch::Flow, transfer},
+    Reported,
+    driver::{self, life::Lifecycle, receive::credit, route, schedule::clock},
+    io::transfer,
 };
 
 /// Post-quiescence access to driver resource finalization.
@@ -16,9 +21,9 @@ pub struct Finish<'a, 'd, Report> {
     disarm: Option<Errno>,
 }
 
-impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
+impl<'a, 'd, Report: event::Report<Event = Reported>> Finish<'a, 'd, Report> {
     pub(super) fn new(life: &'a mut Lifecycle<'d, Report>, forced: bool) -> Self {
-        life.suspend();
+        life.finish::<true, true>();
         Self {
             lifecycle: life,
             forced,

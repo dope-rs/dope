@@ -1,33 +1,44 @@
+use dope_core::dope_sys::io::reactor::{
+    complete::flags::Flow,
+    event::{self, Entry, Kind, Reclaimed},
+};
 use dope_core::io::event::Dispatch;
-use std::{cell::Cell, ops::ControlFlow, pin::Pin, rc::Rc};
+use std::{
+    cell::Cell,
+    net::{SocketAddr, TcpListener},
+    ops::ControlFlow,
+    pin::Pin,
+    rc::Rc,
+};
 
 use dope_core::{
     driver::{
-        life,
-        route::{self, KeyTag},
+        self,
+        life::{self, finish::Finish},
+        route::{self, KeyTag, kind},
         schedule, settings,
     },
     executor,
     io::{
-        self,
-        event::{Kind, Selected, batch::Flow, net::accept},
+        event::{Selected, net::accept},
         fd::handles::Descriptor,
+        socket::{self, install::Install, option::Set},
     },
 };
 use dope_manifold::{
     app::env,
     network::listener::{self, handler},
 };
+use dope_net::tcp::Tcp;
 use dope_test::{
-    fibers::{Run, Wait},
     harness::{
         observe::VecCellExt as _,
         signals::{Gate, Progress as _},
     },
+    reclaim::Reports,
 };
-use o3::depot::capacity;
+use o3::{depot::capacity, mem::slot};
 
-pub mod accept_error;
 pub mod coupled;
 pub mod defer;
 pub mod egress;
@@ -35,14 +46,6 @@ pub mod pipeline;
 pub mod probes;
 pub mod terminal;
 pub mod trace;
-
-pub fn reached(outcome: Result<Wait, Run>, actual: u32, want: u32) {
-    assert_eq!(
-        outcome.expect("drive progress"),
-        Wait::Reached,
-        "{actual} of {want} hits"
-    );
-}
 
 #[derive(Default)]
 pub struct Trace {
@@ -69,7 +72,7 @@ impl Trace {
 pub enum CancelAt<'d> {
     Tuning,
     Send,
-    Retain(Cell<Option<Descriptor<'d>>>),
+    Retain(Cell<Option<(Flow, Result<Descriptor<'d>, accept::Failure>)>>),
 }
 
 #[pin_project::pin_project]
@@ -113,7 +116,10 @@ where
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<
+            'd,
+            impl event::Report<Event = crate::common::Reported>,
+        >,
     ) where
         'd: 'driver + 'turn,
     {
@@ -126,7 +132,7 @@ where
     fn shutdown(
         app: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) {
         executor::raw::App::shutdown(app.project().listener, turn, &mut *driver);
     }
@@ -143,7 +149,7 @@ where
         owner: Pin<&mut Self>,
         done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let accept = matches!(done.as_ref(), Kind::Accept(_));
@@ -155,14 +161,9 @@ where
         };
         let done = match (done.select(), &mut *this.at) {
             (Selected::Accept(member), CancelAt::Retain(slot)) if this.gate.hits() == 0 => {
-                let (_, flow, outcome) = accept::Completion::consume(member.into_slot());
-                assert_eq!(flow, Flow::More, "retain only a multishot prefix");
-                let accepted = match outcome {
-                    accept::Outcome::Accepted(accepted) => Ok(accepted.into_inner()),
-                    accept::Outcome::Failed(cause) => Err(cause),
-                }
-                .expect("first native accept");
-                slot.set(Some(accepted));
+                let (_, flow, outcome) = Entry::accepted(member.into_slot());
+                let accepted = outcome.map(slot::Occupied::into_inner);
+                slot.set(Some((flow, accepted)));
                 this.gate.hit();
                 return ControlFlow::Continue(());
             }
@@ -205,17 +206,20 @@ where
     fn finish(
         app: Pin<&mut Self>,
         install: life::Install<'_, 'd>,
-        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        finish: &mut Finish<'_, 'd, impl event::Report<Event = crate::common::Reported>>,
     ) {
         executor::raw::App::finish(app.project().listener, install, finish);
     }
 
     unsafe fn activate<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        target: route::Erased<'d, route::kind::Any>,
+        target: route::Erased<'d, kind::Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        driver: &'driver mut life::Lifecycle<
+            'd,
+            impl event::Report<Event = crate::common::Reported>,
+        >,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
@@ -226,17 +230,51 @@ where
 
 pub mod finish;
 
-pub struct ResourceReports<'a> {
-    pub(crate) reports: dope_test::reclaim::Reports<1>,
+pub struct Exhaustion<'a> {
+    pub(crate) reports: Reports<1>,
     pub(crate) failures: &'a Gate,
 }
 
-impl io::Report for ResourceReports<'_> {
-    fn report(&mut self, event: io::Reclaimed) {
-        if let io::Reclaimed::AcceptRoute { cause, .. } = &event {
-            assert!(cause.is_resource());
+impl event::Report for Exhaustion<'_> {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: crate::common::Reported) {
+        if matches!(&event, Reclaimed::AcceptRoute { .. }) {
             self.failures.hit();
         }
-        io::Report::report(&mut self.reports, event);
+        event::Report::report(&mut self.reports, event);
+    }
+}
+
+pub struct Native;
+
+impl dope_net::Transport for Native {
+    type Addr = SocketAddr;
+    type Prepared = socket::Inet;
+    type StreamConfig = <Tcp as dope_net::Transport>::StreamConfig;
+
+    fn options(config: Self::StreamConfig) -> Set {
+        <Tcp as dope_net::Transport>::options(config)
+    }
+}
+
+impl dope_net::Listen for Native {
+    type ListenerConfig = <Tcp as dope_net::Listen>::ListenerConfig;
+    type BoundListener = TcpListener;
+
+    fn bind<'d>(
+        driver: &mut driver::Local<'d>,
+        addr: &SocketAddr,
+        cap: socket::Backlog,
+        config: &Self::ListenerConfig,
+    ) -> Result<(Descriptor<'d>, SocketAddr), dope_net::BindingError> {
+        <Tcp as dope_net::Listen>::bind(driver, addr, cap, config)
+    }
+
+    fn adopt<'d>(
+        driver: &mut driver::Local<'d>,
+        bound: TcpListener,
+    ) -> Result<(Descriptor<'d>, SocketAddr), dope_net::BindingError> {
+        Install::adopt_stream(&mut *driver, bound.into()).map_err(dope_net::BindingError::Bootstrap)
     }
 }

@@ -2,7 +2,7 @@ use std::{mem::MaybeUninit, os::fd};
 
 use crate::{
     Errno,
-    io::file::{self, Opened},
+    io::file::{self, Opened, watch},
     kernel,
 };
 
@@ -29,10 +29,17 @@ pub(super) fn read_at<'a, S: kernel::raw::Source + ?Sized, E: From<Errno>>(
 }
 
 /// # Safety
-/// The live descriptor remains unchanged until stream drop.
-/// Returned names retain exclusive storage until their borrows end.
+/// Descriptors stay fixed until owner drop; names retain exclusive storage through borrowing.
+/// Watches retain registration; events borrow only admitted records.
 pub unsafe trait Directory: kernel::raw::Source {
     type Stream;
+    type Watch;
+    type Events<'a>: Iterator<Item = watch::Event<'a>>;
+
+    /// # Safety
+    /// Bytes contain complete initialized native records for this watch,
+    /// including nonzero event masks.
+    unsafe fn watch_events<'a>(watch: &Self::Watch, bytes: &'a [u8]) -> Self::Events<'a>;
 
     fn open_dir<E: From<Errno>>(path: &std::ffi::CStr) -> Result<Self::Stream, file::OpenError<E>>
     where

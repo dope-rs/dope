@@ -1,13 +1,20 @@
 pub mod common;
 
+use dope::core::executor::Build as _;
+
+use common::retry;
+
 use common::{
     peer, recovery,
-    runtime::pooled::{App, Peer},
+    runtime::{
+        self,
+        pooled::{App, Peer},
+    },
     suite::peers::tls,
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id, settings, storage},
+        driver::{route::Id, settings, storage},
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -54,7 +61,7 @@ fn slot_returns() {
         .max_pmtu(1200)
         .try_build()
         .expect("one-byte server flow");
-    let client_options = Options::builder()
+    let cli_opts = Options::builder()
         .params(params)
         .recv_parts(1)
         .local_uni(1)
@@ -65,7 +72,7 @@ fn slot_returns() {
     let large = Arena::try_new(1, 8192).expect("large packet arena");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let srv_plan = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        retry::BIND,
         identity,
         options,
         Config {
@@ -73,19 +80,19 @@ fn slot_returns() {
                 NonZero::<u64>::MIN.saturating_add(3_599_999_999_999),
                 NonZero::<u16>::MIN,
             ),
-            ..common::retry::ENDPOINT
+            ..retry::ENDPOINT
         },
     )
     .expect("server plan");
     let cli_plan = client::Plan::<1>::new(
-        common::retry::BIND,
+        retry::BIND,
         Config {
             outgoing_bytes_capacity: 4096,
             cid_rotation: cid::Rotation::from_nanos(
                 NonZero::<u64>::MIN.saturating_add(3_599_999_999_999),
                 NonZero::<u16>::MIN,
             ),
-            ..common::retry::ENDPOINT
+            ..retry::ENDPOINT
         },
     )
     .expect("client plan");
@@ -96,52 +103,49 @@ fn slot_returns() {
             Len::fixed::<2048>(),
         )))
         .expect("driver configuration");
-    let generation = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    let mut native = domain::Teardown::default();
-    let result = generation.run(
-        &mut native,
+    let output = source.run(
+        settings,
         storage::Value::new((arena, large)),
         (),
-        |(), loan, core| -> Result<usize, common::runtime::Error> {
+        &mut teardown,
+        |(), loan, core| -> Result<usize, runtime::Error> {
             let (arena, large) = loan.pinned().get_ref();
             let mut packet = large
                 .try_acquire(PAYLOAD.len())
                 .expect("oversized resident owner");
             packet.payload_mut().copy_from_slice(PAYLOAD);
-            let mut server_peer = Peer { handle: Ok(None) };
-            let mut client_peer = Peer { handle: Ok(None) };
+            let mut srv_peer = Peer { handle: Ok(None) };
+            let mut cli_peer = Peer { handle: Ok(None) };
             let (server, client, bound) = {
                 let driver = core.driver();
                 let bound: Bound<Span> = Duration::from_secs(2).into();
-                let server = srv_plan.bind(&mut server_peer, driver).expect("server");
-                let client = cli_plan.bind(&mut client_peer, driver).expect("client");
+                let server = srv_plan.bind(&mut srv_peer, driver).expect("server");
+                let client = cli_plan.bind(&mut cli_peer, driver).expect("client");
                 (server, client, bound)
             };
             let remote = server.local_addr();
-            let mut report = session::Completion::new();
-            let driven = core.with_quiesce(&mut report, App { server, client }, TIMEOUT, |app| {
-                let authority = tls::client(key).expect("client TLS");
+            let driven = session::Session::run_for(core, App { server, client }, TIMEOUT, |app| {
+                let auth = tls::client(key).expect("client TLS");
                 let handle = loop {
                     let mut turn = app.turn(bound)?;
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let (Ok(_), Ok(_)) = (
-                            &endpoints.server.handler().handle,
-                            &endpoints.client.handler().handle,
-                        ) else {
+                    if let Some((mut ends, step)) = turn.step() {
+                        let (Ok(_), Ok(_)) =
+                            (&ends.server.handler().handle, &ends.client.handler().handle)
+                        else {
                             return Ok(());
                         };
-                        let handle = endpoints
+                        let handle = ends
                             .client
-                            .connect_with(
+                            .connect(
                                 step.now(),
                                 remote,
-                                &authority,
-                                client_options,
+                                &auth,
+                                cli_opts,
                                 vec![0x42; dope_quic::runtime::routing::ENTROPY_LEN],
                             )
                             .expect("native client connection");
-                        drop(authority);
+                        drop(auth);
                         let _ = turn.finish()?;
                         break handle;
                     }
@@ -149,19 +153,18 @@ fn slot_returns() {
                 };
                 loop {
                     let mut turn = app.turn(bound)?;
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let (Ok(_), Ok(client_handle)) = (
-                            &endpoints.server.handler().handle,
-                            &endpoints.client.handler().handle,
-                        ) else {
+                    if let Some((mut ends, step)) = turn.step() {
+                        let (Ok(_), Ok(cli)) =
+                            (&ends.server.handler().handle, &ends.client.handler().handle)
+                        else {
                             return Ok(());
                         };
-                        if *client_handle == Some(handle) {
+                        if *cli == Some(handle) {
                             let pointer = packet.payload().as_ptr();
                             let Err(SendFailure::Admission(
                                 packet,
                                 Admission::Datagram(Error::Resident { required, maximum }),
-                            )) = endpoints.client.try_pooled(step.now(), handle, packet)
+                            )) = ends.client.try_pooled(step.now(), handle, packet)
                             else {
                                 panic!("resident admission");
                             };
@@ -177,16 +180,15 @@ fn slot_returns() {
                 }
                 let mut packet = loop {
                     let mut turn = app.turn(bound)?;
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let (Ok(_), Ok(_)) = (
-                            &endpoints.server.handler().handle,
-                            &endpoints.client.handler().handle,
-                        ) else {
+                    if let Some((mut ends, step)) = turn.step() {
+                        let (Ok(_), Ok(_)) =
+                            (&ends.server.handler().handle, &ends.client.handler().handle)
+                        else {
                             return Ok(());
                         };
                         let now = step.now();
-                        let data = endpoints.client.with_conn(now, handle, |connection| {
-                            let mut conn = connection.expect("one-byte receiver");
+                        let data = ends.client.with_conn(now, handle, |access| {
+                            let mut conn = access.expect("one-byte receiver");
                             let mut data = None;
                             while let Some(event) = conn.poll_event() {
                                 match event {
@@ -213,7 +215,7 @@ fn slot_returns() {
                             packet.payload_mut().copy_from_slice(PAYLOAD);
                             let pointer = packet.payload().as_ptr();
                             let Err(SendFailure::Full(packet)) =
-                                endpoints.client.try_pooled(now, handle, packet)
+                                ends.client.try_pooled(now, handle, packet)
                             else {
                                 panic!("pending receive credit");
                             };
@@ -228,16 +230,15 @@ fn slot_returns() {
                 };
                 loop {
                     let mut turn = app.turn(bound)?;
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let (Ok(_), Ok(_)) = (
-                            &endpoints.server.handler().handle,
-                            &endpoints.client.handler().handle,
-                        ) else {
+                    if let Some((mut ends, step)) = turn.step() {
+                        let (Ok(_), Ok(_)) =
+                            (&ends.server.handler().handle, &ends.client.handler().handle)
+                        else {
                             return Ok(());
                         };
                         let now = step.now();
-                        let ready = endpoints.client.with_conn(now, handle, |connection| {
-                            let mut conn = connection.expect("pooled retry connection");
+                        let ready = ends.client.with_conn(now, handle, |access| {
+                            let mut conn = access.expect("pooled retry connection");
                             match conn.poll_event() {
                                 Some(Item::Writable) => true,
                                 None => false,
@@ -245,7 +246,7 @@ fn slot_returns() {
                             }
                         });
                         if ready {
-                            match endpoints.client.try_pooled(now, handle, packet) {
+                            match ends.client.try_pooled(now, handle, packet) {
                                 Ok(()) => {
                                     assert_eq!(arena.available(), 0);
                                     let _ = turn.finish()?;
@@ -260,17 +261,16 @@ fn slot_returns() {
                 }
                 loop {
                     let mut turn = app.turn(bound)?;
-                    if let Some((mut endpoints, step)) = turn.step() {
-                        let (Ok(server_handle), Ok(_)) = (
-                            &endpoints.server.handler().handle,
-                            &endpoints.client.handler().handle,
-                        ) else {
+                    if let Some((mut ends, step)) = turn.step() {
+                        let (Ok(srv), Ok(_)) =
+                            (&ends.server.handler().handle, &ends.client.handler().handle)
+                        else {
                             return Ok(());
                         };
                         let now = step.now();
-                        let handle = (*server_handle).expect("stream sender");
-                        let data = endpoints.server.with_conn(now, handle, |connection| {
-                            connection.expect("datagram receiver").recv_datagram()
+                        let handle = (*srv).expect("stream sender");
+                        let data = ends.server.with_conn(now, handle, |access| {
+                            access.expect("datagram receiver").recv_datagram()
                         });
                         if let Some(data) = data {
                             assert_eq!(data, PAYLOAD);
@@ -283,23 +283,19 @@ fn slot_returns() {
                 stop.fire().expect("shutdown");
                 app.run(TIMEOUT).map(|_| ())
             });
-            let _ = server_peer.handle?;
-            let _ = client_peer.handle?;
+            let _ = srv_peer.handle?;
+            let _ = cli_peer.handle?;
             driven
                 .expect("session completion")
                 .expect("application completion");
             assert_eq!(large.available(), 1);
             Ok(arena.available())
         },
-        &mut teardown,
+        |native| native.expect("driver retirement"),
     );
-    let output = result
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
     teardown
         .verify()
         .expect("both endpoint receives retire exactly once");
-    let free = *output.as_ref().expect("pooled observer callbacks");
+    let free = output.expect("pooled observer callbacks");
     assert_eq!(free, 1);
 }

@@ -1,13 +1,12 @@
+use dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
-
-use common::manifold::listener::reached;
 
 use std::{cell::Cell, env::consts, rc::Rc, time::Duration};
 
 use common::{
     manifold::listener::{
-        Cancel, CancelAt, ResourceReports, Trace,
+        Cancel, CancelAt, Exhaustion, Trace,
         probes::{Allocation, Opening, Runtime, Wire},
         trace::{self, Active, App, Connect, One, Turns},
     },
@@ -66,7 +65,9 @@ fn readiness_activates() {
                 |case| {
                     let peer = (Peer::at(case.inspect().local_addr()).try_connect())
                         .expect("connect acceptance peer");
-                    reached(fibers::TEST.try_wait(case, &gate, 1), gate.hits(), 1);
+                    fibers::TEST
+                        .try_wait(case, &gate, 1)
+                        .expect("drive progress");
                     assert_eq!(hits.get(), 1);
                     assert!(
                         matches!(peer.peer_addr(), Ok(addr) if addr == case.inspect().local_addr())
@@ -112,12 +113,8 @@ fn accepts_once() {
                 |case| {
                     let peer = (Peer::at(case.inspect().local_addr()).try_connect())
                         .expect("connect acceptance peer");
-                    reached(
-                        fibers::TEST.try_wait(case, &gate, 1),
-                        gate.hits(),
-                        1,
-                    );
-    
+                    fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
+
                     assert_eq!(trace.accepted.get(), 1, "accept must fire exactly once");
                     assert!(
                         matches!(peer.peer_addr(), Ok(addr) if addr == case.inspect().local_addr())
@@ -184,11 +181,9 @@ fn shutdown_cancels_tuning() {
                 Duration::from_secs(2),
                 |mut host| {
                     let peer = (TcpStream::connect(addr)).expect("connect cancellation peer");
-                    reached(
-                        fibers::TEST.try_wait(&mut host, &tuning, 1),
-                        tuning.hits(),
-                        1,
-                    );
+                    fibers::TEST
+                        .try_wait(&mut host, &tuning, 1)
+                        .expect("drive progress");
                     assert!(matches!(peer.peer_addr(), Ok(observed) if observed == addr));
                 },
             );
@@ -229,7 +224,7 @@ fn recovers_exhaustion() {
     let accepted = Gate::new();
     let app = Rc::new(trace::Trace::default());
 
-    let mut report = ResourceReports {
+    let mut report = Exhaustion {
         reports,
         failures: &failures,
     };
@@ -296,7 +291,9 @@ fn recovers_exhaustion() {
                             CancelAt::Retain(slot) => slot.take(),
                             _ => None,
                         };
-                        assert!(slot.is_some(), "release the exact accepted slot");
+                        let (flow, accepted) = slot.expect("retain the exact accepted slot");
+                        assert_eq!(flow, Flow::More, "retain only a multishot prefix");
+                        drop(accepted.expect("first native accept"));
                     }
                     peers.push(Peer::at(addr).try_connect().expect("recovery peer"));
                     let due = start
@@ -313,7 +310,14 @@ fn recovers_exhaustion() {
         |native| native.expect("native lifecycle"),
     );
 
-    assert_eq!(report.reports.events().expect("reclaimed events").len(), 2);
+    let events = report.reports.events().expect("reclaimed events");
+    assert_eq!(events.len(), 2);
+    assert!(
+        events.iter().all(|event| {
+            matches!(event, Reclaimed::AcceptRoute { cause, .. } if cause.is_resource())
+        }),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -340,19 +344,21 @@ fn ip_release_keeps_peers() {
                         .local_addr()
                         .connect_n(2)
                         .expect("fill IP quota");
-                    reached(fibers::TEST.try_wait(case, &gate, 2), gate.hits(), 2);
+                    fibers::TEST
+                        .try_wait(case, &gate, 2)
+                        .expect("drive progress");
                     peers.truncate(1);
-                    reached(
-                        fibers::TEST.try_wait(case, &trace.closed, 1),
-                        trace.closed.hits(),
-                        1,
-                    );
+                    fibers::TEST
+                        .try_wait(case, &trace.closed, 1)
+                        .expect("drive progress");
                     peers.push(
                         Peer::at(case.inspect().local_addr())
                             .try_connect()
                             .expect("replace one peer"),
                     );
-                    reached(fibers::TEST.try_wait(case, &gate, 3), gate.hits(), 3);
+                    fibers::TEST
+                        .try_wait(case, &gate, 3)
+                        .expect("drive progress");
                     peers.push(
                         Peer::at(case.inspect().local_addr())
                             .try_connect()
@@ -365,28 +371,26 @@ fn ip_release_keeps_peers() {
                         "the surviving peer still occupies quota"
                     );
                     peers.clear();
-                    reached(
-                        fibers::TEST.try_wait(case, &trace.closed, 3),
-                        trace.closed.hits(),
-                        3,
-                    );
+                    fibers::TEST
+                        .try_wait(case, &trace.closed, 3)
+                        .expect("drive progress");
                     let mut peers = case
                         .inspect()
                         .local_addr()
                         .connect_n(2)
                         .expect("reuse the retired IP entry");
-                    reached(fibers::TEST.try_wait(case, &gate, 5), gate.hits(), 5);
+                    fibers::TEST
+                        .try_wait(case, &gate, 5)
+                        .expect("drive progress");
                     assert_eq!(
                         trace.accepted.get(),
                         5,
                         "last release retires the exact IP entry"
                     );
                     peers.clear();
-                    reached(
-                        fibers::TEST.try_wait(case, &trace.closed, 5),
-                        trace.closed.hits(),
-                        5,
-                    );
+                    fibers::TEST
+                        .try_wait(case, &trace.closed, 5)
+                        .expect("drive progress");
                 },
                 |native| {
                     native
@@ -423,7 +427,9 @@ fn admission_ignores_timing() {
                 |case| {
                     let mut peers =
                         (case.inspect().local_addr().connect_n(2)).expect("connect quota peers");
-                    reached(fibers::TEST.try_wait(case, &gate, 1), gate.hits(), 1);
+                    fibers::TEST
+                        .try_wait(case, &gate, 1)
+                        .expect("drive progress");
                     assert!(case.drive(Turns(64)).is_ok());
                     assert_eq!(trace.accepted.get(), 1);
                     peers.clear();
@@ -466,10 +472,14 @@ fn wire_failure_releases_ip() {
                         let addr = case.inspect().local_addr();
                         let first =
                             (Peer::at(addr).try_connect()).expect("connect first admission peer");
-                        reached(fibers::TEST.try_wait(case, &failed, 1), failed.hits(), 1);
+                        fibers::TEST
+                            .try_wait(case, &failed, 1)
+                            .expect("drive progress");
                         let second =
                             (Peer::at(addr).try_connect()).expect("connect second admission peer");
-                        reached(fibers::TEST.try_wait(case, &gate, 1), gate.hits(), 1);
+                        fibers::TEST
+                            .try_wait(case, &gate, 1)
+                            .expect("drive progress");
                         assert!(matches!(first.peer_addr(), Ok(observed) if observed == addr));
                         assert!(matches!(second.peer_addr(), Ok(observed) if observed == addr));
                     }
@@ -520,11 +530,17 @@ fn alloc_error_releases_ip() {
                         let addr = case.inspect().local_addr();
                         let first =
                             (Peer::at(addr).try_connect()).expect("connect first admission peer");
-                        reached(fibers::TEST.try_wait(case, &failed, 1), failed.hits(), 1);
+                        fibers::TEST
+                            .try_wait(case, &failed, 1)
+                            .expect("drive progress");
                         let second =
                             (Peer::at(addr).try_connect()).expect("connect second admission peer");
-                        reached(fibers::TEST.try_wait(case, &gate, 1), gate.hits(), 1);
-                        reached(fibers::TEST.try_wait(case, &closed, 1), closed.hits(), 1);
+                        fibers::TEST
+                            .try_wait(case, &gate, 1)
+                            .expect("drive progress");
+                        fibers::TEST
+                            .try_wait(case, &closed, 1)
+                            .expect("drive progress");
                         assert!(matches!(first.peer_addr(), Ok(observed) if observed == addr));
                         assert!(matches!(second.peer_addr(), Ok(observed) if observed == addr));
                     }

@@ -10,7 +10,7 @@ use dope_sys::io::socket::route::{
     install::{Error, Operation},
 };
 
-use crate::Uring;
+use crate::Backend;
 
 mod program;
 
@@ -36,7 +36,7 @@ impl Attach for Installer<'_> {
     }
 }
 
-impl Source for Uring {
+impl Source for Backend {
     type Storage = [libc::sock_filter; program::MAX];
     type Install<'a> = Installer<'a>;
     type Ready = ();
@@ -85,6 +85,6 @@ fn attach(
         )
     };
     // SAFETY: setsockopt returned zero or -1; errno has not been changed.
-    unsafe { dope_sys::kernel::raw::Status::new(result).try_zero::<Uring, dope_sys::Errno>() }
+    unsafe { dope_sys::kernel::raw::Status::new(result).try_zero::<Backend, dope_sys::Errno>() }
         .map_err(|errno| Error { operation, errno })
 }

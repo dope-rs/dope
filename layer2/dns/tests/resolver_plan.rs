@@ -6,7 +6,7 @@ use dope::core::driver::{route, settings};
 use dope::core::driver::settings::errors::Claim;
 use dope::manifold;
 use dope::manifold::timing::Balanced;
-use dope::manifold::network::connection::egress;
+use dope::manifold::network::conn::egress;
 use dope_dns::{config, topology};
 
 #[test]

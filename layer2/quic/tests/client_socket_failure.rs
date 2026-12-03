@@ -10,7 +10,7 @@ use common::{
 use dope::{
     core::{
         Errno,
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -26,31 +26,30 @@ use dope_quic::{
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
-fn reports_native_send_failure() {
+fn reports_send_failure() {
     let (_, public) = peer::raw(0x2d).expect("raw identity");
-    let destination = net::SocketAddr::from((net::Ipv6Addr::LOCALHOST, 9));
+    let dest = net::SocketAddr::from((net::Ipv6Addr::LOCALHOST, 9));
     let native = net::UdpSocket::bind(BIND)
         .expect("IPv4 error oracle")
-        .send_to(b"family", destination)
-        .expect_err("IPv4 socket cannot send to IPv6");
+        .send_to(b"family", dest)
+        .err()
+        .expect("IPv4 socket cannot send to IPv6");
     let expected = Errno::try_from(native.raw_os_error().expect("native error code"))
         .expect("native address-family error");
     let plan = Plan::<1>::new(BIND, ENDPOINT).expect("IPv4 client endpoint");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(8, plan.as_ref()).expect("driver claims"),
     );
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
                 let mut events = socket::Events {
-                    destination,
+                    destination: dest,
                     expected,
                     settled: 0,
                     error: None,
@@ -61,7 +60,7 @@ fn reports_native_send_failure() {
                     let bound: Bound<Span> = Duration::from_secs(2).into();
                     let client = build::Builder::owned(
                         vec![client::EndpointSpec {
-                            addr: destination,
+                            addr: dest,
                             authority: tls::client(public).expect("TLS authority"),
                         }],
                         Options::default(),
@@ -76,8 +75,7 @@ fn reports_native_send_failure() {
                     .expect("bound client");
                     (client, bound)
                 };
-                let mut report = session::Completion::new();
-                let outcome = core.with_quiesce(&mut report, client, TIMEOUT, |app| {
+                let outcome = session::Session::run_for(core, client, TIMEOUT, |app| {
                     loop {
                         let mut turn = app.turn(bound)?;
                         if let Some((client, _)) = turn.step() {

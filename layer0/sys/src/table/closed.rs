@@ -15,6 +15,3 @@ pub struct Completed<S, M, F> {
     pub reactor: Result<(), F>,
 }
 
-/// The native retirement command now owns one submitted queue cell.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Submitted;

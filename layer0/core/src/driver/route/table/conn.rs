@@ -14,7 +14,9 @@ impl Capacity {
         const { assert!(COUNT > 0 && COUNT <= route::SLOT_MASK as usize, "capacity") };
         // SAFETY: the const bound keeps the count in 1..=SLOT_MASK.
         Self(unsafe {
-            bounded::raw::NonZeroU32::from_proven(num::NonZero::<u32>::MIN.saturating_add(COUNT as u32 - 1))
+            bounded::raw::NonZeroU32::from_proven(
+                num::NonZero::<u32>::MIN.saturating_add(COUNT as u32 - 1),
+            )
         })
     }
 

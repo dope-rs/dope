@@ -267,7 +267,7 @@ fn reuses_opaque_peer_cid() {
                             assert!(view.params().is_some());
                             handle
                         } else {
-                            endpoint.connect_with(
+                            endpoint.connect(
                                 now, srv_addr, &auth, options, packet::CID.to_vec(),
                             ).expect("original Plain connection")
                         };

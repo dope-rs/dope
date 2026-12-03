@@ -1,34 +1,27 @@
 use std::{cell::Cell, convert::Infallible, rc::Rc};
 
-use dope_core::{
-    driver::{self, route::KeyTag, schedule::ready},
-};
+use dope_core::driver::{self, route::KeyTag, schedule::ready};
 use dope_manifold::{
     app::receive,
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
         attempt,
         close::{self, Directive, Reason},
-        conn, open as opening,
+        conn,
+        open::Exhaustion,
         session::{self, response::work},
     },
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
 };
-use o3::{
-    base::cell::region,
-    buffer::{resident, storage::Shared},
-};
+use dope_net::link::egress::data::Inline;
+use o3::{base::cell::region, buffer::resident, mem::slot};
 
-use dope_manifold::network::connection::egress::reserve::exact;
+use dope_manifold::network::conn::egress::reserve::exact;
 use dope_test::harness::signals::LocalGateRef;
 
 use crate::common::{
     contract::codec,
-    manifold::client::{
-        Report,
-        error::{self, Error::Send},
-        send::{Error, load},
-    },
+    manifold::client::{self, Error::Send, Report, send::Error},
 };
 
 pub const MAX: usize = 1;
@@ -48,7 +41,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Reject<'_> 
     type Failure = Observed;
     type Receipt = ();
     type Requests = request::Enabled;
-    type Send = Shared;
+    type Send = Inline<2>;
 
     fn flush(
         &mut self,
@@ -56,7 +49,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Reject<'_> 
         _: &mut (),
         _: &conn::Closing,
         _: ready::Target<'d>,
-        sink: egress::Queue<'_, 'd, Shared>,
+        sink: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
         _: session::Input,
         _: &W::Connection<'w, KeyTag<0>>,
@@ -81,7 +74,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Reject<'_> 
 
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Shared>,
+        payload: slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -95,10 +88,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Reject<'_> 
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(client::Error::Receive(error));
     }
 
     fn quarantine(
@@ -137,7 +130,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Reject<'_> {
         _: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         self.pending.set(true);
@@ -148,20 +141,27 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Requests<'w, 'd, W> for Reject<'_> {
     fn drain(
         &self,
         _: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        requests: &mut request::Requests<'_, '_, 'd, Shared, KeyTag<0>>,
+        requests: &mut request::Requests<'_, '_, 'd, Self::Send, KeyTag<0>>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
-        if !self.pending.get() {
+        if !self.pending.replace(false) {
             return;
         }
-        let value = load(b"xx");
+        let value = match egress::NonEmpty::try_new(Inline::<2>::from(*b"xx")) {
+            Ok(value) => value,
+            Err(cause) => {
+                self.audit
+                    .faults
+                    .record(client::Error::Enqueue((*cause.error()).into()));
+                return;
+            }
+        };
         let outcome = match requests.admit(value) {
             Ok(request::Admission::Rejected(rejected)) => Ok(rejected),
             Ok(request::Admission::Ready(_)) => Err(Error::AdmissionReady),
             Err(_) => Err(Error::AdmissionExhausted),
             Ok(request::Admission::Saturated(_)) => Err(Error::AdmissionSaturated),
         };
-        self.pending.set(false);
         let rejected = match outcome {
             Ok(rejected) => rejected,
             Err(cause) => {
@@ -176,7 +176,6 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Requests<'w, 'd, W> for Reject<'_> {
                 .faults
                 .record(Send(Error::Bytes(payload.as_ref().to_vec())));
         }
-        drop(payload);
         if !matches!(cause, exact::Failure::Lane { .. }) {
             self.audit
                 .faults
@@ -202,7 +201,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Reject<'_> {
         work: &mut A,
         _: &conn::Closing,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !input.next(work, false)? {
@@ -221,7 +220,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Reject<'_> {
         work: &mut A,
         close: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !input.admit(work) {
@@ -242,7 +241,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Reject<'_> {
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -250,9 +249,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Reject<'_> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: opening::Exhaustion,
+        cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }

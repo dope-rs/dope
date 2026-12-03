@@ -1,262 +1,370 @@
-use std::{marker::PhantomData, net, ops, pin};
+use dope_core::dope_sys::io::reactor::event::{Entry, Item, Report, Retryable, kind::Recv};
+use std::{marker::PhantomData, net, ops::ControlFlow, pin, task::Poll};
 
 use dope_core::{
-    driver,
     driver::{
+        self,
         life::{self, finish},
-        retained::flight,
-        route,
-        route::{Identity, kind},
-        schedule,
-        schedule::{app, maint, ready},
+        receive, result,
+        retained::{arm, flight},
+        route::{self, Identity},
+        schedule::{self, app, ready},
     },
-    io::{self, datagram, datagram::source, event, fd::handles, recv},
+    io::{
+        datagram::{Decoded, ReceiveError},
+        event,
+        fd::handles,
+        transfer::{self, Length as _},
+    },
 };
-use o3::{
-    base::cell::region,
-    buffer::{self, pool},
-};
-use send::owners;
+use o3::base::cell::region;
 
-use crate::network::datagram::{Rejected, packet, send};
+use crate::network::datagram::packet;
 
-mod priority;
-pub(in crate::network::datagram) mod receive;
-mod retire;
-pub use priority::Step;
-pub use receive::Receive;
-pub use retire::Drain;
-pub(in crate::network::datagram) mod sender;
+mod drain;
+pub mod raw;
+mod sender;
+mod step;
 
-#[pin_project::pin_project(!Unpin, PinnedDrop)]
-pub struct Socket<'d, ID: Identity, B = pool::Cursor, M: send::Mode = send::Plain> {
-    #[pin]
-    pub(in crate::network::datagram) receive: receive::Receive<'d, ID>,
-    pub(in crate::network::datagram) recv_flights:
-        flight::Slots<'d, <ID as route::Materialize<kind::Recv>>::With>,
-    pub(in crate::network::datagram) sender: sender::Sender<'d, ID, B, M>,
-    pub(in crate::network::datagram) binding: route::lease::Owner<'d, ID, handles::Datagram<'d>>,
-    pub(in crate::network::datagram) bound_addr: net::SocketAddr,
-    pub(in crate::network::datagram) priority: Step,
+pub use drain::Drain;
+pub use sender::Sender;
+pub use step::Step;
+
+/// Packet delivery begins only after the mutable receive-state loan has ended.
+type Received<'turn, 'd> =
+    Option<Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>>;
+
+#[pin_project::pin_project]
+pub struct Receive<'d, ID: Identity> {
+    arm: arm::State<'d, <ID as route::Materialize<Recv>>::With>,
+    ready: ready::Handle<'d>,
+    retry: Option<receive::Attempt<'d>>,
 }
 
-#[pin_project::pinned_drop]
-impl<ID: Identity, B, M: send::Mode> PinnedDrop for Socket<'_, ID, B, M> {
-    fn drop(self: pin::Pin<&mut Self>) {
-        let this = self.as_ref().get_ref();
-        this.binding.advance_to(this.sender.next_generation());
-    }
+pub trait Complete<'event, 'd, ID: Identity>: Sized {
+    fn complete<const EOF: bool>(
+        self,
+        receive: pin::Pin<&mut Receive<'d, ID>>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>>;
 }
 
-impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Segmented> Socket<'d, ID, B, M> {
-    pub fn queue_to<P>(
-        self: pin::Pin<&mut Self>,
-        data: P,
-        addr: M::Address,
-    ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
-    where
-        P: buffer::Residency + buffer::raw::Source + o3::mem::raw::Convert<B>,
-    {
-        self.project()
-            .sender
-            .buffer(data, M::address(&addr), M::control(addr, None))
-    }
-
-    /// Queues an admitted datagram owner, returning the same proof on rejection.
-    /// The conversion only removes an ownership wrapper after queue admission.
-    pub fn queue_payload<P, T>(
-        self: pin::Pin<&mut Self>,
-        data: P,
-        addr: M::Address,
-    ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
-    where
-        P: buffer::Residency + o3::mem::raw::Convert<datagram::Payload<T>>,
-        T: o3::mem::raw::Convert<B>,
-    {
-        self.project().sender.payload(data, addr)
-    }
-}
-
-impl<'d, ID: Identity, M: send::Segmented> Socket<'d, ID, recv::Lease<'d>, M> {
-    pub fn queue_packet<'turn>(
-        self: pin::Pin<&mut Self>,
-        packet: packet::Packet<'turn, 'd>,
-        addr: M::Address,
-    ) -> Result<(), Rejected<packet::Packet<'turn, 'd>>> {
-        self.project()
-            .sender
-            .try_receive(
-                packet.into_lease(),
-                M::address(&addr),
-                M::control(addr, None),
-            )
-            .map_err(|rejected| {
-                let (value, cause) = rejected.into_parts();
-                Rejected::new(packet::Packet::new(value), cause)
-            })
-    }
-}
-
-impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source>
-    Socket<'d, ID, B, send::Sourced>
-{
-    /// Queues bytes using the source and peer selected together during setup.
-    pub fn queue(
-        self: pin::Pin<&mut Self>,
-        data: B,
-        source: source::Source,
-    ) -> Result<(), Rejected<B>> {
-        self.project()
-            .sender
-            .buffer(data, source.peer(), source.control())?;
-        Ok(())
-    }
-}
-
-impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Socket<'d, ID, B, M> {
-    pub fn retainer(self: pin::Pin<&Self>) -> packet::Retainer<'d> {
-        self.get_ref().receive.retainer()
-    }
-
-    pub fn wake_target(self: pin::Pin<&Self>) -> ready::Target<'d> {
-        self.get_ref().receive.wake_target()
-    }
-
-    pub fn local_addr(&self) -> net::SocketAddr {
-        self.bound_addr
-    }
-
-    pub fn residency(&self) -> Option<datagram::Residency> {
-        self.receive.residency()
-    }
-
-    pub fn receive(self: pin::Pin<&mut Self>) -> pin::Pin<&mut Receive<'d, ID>> {
-        self.project().receive
-    }
-
-    pub fn release<'event>(
-        self: pin::Pin<&mut Self>,
-        member: event::Member<'event, 'd, event::net::send::Owned<'d>, PhantomData<ID>>,
-    ) -> ops::ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>> {
-        match self.project().sender.complete(member) {
-            Ok(_) => ops::ControlFlow::Continue(()),
-            Err(member) => ops::ControlFlow::Break(member.dispatch()),
+impl<'d, ID: Identity> Receive<'d, ID> {
+    pub(in crate::network::datagram) fn new(
+        target: route::Target<'d, <ID as route::Materialize<Recv>>::With>,
+        fd: &handles::Datagram<'d>,
+    ) -> Self {
+        let ready = fd.ready_handle();
+        ready.set_target(target.dispatch());
+        Self {
+            arm: arm::State::new(target),
+            ready,
+            retry: None,
         }
     }
 
-    pub fn progress(
+    pub(in crate::network::datagram) fn arm<'turn>(
+        self: pin::Pin<&mut Self>,
+        fd: &handles::Datagram<'d>,
+        flights: &flight::raw::Slots<'d, <ID as route::Materialize<Recv>>::With>,
+        work: app::Work<'turn, 'd>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<(), result::SubmitError> {
+        let this = self.project();
+        let arm = this.arm;
+        let Some(lease) = work.lease() else {
+            return Ok(());
+        };
+        let arming = if this.retry.is_some() {
+            arm.begin_retry()
+        } else {
+            arm.begin()
+        };
+        let Some(arming) = arming else { return Ok(()) };
+        let retry = this.retry.take();
+        let sent = arming.recv(driver, flights, fd);
+        let result = match sent {
+            arm::Submission::Armed => {
+                if let Some(retry) = retry {
+                    retry.commit();
+                }
+                Ok(())
+            }
+            arm::Submission::Deferred => {
+                *this.retry = retry;
+                Ok(())
+            }
+            arm::Submission::Failed(error) => {
+                receive::Registration::clear(this.ready.target());
+                drop(retry);
+                Err(error)
+            }
+        };
+        let _permit = lease.commit();
+        result
+    }
+
+    fn control<'event, T>(
+        self: pin::Pin<&mut Self>,
+        member: event::Member<
+            'event,
+            'd,
+            Entry<flight::Complete<'d>, Recv, Item<T>>,
+            PhantomData<ID>,
+        >,
+        result: Result<transfer::Len, dope_core::Errno>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+        let this = self.project();
+        let done = member.get();
+        let target = done.token();
+        let flow = done.flow();
+        match this.arm.complete(target, flow) {
+            arm::Disposition::Discard => return ControlFlow::Break(member.dispatch()),
+            arm::Disposition::Probe => Self::settle(this.arm, this.ready.target()),
+            arm::Disposition::Deliver | arm::Disposition::Retiring => {}
+        }
+        drop(member);
+        driver.received(target, flow, result);
+        ControlFlow::Continue(None)
+    }
+
+    fn settle(
+        arm: &mut arm::State<'d, <ID as route::Materialize<Recv>>::With>,
+        target: ready::Target<'d>,
+    ) {
+        receive::Registration::clear(target);
+        arm.settle_probe();
+    }
+
+    pub(in crate::network::datagram) fn is_live(&self) -> bool {
+        self.arm.is_live()
+    }
+
+    pub(in crate::network::datagram) fn progress(
         &self,
         region: &region::Token<region::Identity<'d>>,
-        mut state: Option<&mut schedule::Waits<'d>>,
-    ) -> ops::ControlFlow<()> {
-        self.sender.progress(region, state.as_deref_mut())?;
-        self.receive.progress(region, state)
-    }
-
-    pub fn is_accepting(&self) -> bool {
-        self.sender.is_accepting()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.sender.is_empty()
-    }
-
-    pub fn steps(self: pin::Pin<&mut Self>, work: app::Work<'_, 'd>) -> [Step; 3] {
-        let this = self.project();
-        let first = *this.priority;
-        if work.remaining() != 0 {
-            *this.priority = first.next();
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        if self.arm.progress()?
+            && let Some(waits) = state
+        {
+            waits.event(region.proof());
         }
-        [first, first.next(), first.next().next()]
+        ControlFlow::Continue(())
     }
 
-    /// # Safety
-    /// Retain this exact installed socket until terminal completion or native quiescence.
-    pub unsafe fn arm(
-        mut self: pin::Pin<&mut Self>,
-        work: app::Work<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<(), driver::result::SubmitError> {
-        let this = self.as_mut().project();
-        let result = this
-            .receive
-            .arm(this.binding, this.recv_flights, work, driver.context());
-        if let Err(error) = result {
-            self.fail(error, &mut *driver);
-        }
-        result
-    }
-
-    /// # Safety
-    /// Retain this exact installed socket and its submitted storage through completion or quiescence.
-    pub unsafe fn send(
-        mut self: pin::Pin<&mut Self>,
-        work: app::Work<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<Option<send::Transfer<'d, ID>>, driver::result::SubmitError> {
-        let this = self.as_mut().project();
-        let result = this.sender.send(this.binding, work, driver.context());
-        if let Err(error) = result {
-            self.fail(error, &mut *driver);
-        }
-        result
-    }
-
-    fn fail(
+    pub(in crate::network::datagram) fn stop(
         self: pin::Pin<&mut Self>,
-        error: driver::result::SubmitError,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let this = self.project();
-        this.sender.fail(error);
-        this.receive.stop(&mut *driver);
+        let target = this.ready.target();
+        receive::Registration::clear(target);
+        *this.retry = None;
+        this.arm.stop(&mut *driver);
     }
 
-    pub fn stop(self: pin::Pin<&mut Self>, driver: &mut life::Lifecycle<'d, impl io::Report>) {
+    pub fn resume(self: pin::Pin<&mut Self>) {
         let this = self.project();
-        this.sender.stop();
-        this.receive.stop(&mut *driver);
+        let target = this.ready.target();
+        match receive::Registration::try_acquire(target) {
+            Ok(reg) => match reg.resume() {
+                Ok(Poll::Ready(retry)) => {
+                    if this.retry.is_none() && this.arm.try_resume() == arm::Resume::Resumed {
+                        *this.retry = Some(retry);
+                    }
+                }
+                Ok(Poll::Pending) => (),
+                Err(receive::Stale) => {
+                    this.arm.resume();
+                }
+            },
+            Err(receive::Absent) => this.arm.resume(),
+        }
     }
 
     pub fn retry_stop(
         self: pin::Pin<&mut Self>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        self.project().receive.retry_stop(&mut *driver);
+        self.project().arm.stop(&mut *driver);
     }
 
-    pub fn resume(self: pin::Pin<&mut Self>) {
-        self.project().receive.resume();
-    }
-
-    pub fn retire_drop(
+    pub fn finish(
         self: pin::Pin<&mut Self>,
-        work: maint::Work<'_, 'd>,
-    ) -> Option<send::Outcome> {
-        let (_, outcome, payload) = self.project().sender.retire(work)?;
-        drop(payload);
-        Some(outcome)
-    }
-
-    pub fn finish_sends<'turn>(
-        self: pin::Pin<&'turn mut Self>,
-        proof: &finish::Finish<'_, 'd, impl io::Report>,
-    ) -> Drain<'turn, 'd, ID, B, M> {
-        self.project().sender.finish(proof)
-    }
-
-    pub fn finish_receive(
-        self: pin::Pin<&mut Self>,
-        proof: &mut finish::Finish<'_, 'd, impl io::Report>,
+        proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
-        self.project().receive.finish(proof);
+        let this = self.project();
+        let target = this.ready.target();
+        receive::Registration::clear(target);
+        *this.retry = None;
+        this.arm.finish(proof);
     }
 }
 
-const _: () = assert!(
-    size_of::<route::lease::Owner<'static, route::KeyTag<0>, handles::Datagram<'static>>>()
-        == size_of::<(
-            route::lease::Owner<'static, route::KeyTag<0>>,
-            handles::Datagram<'static>
-        )>()
-);
+impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
+    for event::Member<
+        'event,
+        'd,
+        Entry<flight::Complete<'d>, Recv, Item<crate::Received<'d>>>,
+        PhantomData<ID>,
+    >
+{
+    fn complete<const EOF: bool>(
+        self,
+        receive: pin::Pin<&mut Receive<'d, ID>>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+        let this = receive.project();
+        'delivery: {
+            let done = self.get();
+            match this.arm.complete(done.token(), done.flow()) {
+                arm::Disposition::Discard => return ControlFlow::Break(self.dispatch()),
+                arm::Disposition::Retiring => break 'delivery,
+                arm::Disposition::Deliver => {}
+                arm::Disposition::Probe => {
+                    let target = this.ready.target();
+                    match receive::Registration::try_acquire(target) {
+                        Ok(reg) => {
+                            if let Err(receive::Stale) = reg.cancel() {
+                                this.arm.settle_probe();
+                                break 'delivery;
+                            }
+                            this.arm.settle_probe();
+                        }
+                        Err(receive::Absent) => this.arm.settle_probe(),
+                    }
+                }
+            }
+            let (_, _, buffer) = self.consume();
+            return ControlFlow::Continue(Some(match Decoded::decode(buffer.into_inner()) {
+                Decoded::Packet { source, payload } => Ok((source, packet::Packet::new(payload))),
+                Decoded::Address { error, .. } => Err(ReceiveError::Address(error)),
+                Decoded::Rejected(failed) => Err(ReceiveError::Rejected(failed.discard())),
+                Decoded::Truncated(failed) => Err(ReceiveError::Truncated(failed.discard())),
+            }));
+        }
+        let (target, flow, buffer) = self.consume();
+        let result = Ok(buffer.len());
+        drop(buffer);
+        driver.received(target, flow, result);
+        ControlFlow::Continue(None)
+    }
+}
+
+impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
+    for event::Member<
+        'event,
+        'd,
+        Entry<flight::Complete<'d>, Recv, Item<receive::Exhausted<'d>>>,
+        PhantomData<ID>,
+    >
+{
+    fn complete<const EOF: bool>(
+        self,
+        receive: pin::Pin<&mut Receive<'d, ID>>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+        let this = receive.project();
+        let pending = 'registration: {
+            let done = self.get();
+            match this.arm.complete(done.token(), done.flow()) {
+                arm::Disposition::Discard => return ControlFlow::Break(self.dispatch()),
+                arm::Disposition::Retiring => break 'registration self,
+                arm::Disposition::Deliver | arm::Disposition::Probe => {}
+            }
+            let reg = match receive::Registration::try_acquire(this.ready.target()) {
+                Ok(reg) => reg,
+                Err(receive::Absent) => break 'registration self,
+            };
+            let retry = match self.register(reg) {
+                Ok(retry) => retry,
+                Err((member, receive::Stale)) => break 'registration member,
+            };
+            match retry {
+                Poll::Ready(retry) => {
+                    if this.retry.is_none() {
+                        *this.retry = Some(retry);
+                    }
+                }
+                Poll::Pending => this.arm.wait(),
+            }
+            return ControlFlow::Continue(None);
+        };
+        let done = pending.get();
+        let target = done.token();
+        let flow = done.flow();
+        drop(pending);
+        driver.received(target, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
+        ControlFlow::Continue(None)
+    }
+}
+
+impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
+    for event::Member<
+        'event,
+        'd,
+        Entry<flight::Complete<'d>, Recv, Item<dope_core::Errno>>,
+        PhantomData<ID>,
+    >
+{
+    fn complete<const EOF: bool>(
+        self,
+        receive: pin::Pin<&mut Receive<'d, ID>>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+        let this = receive.project();
+        let done = self.get();
+        match this.arm.complete(done.token(), done.flow()) {
+            arm::Disposition::Discard => return ControlFlow::Break(self.dispatch()),
+            arm::Disposition::Retiring => {
+                let target = done.token();
+                let flow = done.flow();
+                let result = Err(*done.data());
+                drop(self);
+                driver.received(target, flow, result);
+                return ControlFlow::Continue(None);
+            }
+            arm::Disposition::Probe => Receive::<ID>::settle(this.arm, this.ready.target()),
+            arm::Disposition::Deliver => {}
+        }
+        let (done, _) = self.take();
+        ControlFlow::Continue(Some(Err(ReceiveError::Socket(done.into_batch().2))))
+    }
+}
+
+impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
+    for event::Member<'event, 'd, Entry<flight::Complete<'d>, Recv, Item<()>>, PhantomData<ID>>
+{
+    fn complete<const EOF: bool>(
+        self,
+        receive: pin::Pin<&mut Receive<'d, ID>>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+        let result = if EOF {
+            Ok(transfer::Len::ZERO)
+        } else {
+            Err(dope_core::Errno::CANCELED)
+        };
+        receive.control(self, result, driver)
+    }
+}
+
+impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
+    for event::Member<
+        'event,
+        'd,
+        Entry<flight::Complete<'d>, Recv, Item<Retryable>>,
+        PhantomData<ID>,
+    >
+{
+    fn complete<const EOF: bool>(
+        self,
+        receive: pin::Pin<&mut Receive<'d, ID>>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+        let result = Err((*self.get().data()).into());
+        receive.control(self, result, driver)
+    }
+}

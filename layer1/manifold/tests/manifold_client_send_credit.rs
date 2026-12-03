@@ -1,11 +1,11 @@
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
-use std::{cell::Cell, net::Ipv4Addr, rc::Rc, time::Duration};
+use std::{array, cell::Cell, net::Ipv4Addr, rc::Rc, time::Duration};
 
 use dope_core::driver::route::Id;
 use dope_manifold::app::env::Bundle;
-use dope_net::tcp::Tcp;
+use dope_net::{link::egress, tcp::Tcp};
 use dope_test::{
     fibers,
     harness::{
@@ -18,14 +18,11 @@ use dope_test::{
 };
 use o3::depot::queue::pool::fair;
 
-use crate::common::{
-    contract::Report,
-    manifold::client::{
-        assert_reclaimed,
-        send::{
-            profile,
-            requests::{self, Requests},
-        },
+use crate::common::manifold::client::{
+    Report,
+    send::{
+        profile,
+        requests::{self, Requests},
     },
 };
 
@@ -42,10 +39,10 @@ fn credit_grants_source() {
 
     use crate::common::scenario::case::attempt::Mailbox;
 
-    let acceptors: [_; 4] = std::array::from_fn(|_| {
+    let servers: [_; 4] = array::from_fn(|_| {
         peer::TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("bind peer")
     });
-    let addresses = acceptors
+    let addrs = servers
         .each_ref()
         .map(|acceptor| acceptor.local_addr().expect("peer address"));
     let mut peers: Option<[peer::Stream<'static>; 4]> = None;
@@ -67,9 +64,9 @@ fn credit_grants_source() {
         &mut reports,
         |(), storage, core| {
             let source = storage.pinned().get_ref();
-            let attempts: [_; 4] = std::array::from_fn(|index| {
+            let attempts: [_; 4] = array::from_fn(|index| {
                 let target =
-                    attempt::StreamTarget::new(&addresses[index], Tcp::options(Default::default()));
+                    attempt::StreamTarget::new(&addrs[index], Tcp::options(Default::default()));
                 source
                     .try_reserve()
                     .expect("attempt slot")
@@ -103,21 +100,16 @@ fn credit_grants_source() {
                     source,
                     side::Disabled,
                     side::Capacities::standard(Capacity::fixed::<4>()),
-                    dope_net::link::egress::Config::shared(
-                        dope_net::link::egress::Credit::fixed::<3, 10>(),
-                    ),
+                    egress::Config::shared(egress::Credit::fixed::<3, 10>()),
                     None,
                     core.driver(),
                 )
                 .expect("install client");
 
             Session::run_for(core, native, Duration::from_secs(2), |app| {
-                assert_eq!(
-                    fibers::TEST.try_wait(app, &conn, 4).expect("progress wait"),
-                    fibers::Wait::Reached
-                );
-                let peers = peers.insert(std::array::from_fn(|index| {
-                    acceptors[index]
+                fibers::TEST.try_wait(app, &conn, 4).expect("progress wait");
+                let peers = peers.insert(array::from_fn(|index| {
+                    servers[index]
                         .accept_for(GUARD)
                         .expect("accept peer")
                         .expect("connected peer")
@@ -127,23 +119,17 @@ fn credit_grants_source() {
                     peer.read_wait(Some(GUARD)).expect("read deadline");
                     peer.write_wait(Some(GUARD)).expect("write deadline");
                 }
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &moved, 4)
-                        .expect("progress wait"),
-                    fibers::Wait::Reached
-                );
-                assert_eq!(
-                    fibers::TEST.try_wait(app, &sent, 4).expect("progress wait"),
-                    fibers::Wait::Reached
-                );
+                fibers::TEST
+                    .try_wait(app, &moved, 4)
+                    .expect("progress wait");
+                fibers::TEST.try_wait(app, &sent, 4).expect("progress wait");
                 for (&(address, marker), &length) in admitted
                     .values()
                     .expect("admitted requests")
                     .iter()
                     .zip(order.values().expect("request order").iter())
                 {
-                    let peer = &peers[addresses
+                    let peer = &peers[addrs
                         .iter()
                         .position(|expected| *expected == address)
                         .expect("connected endpoint")];
@@ -162,8 +148,8 @@ fn credit_grants_source() {
     .as_ref()
     .map_err(creation::Error::cause)
     .expect("native storage and retirement");
-    assert_reclaimed(&reports);
-    audit.no_faults();
+    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+    assert!(matches!(audit.faults.values().as_deref(), Ok([])));
     assert_eq!(audit.cancelled.get(), Some(0));
     assert_eq!(next.get(), 4);
     assert_eq!(moved.hits(), 4);

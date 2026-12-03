@@ -1,3 +1,4 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
 use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, pin::Pin, task::Poll, time::Instant};
 
@@ -9,7 +10,7 @@ use dope_core::{
         settings::Routes,
     },
     executor::{self, root},
-    io::{Report, datagram, event, fd::handles::Datagram},
+    io::{datagram, event, fd::handles::Datagram},
 };
 use dope_sys::io::socket::route::selector::Selector;
 
@@ -40,14 +41,14 @@ unsafe impl<'d> executor::raw::App<'d> for Received<'_, 'd> {
         this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             event::Selected::RecvData(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
         };
         let (done, _) = member.take();
-        let (target, _, buffer) = done.into_parts();
+        let (target, _, buffer) = done.into_batch();
         let decoded = datagram::Decoded::decode(buffer);
         this.packet
             .set(Some((target.slot().index().get() as usize, decoded)));
@@ -58,7 +59,7 @@ unsafe impl<'d> executor::raw::App<'d> for Received<'_, 'd> {
     fn finish(
         this: Pin<&mut Self>,
         _: life::Install<'_, 'd>,
-        _: &mut finish::Finish<'_, 'd, impl Report>,
+        _: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         this.get_mut().sockets.clear();
     }

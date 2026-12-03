@@ -1,18 +1,20 @@
+use dope_core::dope_sys::io::reactor::event;
 use std::{cell, mem, ops};
 
 use dope_core::{
     Backend, Errno,
     dope_sys::kernel,
-    io,
-    platform::{affinity, affinity::Cpu},
+    platform::affinity::{self, Cpu},
 };
 use dope_runtime::process::watch;
 use o3::{base::time::Positive, depot::array::init};
 
-pub struct Report(pub Option<io::Reclaimed>);
+pub struct Report(pub Option<crate::common::Reported>);
 
-impl io::Report for Report {
-    fn report(&mut self, event: io::Reclaimed) {
+impl event::Report for Report {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: crate::common::Reported) {
         self.0.get_or_insert(event);
     }
 }

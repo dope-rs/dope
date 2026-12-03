@@ -3,8 +3,6 @@ use std::{mem, ptr};
 use dope_sys::io::{reactor::complete, socket};
 use o3::base::marker::ThreadBound;
 
-mod raw;
-
 use crate::reactor::{
     op::{self, buffers, controls, messages, sockets},
     ring,
@@ -16,8 +14,8 @@ use crate::reactor::{
 pub struct Entry(Fields, ThreadBound);
 
 #[derive(Clone, Debug, Default)]
-#[repr(C, align(8))]
-pub(crate) struct Fields {
+#[repr(C)]
+pub(crate) struct Command {
     opcode: u8,
     flags: u8,
     pub(crate) priority: u16,
@@ -26,6 +24,12 @@ pub(crate) struct Fields {
     pub(crate) address: u64,
     pub(crate) length: u32,
     pub(crate) options: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+#[repr(C, align(8))]
+pub(crate) struct Fields {
+    pub(crate) command: Command,
     user_data: u64,
     pub(crate) group: u16,
     personality: u16,
@@ -41,9 +45,12 @@ impl Entry {
         let (fd, fixed) = fd.encode();
         Self(
             Fields {
-                opcode: opcode.raw(),
-                flags: if fixed { Flags::FIXED_FILE.raw() } else { 0 },
-                fd,
+                command: Command {
+                    opcode: opcode.raw(),
+                    flags: if fixed { Flags::FIXED_FILE.raw() } else { 0 },
+                    fd,
+                    ..Command::default()
+                },
                 ..Fields::default()
             },
             ThreadBound::NEW,
@@ -56,11 +63,14 @@ impl Entry {
         complete: T,
     ) {
         self.0 = Fields {
-            opcode: controls::CANCEL.raw(),
-            flags: Flags::SKIP_SUCCESS.raw(),
-            fd: -1,
-            address: sq::raw::Word::encode(target).get(),
-            options: u32::from(ALL),
+            command: Command {
+                opcode: controls::CANCEL.raw(),
+                flags: Flags::SKIP_SUCCESS.raw(),
+                fd: -1,
+                address: sq::raw::Word::encode(target).get(),
+                options: u32::from(ALL),
+                ..Command::default()
+            },
             user_data: sq::raw::Word::encode(complete).get(),
             ..Fields::default()
         };
@@ -71,7 +81,7 @@ impl Entry {
     }
 
     pub(crate) fn flags(mut self, flags: Flags) -> Self {
-        self.0.flags |= flags.raw();
+        self.0.command.flags |= flags.raw();
         self
     }
 
@@ -91,7 +101,7 @@ impl Entry {
     pub(crate) fn socket(slot: sq::Fixed, domain: socket::Domain) -> Self {
         let mut entry = Self::new(sockets::CREATE, sq::Descriptor::File(domain.raw()));
         let fields = entry.fields();
-        fields.offset = (libc::SOCK_STREAM as u64).to_ne_bytes();
+        fields.command.offset = (libc::SOCK_STREAM as u64).to_ne_bytes();
         fields.index = slot.encode();
         entry
     }
@@ -100,7 +110,7 @@ impl Entry {
         use crate::reactor::ring::ffi;
 
         let mut entry = sockets::accept(listener);
-        entry.fields().priority = ffi::ACCEPT_MULTISHOT;
+        entry.fields().command.priority = ffi::ACCEPT_MULTISHOT;
         entry
     }
 
@@ -110,7 +120,7 @@ impl Entry {
         let mut entry = Self::new(buffers::RECEIVE, sq::Descriptor::Fixed(slot))
             .flags(sq::Flags::BUFFER_SELECT);
         let fields = entry.fields();
-        fields.priority = ffi::RECEIVE_MULTISHOT;
+        fields.command.priority = ffi::RECEIVE_MULTISHOT;
         fields.group = GROUP;
         entry
     }
@@ -121,25 +131,28 @@ impl Entry {
         let mut entry = Self::new(messages::RECEIVE, sq::Descriptor::Fixed(datagram))
             .flags(sq::Flags::BUFFER_SELECT);
         let fields = entry.fields();
-        fields.address = ptr::from_ref(op::RECEIVE_HEADER) as u64;
-        fields.length = 1;
+        fields.command.address = ptr::from_ref(op::RECEIVE_HEADER) as u64;
+        fields.command.length = 1;
         fields.group = GROUP;
-        fields.priority = ffi::RECEIVE_MULTISHOT;
+        fields.command.priority = ffi::RECEIVE_MULTISHOT;
         entry
     }
 }
 
 const _: () = {
+    assert!(mem::size_of::<Command>() == 32);
+    assert!(mem::align_of::<Command>() == 8);
+    assert!(mem::offset_of!(Fields, command) == 0);
     assert!(mem::size_of::<Entry>() == 64);
     assert!(mem::align_of::<Entry>() == 8);
-    assert!(mem::offset_of!(Fields, opcode) == 0);
-    assert!(mem::offset_of!(Fields, flags) == 1);
-    assert!(mem::offset_of!(Fields, priority) == 2);
-    assert!(mem::offset_of!(Fields, fd) == 4);
-    assert!(mem::offset_of!(Fields, offset) == 8);
-    assert!(mem::offset_of!(Fields, address) == 16);
-    assert!(mem::offset_of!(Fields, length) == 24);
-    assert!(mem::offset_of!(Fields, options) == 28);
+    assert!(mem::offset_of!(Fields, command.opcode) == 0);
+    assert!(mem::offset_of!(Fields, command.flags) == 1);
+    assert!(mem::offset_of!(Fields, command.priority) == 2);
+    assert!(mem::offset_of!(Fields, command.fd) == 4);
+    assert!(mem::offset_of!(Fields, command.offset) == 8);
+    assert!(mem::offset_of!(Fields, command.address) == 16);
+    assert!(mem::offset_of!(Fields, command.length) == 24);
+    assert!(mem::offset_of!(Fields, command.options) == 28);
     assert!(mem::offset_of!(Fields, user_data) == 32);
     assert!(mem::offset_of!(Fields, group) == 40);
     assert!(mem::offset_of!(Fields, personality) == 42);

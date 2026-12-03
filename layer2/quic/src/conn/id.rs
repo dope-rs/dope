@@ -2,11 +2,12 @@
 
 use std::{cell, convert, hash, marker, mem, num, time};
 
+use dope::core::dope_sys::io::reactor::event::kind;
 use dope::{
     core::driver::{self, schedule::clock, schedule::ready::task::owner},
-    manifold::network::datagram::send::owners,
+    manifold::network::datagram::send::{self, owners},
 };
-use driver::route::KeyTag;
+use driver::route::{self, KeyTag};
 use o3::base::marker::ThreadBound;
 
 thread_local! {
@@ -27,18 +28,22 @@ pub trait Temporal: Copy + Eq + hash::Hash {
     type Observation: Copy + Into<time::Instant>;
     type Queued<const ID: u8>: Copy + Eq + hash::Hash;
     type Flight<const ID: u8>: Copy + Eq + hash::Hash;
+    type Owner<const ID: u8>: Copy + Eq + hash::Hash;
 }
 
 impl Temporal for Static {
     type Observation = time::Instant;
     type Queued<const ID: u8> = convert::Infallible;
     type Flight<const ID: u8> = convert::Infallible;
+    type Owner<const ID: u8> = convert::Infallible;
 }
 
 impl<'d> Temporal for Driver<'d> {
     type Observation = clock::Moment<'d>;
     type Queued<const ID: u8> = owners::Queued<'d, KeyTag<ID>>;
-    type Flight<const ID: u8> = owners::Flight<'d, KeyTag<ID>>;
+    type Flight<const ID: u8> =
+        route::Operation<'d, <KeyTag<ID> as route::Materialize<kind::Send>>::With, kind::Send>;
+    type Owner<const ID: u8> = send::Owner<'d, KeyTag<ID>>;
 }
 
 /// Thread-bound runtime identity.

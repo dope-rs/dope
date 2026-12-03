@@ -10,11 +10,11 @@ use dope_sys::{
 };
 
 use crate::{
-    Uring,
+    Backend,
     reactor::{op::sockets, sq},
 };
 
-impl<C: Context> Source<C> for Uring {
+impl<C: Context> Source<C> for Backend {
     type Target = sq::Fixed;
 
     fn target(slot: C::Target) -> sq::Fixed {
@@ -23,11 +23,11 @@ impl<C: Context> Source<C> for Uring {
 }
 
 type Slot<C> = <<C as admit::Context>::Inputs as Context>::Target;
-const GROUP: u16 = <Uring as provided::Source>::PROVIDED;
+const GROUP: u16 = <Backend as provided::Source>::PROVIDED;
 
 impl<C, T> admit::Guard<C> for sq::raw::Vacancy<'_, T>
 where
-    C: admit::Context<Native = Uring>,
+    C: admit::Context<Native = Backend>,
     T: Codec,
     T::Context: host::Context<Key = C::Key>,
 {
@@ -37,22 +37,22 @@ where
     }
 
     fn accept_multi(self, listener: Slot<C>, key: C::Key) {
-        let listener = <Uring as Source<C::Inputs>>::target(listener);
+        let listener = <Backend as Source<C::Inputs>>::target(listener);
         self.push_owned(sq::Entry::accept_multi(listener), T::flight(key));
     }
 
     fn recv(self, slot: Slot<C>, key: C::Key) {
-        let slot = <Uring as Source<C::Inputs>>::target(slot);
+        let slot = <Backend as Source<C::Inputs>>::target(slot);
         self.push_owned(sq::Entry::recv::<GROUP>(slot), T::flight(key));
     }
 
     fn recv_msg(self, fd: &<C::Inputs as Context>::Datagram<'_>, key: C::Key) {
-        let slot = <Uring as Source<C::Inputs>>::target(C::Inputs::datagram(fd));
+        let slot = <Backend as Source<C::Inputs>>::target(C::Inputs::datagram(fd));
         self.push_owned(sq::Entry::recv_msg::<GROUP>(slot), T::flight(key));
     }
 
     fn shutdown(self, slot: Slot<C>, key: C::Key) {
-        let slot = <Uring as Source<C::Inputs>>::target(slot);
+        let slot = <Backend as Source<C::Inputs>>::target(slot);
         self.push_owned(sockets::shutdown(slot, socket::How::WRITE), T::flight(key));
     }
 }

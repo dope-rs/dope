@@ -1,11 +1,11 @@
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert, pin::Pin};
 
 use dope_core::{
     driver::{self, route::Identity, schedule::clock},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
@@ -15,7 +15,7 @@ use dope_manifold::{
         handler::{Application, failures},
     },
 };
-use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_manifold::network::conn::slot::types::CloseGate;
 use dope_test::harness::{peer, signals::Gate};
 use o3::buffer::{bytes::TryRetain, resident};
 
@@ -67,11 +67,11 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
         .expect("EOF before input");
         *state = Phase::Held(input);
         let mut output_slot = std::mem::MaybeUninit::uninit();
-        let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
+        let mut output = write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot).expect("prefix admission");
         let mut prefix = output.get_mut().header();
         assert!(matches!(state, Phase::Held(_)));
         prefix.write_slice(REPLY).unwrap();
-        write::Output::finish(output, write::End::Open);
+        write::raw::Output::finish(output, write::End::Open);
     }
 
     fn close_gate(
@@ -180,15 +180,15 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
             Stage::Fresh => {
                 *state = Stage::Seen;
                 let mut output_slot = std::mem::MaybeUninit::uninit();
-                let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
+                let mut output = write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot).expect("prefix admission");
                 let mut prefix = output.get_mut().header();
                 assert!(matches!(state, Stage::Seen));
                 prefix.write_slice(REPLY).unwrap();
-                write::Output::finish(output, write::End::Open);
+                write::raw::Output::finish(output, write::End::Open);
                 conn.shutdown();
                 let mut output_slot = std::mem::MaybeUninit::uninit();
                 assert!(matches!(
-                    conn.try_prefix(driver, &mut output_slot),
+                    write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot),
                     Err(write::error::Admission::Closed)
                 ));
             }

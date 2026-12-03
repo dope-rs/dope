@@ -11,28 +11,23 @@ use dope_manifold::{
         app::{self, connect::Full, failure::Controlled, request, resume},
         attempt,
         close::{self, Reason},
-        conn, open as opening,
+        conn,
+        open::Exhaustion,
         session::{self, codec::Codec, response::work},
     },
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
 };
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{
     base::cell::region,
-    buffer::{resident, storage::Shared},
+    buffer::{resident, storage::Shared, write::consume::scope},
     mem::slot,
 };
 
-use super::run::Exhausted;
 use crate::common::contract::codec::{Outbound, Pending, errors};
-use crate::common::manifold::client::switch::terminal::plaintext::Decode;
-use crate::common::{
-    contract::Report,
-    manifold::client::{
-        error::{self, Error::Finish},
-        finish::Error,
-    },
-};
+use crate::common::manifold::client::finish::close::run::Exhausted;
+use crate::common::manifold::client::switch::terminal::plain::Decode;
+use crate::common::manifold::client::{self, Error::Finish, Report, finish::Error};
 
 #[derive(Clone)]
 pub struct Events<'d> {
@@ -78,7 +73,7 @@ impl Events<'_> {
 }
 
 pub struct Session<'d, C: Codec, E = errors::Inbound> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
 
     pub(crate) codec: C,
     pub(crate) errors: Rc<Trace<E, 16>>,
@@ -176,7 +171,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Application<'w, 'd, W>
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(client::Error::Receive(error));
     }
 
     fn quarantine(
@@ -220,13 +215,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Application<'w, 'd, W>
 impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Connected<'w, 'd, W> for Session<'d, C, E> {
     fn connect(
         &mut self,
-        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        opened: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut (),
         _: &conn::Closing,
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        let (_, peer, lifetime, _) = activation.into_parts();
+        let (_, peer, lifetime, _) = opened.into_parts();
         let mut events = self.events.take();
         events.conn.push(lifetime.connection());
         events.peers.push(peer.into());
@@ -239,10 +234,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Exhausted<'w, 'd, W> for 
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
+        error: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(error));
+        self.audit.faults.record(client::Error::Exhaust(error));
     }
 }
 
@@ -409,7 +404,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W>
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W>
-    for Session<'d, Decode, o3::buffer::write::consume::scope::Error>
+    for Session<'d, Decode, scope::Error>
 {
     type Codec = Decode;
     type Pending = Infallible;

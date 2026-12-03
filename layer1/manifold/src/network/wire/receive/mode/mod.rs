@@ -20,7 +20,7 @@ pub trait Flag: Kind {
 
     /// This capability with completion parking added, without necessarily
     /// adding retained receive credit storage.
-    type WithParking: crate::network::connection::pool::recv::storage::raw::Mode;
+    type WithParking: crate::network::conn::pool::recv::storage::raw::Mode;
 }
 
 /// Wire cursor credit is either absent or retained; parking is not a credit.

@@ -4,8 +4,6 @@ use dope_core::{
 };
 pub mod common;
 
-use crate::common::manifold::client::assert_reclaimed;
-
 use std::{
     cell::Cell,
     io::Write as _,
@@ -54,12 +52,11 @@ use crate::common::{
         connect::{open::DeferredWire, resolve::State},
         finish::close::{
             members::{
-                Address, Admission, Demand, DemandState, LimitedDemand, Net, Notice, Renewal,
-                Source, Watch,
+                Address, Admission, Demand, DemandState, Net, Notice, Quota, Renewal, Source, Watch,
             },
             observe::{Events, Session},
         },
-        side::limited::Limited,
+        side::Limited,
         switch::terminal::{plaintext::Decode, queued},
     },
     manifold::root::Until,
@@ -105,7 +102,7 @@ fn deferred_epochs() {
             let hash = HashState::new(core.driver(), Domain::DEFAULT);
             let prepared = plan
                 .bind(wire.clone(), hash)
-                .prepare_discovery::<_, _, _, R, _, Bundle<Tcp, DeferredWire, Balanced>, 1>(
+                .discover::<_, _, _, R, _, Bundle<Tcp, DeferredWire, Balanced>, 1>(
                     ingress::Plan::none(),
                     failures::Root,
                     state,
@@ -158,12 +155,9 @@ fn deferred_epochs() {
                 );
             result.expect("deferred application teardown");
         }, |native| native.expect("native lifecycle"));
-        let faults = audit.faults.values().expect("fault observations");
-        assert!(faults.is_empty(), "{faults:?}");
-        assert_eq!(
-            (audit.sent.get(), audit.cancelled.get()),
-            (Some(0), Some(0))
-        );
+        assert!(matches!(audit.values(),
+            Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+        ));
         assert_eq!(ready.handle().hits(), 1);
         assert!(
             matches!(reports.events(), Ok(events) if events.is_empty()),
@@ -235,7 +229,7 @@ fn replacement_retires_all() {
                     let watch = Watch(changes.clone());
                     let at = runtime.driver().driver_ref().clock().now();
                     let host = plan
-                        .prepare_discovery::<_, _, _, R, _, Bundle<Tcp, Identity, Balanced>, 2>(
+                        .discover::<_, _, _, R, _, Bundle<Tcp, Identity, Balanced>, 2>(
                             ingress::Plan::none(),
                             failures::Root,
                             setup,
@@ -246,7 +240,7 @@ fn replacement_retires_all() {
                     let host = host.discover(lookup, watch, at);
 
                     let now = runtime.driver().driver_ref().clock().now();
-                    session::Session::run_at(
+                    let outcome = session::Session::run_at(
                         runtime,
                         Admission {
                             pool: Limited { inner: host },
@@ -260,19 +254,23 @@ fn replacement_retires_all() {
                             app.drive_on(
                                 (Deadline::from(now), Duration::from_secs(2)),
                                 Until(|| Events::snapshot(&events).conn.len() == 2),
-                            )
-                            .expect("both original connections");
+                            )?;
                             let observed = Events::snapshot(&events);
                             let original = [observed.conn[0], observed.conn[1]];
                             pending.set(Some(snapshot(2, 1)));
                             app.drive_on(
                                 (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| checked.hits() == 1 + u32::from(R::AUTHORITATIVE)),
-                            )
-                            .expect("admission follows installed membership");
+                                Until(|| {
+                                    checked.hits() == 1 + u32::from(R::AUTHORITATIVE)
+                                        || !audit.faults.values().is_ok_and(|faults| faults.is_empty())
+                                }),
+                            )?;
+                            if !audit.faults.values().is_ok_and(|faults| faults.is_empty()) {
+                                return Ok(());
+                            }
                             if !R::AUTHORITATIVE {
                                 checked.hit();
-                                return;
+                                return Ok(());
                             }
                             let retired = || {
                                 let observed = Events::snapshot(&events);
@@ -301,20 +299,23 @@ fn replacement_retires_all() {
                                     }
                                     false
                                 }),
-                            )
-                            .expect("bounded replacement progress");
+                            )?;
                             assert!(
                                 retired(),
                                 "every original connection retires during replacement"
                             );
+                            Ok::<(), drive::Error>(())
                         },
                     )
                     .expect("application teardown");
+                    assert!(matches!(audit.values(),
+                        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+                    ));
+                    outcome.expect("discovery progress");
                     if !R::AUTHORITATIVE {
                         assert_eq!(checked.hits(), 3);
                     }
                 }
-                audit.checked((0, 0));
                 assert!(errors.values().expect("codec observations").is_empty());
             },
             |native| native.expect("native lifecycle"),
@@ -453,7 +454,9 @@ fn withdrawal_releases_slot() {
                     )
                     .expect("watched application teardown");
                 }
-                audit.checked((0, 0));
+                assert!(matches!(audit.values(),
+                    Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+                ));
                 assert!(errors.values().expect("codec observations").is_empty());
             },
             |native| native.expect("native lifecycle"),
@@ -558,7 +561,9 @@ fn renewal_keeps_epochs() {
                 )
                 .expect("watched application teardown");
             }
-            audit.checked((0, 0));
+            assert!(matches!(audit.values(),
+                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+            ));
             assert!(errors.values().expect("codec observations").is_empty());
         },
         |native| native.expect("native lifecycle"),
@@ -648,7 +653,9 @@ fn renewal_sees_withdrawal() {
                     )
                     .expect("application teardown");
                 }
-                audit.checked((0, 0));
+                assert!(matches!(audit.values(),
+                    Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+                ));
                 assert!(errors.values().expect("codec observations").is_empty());
             },
             |native| native.expect("native lifecycle"),
@@ -703,7 +710,7 @@ fn renewal_resumes_dial() {
                         failures::Root,
                         setup,
                         set,
-                        LimitedDemand {
+                        Quota {
                             inner: Demand(demand.clone()),
                             chosen: chosen.clone(),
                             limit: limit.clone(),
@@ -747,7 +754,9 @@ fn renewal_resumes_dial() {
                 )
                 .expect("application teardown");
             }
-            audit.checked((0, 0));
+            assert!(matches!(audit.values(),
+                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+            ));
             assert!(errors.values().expect("codec observations").is_empty());
         },
         |native| native.expect("native lifecycle"),
@@ -801,7 +810,7 @@ fn retired_retries() {
                 let watch = Watch(changes.clone());
                 let at = runtime.driver().driver_ref().clock().now();
                 let host = plan
-                    .prepare_discovery::<_, _, _, Preserve, _, Bundle<Tcp, Identity, Balanced>, 1>(
+                    .discover::<_, _, _, Preserve, _, Bundle<Tcp, Identity, Balanced>, 1>(
                         ingress::Plan::none(),
                         failures::Root,
                         setup,
@@ -912,7 +921,9 @@ fn retired_retries() {
                 );
                 assert!(result.is_ok(), "discovery application teardown");
             }
-            audit.checked((0, 0));
+            assert!(matches!(audit.values(),
+                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+            ));
             assert!(errors.values().expect("codec observations").is_empty());
             let observed = Events::snapshot(&events);
             assert_eq!(opened.hits() as usize, observed.conn.len());
@@ -924,7 +935,7 @@ fn retired_retries() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert_reclaimed(&reclaim2);
+    assert!(matches!(reclaim2.events(), Ok([])), "{reclaim2:?}");
 
     let changes = changes.values().expect("discovery observations");
     assert_eq!(changes.len(), 14);

@@ -1,8 +1,8 @@
 use std::{hash::BuildHasher as _, marker, mem, net, num};
 
 use dope_core::driver::route::{Identity, KeyTag, table::Capacity};
-use crate::network::connection::pool;
-use crate::network::connection::pool::raw::Physical;
+use crate::network::conn::pool;
+use crate::network::conn::pool::Physical;
 use dope_runtime::random;
 use o3::{
     alloc::{self, BoxSliceExt as _},

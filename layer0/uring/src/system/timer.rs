@@ -4,7 +4,7 @@ use dope_sys::{Errno, kernel, thread::timer};
 use libc::time_t;
 use o3::base::time::Positive;
 
-use crate::Uring;
+use crate::Backend;
 
 /// One `timer_settime` deadline operand the kernel admits for a live identifier.
 #[derive(Clone, Copy)]
@@ -50,7 +50,7 @@ impl dope_sys::Timer for Timer {
         let result =
             unsafe { libc::timer_create(libc::CLOCK_MONOTONIC, &mut event, timer.as_mut_ptr()) };
         // SAFETY: timer_create returns zero or -1 with errno.
-        unsafe { kernel::raw::Status::new(result).try_zero::<Uring, Errno>() }
+        unsafe { kernel::raw::Status::new(result).try_zero::<Backend, Errno>() }
             .map_err(timer::Error::Create)?;
         // SAFETY: successful timer_create initialized the identifier.
         let timer = Self {
@@ -88,7 +88,7 @@ impl Timer {
                 &setting,
                 ptr::null_mut(),
             ))
-            .try_zero::<Uring, Errno>()
+            .try_zero::<Backend, Errno>()
         }
     }
 }
@@ -99,7 +99,7 @@ impl Drop for Timer {
         // SAFETY: self exclusively owns one live identifier and timer_delete
         // returns zero or -1 with errno.
         if let Err(cause) = unsafe {
-            kernel::raw::Status::new(libc::timer_delete(self.timer)).try_zero::<Uring, Errno>()
+            kernel::raw::Status::new(libc::timer_delete(self.timer)).try_zero::<Backend, Errno>()
         } {
             kernel::Fatal::TimerDelete(cause).terminate();
         }

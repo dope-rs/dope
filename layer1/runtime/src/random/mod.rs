@@ -2,7 +2,7 @@
 
 use std::{hash, marker, mem};
 
-use dope_core::{driver, driver::schedule::sequence, random::Seed};
+use dope_core::{driver, driver::Seed, driver::schedule::sequence};
 use o3::base::marker::ThreadBound;
 
 mod sip;

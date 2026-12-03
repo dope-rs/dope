@@ -211,7 +211,9 @@ dependencies = [
 name = "dope-kqueue"
 version = "0.76.0"
 dependencies = [
+ "dope-core",
  "dope-sys",
+ "dope-test",
  "libc",
  "o3",
 ]
@@ -310,7 +312,6 @@ name = "dope-uring"
 version = "0.76.0"
 dependencies = [
  "dope",
- "dope-fiber",
  "dope-sys",
  "dope-test",
  "libc",

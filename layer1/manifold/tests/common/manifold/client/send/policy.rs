@@ -12,7 +12,7 @@ use dope_manifold::{
         session::{self, response::work},
     },
     network::{
-        connection::egress,
+        conn::egress,
         wire,
     },
 };
@@ -27,7 +27,7 @@ use o3::{
 
 use crate::common::{
     contract::{codec, codec::errors},
-    manifold::client::error::Error,
+    manifold::client::Error,
 };
 
 #[derive(Default)]

@@ -28,8 +28,9 @@ impl<'a> Project<'a> {
                 }
             }}
         } else {
+            let field = self.field(quote::quote!(#vapp.as_mut().project().#name), true);
             quote::quote! {{
-                let #vowner = #vapp.as_mut().project().#name;
+                let #vowner = #field;
                 #body
             }}
         }
@@ -53,10 +54,24 @@ impl<'a> Project<'a> {
                 }
             }}
         } else {
+            let field = self.field(quote::quote!(#vapp.project_ref().#name), false);
             quote::quote! {{
-                let #vowner = #vapp.project_ref().#name;
+                let #vowner = #field;
                 #body
             }}
         }
+    }
+
+    pub(super) fn field(
+        &self,
+        source: proc_macro2::TokenStream,
+        mutable: bool,
+    ) -> proc_macro2::TokenStream {
+        if !self.app.lending {
+            return source;
+        }
+        let core = &self.app.core;
+        let method = quote::format_ident!("{}", if mutable { "exclusive" } else { "shared" });
+        quote::quote!(#core::topology::lending::raw::Project::#method(#source))
     }
 }

@@ -3,7 +3,7 @@ use std::{num, ptr};
 use dope_sys::ring::layout::Region;
 
 use crate::{
-    Mapping, Uring,
+    Mapping, Backend,
     reactor::ring::{Offset, map},
 };
 
@@ -15,7 +15,7 @@ pub(crate) struct Map {
 
 impl Map {
     pub(crate) fn new(region: Region, len: num::NonZero<usize>) -> Result<Self, map::Open> {
-        let address = Uring::try_map::<0>(len).map_err(|code| {
+        let address = Backend::try_map::<0>(len).map_err(|code| {
             map::Open::Failure(Mapping::Syscall {
                 region,
                 len,
@@ -25,7 +25,7 @@ impl Map {
         let Some(address) = ptr::NonNull::new(address) else {
             let failure = Mapping::Null { region, len };
             // SAFETY: mmap returned this live mapping with the exact length.
-            return match unsafe { Uring::try_unmap(address, len) } {
+            return match unsafe { Backend::try_unmap(address, len) } {
                 Ok(()) => Err(map::Open::Failure(failure)),
                 Err(code) => Err(map::Open::Cleanup {
                     failure,
@@ -56,7 +56,7 @@ impl Map {
 
     pub(crate) fn release(region: map::Region) -> Result<(), map::Unmap> {
         // SAFETY: Unmap owns this complete live mmap region until success.
-        match unsafe { Uring::try_unmap(region.address(), region.len()) } {
+        match unsafe { Backend::try_unmap(region.address(), region.len()) } {
             Ok(()) => Ok(()),
             Err(code) => Err(map::Unmap::new(region.address(), region.len(), code)),
         }

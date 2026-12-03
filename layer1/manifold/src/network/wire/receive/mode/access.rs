@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use dope_core::io::{recv, transfer};
+use dope_core::io::transfer;
 use o3::buffer::{
     self,
     write::consume::{self, scope},
@@ -37,11 +37,11 @@ pub unsafe trait Cursor<'d>:
 }
 
 // SAFETY: native Length and prefix consumption describe the same current Shared slice.
-unsafe impl<'d> Cursor<'d> for recv::Shared<'d> {
+unsafe impl<'d> Cursor<'d> for crate::Shared<'d> {
     fn head_len(&self) -> Result<Option<transfer::NonZero>, scope::Error> {
         Ok(transfer::Length::len(self).nonzero())
     }
 }
 
 // SAFETY: the default admits the current Lease slice; consumption keeps its exact suffix.
-unsafe impl<'d> Cursor<'d> for recv::Lease<'d> {}
+unsafe impl<'d> Cursor<'d> for crate::Received<'d> {}

@@ -207,8 +207,10 @@ impl Create {
     pub const fn step(self) -> CreationStep {
         self.step
     }
+}
 
-    pub(crate) fn from_native(error: socket::Create) -> Self {
+impl From<socket::Create> for Create {
+    fn from(error: socket::Create) -> Self {
         let (step, fault) = CreationStep::from_origin(error.origin());
         Self { step, fault }
     }

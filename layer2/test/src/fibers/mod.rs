@@ -1,11 +1,9 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use std::time::Duration;
 
-use dope_core::{
-    executor::{
-        self, drive, session,
-        task::{Fiber, time::sleep},
-    },
-    io,
+use dope_core::executor::{
+    self, drive, session,
+    task::{Fiber, time::sleep},
 };
 
 use crate::harness::{GUARD, signals::Progress};
@@ -23,8 +21,7 @@ use until::Until;
 pub use within::Within;
 pub use r#yield::Yield;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Wait {
+enum Wait {
     Reached,
     Deadline,
 }
@@ -64,7 +61,7 @@ impl Harness {
             '_,
             'd,
             impl executor::raw::App<'d>,
-            impl io::Report,
+            impl Report<Event = crate::Reported>,
             impl executor::Startup,
         >,
         fiber: F,
@@ -82,15 +79,18 @@ impl Harness {
             '_,
             'd,
             impl executor::raw::App<'d>,
-            impl io::Report,
+            impl Report<Event = crate::Reported>,
             impl executor::Startup,
         >,
         gate: &G,
         want: u32,
-    ) -> Result<Wait, Run> {
-        app.drive(Until::new(gate, want, self.guard))
-            .map_err(Run::Drive)?
-            .map_err(Run::Timer)
+    ) -> Result<(), Run> {
+        match app.drive(Until::new(gate, want, self.guard)) {
+            Err(error) => Err(Run::Drive(error)),
+            Ok(Err(error)) => Err(Run::Timer(error)),
+            Ok(Ok(Wait::Deadline)) => Err(Run::Deadline),
+            Ok(Ok(Wait::Reached)) => Ok(()),
+        }
     }
 
     pub fn try_pause<'d>(
@@ -100,7 +100,7 @@ impl Harness {
             '_,
             'd,
             impl executor::raw::App<'d>,
-            impl io::Report,
+            impl Report<Event = crate::Reported>,
             impl executor::Startup,
         >,
         duration: Duration,

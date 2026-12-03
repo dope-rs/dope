@@ -1,7 +1,8 @@
 pub mod common;
 
 use common::{
-    driver::{Datagrams, RetiredDatagram},
+    driver::{Datagrams, Retired},
+    file::Flushed,
     rt::{Runtime, finish},
     wake::Seen,
 };
@@ -9,11 +10,11 @@ use dope_core::{
     dope_sys::engine::admit::Cancelled,
     driver::{
         retained::flight,
-        route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
+        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex},
         settings,
     },
     executor::session,
-    io::{self, datagram, event::batch, fd::handles::Descriptor, socket::install::Install},
+    io::{datagram, fd::handles::Descriptor, socket::install::Install},
 };
 use dope_test::{
     alloc::Tracker,
@@ -21,6 +22,16 @@ use dope_test::{
     scope::{Driver, Run},
 };
 use std::{cell::Cell, net::UdpSocket, time::Duration};
+use {
+    dope_core::{
+        dope_sys::io::reactor::{
+            complete::flags::Flow,
+            event::{Reclaimed, kind},
+        },
+        driver::route::kind::Any,
+    },
+    o3::base::num::Epoch,
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -31,7 +42,7 @@ fn keeps_next_datagram() {
     let config = Runtime::quic::<3, 8>()
         .config()
         .with_domains(settings::Domain::ONE);
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Driver::new(config).run((), Run::new(|_, mut session| {
         let mut driver = session.driver();
         let (socket, address) = Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM).expect("datagram socket");
@@ -49,8 +60,8 @@ fn keeps_next_datagram() {
         let finished = Cell::new(false);
         let cancel = Cell::new(false);
         let events = Cell::new(0);
-        let mut completion = session::Completion::new();
-        session.with_app(&mut completion, Datagrams {
+        let mut place = session::Completion::new();
+        session.with_app(&mut place, Datagrams {
             socket: Descriptor::from(socket), flight, decoded: &decoded, sequence: &sequence,
             receives, finished: &finished, cancel: &cancel, events: &events,
         }, |mut app| {
@@ -88,7 +99,7 @@ fn keeps_next_datagram() {
 fn retires_routed() {
     type Route = KeyTag<7>;
     let config = Runtime::quic::<2, 8>().config();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Driver::new(config).run(
         (),
         Run::new(|_, mut session| {
@@ -109,18 +120,18 @@ fn retires_routed() {
                 .recv_dgram(&mut *driver, &socket, target)
                 .expect("submit receive");
             session
-                .drive(common::file::Flushed)
+                .drive(Flushed)
                 .expect("publish receive before cancellation");
             let canceled = flight
                 .try_cancel(&mut session.driver())
                 .expect("submit exact receive cancellation");
             assert!(matches!(canceled, Cancelled::Submitted | Cancelled::Queued));
             let observed = Cell::new(0);
-            let mut completion = session::Completion::new();
+            let mut place = session::Completion::new();
             session
                 .with_app(
-                    &mut completion,
-                    RetiredDatagram {
+                    &mut place,
+                    Retired {
                         socket: Descriptor::from(socket),
                         flight,
                         observed: &observed,
@@ -148,7 +159,7 @@ fn retires_routed() {
     let (target, result, flow) = reports
         .iter()
         .find_map(|report| match report {
-            io::Reclaimed::RecvRoute {
+            Reclaimed::RecvRoute {
                 target,
                 result,
                 flow,
@@ -160,5 +171,5 @@ fn retires_routed() {
     assert_eq!(target.slot(), SlotIndex::ZERO);
     assert_eq!(target.epoch(), Epoch::INITIAL);
     assert_eq!(*result, Err(dope_core::Errno::CANCELED));
-    assert_eq!(*flow, batch::Flow::Last);
+    assert_eq!(*flow, Flow::Last);
 }

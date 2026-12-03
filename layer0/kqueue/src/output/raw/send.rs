@@ -12,7 +12,7 @@ use dope_sys::{
 use o3::buffer::bytes::{self, bounded::MAX};
 
 use crate::{
-    Kqueue,
+    Backend,
     output::{Data, data::Payload},
 };
 
@@ -32,13 +32,13 @@ impl<C: retry::Context> retry::raw::Send<C> for Data<C> {
     unsafe fn attempt(&self, file: fd::BorrowedFd<'_>) -> Attempt<C::Outcome> {
         let result = match &self.0 {
             Payload::Bytes { ptr, len } => unsafe {
-                <Kqueue as socket::raw::Source>::send::<C::Extent, Errno>(file, *ptr, *len)
+                <Backend as socket::raw::Source>::send::<C::Extent, Errno>(file, *ptr, *len)
             },
             Payload::Message { msg } => {
                 // SAFETY: the retained pointer stays live through this attempt.
                 let header = unsafe { &**msg };
                 unsafe {
-                    <Kqueue as socket::raw::Source>::sendmsg(file, header, libc::MSG_NOSIGNAL)
+                    <Backend as socket::raw::Source>::sendmsg(file, header, libc::MSG_NOSIGNAL)
                 }
                 .map(Into::into)
             }
@@ -53,7 +53,7 @@ impl<C: retry::Context> retry::raw::Send<C> for Data<C> {
     fn connected(file: fd::BorrowedFd<'_>) -> Result<Attempt<C::Unit>, Errno> {
         use libc::{EALREADY, EINPROGRESS, SO_ERROR};
 
-        let error = Kqueue::get_option::<SO_ERROR, Errno>(file)?;
+        let error = Backend::get_option::<SO_ERROR, Errno>(file)?;
         let Some(code) = num::NonZero::<i32>::new(error) else {
             return Ok(Attempt::Ready(C::connected(Ok(()))));
         };

@@ -8,7 +8,7 @@ use o3::base::time::Positive;
 
 use crate::{
     client::{conn::engine::liveness, deadline},
-    network::{connection::slot::types, wire},
+    network::{conn::slot::types, wire},
 };
 
 #[derive(Clone, Copy)]

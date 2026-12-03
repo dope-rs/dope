@@ -2,14 +2,14 @@ use std::pin::Pin;
 
 use o3::{
     base::num::Epoch,
-    depot::{self, arena::slab::external, index::Initialized, raw::Compact},
+    depot::{self, arena::slab::external, index::Initialized},
 };
 
 use crate::{
     driver::schedule::ready::task::topology,
     executor::task::storage::{
-        fixed::schedule::{Entry, Storage, ready::Global},
-        scope::Scope,
+        Scope,
+        fixed::schedule::{self, Pool, ready::Global},
     },
 };
 
@@ -24,17 +24,18 @@ pub(in crate::executor::task::storage::fixed::schedule) unsafe fn entry<T>(
 
 // SAFETY: the proof retains this exact scope's occupied task and queue index.
 unsafe impl<'loan, 's, 'pool, 'd, F, D, T: Copy, Source> depot::raw::Project<Global>
-    for Pin<&'loan mut Scope<'s, Pin<&'pool mut Storage<'d, F, D, T, Source>>>>
+    for Pin<&'loan mut Scope<'s, Pin<&'pool mut Pool<'d, F, D, T, Source>>>>
 {
-    type Output = Entry<'loan, 'd, F, T, Source>;
+    type Output =
+        schedule::raw::Record<'loan, 'd, F, T, schedule::raw::Attached<'loan, 'd, Source>>;
 
     unsafe fn project(self, index: Global) -> Self::Output {
         let storage = self.get_mut().source.as_mut().project();
         // SAFETY: the same proof retains both the occupied allocation and queue index.
         unsafe {
-            Entry::new(
+            schedule::raw::Record::new(
                 entry(storage.slots, index),
-                super::super::selected::Attached {
+                schedule::raw::Attached {
                     queue: storage.queue.into_ref(),
                     index,
                 },
@@ -49,6 +50,6 @@ unsafe impl topology::raw::Index for Global {
     }
 
     unsafe fn from_raw(raw: u32) -> Self {
-        Self(unsafe { Compact::from_raw(raw) })
+        Self(unsafe { depot::raw::Compact::from_raw(raw) })
     }
 }

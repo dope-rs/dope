@@ -1,6 +1,6 @@
 //! Type-selected raw receive discard.
 
-use dope_core::io::{recv, transfer};
+use dope_core::io::{transfer, transfer::Length as _};
 use o3::buffer::write::consume::Consume as _;
 use receive::mode;
 
@@ -36,7 +36,7 @@ impl Prefix {
         Self(transfer::NonZero::fixed_size::<BYTES>())
     }
 
-    fn consume(self, bytes: &mut recv::Lease<'_>) -> Option<Self> {
+    fn consume(self, bytes: &mut crate::Received<'_>) -> Option<Self> {
         let total = transfer::Len::from_nonzero(self.0);
         let used = transfer::Len::prefix(bytes.consume_max(total.into_raw()), total);
         total.checked_sub(used).map(Self)
@@ -59,7 +59,7 @@ pub trait Policy: mode::Flag {
     fn is_pending(state: &Self::State) -> bool;
 
     /// Returns the input remainder and whether this call completed an active prefix.
-    fn consume(state: &mut Self::State, bytes: &mut recv::Lease<'_>) -> (transfer::Len, bool);
+    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> (transfer::Len, bool);
 }
 
 /// Exact outcome of starting a raw-prefix discard.
@@ -89,7 +89,7 @@ impl Policy for mode::Disabled {
         false
     }
 
-    fn consume(state: &mut Self::State, bytes: &mut recv::Lease<'_>) -> (transfer::Len, bool) {
+    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> (transfer::Len, bool) {
         let () = *state;
         (bytes.len(), false)
     }
@@ -112,7 +112,7 @@ impl Policy for mode::Enabled {
         state.remaining.is_some()
     }
 
-    fn consume(state: &mut Self::State, bytes: &mut recv::Lease<'_>) -> (transfer::Len, bool) {
+    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> (transfer::Len, bool) {
         let Some(prefix) = state.remaining else {
             return (bytes.len(), false);
         };

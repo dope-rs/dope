@@ -1,11 +1,12 @@
 use std::{net::SocketAddr, pin::Pin};
 
+use crate::common::runtime::Error;
 use dope::core::{Errno, driver::schedule::clock, io::datagram::ReceiveError};
 use dope::manifold::network::datagram::send;
 use dope_quic::{
     client::{self, protocol},
     conn::{id, stream::Event},
-    errors,
+    errors::{self, detail},
     runtime::mux::handler::writable,
     wire::stream::Id,
 };
@@ -14,14 +15,14 @@ pub struct Events {
     pub destination: SocketAddr,
     pub expected: Errno,
     pub settled: usize,
-    pub error: Option<crate::common::runtime::Error>,
+    pub error: Option<Error>,
     pub terminal: Option<Event>,
 }
 
 impl Events {
-    fn settled(&mut self, destination: SocketAddr, outcome: &send::Outcome, payload: &[u8]) {
+    fn settled(&mut self, peer: SocketAddr, outcome: &send::Outcome, payload: &[u8]) {
         if let send::Outcome::Failed(error) | send::Outcome::GsoFailed(error) = outcome {
-            assert_eq!(destination, self.destination);
+            assert_eq!(peer, self.destination);
             assert_eq!(*error, self.expected);
             assert!(!payload.is_empty());
             self.settled += 1;
@@ -36,22 +37,18 @@ impl<'d> protocol::Protocol<'d> for &mut Events {
     fn connect<'scope>(self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
         self.get_mut()
             .error
-            .get_or_insert(crate::common::runtime::Error::Connected(slot.id()));
+            .get_or_insert(Error::Connected(slot.id()));
     }
 
     fn failed(self: Pin<&mut Self>, attempt: client::AttemptScope<'_, 'd>, error: errors::Connect) {
-        self.get_mut()
-            .error
-            .get_or_insert(crate::common::runtime::Error::Attempt {
-                attempt: attempt.id(),
-                error,
-            });
+        self.get_mut().error.get_or_insert(Error::Attempt {
+            attempt: attempt.id(),
+            error,
+        });
     }
 
     fn datagram<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>, _: Vec<u8>) {
-        self.get_mut()
-            .error
-            .get_or_insert(crate::common::runtime::Error::PushDatagram);
+        self.get_mut().error.get_or_insert(Error::PushDatagram);
     }
 
     fn stream<'scope>(
@@ -61,9 +58,7 @@ impl<'d> protocol::Protocol<'d> for &mut Events {
         _: Option<Vec<u8>>,
         _: bool,
     ) {
-        self.get_mut()
-            .error
-            .get_or_insert(crate::common::runtime::Error::PushStream);
+        self.get_mut().error.get_or_insert(Error::PushStream);
     }
 
     fn stream_event<'scope>(
@@ -82,20 +77,13 @@ impl<'d> protocol::Protocol<'d> for &mut Events {
     fn close<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>) {}
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        self.get_mut()
-            .error
-            .get_or_insert(crate::common::runtime::Error::Receive(error));
+        self.get_mut().error.get_or_insert(Error::Receive(error));
     }
 
-    fn diagnostic(
-        self: Pin<&mut Self>,
-        _: SocketAddr,
-        error: &errors::detail::Diagnostic,
-        _: usize,
-    ) {
+    fn diagnostic(self: Pin<&mut Self>, _: SocketAddr, error: &detail::Diagnostic, _: usize) {
         self.get_mut()
             .error
-            .get_or_insert(crate::common::runtime::Error::Diagnostic(error.clone()));
+            .get_or_insert(Error::Diagnostic(error.clone()));
     }
 
     fn certificate<const DOMAIN: u8>(
@@ -106,7 +94,7 @@ impl<'d> protocol::Protocol<'d> for &mut Events {
     ) {
         self.get_mut()
             .error
-            .get_or_insert(crate::common::runtime::Error::Certificate(error.clone()));
+            .get_or_insert(Error::Certificate(error.clone()));
     }
 
     fn receive_error<const DOMAIN: u8>(
@@ -116,30 +104,18 @@ impl<'d> protocol::Protocol<'d> for &mut Events {
     ) {
         self.get_mut()
             .error
-            .get_or_insert(crate::common::runtime::Error::NativeReceive(error));
+            .get_or_insert(Error::NativeReceive(error));
     }
 
-    fn settled_queued<const DOMAIN: u8>(
+    fn settled<const DOMAIN: u8>(
         self: Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, DOMAIN>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
-        destination: SocketAddr,
+        _: <id::Driver<'d> as id::Temporal>::Owner<DOMAIN>,
+        peer: SocketAddr,
         outcome: &send::Outcome,
         payload: &[u8],
         _: clock::Moment<'d>,
     ) {
-        self.get_mut().settled(destination, outcome, payload);
-    }
-
-    fn settled_flight<const DOMAIN: u8>(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, DOMAIN>,
-        _: <id::Driver<'d> as id::Temporal>::Flight<DOMAIN>,
-        destination: SocketAddr,
-        outcome: &send::Outcome,
-        payload: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-        self.get_mut().settled(destination, outcome, payload);
+        self.get_mut().settled(peer, outcome, payload);
     }
 }

@@ -40,7 +40,7 @@ use crate::{
         conn, open,
     },
     network::{
-        connection::{
+        conn::{
             pool::{self, outbound::AddressTable},
             slot::types,
         },

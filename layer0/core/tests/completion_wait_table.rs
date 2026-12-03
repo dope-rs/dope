@@ -1,3 +1,4 @@
+use o3::base::num::Epoch;
 use std::time::Instant;
 
 use dope_core::executor::Build as _;
@@ -7,7 +8,7 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker::new();
 
 use dope_core::driver::{
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::{
         clock::Sample,
         ready::{Readiness, wake, wake::table},

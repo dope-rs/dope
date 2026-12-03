@@ -1,6 +1,15 @@
-use dope::core::executor::session::{Completion, Error};
+use dope::{
+    core::{
+        driver::settings::Config,
+        executor::{
+            Build as _,
+            session::{Error, Session},
+        },
+    },
+    manifold::timing::Throughput,
+};
 use dope_fiber::wait::Slot;
-use dope_test::harness::scenario;
+use dope_test::{harness::scenario, reclaim::Events};
 
 use crate::common::runtime::Empty;
 pub mod common;
@@ -18,7 +27,7 @@ use dope_fiber::{
 };
 use dope_test::alloc::Tracker;
 
-use crate::common::{runtime, schedule::batches::*};
+use crate::common::schedule::batches::*;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -26,16 +35,15 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 #[deny(unsafe_code)]
 fn preserves_ready_round() {
-    let mut finish = Completion::new();
     const WIDTH: usize = 512;
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
+    ().try_run(
+        Config::for_profile::<Throughput>(),
         (),
-        dope_test::scope::Run::new(|_, mut session| {
+        (),
+        &mut reports,
+        |_, _, session| {
             for first in [WIDTH / 2 - 1, WIDTH / 2] {
                 let polls = [const { Cell::new(Some(0)) }; WIDTH];
                 let ready = Cell::new(false);
@@ -48,47 +56,47 @@ fn preserves_ready_round() {
                     wakes: &wakes,
                 });
                 let (outputs, (allocs, bytes)) = Tracker::usage(|| {
-                    session
-                        .with_quiesce(&mut finish, Empty, scenario::TIMEOUT, |mut app| {
-                            app.drive_on(
-                                scenario::TIMEOUT,
-                                Once::new(dope_fiber::fiber!('_ => async move {
-                                    let mut domain = Pool::<WIDTH>::acquire().await?;
-                                    Join::from_array(&mut domain, fibers).await
-                                })),
-                            )
-                        })
-                        .expect("batch session failed")
-                        .expect("batch drive failed")
-                        .expect("batch construction failed")
+                    Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
+                        app.drive_on(
+                            scenario::TIMEOUT,
+                            Once::new(dope_fiber::fiber!('_ => async move {
+                                let mut domain = Pool::<WIDTH>::acquire().await?;
+                                Join::from_array(&mut domain, fibers).await
+                            })),
+                        )
+                    })
+                    .expect("batch session failed")
+                    .expect("batch drive failed")
+                    .expect("batch construction failed")
                 });
                 assert_eq!((allocs, bytes), (0, 0));
                 let outputs = outputs.collect::<Vec<_>>();
                 assert_eq!(outputs, (0..WIDTH).collect::<Vec<_>>());
                 assert!(polls.iter().all(|polls| polls.get() == Some(2)));
             }
-        }),
-        |event| reports.push(event),
-        runtime::check_scope,
-    );
+        },
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("executor completion");
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
 }
 
 #[test]
 #[deny(unsafe_code)]
 fn preserves_parked_child() {
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
+    ().try_run(
+        Config::for_profile::<Throughput>(),
         (),
-        dope_test::scope::Run::new(|_, mut session| {
+        (),
+        &mut reports,
+        |_, _, session| {
             let slot = Slot::new();
             let ready = Cell::new(false);
             let polls = [const { Cell::new(Some(0)) }; 2];
@@ -109,7 +117,7 @@ fn preserves_parked_child() {
                 },
             ];
 
-            let outputs = session.with_quiesce(&mut finish, Empty, scenario::TIMEOUT, |mut app| {
+            let outputs = Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
                 app.block_on(dope_fiber::fiber!('_ => async move {
                     let mut domain = Pool::<2>::acquire().await?;
                     Join::from_array(&mut domain, fibers)
@@ -134,12 +142,14 @@ fn preserves_parked_child() {
             assert_eq!(outputs, [0, 1]);
             assert_eq!(polls[0].get(), Some(2));
             assert_eq!(polls[1].get(), Some(1));
-        }),
-        |event| reports.push(event),
-        runtime::check_scope,
-    );
+        },
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("executor completion");
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
 }

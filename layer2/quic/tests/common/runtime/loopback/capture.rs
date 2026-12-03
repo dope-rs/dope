@@ -11,11 +11,13 @@ use std::rc::Rc;
 
 use dope::runtime::shutdown;
 use dope_quic::conn::life::tls::clients::Authority;
-use dope_quic::conn::{id, output::transmit, scope::Access};
+use dope_quic::conn::{id, output::transmit, scope::Access, wire::ingress::events};
 use dope_quic::errors;
 use dope_quic::proto::param;
-use dope_quic::runtime::mux::handler;
-use std::pin::Pin;
+use dope_quic::runtime::mux::handler::{self, writable};
+use dope_quic::stream::release;
+use o3::buffer::hold::evidence;
+use std::{num::NonZero, pin::Pin};
 
 use crate::common::runtime::loopback::CLIENT_ROUTE;
 use crate::common::runtime::loopback::load;
@@ -127,12 +129,7 @@ pub struct Capture<'d, const ID: u8> {
     pub timed_out: Rc<Cell<bool>>,
     pub fairness: Rc<load::Fairness>,
     pub gso_active: Rc<Cell<Option<bool>>>,
-    pub network: Network,
-}
-
-pub struct Network {
-    pub observed: Observed,
-    pub ingress: Rc<Cell<usize>>,
+    pub network: Observed,
 }
 
 impl<const ID: u8> Capture<'_, ID> {
@@ -145,18 +142,17 @@ impl<const ID: u8> Capture<'_, ID> {
 
 impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
     type Connection = ();
-    type Writable = handler::writable::Off;
+    type Writable = writable::Off;
     const ESTABLISHED: bool = true;
     const DATAGRAMS: bool = true;
     const SOCKET: bool = true;
-    const INGRESS: bool = true;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<()> {
-        Some(())
+    ) -> Result<(), handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(
@@ -200,7 +196,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
 
     fn transmit(self: Pin<&mut Self>, error: errors::Transmit<id::Driver<'d>, ID>) {
         let this = self.get_mut();
-        let mut ledger = this.network.observed.0.borrow_mut();
+        let mut ledger = this.network.0.borrow_mut();
         if matches!(&*ledger, Ledger::Open(_)) {
             *ledger = Ledger::Failed(Failure::Transmit(error.cause().clone()));
         }
@@ -208,14 +204,14 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
     }
 
     fn receive_error(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, ID>, error: ReceiveError) {
-        let mut ledger = self.network.observed.0.borrow_mut();
+        let mut ledger = self.network.0.borrow_mut();
         if matches!(&*ledger, Ledger::Open(_)) {
             *ledger = Ledger::Failed(Failure::Receive(error));
         }
     }
 
     fn rejected(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, ID>, error: RejectCause) {
-        let mut ledger = self.network.observed.0.borrow_mut();
+        let mut ledger = self.network.0.borrow_mut();
         if matches!(&*ledger, Ledger::Open(_)) {
             *ledger = Ledger::Failed(Failure::Rejected(error));
         }
@@ -229,63 +225,31 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         bytes: usize,
         shape: handler::Shape,
     ) {
-        let mut ledger = self.network.observed.0.borrow_mut();
+        let mut ledger = self.network.0.borrow_mut();
         let Ledger::Open(oracle) = &mut *ledger else {
             return;
         };
-        let (datagrams, segmented) = match shape {
-            handler::Shape::Plain => (std::num::NonZero::<usize>::MIN, false),
-            handler::Shape::Segmented { datagrams, .. } => (datagrams, true),
+        let (packets, segments) = match shape {
+            handler::Shape::Plain => (NonZero::<usize>::MIN, false),
+            handler::Shape::Segmented {
+                datagrams: packets, ..
+            } => (packets, true),
         };
-        if let Err(error) = oracle.accept(datagrams, bytes, segmented) {
+        if let Err(error) = oracle.accept(packets, bytes, segments) {
             *ledger = Ledger::Failed(Failure::Contract(error));
         }
     }
 
-    fn settled_queued(
+    fn settled(
         self: Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, ID>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<ID>,
+        _: <id::Driver<'d> as id::Temporal>::Owner<ID>,
         _: SocketAddr,
         outcome: &send::Outcome,
         payload: &[u8],
         _: clock::Moment<'d>,
     ) {
-        self.network.observed.settle(outcome, payload);
-    }
-
-    fn settled_flight(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, ID>,
-        _: <id::Driver<'d> as id::Temporal>::Flight<ID>,
-        _: SocketAddr,
-        outcome: &send::Outcome,
-        payload: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-        self.network.observed.settle(outcome, payload);
-    }
-
-    fn ingress<'driver>(
-        self: Pin<&mut Self>,
-        _: SocketAddr,
-        bytes: usize,
-        _: clock::Moment<'driver>,
-    ) {
-        let this = self.get_mut();
-        if bytes == 0 {
-            this.fairness.failures.push(load::Failure::EmptyIngress);
-        }
-        let count = match this.network.ingress.get().checked_add(1) {
-            Some(count) => count,
-            None => {
-                this.fairness
-                    .failures
-                    .push(load::Failure::IngressOverflow(this.network.ingress.get()));
-                return;
-            }
-        };
-        this.network.ingress.set(count);
+        self.network.settle(outcome, payload);
     }
 
     fn close(
@@ -349,14 +313,11 @@ impl<'step, 'd, const ID: u8> Control<'step, 'd, ID> {
     }
 }
 
-impl<'d, const ID: u8> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, ID>>
-    for Pin<&mut Capture<'d, ID>>
-{
-    type Mode = o3::buffer::hold::evidence::Off;
+impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mut Capture<'d, ID>> {
+    type Mode = evidence::Off;
 }
 
-impl<'d, 'peer, const ID: u8>
-    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
+impl<'d, 'peer, const ID: u8> events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
     for Pin<&mut Capture<'d, ID>>
 {
     fn certificate(
@@ -382,7 +343,7 @@ unsafe impl<'d, const ID: u8> endpoint::raw::Control<'d, ID> for Capture<'d, ID>
         Self: 'step,
         'd: 'step;
 
-    unsafe fn root<'step>(handler: std::pin::Pin<&'step mut Self>) -> Self::View<'step>
+    unsafe fn root<'step>(handler: Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step,
     {

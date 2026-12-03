@@ -13,9 +13,9 @@ use dope_sys::{
     },
     memory::buffer::provided::{self, Context as _},
     ring::{self, ready},
-    table::{Retire as _, closed, reclaim},
+    table::{Retire as _, reclaim},
 };
-use dope_uring::Uring;
+use dope_uring::Backend;
 use o3::alloc;
 use ready::Ready as _;
 
@@ -25,10 +25,10 @@ use crate::common::{
     ring::try_create,
 };
 
-type Ready = <Uring as ring::Source>::Ready<Token, Layout>;
-type Storage = <Uring as provided::Source>::Context<Layout>;
-type Table = <Uring as tuning::Source>::Table<num::NonZero<u64>, 7>;
-type Owner = <Uring as engine::Source<Inputs>>::Backend;
+type Ready = <Backend as ring::Source>::Ready<Token, Layout>;
+type Storage = <Backend as provided::Source>::Context<Layout>;
+type Table = <Backend as tuning::Source>::Table<num::NonZero<u64>, 7>;
+type Owner = <Backend as engine::Source<Inputs>>::Backend;
 pub enum Inputs {}
 
 impl Context for Inputs {
@@ -39,7 +39,7 @@ impl Context for Inputs {
 }
 
 impl admit::Context for Inputs {
-    type Native = Uring;
+    type Native = Backend;
     type Inputs = Self;
     type Key = num::NonZero<u64>;
     type Failure = Infallible;
@@ -109,7 +109,7 @@ pub fn queued(backend: &mut Owner) -> u32 {
 pub fn try_retire(
     backend: &mut Owner,
     observed: &mut Vec<Option<u64>>,
-) -> Result<task::Poll<closed::Submitted>, alloc::Error> {
+) -> Result<task::Poll<std::iter::Empty<Infallible>>, alloc::Error> {
     alloc::VecExt::try_reserve(observed, 1)?;
     Ok(backend.retire(
         reclaim::Kind::Close(Echo(1)),

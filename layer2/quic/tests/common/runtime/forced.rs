@@ -91,8 +91,8 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 0, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<Self::Connection> {
-        Some(())
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(

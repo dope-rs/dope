@@ -1,35 +1,27 @@
 use std::{cell::Cell, rc::Rc, task::Poll};
 
-use dope_core::{
-    driver::{self, route, schedule::ready},
-};
+use dope_core::driver::{self, route, schedule::ready};
 use dope_manifold::{
-    app::receive,
+    app::receive::{self, limits::Retention},
     client::{
         app::{self, Application, connect::Full, failure::Observed, request, resume},
         attempt::{self, queue::mailbox},
         close::{self, Directive, LocalOrigin, Reason},
-        conn, open as opening,
+        conn, open, session,
     },
     network::{
-        connection::egress,
-        wire::{self, Identity},
+        conn::egress,
+        wire::{Identity, receive::Chunk},
     },
 };
 use dope_net::tcp::Tcp;
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{base::cell::region, buffer::storage::Shared, mem::slot};
 
-use crate::common::{
-    contract::Report,
-    manifold::client::{
-        error::{self, Error::Kind},
-        kind::Error,
-    },
-};
+use crate::common::manifold::client::{self, Error::Kind, Report, kind::Error};
 
 pub struct Yielding {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
     pub(crate) conn: Gate,
     pub(crate) quiesced: Gate,
     pub(crate) retired: Gate,
@@ -84,7 +76,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, Identity, ID> for Yiel
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(client::Error::Receive(error));
     }
 
     fn quarantine(
@@ -122,12 +114,12 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, Identity, ID> for Yiel
 }
 
 impl<'w, 'd: 'w, ID: route::Identity> app::Owned<'w, 'd, Identity, ID> for Yielding {
-    const RETENTION: receive::limits::Retention = receive::limits::Retention::NONE;
+    const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
         &mut self,
         _: conn::Id<'d, ID>,
-        chunk: wire::receive::Chunk<'w, 'd, Identity>,
+        chunk: Chunk<'w, 'd, Identity>,
         _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
@@ -143,14 +135,14 @@ impl<'source, 'w, 'd: 'w, ID: route::Identity>
 {
     fn connect(
         &mut self,
-        activation: conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
+        opened: conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
         _: &mut (),
         _: &conn::Closing,
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        let (completion, _, _, _) = activation.into_parts();
-        let _ = completion.try_settle(());
+        let (key, _, _, _) = opened.into_parts();
+        let _ = key.try_settle(());
         self.conn.hit();
         self.pending.set(true);
     }
@@ -162,12 +154,12 @@ impl<'source, 'w, 'd: 'w, ID: route::Identity>
 {
     fn exhaust(
         &mut self,
-        completion: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
-        cause: opening::Exhaustion,
+        key: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
+        cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        let _ = completion.try_settle(());
-        self.audit.faults.record(error::Error::Open(cause));
+        let _ = key.try_settle(());
+        self.audit.faults.record(client::Error::Open(cause));
     }
 }
 
@@ -176,19 +168,19 @@ impl<'source, 'w, 'd: 'w, ID: route::Identity>
 {
     fn failed(
         &mut self,
-        completion: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
+        key: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
         error: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        let _ = completion.try_settle(());
-        self.audit.faults.record(error::Error::Connect(error));
+        let _ = key.try_settle(());
+        self.audit.faults.record(client::Error::Connect(error));
     }
 }
 
 impl<'w, 'd: 'w, ID: route::Identity + 'd> app::Requests<'w, 'd, Identity, ID> for Yielding {
     fn drain(
         &self,
-        _: &mut dope_manifold::client::session::Connection<'w, 'd, ID, Self, Identity>,
+        _: &mut session::Connection<'w, 'd, ID, Self, Identity>,
         requests: &mut request::Requests<'_, '_, 'd, Shared, ID>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {

@@ -1,8 +1,6 @@
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
-use common::manifold::listener::reached;
-
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
@@ -12,14 +10,14 @@ use common::{
     manifold::listener::{
         egress::{
             App, Event, RESPONSE,
-            apps::{Bounded, BoundedEvent, Direct, DirectWrite},
+            apps::{Bounded, Direct, Stored},
         },
         pipeline::prefix::Admission,
     },
     scenario::case::{Failure, Listener},
 };
 use dope_core::driver::route::{self, FrameworkTag, KeyTag, Tag, kind};
-use dope_manifold::network::wire::Identity;
+use dope_manifold::network::{conn::egress::Pending, wire::Identity};
 use dope_manifold::{
     ConfigError,
     app::{creation, env::Bundle, receive},
@@ -39,51 +37,6 @@ use dope_test::{
     reclaim::Reports,
 };
 use o3::buffer::storage;
-
-fn observed(events: &[Event], expected: handler::Disposition) {
-    assert!(matches!(events, [
-        Event::Chunk(peer, input),
-        Event::Admitted(Admission::Committed, (0, 0), before, after),
-        Event::Released(conn, body, 0, cause),
-        Event::Retired(retired, 1, 1),
-    ] if input == b"request" && peer == conn && conn == retired && body == RESPONSE && *cause == expected && after + 1 == *before));
-}
-
-fn direct(event: DirectWrite) {
-    assert!(matches!(
-        event,
-        DirectWrite {
-            body: Some(_),
-            allocations: (0, 0),
-            result: Ok(())
-        }
-    ));
-}
-
-fn bounded(event: BoundedEvent) {
-    assert!(match event {
-        BoundedEvent::Resident(body) => body == Some(egress::ResidentSize::ZERO),
-        BoundedEvent::Write {
-            body,
-            allocations,
-            result,
-        } => body.is_some() && allocations == (0, 0) && matches!(result, Ok(())),
-        BoundedEvent::Deferred {
-            body,
-            called,
-            result,
-        } =>
-            body.is_none()
-                && !called
-                && matches!(
-                    result,
-                    Err(write::error::Admission::Deferred(write::Deferred::Capacity))
-                ),
-        BoundedEvent::Activated { body, result } =>
-            !matches!(body, Some(Some(_)))
-                && matches!(result, Ok(()) | Err(write::error::Admission::Deferred(_))),
-    });
-}
 
 #[test]
 fn releases_on_send_abort() {
@@ -137,22 +90,18 @@ fn releases_on_send_abort() {
                     |case| {
                         peer::Peer::at(case.inspect().local_addr())
                             .exchange(b"request".to_vec(), |peer| {
-                                reached(fibers::TEST.try_wait(case, &closed, 1), closed.hits(), 1);
-                                reached(
-                                    fibers::TEST.try_wait(case, &released, 1),
-                                    released.hits(),
-                                    1,
-                                );
-                                reached(
-                                    fibers::TEST.try_wait(case, &returned, 1),
-                                    returned.hits(),
-                                    1,
-                                );
-                                reached(
-                                    fibers::TEST.try_wait(case, &retired, 1),
-                                    retired.hits(),
-                                    1,
-                                );
+                                fibers::TEST
+                                    .try_wait(case, &closed, 1)
+                                    .expect("drive progress");
+                                fibers::TEST
+                                    .try_wait(case, &released, 1)
+                                    .expect("drive progress");
+                                fibers::TEST
+                                    .try_wait(case, &returned, 1)
+                                    .expect("drive progress");
+                                fibers::TEST
+                                    .try_wait(case, &retired, 1)
+                                    .expect("drive progress");
                                 let response = peer
                                     .finish()
                                     .expect("finish client peer")
@@ -192,7 +141,13 @@ fn releases_on_send_abort() {
                 "{reports:?}"
             );
         }
-        observed(&events.values().expect("egress observations"), expected);
+        let events = events.values().expect("egress observations");
+        assert!(matches!(&*events, [
+            Event::Chunk(peer, input),
+            Event::Admitted(Admission::Committed, (0, 0), before, after),
+            Event::Released(conn, body, 0, cause),
+            Event::Retired(retired, 1, 1),
+        ] if input == b"request" && peer == conn && conn == retired && body == RESPONSE && *cause == expected && after + 1 == *before));
     }
 }
 
@@ -208,7 +163,7 @@ fn unbounded_uses_fallback() {
             body: Cell::new(Some(
                 storage::Shared::try_copy(&[0x5a; 2 * 1024 * 1024]).expect("body allocation"),
             )),
-            observe: direct,
+            observe: |event| assert!(matches!(event, Event::Written(Some(_), (0, 0)))),
         },
         Identity,
     );
@@ -220,8 +175,12 @@ fn unbounded_uses_fallback() {
                 |case| {
                     peer::Peer::at(case.inspect().local_addr())
                         .exchange(b"request".to_vec(), |peer| {
-                            reached(fibers::TEST.try_wait(case, &closed, 1), closed.hits(), 1);
-                            reached(fibers::TEST.try_wait(case, &retired, 1), retired.hits(), 1);
+                            fibers::TEST
+                                .try_wait(case, &closed, 1)
+                                .expect("drive progress");
+                            fibers::TEST
+                                .try_wait(case, &retired, 1)
+                                .expect("drive progress");
                             let response = peer
                                 .finish()
                                 .expect("finish client peer")
@@ -262,7 +221,27 @@ fn bounded_uses_queue() {
             closed: closed.clone(),
             retired: retired.clone(),
             called: called.clone(),
-            observe: bounded,
+            observe: |event| {
+                assert!(match event {
+                    Event::Resident(body) => body == Some(egress::ResidentSize::ZERO),
+                    Event::Written(body, allocations) => body.is_some() && allocations == (0, 0),
+                    Event::Deferred {
+                        body,
+                        called,
+                        result,
+                    } =>
+                        body.is_none()
+                            && !called
+                            && matches!(
+                                result,
+                                Err(write::error::Admission::Deferred(write::Deferred::Capacity))
+                            ),
+                    Event::Activated { body, result } =>
+                        !matches!(body, Some(Some(_)))
+                            && matches!(result, Ok(()) | Err(write::error::Admission::Deferred(_))),
+                    _ => false,
+                })
+            },
         },
         Identity,
     );
@@ -274,8 +253,12 @@ fn bounded_uses_queue() {
                 |case| {
                     peer::Peer::at(case.inspect().local_addr())
                         .exchange(b"request".to_vec(), |peer| {
-                            reached(fibers::TEST.try_wait(case, &closed, 1), closed.hits(), 1);
-                            reached(fibers::TEST.try_wait(case, &retired, 1), retired.hits(), 1);
+                            fibers::TEST
+                                .try_wait(case, &closed, 1)
+                                .expect("drive progress");
+                            fibers::TEST
+                                .try_wait(case, &retired, 1)
+                                .expect("drive progress");
                             let response = peer
                                 .finish()
                                 .expect("finish client peer")
@@ -312,19 +295,19 @@ fn bounded_needs_egress() {
             1,
             { write::HEADER_CAPACITY as u32 - 1 },
         >()));
+    let entered = Cell::new(false);
     let (logic, wiring) = (
         Bounded {
             closed: Gate::new(),
             retired: Gate::new(),
             called: Rc::new(Cell::new(false)),
-            observe: bounded,
+            observe: |_| entered.set(true),
         },
         Identity,
     );
     let settings = setup
         .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("bounded listener resource claim");
-    let entered = Cell::new(false);
     let (result, reports) = {
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         let outcome = ().run(
@@ -377,19 +360,19 @@ fn unbounded_needs_direct() {
             1,
             { 2 * write::HEADER_CAPACITY as u32 },
         >()));
+    let entered = Cell::new(false);
     let (logic, wiring) = (
         Direct {
             closed: Gate::new(),
             retired: Gate::new(),
             body: Cell::new(None),
-            observe: direct,
+            observe: |_| entered.set(true),
         },
         Identity,
     );
     let settings = setup
         .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("unbounded listener resource claim");
-    let entered = Cell::new(false);
     let (result, reports) = {
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         let outcome = ().run(
@@ -432,4 +415,56 @@ fn unbounded_needs_direct() {
         reports.events().expect("reclaimed events").is_empty(),
         "{reports:?}"
     );
+}
+
+#[test]
+fn stored_custody() {
+    let released = Gate::new();
+    let retired = Gate::new();
+    let events = Trace::new();
+    let setup = Listener::new::<1>(Default::default())
+        .direct(0)
+        .egress(egress::Config::shared(egress::Credit::fixed::<
+            2,
+            { write::HEADER_CAPACITY as u32 },
+        >()));
+    let reports = setup
+        .try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
+            Stored {
+                released: released.clone(),
+                retired: retired.clone(),
+                events: &events,
+            },
+            Identity,
+            |case| {
+                peer::Peer::at(case.inspect().local_addr())
+                    .exchange(b"S".to_vec(), |peer| {
+                        fibers::TEST
+                            .try_wait(case, &retired, 1)
+                            .expect("listener retirement");
+                        assert_eq!(
+                            peer.finish().expect("finish peer").expect("peer response"),
+                            RESPONSE,
+                        );
+                    })
+                    .expect("spawn peer");
+            },
+            |native| {
+                native
+                    .expect("native lifecycle")
+                    .expect("application lifecycle")
+            },
+        )
+        .expect("listener layout");
+    assert!(matches!(&*events.values().expect("stored observations"), [
+        Event::Stored(before, 0, Pending::Absent),
+        Event::Stored(discarded, 1, Pending::Absent),
+        Event::Measured(expected, Err(write::body::Failure::Bound { charge, maximum: 0 })),
+        Event::Stored(rejected, 2, Pending::Absent),
+        Event::Published(Ok(())),
+        Event::Stored(published, 2, Pending::Present),
+    ] if before == discarded && discarded == rejected
+        && before.checked_sub(1) == Some(*published) && expected == charge));
+    assert_eq!((released.hits(), retired.hits()), (3, 1));
+    assert!(reports.events().expect("reclaimed events").is_empty());
 }

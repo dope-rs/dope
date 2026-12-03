@@ -12,11 +12,18 @@ use dope_manifold::network::wire;
 use dope_manifold::network::wire::domain;
 use dope_manifold::{
     app::{creation, env},
-    client::session,
-    network::client::{self, topology::plan},
-    service::{self, health, sync},
+    client::{
+        conn::engine::Machine,
+        session::{
+            self,
+            codec::{Codec, staging::Buffered},
+            ingress,
+        },
+    },
+    network::client::topology::plan,
+    service::{self, bindings::failures, discover, health, sync},
 };
-use dope_net::tcp;
+use dope_net::{link::egress::Config, tcp};
 use dope_runtime::random;
 use o3::base::time::Positive;
 
@@ -41,7 +48,7 @@ pub struct Connector<const MAX: usize> {
     address: net::SocketAddr,
     base: time::Duration,
     max: time::Duration,
-    egress: dope_net::link::egress::Config,
+    egress: Config,
     life: Option<Positive>,
 }
 
@@ -51,12 +58,12 @@ impl<const MAX: usize> Connector<MAX> {
             address,
             base,
             max,
-            egress: dope_net::link::egress::Config::DEFAULT,
+            egress: Config::DEFAULT,
             life: None,
         }
     }
 
-    pub const fn egress(mut self, config: dope_net::link::egress::Config) -> Self {
+    pub const fn egress(mut self, config: Config) -> Self {
         self.egress = config;
         self
     }
@@ -107,17 +114,26 @@ impl<const MAX: usize> Connector<MAX> {
         app: N,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        client::Pool<'d, 'd, ID, MAX, N, sync::Preserve, net::SocketAddr, E, 1>,
+        Machine<
+            'd,
+            'd,
+            ID,
+            N,
+            service::Pool<
+                'd,
+                ID,
+                tcp::Tcp,
+                sync::Preserve,
+                net::SocketAddr,
+                1,
+                discover::Silent<MAX>,
+            >,
+            E,
+        >,
         creation::Error,
     >
     where
-        N: session::Parser<
-                'd,
-                'd,
-                E::Wire,
-                ID,
-                Codec: session::codec::Codec<Staging = session::codec::staging::Buffered>,
-            >,
+        N: session::Parser<'d, 'd, E::Wire, ID, Codec: Codec<Staging = Buffered>>,
         E::Wire: wire::Spec + 'd,
         E: env::Spec<Transport = tcp::Tcp>,
         <E::Wire as wire::Spec>::Runtime<'d, 'd, ID>: Default,
@@ -126,8 +142,8 @@ impl<const MAX: usize> Connector<MAX> {
         let hash = random::HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
         plan.bind(domain::Local::new(wire), hash)
             .prepare::<_, _, _, sync::Preserve, _, E, 1>(
-                session::ingress::Plan::none(),
-                service::bindings::failures::Root,
+                ingress::Plan::none(),
+                failures::Root,
                 app,
                 catalog,
                 driver,

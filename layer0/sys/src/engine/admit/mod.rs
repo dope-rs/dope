@@ -1,11 +1,11 @@
 mod context;
 mod guard;
-mod options;
 pub mod raw;
 
 pub use context::Context;
 pub use guard::Guard;
-pub use options::Options;
+
+use std::fmt::Debug;
 
 use crate::io::{reactor::Full, request};
 
@@ -38,8 +38,10 @@ pub enum Cancelled {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Absent;
 
-/// Host-independent native cancellation failure domain.
+/// Host-independent native admission and cancellation domains.
 pub trait Native {
+    type Selection: Copy + Eq + Debug;
+    type Permit;
     type Error<F>;
 }
 

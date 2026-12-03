@@ -1,129 +1,42 @@
-use std::{marker::PhantomData, mem, ops, ptr, task::Poll};
+use std::{marker::PhantomData, mem, ops, os::fd::OwnedFd, ptr, task::Poll};
 
-use o3::mem::slot;
+use o3::{
+    buffer::{bytes::bounded::Value, storage::provided},
+    mem::slot,
+};
 
 use crate::{
     Errno,
     driver::{
         receive,
-        route::{self, kind},
+        retained::flight::Complete,
+        route::{self, kind::Class},
     },
-    io::{self, Event, Payload, recv::Lease, transfer},
+    io::{fd::handles, transfer},
 };
 
-#[cfg(target_os = "linux")]
-use crate::{
-    driver::{result::poll::fault::Fault, retained::flight},
-    ring::cqe,
+use dope_sys::io::reactor::{
+    complete::flags::Flow,
+    event::{self, Connect, Entry, Item, Kind, Retryable, kind},
 };
 
-pub mod batch;
-mod entry;
-
-pub use entry::Entry;
-
-pub mod file;
 pub mod net;
 
-use crate::io::event::{
-    batch::{Flow, Item},
-    file::{open, read, sync, write},
-    net::{accept, connect, recv, send, socket, tuning},
-};
+use crate::io::event::net::{Owned, accept, socket};
 
-pub(crate) const RECV_DATA: u8 = 1;
+type Output<'d> = event::raw::Completion<'d, Complete<'d>>;
+type Received<'d> = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
 
-#[repr(u8)]
-pub enum Kind<'d> {
-    Accept(accept::Completion<'d>),
-    RecvData(recv::Data<'d>) = RECV_DATA,
-    RecvEof(recv::Completion<'d>),
-    RecvCancelled(recv::Completion<'d>),
-    RecvExhausted(recv::Completion<'d, route::Route, receive::Exhausted<'d>>),
-    RecvStarved(recv::Completion<'d, route::Route, recv::Retryable>),
-    RecvFailed(recv::Completion<'d, route::Route, Errno>),
-    Send(Entry<'d, kind::Send, Result<transfer::Len, Errno>>),
-    SendOwned(send::Owned<'d>),
-    Socket(socket::Completion<'d>),
-    Tuning(tuning::Completion<'d>),
-    Connect(connect::Completion<'d>),
-    Open(open::Completion<'d>),
-    Write(write::Completion<'d>),
-    Read(read::Completion<'d>),
-    Sync(sync::Completion<'d>),
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn received<'event, 'd>(
-    packet: &mut cqe::Envelope<'d>,
-    flight: flight::Complete<'d>,
-    proof: kind::Witness<kind::Recv>,
-    len: transfer::Len,
-    mut output: slot::raw::Vacant<'event, Event<'d>>,
-) -> Result<slot::Occupied<'event, Event<'d>>, Fault> {
-    use crate::driver::result::poll::fault::Violation;
-    use o3::buffer::storage::provided::{self, fixed};
-
-    let driver = flight.driver();
-    let Some(buffer) = packet.buffer.take() else {
-        let cause = if driver.owners().is_full() {
-            Violation::Provided(fixed::Full {
-                capacity: driver.owners().capacity(),
-            })
-        } else {
-            Violation::Buffer
-        };
-        return Err(packet.reject_bound(flight, cause));
-    };
-    let flow = packet.parts.flow();
-    let bid = (packet.parts.flags.0 >> 16) as u16;
-    type Received<'d> = Payload<Entry<'d, kind::Recv, Item<Lease<'d>>>>;
-    let raw = output.get_mut().as_mut_ptr().cast::<Received<'d>>();
-    // SAFETY: Event is transparent over repr(u8) Kind; RecvData contains a
-    // transparent Completion, repr(C) Entry and Item, and transparent Lease/Value.
-    // This vacant final field is the exact Unique storage; no owner is live yet.
-    let value = unsafe {
-        (&raw mut (*raw).value.value.value)
-            .cast::<mem::MaybeUninit<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>>()
-    };
-    let vacant = unsafe { slot::raw::Vacant::new(&mut *value) };
-    // SAFETY: Envelope retained this original BID and its sole selected entry.
-    // The native bounded outcome also proves Lease's signed-byte extent.
-    match unsafe { buffer.publish(bid, len.into_raw(), vacant) } {
-        Ok(value) => drop(value.into_uninit()),
-        Err((buffer, _)) => {
-            packet.buffer = Some(buffer);
-            return Err(packet.reject_bound(
-                flight,
-                Violation::BufferLength {
-                    actual: len,
-                    capacity: driver.layout().buffer_len(),
-                },
-            ));
-        }
-    }
-    let target = flight.bind(proof).settle(flow);
-    // SAFETY: Unique is initialized and its destruction belongs to this final
-    // Event. Install only the disjoint headers and the admitted RecvData tag.
-    unsafe {
-        (&raw mut (*raw).value.target).write(target);
-        (&raw mut (*raw).value.value.flow).write(flow);
-        (&raw mut (*raw).tag).write(RECV_DATA);
-        Ok(output.assume_init())
-    }
-}
-
-/// Owns a completion and its immutable route through dispatch.
 #[must_use]
 pub struct Dispatch<'event, 'd, S: route::Selection = route::Route> {
-    event: slot::Occupied<'event, Event<'d>>,
+    event: slot::Occupied<'event, Output<'d>>,
     route: S,
 }
 
 #[must_use]
 #[repr(C)]
 pub struct Retained<'d, S: route::Selection> {
-    event: io::Event<'d>,
+    event: Output<'d>,
     route: S,
 }
 
@@ -135,30 +48,68 @@ pub struct Member<'event, 'd, T, S: route::Selection = route::Route> {
 
 #[repr(u8)]
 pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
-    Accept(Member<'event, 'd, accept::Completion<'d>, S>),
-    RecvData(Member<'event, 'd, recv::Data<'d>, S>),
-    RecvEof(Member<'event, 'd, recv::Completion<'d>, S>),
-    RecvCancelled(Member<'event, 'd, recv::Completion<'d>, S>),
-    RecvExhausted(
-        Member<'event, 'd, recv::Completion<'d, route::Route, receive::Exhausted<'d>>, S>,
+    Accept(
+        Member<
+            'event,
+            'd,
+            Entry<
+                Complete<'d>,
+                kind::Accept,
+                Item<Result<handles::Descriptor<'d>, accept::Failure>>,
+            >,
+            S,
+        >,
     ),
-    RecvStarved(Member<'event, 'd, recv::Completion<'d, route::Route, recv::Retryable>, S>),
-    RecvFailed(Member<'event, 'd, recv::Completion<'d, route::Route, Errno>, S>),
-    Send(Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, S>),
-    SendOwned(Member<'event, 'd, send::Owned<'d>, S>),
-    Socket(Member<'event, 'd, socket::Completion<'d>, S>),
-    Tuning(Member<'event, 'd, tuning::Completion<'d>, S>),
-    Connect(Member<'event, 'd, connect::Completion<'d>, S>),
-    Open(Member<'event, 'd, open::Completion<'d>, S>),
-    Write(Member<'event, 'd, write::Completion<'d>, S>),
-    Read(Member<'event, 'd, read::Completion<'d>, S>),
-    Sync(Member<'event, 'd, sync::Completion<'d>, S>),
+    RecvData(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<Received<'d>>>, S>),
+    RecvEof(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<()>>, S>),
+    RecvCancelled(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<()>>, S>),
+    RecvExhausted(
+        Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>, S>,
+    ),
+    RecvStarved(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<Retryable>>, S>),
+    RecvFailed(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<Errno>>, S>),
+    Send(Member<'event, 'd, Entry<Complete<'d>, kind::Send, Result<transfer::Len, Errno>>, S>),
+    SendOwned(Member<'event, 'd, Owned<'d>, S>),
+    Socket(
+        Member<
+            'event,
+            'd,
+            Entry<Complete<'d>, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>>,
+            S,
+        >,
+    ),
+    Tuning(Member<'event, 'd, Entry<Complete<'d>, kind::Tuning, Result<u32, Errno>>, S>),
+    Connect(Member<'event, 'd, Entry<Complete<'d>, kind::Connect, Result<(), Connect>>, S>),
+    Open(Member<'event, 'd, Entry<Complete<'d>, kind::Open, Result<OwnedFd, Errno>>, S>),
+    Write(Member<'event, 'd, Entry<Complete<'d>, kind::Write, Result<transfer::Len, Errno>>, S>),
+    Read(Member<'event, 'd, Entry<Complete<'d>, kind::Read, Result<transfer::Len, Errno>>, S>),
+    Sync(Member<'event, 'd, Entry<Complete<'d>, kind::Sync, Result<(), Errno>>, S>),
+}
+
+fn route(event: &Output<'_>) -> route::Route {
+    match event.as_ref() {
+        Kind::Accept(done) => done.token().route(),
+        Kind::RecvData(done) => done.token().route(),
+        Kind::RecvEof(done) | Kind::RecvCancelled(done) => done.token().route(),
+        Kind::RecvExhausted(done) => done.token().route(),
+        Kind::RecvStarved(done) => done.token().route(),
+        Kind::RecvFailed(done) => done.token().route(),
+        Kind::Send(done) => done.token().route(),
+        Kind::SendOwned(done) => done.token().route(),
+        Kind::Socket(done) => done.token().route(),
+        Kind::Tuning(done) => done.token().route(),
+        Kind::Connect(done) => done.token().route(),
+        Kind::Open(done) => done.token().route(),
+        Kind::Write(done) => done.token().route(),
+        Kind::Read(done) => done.token().route(),
+        Kind::Sync(done) => done.token().route(),
+    }
 }
 
 impl<'event, 'd> Dispatch<'event, 'd> {
-    pub fn new(event: slot::Occupied<'event, Event<'d>>) -> Self {
+    pub fn new(event: slot::Occupied<'event, Output<'d>>) -> Self {
         Self {
-            route: event.route(),
+            route: route(&event),
             event,
         }
     }
@@ -167,7 +118,6 @@ impl<'event, 'd> Dispatch<'event, 'd> {
         self.route
     }
 
-    #[inline]
     pub fn scoped<S: route::Selection>(self) -> Result<Dispatch<'event, 'd, S>, Self> {
         if let Some(route) = S::select(self.route) {
             Ok(Dispatch {
@@ -188,11 +138,11 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
         }
     }
 
-    pub fn into_event(self) -> slot::Occupied<'event, Event<'d>> {
+    pub fn into_event(self) -> slot::Occupied<'event, Output<'d>> {
         self.event
     }
 
-    pub fn retain(self) -> (Retained<'d, S>, slot::raw::Vacant<'event, io::Event<'d>>) {
+    pub fn retain(self) -> (Retained<'d, S>, slot::raw::Vacant<'event, Output<'d>>) {
         let (event, vacant) = self.event.take();
         (
             Retained {
@@ -228,7 +178,7 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
 impl<'d, S: route::Selection> Retained<'d, S> {
     pub fn dispatch<'event>(
         self,
-        vacant: slot::raw::Vacant<'event, io::Event<'d>>,
+        vacant: slot::raw::Vacant<'event, Output<'d>>,
     ) -> Dispatch<'event, 'd, S> {
         Dispatch {
             event: vacant.insert(self.event),
@@ -238,7 +188,7 @@ impl<'d, S: route::Selection> Retained<'d, S> {
 }
 
 impl<'d, S: route::Selection> ops::Deref for Dispatch<'_, 'd, S> {
-    type Target = io::Event<'d>;
+    type Target = Output<'d>;
 
     fn deref(&self) -> &Self::Target {
         &self.event
@@ -257,7 +207,7 @@ impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
         self.dispatch.route.into_route()
     }
 
-    pub fn into_event(self) -> slot::Occupied<'event, Event<'d>> {
+    pub fn into_event(self) -> slot::Occupied<'event, Output<'d>> {
         self.dispatch.into_event()
     }
 
@@ -266,38 +216,27 @@ impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
     }
 }
 
-impl<'event, 'd, S: route::Selection, T>
-    Member<'event, 'd, recv::Completion<'d, route::Route, T>, S>
-{
-    pub fn take_routed(
-        self,
-    ) -> (
-        recv::Completion<'d, S, T>,
-        slot::raw::Vacant<'event, io::Event<'d>>,
-    ) {
-        let scope = self.dispatch.route;
-        let (done, vacant) = self.take();
-        (done.in_scope(scope), vacant)
-    }
-}
-
 impl<'event, 'd, S: route::Selection>
-    Member<'event, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, S>
+    Member<'event, 'd, Entry<Complete<'d>, kind::Send, Result<transfer::Len, Errno>>, S>
 {
     pub fn take_routed(
         self,
     ) -> (
-        Entry<'d, kind::Send, Result<transfer::Len, Errno>, S>,
-        slot::raw::Vacant<'event, io::Event<'d>>,
+        (
+            route::Erased<'d, kind::Send, S>,
+            Result<transfer::Len, Errno>,
+        ),
+        slot::raw::Vacant<'event, Output<'d>>,
     ) {
         let scope = self.dispatch.route;
         let (done, vacant) = self.take();
-        (done.in_scope(scope), vacant)
+        let (target, result) = done.into_parts();
+        ((target.with_marker(scope), result), vacant)
     }
 }
 
 impl<'event, 'd, S: route::Selection> Selected<'event, 'd, S> {
-    pub fn into_event(self) -> slot::Occupied<'event, Event<'d>> {
+    pub fn into_event(self) -> slot::Occupied<'event, Output<'d>> {
         self.dispatch().into_event()
     }
 
@@ -322,65 +261,61 @@ impl<'event, 'd, S: route::Selection> Selected<'event, 'd, S> {
     }
 }
 
+impl<'event, 'd, S: route::Selection>
+    Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<Received<'d>>>, S>
+{
+    pub fn consume(
+        self,
+    ) -> (
+        route::Erased<'d, kind::Recv, S>,
+        Flow,
+        slot::Occupied<'event, Received<'d>>,
+    ) {
+        let scope = self.dispatch.route;
+        let (target, flow, value) =
+            Entry::<Complete<'d>, kind::Recv, Item<Received<'d>>>::consume(self.into_slot());
+        (target.with_marker(scope), flow, value)
+    }
+}
+
 const _: () = {
     assert!(mem::size_of::<Dispatch<'static, 'static>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Selected<'static, 'static>>() == 3 * mem::size_of::<usize>());
 };
 
+#[repr(C)]
+struct Payload<T> {
+    tag: u8,
+    value: T,
+}
+
 impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
     pub fn get(&self) -> &T {
-        let payload = ptr::from_ref::<io::Event<'d>>(&self.dispatch.event).cast::<Payload<T>>();
-        // SAFETY: private selection fixes T to this live repr(u8) variant;
-        // the immutable Member borrow retains its destruction authority.
+        let payload = ptr::from_ref::<Output<'d>>(&self.dispatch.event).cast::<Payload<T>>();
+        // SAFETY: private selection fixes T to this live repr(u8) variant.
         unsafe { &(*payload).value }
     }
 
     pub fn into_slot(self) -> slot::Occupied<'event, T> {
         let mut vacant = self.dispatch.event.into_uninit();
         let payload = vacant.get_mut().as_mut_ptr().cast::<Payload<T>>();
-        // SAFETY: selection proves this complete repr(u8) payload. Consuming
-        // Event's destruction authority transfers it to this initialized field.
+        // SAFETY: selection proves this complete initialized payload.
         let value = unsafe { &raw mut (*payload).value };
         drop(vacant);
         unsafe { slot::raw::Vacant::new(&mut *value.cast::<mem::MaybeUninit<T>>()).assume_init() }
     }
 
-    pub fn take(self) -> (T, slot::raw::Vacant<'event, io::Event<'d>>) {
+    pub fn take(self) -> (T, slot::raw::Vacant<'event, Output<'d>>) {
         let mut vacant = self.dispatch.event.into_uninit();
         let payload = vacant.get_mut().as_mut_ptr().cast::<Payload<T>>();
-        // SAFETY: selection proves this complete payload of the repr(u8) variant.
-        // The fresh pointer is read once; the vacant owner cannot drop Event.
+        // SAFETY: selection proves the payload; the vacant owner cannot drop it.
         let value = unsafe { (&raw const (*payload).value).read() };
         (value, vacant)
     }
 }
 
-impl<'event, 'd, S: route::Selection> Member<'event, 'd, recv::Data<'d>, S> {
-    pub fn consume(
-        self,
-    ) -> (
-        route::Erased<'d, kind::Recv, S>,
-        Flow,
-        slot::Occupied<'event, Lease<'d>>,
-    ) {
-        let target = self.get().token().in_scope(self.dispatch.route);
-        let flow = self.get().flow();
-        let mut source = self.dispatch.event.into_uninit();
-        type Data<'d> = Payload<Entry<'d, kind::Recv, Item<Lease<'d>>>>;
-        let pointer = source.get_mut().as_mut_ptr().cast::<Data<'d>>();
-        // SAFETY: selection fixes this initialized RecvData field. Its copied
-        // metadata has no Drop; only this Lease retains destruction authority.
-        let value = unsafe { &raw mut (*pointer).value.value.value };
-        drop(source);
-        let lease = unsafe {
-            slot::raw::Vacant::new(&mut *value.cast::<mem::MaybeUninit<Lease<'d>>>()).assume_init()
-        };
-        (target, flow, lease)
-    }
-}
-
 impl<'event, 'd, S: route::Selection>
-    Member<'event, 'd, recv::Completion<'d, route::Route, receive::Exhausted<'d>>, S>
+    Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>, S>
 {
     pub fn register(
         self,
@@ -388,21 +323,42 @@ impl<'event, 'd, S: route::Selection>
     ) -> Result<Poll<receive::Attempt<'d>>, (Self, receive::Stale)> {
         let Dispatch { event, route } = self.dispatch;
         let mut vacant = event.into_uninit();
-        type Exhausted<'d> = Payload<Entry<'d, kind::Recv, Item<receive::Exhausted<'d>>>>;
+        type Exhausted<'d> = Payload<Entry<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>>;
         let payload = vacant.get_mut().as_mut_ptr().cast::<Exhausted<'d>>();
-        // SAFETY: selection fixes this initialized field. Vacant has disarmed
-        // Event's Drop, so the proof moves exactly once into Registration.
-        let field = unsafe { &raw mut (*payload).value.value.value };
-        let proof = unsafe { field.read() };
+        // SAFETY: selection proves the initialized Entry; Event's Drop is disarmed.
+        let entry = unsafe { &raw mut (*payload).value };
+        let entry = unsafe {
+            slot::raw::Vacant::new(&mut *entry.cast::<mem::MaybeUninit<
+                Entry<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>,
+            >>()).assume_init()
+        };
+        let (_, _, proof) =
+            Entry::<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>::consume(entry);
+        let (proof, field) = proof.take();
         match register.exhausted(proof) {
             Ok(attempt) => Ok(attempt),
             Err((proof, cause)) => {
-                // SAFETY: rejection returned the same affine proof. Restoring
-                // that field makes the unchanged Event fully initialized again.
-                unsafe { field.write(proof) };
+                drop(field.insert(proof).into_uninit());
+                // SAFETY: the only moved field is initialized again; headers are unchanged.
                 let event = unsafe { vacant.assume_init() };
                 Err((Self::new(Dispatch { event, route }), cause))
             }
         }
+    }
+}
+
+impl<'event, 'd, ID: route::Identity> Member<'event, 'd, Owned<'d>, PhantomData<ID>> {
+    pub fn operation(&self) -> route::Operation<'d, <ID as route::Materialize<kind::Send>>::With> {
+        let owned = self.get();
+        let target = owned.token();
+        route::Operation::new(
+            route::Token::from_flight(
+                target.epoch(),
+                target.slot(),
+                <kind::Send as Class>::CODE,
+                ID::ROUTE,
+            ),
+            route::Brand::new(owned.driver),
+        )
     }
 }

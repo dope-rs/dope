@@ -1,66 +1,78 @@
 use std::{
-    cell::Cell, convert::Infallible, env, os::unix::process::ExitStatusExt as _, thread::sleep, time,
+    cell::Cell, convert::Infallible, env, os::unix::process::ExitStatusExt as _, thread::sleep,
+    time,
 };
 
-use dope_core::platform::thread;
+use dope_core::{
+    executor::{Build as _, session::Session},
+    platform::thread,
+};
 use dope_runtime::process::{STACK, control};
-use dope_test::harness::{
-    scenario::{process::{CHILD, Test}, run},
-    server::Pair,
+use dope_test::{
+    harness::{
+        scenario::{
+            TIMEOUT,
+            process::{CHILD, Test},
+            run,
+        },
+        server::Pair,
+    },
+    reclaim::Events,
 };
 
 pub mod common;
-use common::harness::{E2E_DEADLINE, LateFailure, STARTUP_TIMEOUT, harness, serve};
+use common::harness::{CONFIG, E2E_DEADLINE, LateFailure, STARTUP_TIMEOUT};
 
-fn assert_startup_timeout<E>(error: run::Error<E>) {
-    let (timeout, elapsed) = match error {
-        run::Error::Readiness(control::WaitError::Timeout { timeout, elapsed }) => {
-            Some((timeout, elapsed))
+#[test]
+fn startup_timeout_wins() {
+    for failed in [false, true] {
+        let harness = Pair::bind()
+            .and_then(|pair| pair.timeouts(STARTUP_TIMEOUT, E2E_DEADLINE))
+            .expect("bounded harness");
+        let started = Cell::new(false);
+        let error = harness.run_unbound(
+            |source| {
+                source
+                    .control()
+                    .wait_until(time::Instant::now() + E2E_DEADLINE)
+                    .expect("startup timeout requests shutdown");
+                if failed {
+                    return Err(LateFailure);
+                }
+                let mut reports = Events::default();
+                source.run(
+                    CONFIG,
+                    (),
+                    (),
+                    &mut reports,
+                    |(), _, core| {
+                        Session::run_for(core, (), TIMEOUT, |app| {
+                            let _request = app.run(()).expect("application shutdown");
+                        })
+                        .expect("application teardown");
+                    },
+                    |result| result.expect("server executor"),
+                );
+                assert!(
+                    reports.0.is_empty(),
+                    "unexpected reclamation: {:?}",
+                    reports.0
+                );
+                Ok(())
+            },
+            |_| started.set(true),
+        );
+        let (timeout, elapsed) = match error {
+            Err(run::Error::Readiness(control::WaitError::Timeout { timeout, elapsed })) => {
+                Some((timeout, elapsed))
+            }
+            _ => None,
         }
-        _ => None,
+        .expect("readiness deadline takes precedence over late installation and failure");
+        assert_eq!(timeout, STARTUP_TIMEOUT);
+        assert!(elapsed >= timeout);
+        assert!(!started.get(), "late startup must not invoke the client");
     }
-    .expect("startup deadline must retain its exact timeout failure");
-    assert_eq!(timeout, STARTUP_TIMEOUT);
-    assert!(elapsed >= timeout);
-}
-
-#[test]
-fn late_install_times_out() {
-    let harness = harness(E2E_DEADLINE);
-    let started = Cell::new(false);
-    let error = harness.run_unbound(
-        |source| {
-            source
-                .control()
-                .wait_until(time::Instant::now() + E2E_DEADLINE)
-                .expect("startup timeout requests shutdown");
-            serve(source);
-            Ok::<_, Infallible>(())
-        },
-        |_| started.set(true),
-    );
-    assert_startup_timeout(error.err().expect("late startup must report its readiness deadline"));
-    assert!(!started.get(), "late startup must not invoke the client");
-}
-
-#[test]
-fn timeout_beats_failure() {
-    let harness = harness(E2E_DEADLINE);
-    let started = Cell::new(false);
-    let error = harness.run_unbound(
-        |source| {
-            source
-                .control()
-                .wait_until(time::Instant::now() + E2E_DEADLINE)
-                .expect("startup timeout requests shutdown");
-            Err::<(), _>(LateFailure)
-        },
-        |_| started.set(true),
-    );
-    assert_startup_timeout(
-        error.err().expect("late server failure must retain the startup deadline"),
-    );
-    assert!(!started.get(), "failed startup must not invoke the client");
 }
 
 #[test]
@@ -70,10 +82,27 @@ fn watchdogs_are_isolated() {
         group
             .try_push(
                 || {
-                    let harness = Pair::bind().expect("parallel harness");
-                    harness.run_unbound(
+                    Pair::bind().expect("parallel harness").run_unbound(
                         |source| {
-                            serve(source);
+                            let mut reports = Events::default();
+                            source.run(
+                                CONFIG,
+                                (),
+                                (),
+                                &mut reports,
+                                |(), _, core| {
+                                    Session::run_for(core, (), TIMEOUT, |app| {
+                                        let _request = app.run(()).expect("application shutdown");
+                                    })
+                                    .expect("application teardown");
+                                },
+                                |result| result.expect("server executor"),
+                            );
+                            assert!(
+                                reports.0.is_empty(),
+                                "unexpected reclamation: {:?}",
+                                reports.0
+                            );
                             Ok::<_, Infallible>(())
                         },
                         |addr| addr.ip().is_loopback(),
@@ -104,7 +133,9 @@ fn watchdog_kills_hang() {
         let output = command.output().expect("spawn watchdog child test");
         assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{output:?}");
     } else {
-        harness(time::Duration::from_millis(100))
+        Pair::bind()
+            .and_then(|pair| pair.timeouts(STARTUP_TIMEOUT, time::Duration::from_millis(100)))
+            .expect("bounded harness")
             .run_unbound(
                 |_source| {
                     sleep(E2E_DEADLINE);

@@ -37,11 +37,11 @@ impl Bound {
         Self(index.0)
     }
 
-    pub(super) fn slot(slot: handles::PhysicalSlot) -> Self {
+    pub(in crate::io::fd::domain) fn slot(slot: handles::PhysicalSlot) -> Self {
         Self(SlotIndex::from(slot))
     }
 
-    pub(super) fn retirement(token: &retire::Retirement) -> Self {
+    pub(in crate::io::fd::domain) fn retirement(token: &retire::Retirement) -> Self {
         Self(token.index())
     }
 
@@ -78,11 +78,11 @@ impl<'a> Words<'a> {
         }
     }
 
-    pub(super) const fn identity(self) -> &'a Cell<u64> {
+    pub(in crate::io::fd::domain) const fn identity(self) -> &'a Cell<u64> {
         self.identity
     }
 
-    pub(super) const fn meta(self) -> &'a Cell<u64> {
+    pub(in crate::io::fd::domain) const fn meta(self) -> &'a Cell<u64> {
         self.meta
     }
 

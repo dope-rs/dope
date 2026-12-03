@@ -4,7 +4,7 @@ use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
 use dope_core::{
     driver::{self, route},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::{
     app::receive,
@@ -16,7 +16,7 @@ use dope_manifold::{
         handler::{self, failures},
     },
 };
-use dope_manifold::network::{connection::egress::{self, reserve::exact}, wire::Identity};
+use dope_manifold::network::{conn::egress::{self, reserve::exact}, wire::Identity};
 use dope_test::{alloc::Tracker, harness::signals::Gate};
 use o3::buffer::{bytes::TryRetain, resident, resident::bound};
 
@@ -84,15 +84,15 @@ impl Prefix {
         let measure = Tracker::begin();
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let cancel = conn.id().index().into_usize() == 1;
-        let result = match conn.try_output(driver, &mut output_slot) {
+        let result = match write::raw::Output::try_new(conn, driver, &mut output_slot) {
             Ok(mut output) => {
                 output.get_mut().header().write_byte(b'B').expect("prefix capacity");
                 *state = State::Done;
                 if cancel {
                     drop(output);
                 } else {
-                    write::Output::try_publish(
-                        write::Output::stage(output, storage::Shared::<resident::State<'_>>::from(&b"C"[..])),
+                    write::raw::Output::try_publish(
+                        write::raw::Output::stage(output, storage::Shared::<resident::State<'_>>::from(&b"C"[..])),
                         (), write::End::Close,
                     ).ok().expect("reserved pair publication");
                 }
@@ -178,8 +178,8 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
                     .try_bound::<bound::AtMost<0>>().ok().expect("static zero-resident body");
                 let mut place = std::mem::MaybeUninit::uninit();
                 let body = o3::mem::slot::raw::Vacant::new(&mut place).insert((body, ()));
-                let admitted = conn.admit(body, driver).into();
-                let event = (admitted, conn.pending_output());
+                let admitted = conn.try_send(body, driver).into();
+                let event = (admitted, conn.pending());
                 let mut seen = self.seen.take();
                 seen.admissions.push(event);
                 self.seen.set(seen);

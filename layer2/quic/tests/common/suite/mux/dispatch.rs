@@ -45,8 +45,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         handle: Self::Connection,
-    ) -> Option<Self::Connection> {
-        Some(handle)
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok(handle)
     }
 
     fn established<'scope>(
@@ -147,8 +147,8 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 0, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<()> {
-        Some(())
+    ) -> Result<(), handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(
@@ -244,8 +244,8 @@ impl<'d> dope_quic::runtime::mux::handler::Handler<'d, 0, Vec<u8>, dope_quic::co
         self: std::pin::Pin<&'scope mut Self>,
         _: dope_quic::conn::scope::Access<'scope, 'd, 0, Vec<u8>>,
         _: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
-    ) -> Option<()> {
-        Some(())
+    ) -> Result<(), handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(
@@ -308,8 +308,8 @@ impl<'d>
         self: Pin<&'scope mut Self>,
         _: dope_quic::conn::scope::Access<'scope, 'd, 0, dope_quic::stream::RecvBuffer<'d>>,
         _: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
-    ) -> Option<()> {
-        Some(())
+    ) -> Result<(), handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(

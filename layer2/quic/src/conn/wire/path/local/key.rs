@@ -16,7 +16,7 @@ impl LocalCidKey {
     }
 
     pub(crate) fn slot_index(self) -> array::Index<{ conn::MAX_ACTIVE_CONNECTION_IDS }> {
-        array::Index::from_bit(routes::Index::from_key(self))
+        array::Index::from_bit(routes::Ordinal::from_key(self))
     }
 
     pub(in crate::conn) const fn generation(self) -> u32 {

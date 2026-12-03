@@ -23,13 +23,13 @@ use dope_sys::{
         register::{Registered as _, Registry as _},
     },
 };
-use dope_uring::Uring;
+use dope_uring::Backend;
 use o3::base::num::bounded;
 
 use crate::common::ring::{BATCH_WIDTH, BATCHES, CAPACITY, Ring as _, Token};
 
-type Poll<'a> = <Uring as submit::Control>::Poll<'a, Token>;
-type Timeout<'a> = <<Uring as Source>::Enter<'a, Token> as Enter>::Timeout;
+type Poll<'a> = <Backend as submit::Control>::Poll<'a, Token>;
+type Timeout<'a> = <<Backend as Source>::Enter<'a, Token> as Enter>::Timeout;
 
 #[test]
 fn cancel_all_accepts_count() {
@@ -37,7 +37,7 @@ fn cancel_all_accepts_count() {
 
     const TOKEN: Token = Token(0xfeed_cafe);
 
-    let mut ring = Uring::try_ring::<2, 4>(false).expect("ring fixture");
+    let mut ring = Backend::try_ring::<2, 4>(false).expect("ring fixture");
     let (reader, _writer) = UnixStream::pair().expect("unix stream pair");
     let poll = Poll::new(
         dope_sys::engine::register::Source {
@@ -74,9 +74,9 @@ fn cancel_all_accepts_count() {
             io::reactor::complete::{Observe, Record},
             probe::{self, Outcome as _},
         };
-        use dope_uring::Uring;
+        use dope_uring::Backend;
 
-        type Checked = <Uring as probe::Source>::Outcome<Token, u8>;
+        type Checked = <Backend as probe::Source>::Outcome<Token, u8>;
         let done = Checked::new(parts, 7).expect("valid cancellation evidence");
         assert_eq!(done.probe(), 7);
         assert!(done.canceled().is_ok());
@@ -87,7 +87,7 @@ fn cancel_all_accepts_count() {
         let (probe, cause) = rejected.into_parts();
         assert_eq!(probe, 7);
         let expected =
-            <Uring as Observe<Token>>::Observation::new(parts.token, parts.outcome, parts.flags);
+            <Backend as Observe<Token>>::Observation::new(parts.token, parts.outcome, parts.flags);
         assert!(matches!(cause, probe::Check::Rejected(observed) if observed == expected));
     }
     let meta = parts.flags.decode().expect("completion flags");
@@ -108,7 +108,7 @@ fn multishot_keeps_tail() {
     const TOKEN: Token = Token(0x51a7_0001);
     const SHOTS: u8 = 64;
 
-    let mut ring = Uring::try_ring::<4, 8>(true).expect("ring fixture");
+    let mut ring = Backend::try_ring::<4, 8>(true).expect("ring fixture");
     let (mut reader, mut writer) = UnixStream::pair().expect("unix stream pair");
     let poll = Poll::multi(reader.as_fd(), TOKEN);
     {
@@ -178,7 +178,7 @@ fn multishot_keeps_tail() {
 
 #[test]
 fn batches_wrap() {
-    let ring = Uring::try_ring::<{ CAPACITY }, { CAPACITY * 2 }>(true).expect("ring fixture");
+    let ring = Backend::try_ring::<{ CAPACITY }, { CAPACITY * 2 }>(true).expect("ring fixture");
     let files = bounded::raw::U32::<1, { u32::MAX }>::exact::<16>();
     let range = bounded::raw::U32::<1, { u32::MAX }>::exact::<8>();
     let mut ring = ring.prepare(files, Some(range)).expect("ring admission");
@@ -201,11 +201,11 @@ fn batches_wrap() {
         assert!(queue.is_empty());
         let queue = ring.sq();
         let entries: [_; BATCH_WIDTH as usize] =
-            array::from_fn(|index| Uring::nop(Token(base + index as u64)));
+            array::from_fn(|index| Backend::nop(Token(base + index as u64)));
         let prepared = queue.prepare(&entries).expect("batch capacity");
         prepared.push();
         let overflow: [_; (CAPACITY - BATCH_WIDTH + 1) as usize] =
-            array::from_fn(|index| Uring::nop(Token(u64::MAX - index as u64)));
+            array::from_fn(|index| Backend::nop(Token(u64::MAX - index as u64)));
         let queue = ring.sq();
         assert!(matches!(queue.prepare(&overflow), Err(Full)));
 
@@ -242,13 +242,13 @@ fn batches_wrap() {
 fn commit_tracks_tail() {
     const TOKEN: Token = Token(0xc011_1701);
 
-    let mut ring = Uring::try_ring::<2, 4>(false).expect("ring fixture");
+    let mut ring = Backend::try_ring::<2, 4>(false).expect("ring fixture");
     assert!(matches!(
         ring.enter().try_commit(),
         Ok(enter::Progress::Idle)
     ));
 
-    let nop = Uring::nop(TOKEN);
+    let nop = Backend::nop(TOKEN);
     {
         let queue = ring.sq();
         let vacancy = queue.try_one().expect("nop submission capacity");
@@ -286,8 +286,8 @@ fn commit_tracks_tail() {
 #[test]
 fn large_backing_reopens() {
     for sequence in 0..8 {
-        let mut ring = Uring::try_ring::<8192, 65536>(false).expect("large ring backing");
-        let entry = Uring::nop(Token(sequence));
+        let mut ring = Backend::try_ring::<8192, 65536>(false).expect("large ring backing");
+        let entry = Backend::nop(Token(sequence));
         let vacancy = ring.sq().try_one().expect("large ring submission");
         submit::raw::Vacancy::prepare(vacancy, &entry).push();
         let timeout = Timeout::try_from(Duration::from_secs(1)).expect("completion duration");
@@ -311,9 +311,9 @@ fn large_backing_reopens() {
 
 #[test]
 fn inspection_retains_head() {
-    let mut ring = Uring::try_ring::<1, 2>(false).expect("ring fixture");
+    let mut ring = Backend::try_ring::<1, 2>(false).expect("ring fixture");
     for token in 0..16 {
-        let entry = Uring::nop(Token(token));
+        let entry = Backend::nop(Token(token));
         let vacancy = ring
             .sq()
             .try_acquire()

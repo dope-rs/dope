@@ -1,21 +1,17 @@
-use dope_test::scope::{Driver, Error, Run};
-use engine::{
-    core::{driver::settings, io::Reclaimed},
-    manifold::timing::Throughput,
-    core::executor::session,
-};
+use engine::core::dope_sys::io::reactor::event::{self, Reclaimed};
+use engine::{core::driver::settings, manifold::timing::Throughput};
 
-pub fn run<R, Done>(
-    run: impl for<'scope, 'life, 'd> FnOnce(session::Session<'scope, 'life, 'd, ()>) -> R,
-    finish: impl for<'owner> FnOnce(Result<R, Error<'owner, R>>) -> Done,
-) -> Done {
-    Driver::new(settings::Config::for_profile::<Throughput>())
-        .run((), Run::new(|_, session| run(session)), shutdown, finish)
-}
+pub const CONFIG: settings::Config = settings::Config::for_profile::<Throughput>();
 
-pub fn shutdown(event: Reclaimed) {
-    assert!(
-        matches!(event, Reclaimed::Shutdown),
-        "unexpected operation: {event:?}"
-    );
+pub struct Report;
+
+impl event::Report for Report {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: Self::Event) {
+        assert!(
+            matches!(event, Reclaimed::Shutdown),
+            "unexpected operation: {event:?}"
+        );
+    }
 }

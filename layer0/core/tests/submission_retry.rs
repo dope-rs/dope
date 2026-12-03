@@ -1,40 +1,53 @@
 pub mod common;
 
 use common::{
+    contract::reclaim::Canceled,
     driver::{CancelQueue, FullQueue, SocketQueue},
-    rt::{Runtime, finish},
+    rt,
     wake::Seen,
 };
 use dope_core::{
     driver::{
         result::{SubmitCause, poll::Commit},
-        retained::{flight, flight::cancel, raw},
-        route::{Epoch, KeyTag, indices::SlotIndex},
+        retained::{
+            flight::{self, cancel},
+            raw,
+        },
+        route::{KeyTag, Tag, indices::SlotIndex},
         settings,
     },
-    executor::session,
+    executor::{Build as _, session::Session},
     io::{
         fd::handles::Descriptor,
         socket::{Inet, install::Install, option, pending},
         transfer,
     },
 };
-use dope_test::scope::{Driver, Run};
+use dope_test::reclaim::{Matches as _, Reports};
 use o3::mem::slot;
 use std::{array, cell::Cell, mem::MaybeUninit, net::UdpSocket, time::Duration};
+use {
+    dope_core::dope_sys::io::reactor::{
+        complete::flags::Flow,
+        event::{Reclaimed, kind},
+    },
+    o3::base::num::Epoch,
+};
 
 #[test]
 fn full_queue_retries_once() {
     for wait in [false, true] {
-        let config = Runtime::quic::<64, 2048>()
-            .queue_layout(settings::QueueLayout::fixed::<8, 16>())
-            .config();
-        Driver::new(config).run(
+        let config = rt::quic::<64, 2048>().with_queues(settings::QueueLayout::fixed::<8, 16>());
+        let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
+        ().run(
+            config,
             (),
-            Run::new(|_, mut session| {
+            (),
+            &mut reports,
+            |_, _, core| {
                 let events = Cell::new(0);
                 let (owner, expected) = {
-                    let (_, driver, mut schedule) = session.scope().split();
+                    let (_, driver, schedule) = core.split();
                     let mut turn = schedule.begin();
                     let sockets: [_; 8] = array::from_fn(|_| {
                         Install::bind_udp(driver.context(), common::LOCALHOST, common::DATAGRAM)
@@ -136,39 +149,41 @@ fn full_queue_retries_once() {
                         admitted + usize::from(wait),
                     )
                 };
-                let mut completion = session::Completion::new();
-                session
-                    .with_app(&mut completion, owner, |mut app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &events,
-                                expected,
-                                first: None,
-                            },
-                        )
-                        .expect("publication retry");
-                    })
-                    .expect("native owner retirement");
+                Session::run(core, owner, |app| {
+                    app.drive_on(
+                        Duration::from_secs(1),
+                        Seen {
+                            count: &events,
+                            expected,
+                            first: None,
+                        },
+                    )
+                    .expect("publication retry");
+                })
+                .expect("native owner retirement");
                 assert_eq!(events.get(), expected, "idle receives have no CQE");
-            }),
-            &mut (),
-            finish,
+            },
+            |native| native.expect("native retirement"),
         );
+        for event in reports.events().expect("valid reclamation") {
+            assert!(Canceled.matches(event), "{event:?}");
+        }
     }
 }
 
 #[test]
 fn cancel_retries_once() {
-    let config = Runtime::quic::<64, 2048>()
-        .queue_layout(settings::QueueLayout::fixed::<8, 8>())
-        .config();
-    Driver::new(config).run(
+    let config = rt::quic::<64, 2048>().with_queues(settings::QueueLayout::fixed::<8, 8>());
+    let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
+    ().run(
+        config,
         (),
-        Run::new(|_, mut session| {
+        (),
+        &mut reports,
+        |_, _, core| {
             let events = Cell::new(0);
             let (owner, expected) = {
-                let (_, driver, mut schedule) = session.scope().split();
+                let (_, driver, schedule) = core.split();
                 let mut turn = schedule.begin();
                 let sockets: [_; 16] = array::from_fn(|_| {
                     Install::bind_udp(driver.context(), common::LOCALHOST, common::DATAGRAM)
@@ -230,29 +245,35 @@ fn cancel_retries_once() {
                     stopped + 1,
                 )
             };
-            let mut completion = session::Completion::new();
-            session
-                .with_app(&mut completion, owner, |mut app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &events,
-                            expected,
-                            first: None,
-                        },
-                    )
-                    .expect("cancellation retry");
-                })
-                .expect("native owner retirement");
+            Session::run(core, owner, |app| {
+                app.drive_on(
+                    Duration::from_secs(1),
+                    Seen {
+                        count: &events,
+                        expected,
+                        first: None,
+                    },
+                )
+                .expect("cancellation retry");
+            })
+            .expect("native owner retirement");
             assert_eq!(
                 events.get(),
                 expected,
                 "only submitted cancellations complete"
             );
-        }),
-        &mut (),
-        finish,
+        },
+        |native| native.expect("native retirement"),
     );
+    for event in reports.events().expect("valid reclamation") {
+        assert!(
+            Canceled.matches(event)
+                || matches!(event, Reclaimed::RecvRoute {
+                    result: Err(error), flow: Flow::Last, ..
+                } if *error == dope_core::Errno::CANCELED),
+            "{event:?}"
+        );
+    }
 }
 
 #[test]
@@ -262,18 +283,26 @@ fn socket_retries_once() {
     let buffer = option::Buffer::try_from(4096_usize).expect("buffer size");
     let options = option::Set::new(Some(buffer), None, None, None, None, None, None);
     for connect in [false, true] {
-        let config = Runtime::quic::<64, 2048>()
-            .queue_layout(settings::QueueLayout::fixed::<8, 8>())
-            .file_slots(settings::FileSlots::fixed::<0, 32>())
-            .config();
-        Driver::new(config).run(
+        let config = rt::quic::<64, 2048>()
+            .with_queues(settings::QueueLayout::fixed::<8, 8>())
+            .with_files(settings::FileSlots::fixed::<0, 32>());
+        let mut reports = Reports::new(
+            config,
+            [<KeyTag<0> as Tag>::ROUTE, <KeyTag<1> as Tag>::ROUTE],
+        );
+        ().run(
+            config,
             (),
-            Run::new(|_, mut session| {
+            (),
+            &mut reports,
+            |_, _, core| {
                 let events = Cell::new(0);
-                let mut places = [const { MaybeUninit::<pending::Connection>::uninit() }; 9];
+                let mut places =
+                    [const { MaybeUninit::<pending::raw::Owner<'_, kind::Connect, ()>>::uninit() };
+                        9];
                 let mut started = Vec::with_capacity(8);
                 let (idle, socket, expected) = {
-                    let (_, driver, mut schedule) = session.scope().split();
+                    let (_, driver, schedule) = core.split();
                     let mut turn = schedule.begin();
                     let idle: [_; 8] = array::from_fn(|_| {
                         Install::bind_udp(driver.context(), common::LOCALHOST, common::DATAGRAM)
@@ -342,7 +371,7 @@ fn socket_retries_once() {
                                     // SAFETY: the exact flight initializes this original
                                     // full Connection backing's previously vacant tail.
                                     started
-                                        .push(unsafe { pending::Connection::install(fd, flight) });
+                                        .push(unsafe { pending::raw::Owner::install(fd, flight) });
                                     continue;
                                 }
                                 Err(cause) => Err((fd.into_inner(), cause)),
@@ -387,33 +416,33 @@ fn socket_retries_once() {
                     }
                     (idle, socket, started.len())
                 };
-                let mut completion = session::Completion::new();
-                session
-                    .with_app(
-                        &mut completion,
-                        SocketQueue {
-                            idle,
-                            started: &mut started,
-                            socket,
-                            events: &events,
-                        },
-                        |mut app| {
-                            app.drive_on(
-                                Duration::from_secs(1),
-                                Seen {
-                                    count: &events,
-                                    expected,
-                                    first: None,
-                                },
-                            )
-                            .expect("socket publication retry");
-                        },
-                    )
-                    .expect("native owner retirement");
+                Session::run(
+                    core,
+                    SocketQueue {
+                        idle,
+                        started: &mut started,
+                        socket,
+                        events: &events,
+                    },
+                    |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &events,
+                                expected,
+                                first: None,
+                            },
+                        )
+                        .expect("socket publication retry");
+                    },
+                )
+                .expect("native owner retirement");
                 assert_eq!(events.get(), expected, "idle receives have no CQE");
-            }),
-            &mut (),
-            finish,
+            },
+            |native| native.expect("native retirement"),
         );
+        for event in reports.events().expect("valid reclamation") {
+            assert!(Canceled.matches(event), "{event:?}");
+        }
     }
 }

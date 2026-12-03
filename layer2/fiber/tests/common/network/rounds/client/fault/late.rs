@@ -1,6 +1,5 @@
 use std::{cell::Cell, rc::Rc};
 
-use dope::core::io::recv;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::reserve::Completion as _;
 use dope::manifold::network::wire::receive::{eof, mode, reserve};
@@ -52,7 +51,7 @@ pub struct Recv;
 impl receive::Policy<Wire> for Recv {
     type Batch<'a> = std::option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         'd: 'w;
     type Native<'w, 'd>
@@ -87,7 +86,7 @@ impl receive::Policy<Wire> for Recv {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Guard<ID, Wire>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -97,7 +96,7 @@ impl receive::Policy<Wire> for Recv {
     {
         txn.complete();
         {
-            let output = Some(bytes.into_shared());
+            let output = Some(bytes.into());
             end.terminal(Terminal::Failed(terminal::Error::from_cause(
                 Error::Protocol("late failure"),
             )));

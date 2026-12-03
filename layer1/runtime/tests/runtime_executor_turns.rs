@@ -1,5 +1,5 @@
 use dope_core::{
-    executor::session::Session,
+    executor::{Startup, session::Session},
     io::{
         fd::handles::Descriptor,
         socket::{self, install::Install},
@@ -9,22 +9,26 @@ use dope_test::{
     harness::{observe::Trace, scenario::TIMEOUT},
     reclaim::{Events, Reports},
 };
+use {
+    dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
+    o3::base::num::Epoch,
+};
 pub mod common;
 
-use std::{cell::Cell, net::UdpSocket, rc::Rc};
+use std::{cell::Cell, net::UdpSocket, ops::ControlFlow, rc::Rc};
 
-use dope_core::executor::Build as _;
-use dope_core::{
-    driver::{
-        retained::flight,
-        route::{self, Epoch, KeyTag, indices::SlotIndex},
-        settings::{
-            self, Config,
-            demands::{Schedule, slots::Slots},
-        },
+use dope_core::driver::{
+    life::Core,
+    retained::flight,
+    route::{self, KeyTag, indices::SlotIndex},
+    schedule,
+    settings::{
+        self, Config,
+        demands::{Schedule, slots::Slots},
     },
-    io::{self},
+    storage::Loan,
 };
+use dope_core::executor::Build as _;
 use dope_runtime::shutdown;
 
 use crate::common::{
@@ -67,8 +71,8 @@ fn bounds_ready_cascade() {
 }
 
 #[test]
-fn preserves_root_and_park_admission() {
-    let activated = Cell::new(None);
+fn admits_root_and_park() {
+    let active = Cell::new(None);
     let parked = Cell::new(None);
     let config = Configured::quic::<2, 8>()
         .config()
@@ -84,24 +88,16 @@ fn preserves_root_and_park_admission() {
         let result = Session::run_for(
             session,
             dispatch::Builder::new(Saturate {
-                activated: &activated,
+                activated: &active,
                 parked: &parked,
             })
             .ready::<KeyTag<254>>(ready),
             TIMEOUT,
-            |app| {
-                matches!(
-                    app.drive_until(Admitted),
-                    Ok(std::ops::ControlFlow::Break(true))
-                )
-            },
+            |app| matches!(app.drive_until(Admitted), Ok(ControlFlow::Break(true))),
         )
         .expect("application teardown");
         assert!(result);
-        assert_eq!(
-            activated.get(),
-            Some(dope_core::driver::schedule::LIMIT - 2)
-        );
+        assert_eq!(active.get(), Some(schedule::LIMIT - 2));
         assert_eq!(parked.get(), Some(0));
     });
 }
@@ -194,10 +190,7 @@ fn retains_deferred_event() {
     let Some(executor) = executor.ok() else {
         return;
     };
-    let executor = executor.poll(
-        source,
-        <shutdown::Source as dope_core::executor::Startup>::INTEREST,
-    );
+    let executor = executor.poll(source, <shutdown::Source as Startup>::INTEREST);
     assert!(executor.is_ok(), "register shutdown");
     let Some(executor) = executor.ok() else {
         return;
@@ -205,8 +198,7 @@ fn retains_deferred_event() {
     let mut reports = Reports::new::<route::Route>(config, []);
 
     {
-        let generation = executor;
-        let result = generation.run(
+        let result = executor.run(
             (),
             (),
             |(), _, session| {
@@ -274,8 +266,8 @@ fn retains_deferred_event() {
             events.is_empty()
                 || matches!(
                     events,
-                    [io::Reclaimed::Recv {
-                        result: Err(error), flow: io::event::batch::Flow::Last, ..
+                    [Reclaimed::Recv {
+                        result: Err(error), flow: Flow::Last, ..
                     }] if *error == dope_core::Errno::CANCELED
                 ),
             "unexpected deferred receive retirement: {events:?}"
@@ -291,8 +283,8 @@ fn stopped(
     config: Config,
     run: impl for<'env, 'life, 'p, 'd> FnOnce(
         (),
-        dope_core::driver::storage::Loan<'life, 'p, 'd, ()>,
-        &mut dope_core::driver::life::Core<'env, 'd, shutdown::Source, Events>,
+        Loan<'life, 'p, 'd, ()>,
+        &mut Core<'env, 'd, shutdown::Source, Events>,
     ),
 ) {
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
@@ -303,10 +295,7 @@ fn stopped(
     let Some(executor) = executor.ok() else {
         return;
     };
-    let executor = executor.poll(
-        source,
-        <shutdown::Source as dope_core::executor::Startup>::INTEREST,
-    );
+    let executor = executor.poll(source, <shutdown::Source as Startup>::INTEREST);
     assert!(executor.is_ok(), "register shutdown");
     let Some(executor) = executor.ok() else {
         return;
@@ -314,10 +303,7 @@ fn stopped(
     let mut reports = Events::default();
 
     assert!(
-        {
-            let generation = executor;
-            generation.run((), (), run, &mut reports).is_ok()
-        },
+        executor.run((), (), run, &mut reports).is_ok(),
         "runtime turn"
     );
     let reports = reports.0;

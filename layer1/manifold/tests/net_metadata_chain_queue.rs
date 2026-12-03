@@ -3,10 +3,10 @@ pub mod common;
 use o3::base::Either;
 use std::num::NonZero;
 
-use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::egress::metadata::arena::Store;
+use dope_manifold::network::conn::egress;
+use dope_manifold::network::conn::egress::metadata::arena::Store;
 use dope_test::alloc::Tracker;
-use dope_manifold::network::connection::egress::metadata::arena::Arena;
+use dope_manifold::network::conn::egress::metadata::arena::Arena;
 use o3::{base::cell::region, buffer::pool};
 
 use crate::common::chain::{A, B, D, Fill as _, LANE, REJECTED};

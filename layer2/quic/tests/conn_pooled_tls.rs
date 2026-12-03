@@ -1,17 +1,18 @@
 pub mod common;
 
 use common::{
-    recovery,
+    peer, recovery,
+    retry::{BIND, ENDPOINT, Events},
     runtime::relay,
     suite::peers::{
-        packet::{Error as PeerError, Session},
+        packet::{self, Session},
         tls::Authentication,
     },
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
-        executor::session,
+        driver::route::Id,
+        executor::{Build as _, session},
     },
     runtime::shutdown,
 };
@@ -24,7 +25,7 @@ use dope_quic::{
     errors::{Code, Connect},
     proto::param,
     runtime::{
-        endpoint::{self, client, owner},
+        endpoint::{self, config::Config, client, owner::pool},
         receive,
     },
     wire::{
@@ -32,7 +33,10 @@ use dope_quic::{
         varint::VarInt,
     },
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{
+    peer::{Error, udp::Socket},
+    scenario::TIMEOUT,
+};
 use rustls::{client::Resumption, pki_types::ServerName, server::ServerSessionMemoryCache};
 use std::{net::Ipv4Addr, num::NonZero, sync::Arc, time::Duration};
 
@@ -67,8 +71,10 @@ fn reserves_max_parameters() {
 
 #[test]
 fn recycles_client_leases() {
-    let (identity, key) = common::peer::raw(0x4a).expect("raw identity");
-    let mut client = dope_tls::config::raw::Identity::client(key).expect("client configuration");
+    use dope_tls::config::raw::Identity;
+
+    let (identity, key) = peer::raw(0x4a).expect("raw identity");
+    let mut client = Identity::client(key).expect("client configuration");
     client.resumption = Resumption::in_memory_sessions(16);
     let mut server = identity.server().expect("server configuration");
     server.send_tls13_tickets = 2;
@@ -84,46 +90,45 @@ fn recycles_client_leases() {
         .try_build()
         .expect("transport parameters");
     let first_id = cid::Id::try_from([0x41; 8]).expect("first destination");
-    let second_id = cid::Id::try_from([0x43; 8]).expect("second destination");
+    let next_id = cid::Id::try_from([0x43; 8]).expect("second destination");
     let mut encoded = Vec::new();
     params
         .bind_server(&first_id, &first_id, None, None)
         .encode(&mut encoded)
         .expect("first server parameters");
-    let mut first_peer = Session::try_server(Arc::clone(&config), first_id, first_id, encoded)
+    let mut peer1 = Session::try_server(Arc::clone(&config), first_id, first_id, encoded)
         .expect("first TLS server");
     let mut encoded = Vec::new();
     params
-        .bind_server(&second_id, &second_id, None, None)
+        .bind_server(&next_id, &next_id, None, None)
         .encode(&mut encoded)
         .expect("second server parameters");
-    let mut second_peer =
-        Session::try_server(config, second_id, second_id, encoded).expect("second TLS server");
+    let mut peer2 =
+        Session::try_server(config, next_id, next_id, encoded).expect("second TLS server");
     let plan = client::Plan::<0>::new(
-        common::retry::BIND,
-        endpoint::config::Config {
+        BIND,
+        Config {
             max_conns: 5,
             packet_buffer_bytes: 2048,
-            ..common::retry::ENDPOINT
+            ..ENDPOINT
         },
     )
     .expect("client plan");
-    let settings = common::retry::Events::settings(32, plan.as_ref()).expect("endpoint claim");
-    let socket = Socket::bind(common::retry::BIND).expect("server socket");
-    let capture = Socket::bind(common::retry::BIND).expect("ticket capture socket");
+    let settings = Events::settings(32, plan.as_ref()).expect("endpoint claim");
+    let socket = Socket::bind(BIND).expect("server socket");
+    let capture = Socket::bind(BIND).expect("ticket capture socket");
     socket.nonblock(true);
     capture.nonblock(true);
     let peer = socket.local_addr().expect("server address");
-    let capture_address = capture.local_addr().expect("ticket capture address");
+    let sinkaddr = capture.local_addr().expect("ticket capture address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    source
         .run(
-            &mut native,
+            settings,
             (),
             (),
+            &mut teardown,
             |(), _, core| {
                 let (endpoint, timeout) = {
                     let driver = core.driver();
@@ -138,8 +143,7 @@ fn recycles_client_leases() {
                     (endpoint, timeout)
                 };
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     let first = loop {
                         let mut turn = app.turn(()).expect("first admission turn");
                         if let Some((mut endpoint, step)) = turn.step() {
@@ -169,12 +173,12 @@ fn recycles_client_leases() {
                         turn.wait((), Duration::from_millis(10))
                             .expect("admission wait");
                     };
-                    let mut first_source = None;
+                    let mut firstcid = None;
                     let mut delayed = Vec::new();
                     loop {
                         let mut buffer = [0; 2048];
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("first client flight");
                                 assert_eq!(from, remote);
@@ -182,18 +186,18 @@ fn recycles_client_leases() {
                                     let mut wire = &mut buffer[..len];
                                     let source =
                                         (&mut wire).first().expect("client Long header").scid();
-                                    assert_eq!(*first_source.get_or_insert(source), source);
+                                    assert_eq!(*firstcid.get_or_insert(source), source);
                                 }
-                                let _ = first_peer
+                                let _ = peer1
                                     .receive(&mut buffer[..len], &socket, remote, None)
                                     .expect("first server reads client flight");
-                                first_peer
-                                    .send(&socket, capture_address)
+                                peer1
+                                    .send(&socket, sinkaddr)
                                     .expect("first server flight");
                             }
                         }
                         match capture.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("captured server flight");
                                 assert_eq!(from, peer);
@@ -232,7 +236,7 @@ fn recycles_client_leases() {
                         turn.wait((), Duration::from_millis(10))
                             .expect("first handshake wait");
                     }
-                    let first_source = first_source.expect("first client source CID");
+                    let firstcid = firstcid.expect("first client source CID");
                     let second = loop {
                         let mut turn = app.turn(()).expect("second admission turn");
                         if let Some((mut endpoint, step)) = turn.step() {
@@ -243,7 +247,7 @@ fn recycles_client_leases() {
                                     peer,
                                     &clients,
                                     params.clone(),
-                                    second_id.as_slice().to_vec(),
+                                    next_id.as_slice().to_vec(),
                                 )
                                 .expect("completed handshake returns its lease");
                             assert!(matches!(
@@ -272,7 +276,7 @@ fn recycles_client_leases() {
                     }
                     loop {
                         let mut turn = app.turn(()).expect("ticket application turn");
-                        let confirmed = if let Some((mut endpoint, step)) = turn.step() {
+                        let confirm = if let Some((mut endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "ticket application deadline");
                             assert!(endpoint.handler().errors.is_empty());
                             let (_, _, view) =
@@ -297,7 +301,7 @@ fn recycles_client_leases() {
                         } else {
                             false
                         };
-                        if confirmed {
+                        if confirm {
                             let _ = turn.finish().expect("finish ticket application");
                             break;
                         }
@@ -307,7 +311,7 @@ fn recycles_client_leases() {
                     loop {
                         let mut buffer = [0; 2048];
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("second client flight");
                                 assert_eq!(from, remote);
@@ -315,15 +319,15 @@ fn recycles_client_leases() {
                                     let mut wire = &mut buffer[..len];
                                     let source =
                                         (&mut wire).first().expect("client Long header").scid();
-                                    if source == first_source {
-                                        let _ = first_peer
+                                    if source == firstcid {
+                                        let _ = peer1
                                             .receive(&mut buffer[..len], &socket, remote, None)
                                             .expect("earlier client Long packet");
                                     } else {
-                                        let _ = second_peer
+                                        let _ = peer2
                                             .receive(&mut buffer[..len], &socket, remote, None)
                                             .expect("second server reads client flight");
-                                        second_peer
+                                        peer2
                                             .send(&socket, remote)
                                             .expect("second server flight");
                                     }
@@ -355,11 +359,11 @@ fn recycles_client_leases() {
                                         vec![0x45; 8],
                                     )
                                     .expect("second handshake returns its lease");
-                                endpoint.with_conn(step.now(), third, |connection| {
-                                    let mut connection = connection.expect("opening client");
-                                    assert!(connection.view().is_opening());
-                                    connection.close(Code::from_u8(1), Vec::new());
-                                    assert!(connection.view().is_closing());
+                                endpoint.with_conn(step.now(), third, |link| {
+                                    let mut link = link.expect("opening client");
+                                    assert!(link.view().is_opening());
+                                    link.close(Code::from_u8(1), Vec::new());
+                                    assert!(link.view().is_closing());
                                 });
                                 let fourth = endpoint
                                     .pool_connect(
@@ -388,7 +392,7 @@ fn recycles_client_leases() {
                                     Err(Connect::InvalidConfig)
                                 ));
                                 endpoint
-                                    .connect_with(
+                                    .connect(
                                         step.now(),
                                         peer,
                                         clients.authority(),
@@ -416,18 +420,17 @@ fn recycles_client_leases() {
                 .expect("native retirement")
                 .expect("application");
             },
-            &mut teardown,
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
+            |result| result.expect("driver retirement"),
+        );
     teardown.verify().expect("endpoint retirement");
 }
 
 #[test]
 fn recycles_server_leases() {
-    let (identity, key) = common::peer::raw(0x39).expect("raw identity");
-    let client = dope_tls::config::raw::Identity::client(key).expect("client configuration");
+    use dope_tls::config::raw::Identity;
+
+    let (identity, key) = peer::raw(0x39).expect("raw identity");
+    let client = Identity::client(key).expect("client configuration");
     let server = identity.server().expect("server configuration");
     let servers = servers::Pool::new(
         accept::Authority::new(
@@ -452,29 +455,28 @@ fn recycles_server_leases() {
     )
     .expect("TLS client");
     let initial = client.initial().expect("client Initial");
-    let probe = common::peer::Initial::new(&[0x61; 8], &[0x62; 8], 0)
+    let probe = peer::Initial::new(&[0x61; 8], &[0x62; 8], 0)
         .seal(&[0])
         .expect("second opening Initial");
-    let plan = endpoint::Plan::<0, receive::Adaptive>::new(endpoint::config::Config {
+    let plan = endpoint::Plan::<0, receive::Adaptive>::new(Config {
         max_conns: 2,
         packet_buffer_bytes: 2048,
-        ..common::retry::ENDPOINT
+        ..ENDPOINT
     })
     .expect("server plan");
-    let settings = common::retry::Events::settings(32, &plan).expect("endpoint claim");
-    let socket = Socket::bind(common::retry::BIND).expect("client socket");
+    let settings = Events::settings(32, &plan).expect("endpoint claim");
+    let socket = Socket::bind(BIND).expect("client socket");
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    source
         .run(
-            &mut native,
+            settings,
             (),
             (),
+            &mut teardown,
             |(), _, core| {
-                let mut relay_events = relay::Events::default();
+                let mut relaylog = relay::Events::default();
                 let (endpoint, timeout) = {
                     let driver = core.driver();
                     let timeout = driver
@@ -482,14 +484,13 @@ fn recycles_server_leases() {
                         .now()
                         .try_add(Duration::from_secs(5))
                         .expect("pool deadline");
-                    let endpoint = owner::pool::Binding::<0>::new(&servers)
-                        .bind(common::retry::BIND, &mut relay_events, plan, driver)
+                    let endpoint = pool::Binding::<0>::new(&servers)
+                        .bind(BIND, &mut relaylog, plan, driver)
                         .expect("pooled server endpoint");
                     (endpoint, timeout)
                 };
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     assert_eq!(
                         socket.send_to(&initial, remote).expect("first Initial"),
                         initial.len()
@@ -547,7 +548,7 @@ fn recycles_server_leases() {
                     let finish = loop {
                         let mut buffer = [0; 2048];
                         let finish = match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => None,
+                            Err(Error::Syscall(error)) if error.is_block() => None,
                             result => {
                                 let (len, from) = result.expect("server handshake flight");
                                 assert_eq!(from, remote);
@@ -555,7 +556,7 @@ fn recycles_server_leases() {
                                     .receive(&mut buffer[..len], &socket, remote, None)
                                     .expect("client reads server handshake");
                                 match client.finish(None) {
-                                    Err(PeerError::NotDone) => None,
+                                    Err(packet::Error::NotDone) => None,
                                     result => Some(result.expect("client Finished")),
                                 }
                             }
@@ -649,23 +650,20 @@ fn recycles_server_leases() {
                 .expect("native retirement")
                 .expect("application");
                 assert!(
-                    relay_events.socket_failures.is_none(),
+                    relaylog.socket_failures.is_none(),
                     "{:?}",
-                    relay_events.socket_failures
+                    relaylog.socket_failures
                 );
                 assert!(
                     matches!(
-                        relay_events.received.as_slice(),
+                        relaylog.received.as_slice(),
                         [dope_quic::errors::Receive::Accept(Connect::Capacity)]
                     ),
                     "{:?}",
-                    relay_events.received
+                    relaylog.received
                 );
             },
-            &mut teardown,
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
+            |result| result.expect("driver retirement"),
+        );
     teardown.verify().expect("endpoint retirement");
 }

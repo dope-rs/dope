@@ -21,7 +21,7 @@ impl<'d> Identity<'d> {
 
 impl<'d> Identity<'d, handles::OutboundSlot> {
     pub(crate) fn physical(self) -> Identity<'d> {
-        Identity::new(self.slot.physical(), self.generation)
+        Identity::new(self.slot.into(), self.generation)
     }
 }
 

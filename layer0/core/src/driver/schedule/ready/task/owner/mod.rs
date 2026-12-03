@@ -1,4 +1,5 @@
 use crate::driver::route::indices;
+use o3::base::num::Epoch;
 mod capacity;
 mod overflow;
 mod scope;
@@ -8,8 +9,6 @@ use std::{marker, mem, num};
 pub use capacity::Capacity;
 pub use overflow::Overflow;
 pub use scope::Scope;
-
-use crate::driver::route;
 
 /// Exact lane selected by an external task-owner identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,7 +82,7 @@ impl Generation {
         Self(num::NonZero::<u64>::MIN.saturating_add(raw as u64))
     }
 
-    pub const fn from_route(epoch: route::Epoch) -> Self {
+    pub const fn from_route(epoch: Epoch) -> Self {
         Self(epoch.get())
     }
 }

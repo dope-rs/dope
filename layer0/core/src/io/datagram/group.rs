@@ -73,7 +73,7 @@ where
 impl Group {
     fn try_open(addr: net::SocketAddr) -> Result<socket::Handle, Error> {
         let file = <Backend as Prepare>::open(Domain::for_addr(&addr), Kind::Dgram)
-            .map_err(|error| Error::Create(socket::Create::from_native(error)))?;
+            .map_err(|error| Error::Create(socket::Create::from(error)))?;
         let handle = socket::Handle::new(file);
         Backend::set_reuse::<crate::Errno>(
             fd::AsFd::as_fd(handle.owned()),

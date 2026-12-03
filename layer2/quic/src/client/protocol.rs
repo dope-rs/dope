@@ -1,4 +1,4 @@
-use crate::runtime::mux::handler::{self, writable};
+use crate::runtime::mux::handler::writable;
 use dope::core::{driver::schedule::clock, io::datagram::ReceiveError};
 use dope::manifold::network::datagram::send;
 use std::net;
@@ -33,7 +33,7 @@ pub enum Failure {
 pub enum Datagrams {
     /// Removes each payload before invoking `Protocol::datagram`.
     Push,
-    /// Retains each payload until `Control::at(...).recv_datagram()` consumes it.
+    /// Retains each payload until `Control::at(...).datagram()` consumes it.
     Pull,
 }
 
@@ -102,12 +102,6 @@ pub trait Protocol<'d> {
     ) {
     }
 
-    fn transmit<const DOMAIN: u8>(
-        self: pin::Pin<&mut Self>,
-        _: errors::Transmit<id::Driver<'d>, DOMAIN>,
-    ) {
-    }
-
     fn receive_error<const DOMAIN: u8>(
         self: pin::Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, DOMAIN>,
@@ -115,46 +109,10 @@ pub trait Protocol<'d> {
     ) {
     }
 
-    fn rejected<const DOMAIN: u8>(
+    fn settled<const DOMAIN: u8>(
         self: pin::Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, DOMAIN>,
-        _: RejectCause,
-    ) {
-    }
-
-    fn accepted<const DOMAIN: u8>(
-        self: pin::Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, DOMAIN>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
-        _: net::SocketAddr,
-        _: usize,
-        _: handler::Shape,
-    ) {
-    }
-
-    fn transferred<const DOMAIN: u8>(
-        self: pin::Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, DOMAIN>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
-        _: <id::Driver<'d> as id::Temporal>::Flight<DOMAIN>,
-    ) {
-    }
-
-    fn settled_queued<const DOMAIN: u8>(
-        self: pin::Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, DOMAIN>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
-        _: net::SocketAddr,
-        _: &send::Outcome,
-        _: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-    }
-
-    fn settled_flight<const DOMAIN: u8>(
-        self: pin::Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, DOMAIN>,
-        _: <id::Driver<'d> as id::Temporal>::Flight<DOMAIN>,
+        _: <id::Driver<'d> as id::Temporal>::Owner<DOMAIN>,
         _: net::SocketAddr,
         _: &send::Outcome,
         _: &[u8],
@@ -182,18 +140,4 @@ pub trait Protocol<'d> {
         from: net::SocketAddr,
         failure: &rustls::Error,
     );
-}
-
-/// Custom control construction from the exact installed protocol loan.
-pub trait Control<'d>: Protocol<'d> + Sized {
-    type View<'step>
-    where
-        Self: 'step,
-        'd: 'step;
-
-    /// # Safety
-    /// The pinned protocol belongs to this exact installed dialer.
-    unsafe fn root<'step>(protocol: pin::Pin<&'step mut Self>) -> Self::View<'step>
-    where
-        'd: 'step;
 }

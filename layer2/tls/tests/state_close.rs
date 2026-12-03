@@ -142,10 +142,7 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
                     |client| {
                         let driven =
                             Session::run_for(sess, App { listener: listen }, TIMEOUT, |app| {
-                                assert_eq!(
-                                    fibers::TEST.try_wait(app, &closes, 1)?,
-                                    fibers::Wait::Reached,
-                                );
+                                fibers::TEST.try_wait(app, &closes, 1)?;
                                 Ok::<(), fibers::Run>(())
                             });
                         (driven, client.finish())

@@ -17,13 +17,13 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Reject<'d> {
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, 0, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, 0>,
-    ) -> Option<Self::Connection> {
+    ) -> Result<Self::Connection, handler::Rejected> {
         let this = self.get_mut();
         this.attempts.push(handle);
         if this.attempts.len() == 1 {
-            None
+            Err(handler::Rejected)
         } else {
-            Some(b"connection".to_vec())
+            Ok(b"connection".to_vec())
         }
     }
 

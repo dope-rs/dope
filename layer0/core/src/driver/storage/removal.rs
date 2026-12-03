@@ -12,11 +12,11 @@ pub struct Removal {
     cause: Kernel,
 }
 
-impl<S> Removal
+impl<S> From<((IoOperation, Kernel), S)> for Removal
 where
     crate::Backend: engine::Removal<Slot = S>,
 {
-    pub(crate) fn native(((op, cause), slot): ((IoOperation, Kernel), S)) -> Self {
+    fn from(((op, cause), slot): ((IoOperation, Kernel), S)) -> Self {
         Self {
             operation: op,
             slot,

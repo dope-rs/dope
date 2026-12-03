@@ -1,14 +1,17 @@
 use std::{alloc::Layout, cell, marker, mem, num, ptr};
 
 use o3::{
-    alloc::{self, raw::LayoutExt},
+    alloc,
+    base::num::Epoch,
     depot::arena::slab,
-    mem::slot,
+    mem::{Lease, slot},
 };
+
+use crate::driver::route::indices::SlotIndex;
 
 use crate::driver::retained::flight::{
     self, GENERATION_BITS, INDEX_BITS, Target,
-    storage::{Echo, Slots, generation_max, index_limit},
+    storage::{Echo, generation_max, index_limit},
 };
 
 const ATTACHED: usize = 1;
@@ -20,7 +23,7 @@ const LEASED: u64 = 1 << 63;
 const EMPTY: u64 = 1 << 62;
 
 #[repr(C, align(8))]
-pub(in crate::driver::retained::flight) struct State<T: Copy, const I: u32, const G: u32> {
+pub(in crate::driver::retained::flight) struct Entry<T: Copy, const I: u32, const G: u32> {
     value: cell::Cell<mem::MaybeUninit<T>>,
     word: cell::UnsafeCell<Word<T, I, G>>,
     index: u32,
@@ -33,7 +36,7 @@ union Word<T: Copy, const I: u32, const G: u32> {
 }
 
 #[repr(transparent)]
-struct Link<T: Copy, const I: u32, const G: u32>(ptr::NonNull<State<T, I, G>>);
+struct Link<T: Copy, const I: u32, const G: u32>(ptr::NonNull<Entry<T, I, G>>);
 
 #[repr(align(8))]
 pub(super) struct Header<T: Copy, const I: u32, const G: u32> {
@@ -43,7 +46,7 @@ pub(super) struct Header<T: Copy, const I: u32, const G: u32> {
 
 #[repr(C)]
 pub(in crate::driver::retained::flight) struct Cell<T: Copy, B, const I: u32, const G: u32> {
-    native: State<T, I, G>,
+    native: Entry<T, I, G>,
     backing: cell::UnsafeCell<mem::MaybeUninit<B>>,
 }
 
@@ -67,7 +70,7 @@ struct Inline<T: Copy, B, const I: u32, const G: u32> {
 
 #[repr(C)]
 pub(super) struct Vacant<'a, T: Copy, const I: u32, const G: u32> {
-    entry: ptr::NonNull<State<T, I, G>>,
+    entry: ptr::NonNull<Entry<T, I, G>>,
     owner: &'a Header<T, I, G>,
 }
 
@@ -84,7 +87,7 @@ pub(in crate::driver::retained::flight) struct Front<
 
 #[repr(transparent)]
 pub(super) struct Live<'a, T: Copy, const I: u32, const G: u32> {
-    entry: ptr::NonNull<State<T, I, G>>,
+    entry: ptr::NonNull<Entry<T, I, G>>,
     invariant: marker::PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
@@ -93,7 +96,7 @@ pub(super) struct Bound<'a, T: Copy, const I: u32, const G: u32> {
     live: Live<'a, T, I, G>,
 }
 
-impl<T: Copy, const I: u32, const G: u32> State<T, I, G> {
+impl<T: Copy, const I: u32, const G: u32> Entry<T, I, G> {
     const fn new(index: u32) -> Self {
         Self {
             value: cell::Cell::new(mem::MaybeUninit::uninit()),
@@ -125,9 +128,9 @@ impl<T: Copy, const I: u32, const G: u32> State<T, I, G> {
     }
 
     pub(super) unsafe fn finish(entry: ptr::NonNull<Self>) {
-        // SAFETY: the arena retains this original allocation through finalization.
-        let generation = unsafe { entry.as_ref() }.generation.get();
-        if let Some(bound) = unsafe { Self::bind(entry, generation) } {
+        // SAFETY: the arena retains this original owned through finalization.
+        let epoch = unsafe { entry.as_ref() }.generation.get();
+        if let Some(bound) = unsafe { Self::bind(entry, epoch) } {
             bound.finish();
         }
     }
@@ -136,7 +139,7 @@ impl<T: Copy, const I: u32, const G: u32> State<T, I, G> {
         entry: ptr::NonNull<Self>,
         expected: num::NonZero<u32>,
     ) -> Option<Bound<'a, T, I, G>> {
-        // SAFETY: the directory retains the original cell allocation for 'a.
+        // SAFETY: the directory retains the original cell owned for 'a.
         let value = unsafe { entry.as_ref() };
         let pointer = value.pointer();
         let address = pointer.addr();
@@ -171,7 +174,7 @@ impl<T: Copy, const I: u32, const G: u32> Group<T, I, G> {
             return Err(alloc::Error::Overflow);
         }
         let layout = Self::layout::<B>(extent)?;
-        let pointer = layout.try_allocate::<Self>()?;
+        let pointer = alloc::raw::LayoutExt::try_allocate::<Self>(layout)?;
         // SAFETY: the checked layout contains Group and exactly extent cells.
         // Only native metadata is initialized; backing is initialized on admission.
         unsafe {
@@ -187,7 +190,7 @@ impl<T: Copy, const I: u32, const G: u32> Group<T, I, G> {
             let cells = Self::cells::<B>(pointer);
             for offset in 0..extent {
                 cells.add(offset).write(Cell {
-                    native: State::new((start + offset) as u32),
+                    native: Entry::new((start + offset) as u32),
                     backing: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
                 });
             }
@@ -197,7 +200,7 @@ impl<T: Copy, const I: u32, const G: u32> Group<T, I, G> {
 
     unsafe fn cells<B>(base: ptr::NonNull<Self>) -> *mut Cell<T, B, I, G> {
         // SAFETY: typed acquisition admitted this layout. Keep the original
-        // allocation pointer while projecting the disjoint cell tail.
+        // owned pointer while projecting the disjoint cell tail.
         unsafe {
             base.cast::<u8>()
                 .add(mem::offset_of!(Inline<T, B, I, G>, cells))
@@ -215,7 +218,7 @@ impl<T: Copy, const I: u32, const G: u32> Group<T, I, G> {
         let mut selected = None;
         let mut best = usize::MAX;
         'groups: while let Some(pointer) = next {
-            // SAFETY: the arena owns each linked allocation until destruction.
+            // SAFETY: the arena owns each linked owned until destruction.
             let group = unsafe { pointer.as_ref() };
             next = group.next.as_ref().map(|group| group.0);
             if group.extent < capacity
@@ -264,8 +267,8 @@ impl<T: Copy, const I: u32, const G: u32> Group<T, I, G> {
             if left == 0 {
                 break;
             }
-            // SAFETY: retain the original allocation pointer, not a narrowed &State.
-            let entry: ptr::NonNull<State<T, I, G>> =
+            // SAFETY: retain the original owned pointer, not a narrowed &Entry.
+            let entry: ptr::NonNull<Entry<T, I, G>> =
                 unsafe { ptr::NonNull::new_unchecked(cells.add(index).cast()) };
             if unsafe { entry.as_ref() }.pointer().addr() & FLAGS == 0 {
                 Vacant {
@@ -284,18 +287,18 @@ impl<T: Copy, const I: u32, const G: u32> Group<T, I, G> {
 
     pub(super) fn publish<'a, B>(
         groups: &'a cell::UnsafeCell<Option<Allocation<T, I, G>>>,
-        dir: &mut Vec<ptr::NonNull<State<T, I, G>>>,
-        allocation: Allocation<T, I, G>,
+        dir: &mut Vec<ptr::NonNull<Entry<T, I, G>>>,
+        owned: Allocation<T, I, G>,
         capacity: usize,
     ) -> Slots<'a, T, I, G> {
-        let pointer = allocation.0;
+        let pointer = owned.0;
         // SAFETY: preparation owns topology and reserved the entire directory
-        // growth. Cells keep the original allocation provenance through every reuse.
+        // growth. Cells keep the original owned provenance through every reuse.
         unsafe {
             let group = pointer.as_ptr();
             let extent = (*group).extent;
             (*group).next = (*groups.get()).take();
-            *groups.get() = Some(allocation);
+            *groups.get() = Some(owned);
             let cells = Self::cells::<B>(pointer);
             let len = dir.len();
             for index in 0..extent {
@@ -316,7 +319,7 @@ impl<T: Copy, const I: u32, const G: u32> Drop for Allocation<T, I, G> {
         unsafe {
             let layout = self.0.as_ref().layout;
             self.0.as_ptr().drop_in_place();
-            layout.deallocate(self.0);
+            alloc::raw::LayoutExt::deallocate(layout, self.0);
         }
     }
 }
@@ -324,10 +327,10 @@ impl<T: Copy, const I: u32, const G: u32> Drop for Allocation<T, I, G> {
 pub(super) fn drop_groups<T: Copy, const I: u32, const G: u32>(
     groups: &mut Option<Allocation<T, I, G>>,
 ) {
-    while let Some(allocation) = groups.take() {
-        // SAFETY: arena destruction exclusively owns each linked allocation.
-        *groups = unsafe { &mut *allocation.0.as_ptr() }.next.take();
-        drop(allocation);
+    while let Some(owned) = groups.take() {
+        // SAFETY: arena destruction exclusively owns each linked owned.
+        *groups = unsafe { &mut *owned.0.as_ptr() }.next.take();
+        drop(owned);
     }
 }
 
@@ -337,13 +340,42 @@ impl<T: Copy, const I: u32, const G: u32> Header<T, I, G> {
     }
 }
 
+/// A leased group of reusable flight slots.
+#[repr(transparent)]
+pub struct Slots<'owner, T: Copy, const INDEX_BITS: u32 = 32, const GENERATION_BITS: u32 = 32> {
+    group: ptr::NonNull<Group<T, INDEX_BITS, GENERATION_BITS>>,
+    owner: marker::PhantomData<&'owner super::Flights<T, INDEX_BITS, GENERATION_BITS>>,
+}
+
+impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
+    Slots<'owner, T, INDEX_BITS, GENERATION_BITS>
+{
+    /// Retains one issued slot, distinguishing temporary occupancy from the
+    /// permanent retirement of every issued identity in this group.
+    pub fn try_vacancy(
+        &self,
+    ) -> Result<super::Vacant<'_, 'owner, T, INDEX_BITS, GENERATION_BITS>, slab::Vacancy> {
+        // SAFETY: nothing accesses the group between selecting and taking its head.
+        let take = unsafe { self.front()? };
+        Ok(take.take())
+    }
+}
+
+impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Drop
+    for Slots<'_, T, INDEX_BITS, GENERATION_BITS>
+{
+    fn drop(&mut self) {
+        self.header().release();
+    }
+}
+
 impl<'owner, T: Copy, const I: u32, const G: u32> Slots<'owner, T, I, G> {
     pub(super) fn header(&self) -> &Header<T, I, G> {
-        // SAFETY: the group lease retains this original allocation for 'owner.
+        // SAFETY: the group lease retains this original owned for 'owner.
         unsafe { &self.group.as_ref().header }
     }
 
-    pub(in crate::driver::retained::flight) fn header_pointer(&self) -> *const () {
+    pub(in crate::driver::retained::flight) fn as_ptr(&self) -> *const () {
         self.group.as_ptr().cast()
     }
 
@@ -397,7 +429,7 @@ impl<'slot, 'owner, T: Copy, const I: u32, const G: u32> Front<'slot, 'owner, T,
 
     pub(in crate::driver::retained::flight) fn take(self) -> super::Vacant<'slot, 'owner, T, I, G> {
         super::Vacant {
-            vacant: o3::mem::Lease::open(super::Release(self.detach(), marker::PhantomData), ()),
+            vacant: Lease::open(super::Release(self.detach(), marker::PhantomData), ()),
         }
     }
 
@@ -406,7 +438,7 @@ impl<'slot, 'owner, T: Copy, const I: u32, const G: u32> Front<'slot, 'owner, T,
         value: T,
     ) -> super::Reserved<'owner, T, I, G> {
         super::Reserved {
-            live: o3::mem::Lease::open(super::Release(self.detach().occupy(value), ()), ()),
+            live: Lease::open(super::Release(self.detach().occupy(value), ()), ()),
         }
     }
 
@@ -424,7 +456,7 @@ impl<'slot, 'owner, T: Copy, const I: u32, const G: u32> Front<'slot, 'owner, T,
     pub(in crate::driver::retained::flight) fn occupy(
         self,
         value: T,
-    ) -> ptr::NonNull<State<T, I, G>> {
+    ) -> ptr::NonNull<Entry<T, I, G>> {
         let pointer = self.vacancy.entry;
         let _ = self.detach().occupy(value);
         pointer
@@ -433,7 +465,7 @@ impl<'slot, 'owner, T: Copy, const I: u32, const G: u32> Front<'slot, 'owner, T,
 
 impl<'a, T: Copy, const I: u32, const G: u32> Vacant<'a, T, I, G> {
     pub(super) fn occupy(self, value: T) -> Live<'a, T, I, G> {
-        // SAFETY: the original allocation remains exclusively vacant.
+        // SAFETY: the original owned remains exclusively vacant.
         let entry = unsafe { self.entry.as_ref() };
         entry.value.set(mem::MaybeUninit::new(value));
         entry.set(
@@ -450,7 +482,7 @@ impl<'a, T: Copy, const I: u32, const G: u32> Vacant<'a, T, I, G> {
     pub(super) fn release(self) {
         let head = self.owner.free.as_ptr();
         // SAFETY: native metadata and header are disjoint. The original full-cell
-        // pointer survives the free-list move without narrowing through &State.
+        // pointer survives the free-list move without narrowing through &Entry.
         unsafe {
             self.entry.as_ref().word.get().write(Word {
                 free: mem::ManuallyDrop::new(head.read()),
@@ -461,7 +493,7 @@ impl<'a, T: Copy, const I: u32, const G: u32> Vacant<'a, T, I, G> {
 }
 
 impl<'a, T: Copy, const I: u32, const G: u32> Live<'a, T, I, G> {
-    fn get(&self) -> &State<T, I, G> {
+    fn get(&self) -> &Entry<T, I, G> {
         // SAFETY: this capability retains the original stable native entry.
         unsafe { self.entry.as_ref() }
     }
@@ -526,14 +558,14 @@ impl<T: Copy, const I: u32, const G: u32> Bound<'_, T, I, G> {
         self.live.value()
     }
 
-    pub(super) fn mark_terminal(&self) {
+    pub(super) fn terminal(&self) {
         let pointer = self.live.get().pointer();
         self.live
             .get()
             .set(pointer.map_addr(|address| address & !PENDING));
     }
 
-    pub(super) fn header_matches(&self, header: *const ()) -> bool {
+    pub(super) fn is_group(&self, header: *const ()) -> bool {
         self.live
             .get()
             .pointer()
@@ -547,7 +579,7 @@ impl<T: Copy, const I: u32, const G: u32> Bound<'_, T, I, G> {
         self.live.get().is_attached()
     }
 
-    pub(super) fn into_pointer(self) -> ptr::NonNull<State<T, I, G>> {
+    pub(super) fn into_pointer(self) -> ptr::NonNull<Entry<T, I, G>> {
         self.live.entry
     }
 
@@ -577,13 +609,13 @@ impl<T: Copy, const I: u32, const G: u32> Bound<'_, T, I, G> {
 /// Owns an initialized backing and its native entry's final destruction.
 #[repr(C)]
 pub struct Retiring<B, const COMPLETE: bool> {
-    native: State<Target, INDEX_BITS, GENERATION_BITS>,
+    native: Entry<Target, INDEX_BITS, GENERATION_BITS>,
     backing: mem::ManuallyDrop<B>,
 }
 
 impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
     pub(in crate::driver::retained::flight) unsafe fn occupy<'a>(
-        pointer: ptr::NonNull<State<Target, INDEX_BITS, GENERATION_BITS>>,
+        pointer: ptr::NonNull<Entry<Target, INDEX_BITS, GENERATION_BITS>>,
     ) -> slot::Occupied<'a, Self> {
         const {
             assert!(
@@ -602,11 +634,12 @@ impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
         // SAFETY: the same group admitted layout and initialized backing; its
         // sole terminal or pre-submit authority transfers the original cell.
         unsafe {
-            slot::raw::Vacant::new(&mut *pointer.cast::<mem::MaybeUninit<Self>>().as_ptr()).assume_init()
+            slot::raw::Vacant::new(&mut *pointer.cast::<mem::MaybeUninit<Self>>().as_ptr())
+                .assume_init()
         }
     }
 
-    fn release(pointer: ptr::NonNull<State<Target, INDEX_BITS, GENERATION_BITS>>) {
+    fn release(pointer: ptr::NonNull<Entry<Target, INDEX_BITS, GENERATION_BITS>>) {
         let live = Live {
             entry: pointer,
             invariant: marker::PhantomData,
@@ -627,7 +660,7 @@ impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
         let _ = owner.into_uninit();
         Self::release(pointer.cast());
         // SAFETY: the same exclusive group loan prevents reissuance while this
-        // field owner lives. Native release touched only the disjoint State.
+        // field owner lives. Native release touched only the disjoint Entry.
         unsafe { slot::raw::Vacant::new(&mut *backing).assume_init() }
     }
 
@@ -635,19 +668,19 @@ impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
         &mut self.backing
     }
 
-    pub fn echo(&self) -> flight::raw::Echo {
-        flight::raw::Echo::from_inner(Echo::from_parts(
+    pub fn echo(&self) -> flight::Echo {
+        flight::Echo::from_inner(Echo::from_parts(
             self.native.index,
             self.native.generation.get(),
         ))
     }
 
-    pub fn slot(&self) -> crate::driver::route::indices::SlotIndex {
+    pub fn slot(&self) -> SlotIndex {
         // SAFETY: this live cell owns initialized native metadata.
         unsafe { self.native.value.get().assume_init() }.slot
     }
 
-    pub fn epoch(&self) -> crate::driver::route::Epoch {
+    pub fn epoch(&self) -> Epoch {
         // SAFETY: this live cell owns initialized native metadata.
         unsafe { self.native.value.get().assume_init() }.epoch
     }
@@ -662,13 +695,13 @@ impl<B, const COMPLETE: bool> Drop for Retiring<B, COMPLETE> {
     }
 }
 
-pub struct RetainedDrain<'a, B> {
+pub struct Drain<'a, B> {
     next: *mut Cell<Target, B, INDEX_BITS, GENERATION_BITS>,
     end: *mut Cell<Target, B, INDEX_BITS, GENERATION_BITS>,
     owner: marker::PhantomData<&'a mut B>,
 }
 
-impl<'a, B> RetainedDrain<'a, B> {
+impl<'a, B> Drain<'a, B> {
     pub(in crate::driver::retained::flight) unsafe fn new(
         slots: &'a mut Slots<'_, Target, INDEX_BITS, GENERATION_BITS>,
     ) -> Self {
@@ -682,13 +715,13 @@ impl<'a, B> RetainedDrain<'a, B> {
     }
 }
 
-impl<'a, B> Iterator for RetainedDrain<'a, B> {
+impl<'a, B> Iterator for Drain<'a, B> {
     type Item = slot::Occupied<'a, Retiring<B, false>>;
 
     fn next(&mut self) -> Option<Self::Item> {
         while self.next != self.end {
             let pointer = self.next;
-            // SAFETY: the range contains disjoint cells in this original allocation.
+            // SAFETY: the range contains disjoint cells in this original owned.
             self.next = unsafe { self.next.add(1) };
             if unsafe { &(*pointer).native }.is_attached() {
                 return Some(unsafe {
@@ -701,9 +734,9 @@ impl<'a, B> Iterator for RetainedDrain<'a, B> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<State<u64, 32, 32>>() == 3 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Entry<u64, 32, 32>>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<Header<u64, 32, 32>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::align_of::<State<u64, 32, 32>>() == 8);
+    assert!(mem::align_of::<Entry<u64, 32, 32>>() == 8);
     assert!(mem::align_of::<Header<u64, 32, 32>>() == 8);
     assert!(mem::size_of::<Vacant<'static, u64, 32, 32>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Live<'static, u64, 32, 32>>() == mem::size_of::<usize>());

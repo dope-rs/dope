@@ -1,7 +1,7 @@
 use std::mem;
 
-use dope::manifold::network::connection::event;
-use dope::manifold::network::connection::slot::transmit;
+use dope::manifold::network::conn::event;
+use dope::manifold::network::conn::slot::transmit;
 
 use crate::{
     core::{driver::result, io::transfer},

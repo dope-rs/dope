@@ -1,6 +1,9 @@
-use std::time;
+use std::{convert::Infallible, time};
 
-use crate::driver::schedule::clock;
+use crate::{
+    driver::schedule::clock,
+    executor::drive::{self, regress::Regression},
+};
 
 pub(crate) struct Elapsed;
 
@@ -29,14 +32,14 @@ impl Range {
 
 pub trait Input<'d> {
     type Source: Time;
-    type Error: Into<super::Error>;
+    type Error: Into<drive::Error>;
 
     fn admit(self, current: clock::Clock<'_, 'd>) -> Result<Self::Source, Self::Error>;
 }
 
 impl Input<'_> for () {
     type Source = Wall;
-    type Error = std::convert::Infallible;
+    type Error = Infallible;
 
     fn admit(self, _current: clock::Clock<'_, '_>) -> Result<Wall, Self::Error> {
         Ok(Wall)
@@ -54,7 +57,7 @@ impl Input<'_> for time::Duration {
 
 impl<'d> Input<'d> for clock::Deadline<'d> {
     type Source = Self;
-    type Error = super::regress::Regression;
+    type Error = Regression;
 
     fn admit(self, current: clock::Clock<'_, 'd>) -> Result<Self, Self::Error> {
         check(self.into_raw(), current)?;
@@ -64,17 +67,17 @@ impl<'d> Input<'d> for clock::Deadline<'d> {
 
 impl<'d> Input<'d> for (clock::Deadline<'d>, time::Duration) {
     type Source = Bound<End, clock::Deadline<'d>>;
-    type Error = super::Error;
+    type Error = drive::Error;
 
-    fn admit(self, current: clock::Clock<'_, 'd>) -> Result<Self::Source, super::Error> {
-        let source = self.0.admit(current).map_err(super::Error::from)?;
-        Bound::until(source, self.1).map_err(super::Error::from)
+    fn admit(self, current: clock::Clock<'_, 'd>) -> Result<Self::Source, drive::Error> {
+        let source = self.0.admit(current).map_err(drive::Error::from)?;
+        Bound::until(source, self.1).map_err(drive::Error::from)
     }
 }
 
 impl Input<'_> for Bound<Span> {
     type Source = Self;
-    type Error = std::convert::Infallible;
+    type Error = Infallible;
 
     fn admit(self, _current: clock::Clock<'_, '_>) -> Result<Self, Self::Error> {
         Ok(self)
@@ -84,19 +87,16 @@ impl Input<'_> for Bound<Span> {
 pub(crate) fn sample<'d>(
     current: clock::Clock<'_, 'd>,
     start: Option<clock::Deadline<'d>>,
-) -> Result<clock::Sample, super::Error> {
+) -> Result<clock::Sample, drive::Error> {
     let now = start.map_or_else(time::Instant::now, clock::Deadline::into_raw);
     check(now, current)?;
     Ok(clock::Sample::new(now))
 }
 
-pub(crate) fn check(
-    now: time::Instant,
-    current: clock::Clock<'_, '_>,
-) -> Result<(), super::regress::Regression> {
+pub(crate) fn check(now: time::Instant, current: clock::Clock<'_, '_>) -> Result<(), Regression> {
     let current = current.now().into_raw();
     if now < current {
-        Err(super::regress::Regression::new(now, current))
+        Err(Regression::new(now, current))
     } else {
         Ok(())
     }
@@ -113,11 +113,11 @@ pub trait Time: Copy {
         self.sample_at(time::Instant::now())
     }
 
-    fn tick(self) -> Result<clock::Sample, super::Error> {
+    fn tick(self) -> Result<clock::Sample, drive::Error> {
         Ok(self.start())
     }
 
-    fn quiesce(self) -> Result<clock::Sample, super::Error> {
+    fn quiesce(self) -> Result<clock::Sample, drive::Error> {
         Ok(self.start())
     }
 
@@ -257,12 +257,12 @@ impl<L: Limit, S: Time> Time for Bound<L, S> {
         self.source.timeout(deadline)
     }
 
-    fn quiesce(self) -> Result<clock::Sample, super::Error> {
-        self.elapsed().map_err(super::Error::quiesce)
+    fn quiesce(self) -> Result<clock::Sample, drive::Error> {
+        self.elapsed().map_err(drive::Error::quiesce)
     }
 
-    fn tick(self) -> Result<clock::Sample, super::Error> {
-        self.elapsed().map_err(super::Error::timeout)
+    fn tick(self) -> Result<clock::Sample, drive::Error> {
+        self.elapsed().map_err(drive::Error::timeout)
     }
 
     fn limit(self, timeout: Option<time::Duration>) -> Option<time::Duration> {

@@ -1,13 +1,16 @@
 use std::marker;
 
-use dope_sys::io::{reactor::ready::delivery::entry, socket::Prepare};
+use dope_sys::{
+    engine::register::Interest,
+    io::{
+        reactor::{complete::flags::Flow, ready::delivery::entry},
+        socket::Prepare,
+    },
+};
 
 use crate::{
     driver::{life::native::host::poll::files, retained::flight},
-    io::{
-        event::{batch::Flow, net::accept},
-        fd::handles::OutboundSlot,
-    },
+    io::{event::net::accept, fd::handles::OutboundSlot},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -26,23 +29,23 @@ impl<N: Prepare> entry::Context for Context<N> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Udata {
-    Public(flight::raw::Echo),
-    Shutdown(dope_sys::engine::register::Interest),
+    Public(flight::Echo),
+    Shutdown(Interest),
 }
 
 impl From<Udata> for usize {
     fn from(data: Udata) -> Self {
-        const { assert!(flight::raw::Echo::BITS < usize::BITS) };
+        const { assert!(flight::Echo::BITS < usize::BITS) };
         match data {
             Udata::Public(key) => u64::from(key) as usize,
-            Udata::Shutdown(dope_sys::engine::register::Interest::Readable) => usize::MAX,
-            Udata::Shutdown(dope_sys::engine::register::Interest::Closed) => usize::MAX - 1,
+            Udata::Shutdown(Interest::Readable) => usize::MAX,
+            Udata::Shutdown(Interest::Closed) => usize::MAX - 1,
         }
     }
 }
 
-impl From<flight::raw::Echo> for Udata {
-    fn from(key: flight::raw::Echo) -> Self {
+impl From<flight::Echo> for Udata {
+    fn from(key: flight::Echo) -> Self {
         Self::Public(key)
     }
 }

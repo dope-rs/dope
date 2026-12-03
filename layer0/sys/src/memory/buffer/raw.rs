@@ -37,14 +37,6 @@ pub unsafe trait Token {
     fn length(&self) -> Self::Length;
 }
 
-/// Returns a receive slot to its original native storage owner.
-pub trait Release<T> {
-    /// # Safety
-    /// The buffer is unique, has no live projections, and was issued by this owner.
-    /// Retain that storage until the return is consumed or published.
-    unsafe fn release(&mut self, buffer: T);
-}
-
 /// Projects a completed prefix from its original fixed-residency payload allocation.
 pub trait Context<T: Token>: buffer::raw::Fixed<T> {
     /// # Safety

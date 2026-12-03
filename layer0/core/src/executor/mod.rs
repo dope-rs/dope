@@ -1,12 +1,15 @@
+use dope_sys::io::reactor::event;
 use std::{convert, marker, num::NonZero, ops::ControlFlow};
 
 use crate::driver::{
     Driver,
     life::{self, creation, domain},
-    result, settings, settings::errors, storage,
+    result, settings,
+    settings::errors,
+    storage,
 };
 
-use crate::{dope_sys::engine::register, driver::schedule::ready::wake::store::Slot, io};
+use crate::{dope_sys::engine::register, driver::schedule::ready::wake::store::Slot};
 
 use o3::base::marker::ThreadBound;
 
@@ -157,7 +160,7 @@ pub trait Build: Sized {
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Self::Shutdown, Report>,
             ) -> R,
-        Report: io::Report,
+        Report: event::Report<Event = crate::Reported>,
     {
         let native = match self.try_build(config) {
             Ok(native) => native,
@@ -191,7 +194,7 @@ pub trait Build: Sized {
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Self::Shutdown, Report>,
             ) -> R,
-        Report: io::Report,
+        Report: event::Report<Event = crate::Reported>,
     {
         match self.try_run(config, plan, input, report, body) {
             Ok(output) => finish(Ok(output)),

@@ -1,9 +1,10 @@
 //! Runtime shutdown integration coverage.
 
-use std::{cell::Cell, ops::ControlFlow, pin, rc::Rc, thread, time};
+use dope_core::dope_sys::io::reactor::event::Report;
+use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin, rc::Rc, thread, time};
 
-use dope_core::driver::{self, schedule, schedule::clock, settings};
-use dope_core::{executor, io};
+use dope_core::driver::{life, schedule, schedule::clock, settings};
+use dope_core::executor;
 use dope_runtime::shutdown;
 use o3::base::cell::region;
 
@@ -56,7 +57,7 @@ pub struct Storm {
 }
 
 impl<'d> executor::raw::Layout<'d> for Storm {
-    type Scope = std::convert::Infallible;
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 
@@ -71,7 +72,7 @@ unsafe impl<'d> executor::raw::App<'d> for Storm {
     unsafe fn park<'app, 'driver, 'turn>(
         mut app: pin::Pin<&'app mut Storm>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -85,7 +86,7 @@ unsafe impl<'d> executor::raw::App<'d> for Storm {
     fn shutdown(
         mut app: pin::Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         let calls = &app.as_mut().get_mut().calls;
         calls.set(calls.get().map(|_| 0));
@@ -102,7 +103,7 @@ pub struct DrainProbe<'d> {
 }
 
 impl<'d> executor::raw::Layout<'d> for DrainProbe<'d> {
-    type Scope = std::convert::Infallible;
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 
@@ -115,14 +116,14 @@ unsafe impl<'d> executor::raw::App<'d> for DrainProbe<'d> {
         app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         waits: Option<&mut schedule::Waits<'d>>,
-    ) -> std::ops::ControlFlow<()> {
+    ) -> ControlFlow<()> {
         if let Some(waits) = waits
             && !STOP
             && app.remaining != 0
         {
             waits.event(view.regions().0.proof());
         }
-        std::ops::ControlFlow::Continue(())
+        ControlFlow::Continue(())
     }
     /// # Safety
     /// The pinned probe and prepared unit plan must belong to this installed
@@ -130,14 +131,14 @@ unsafe impl<'d> executor::raw::App<'d> for DrainProbe<'d> {
     unsafe fn park<'app, 'driver, 'turn>(
         mut app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
         let this = app.as_mut().project();
         if let Some((trigger, uptime)) = this.shutdown.take() {
             thread::sleep(uptime);
-            trigger.fire().expect("shutdown notification");
+            assert!(trigger.fire().is_ok(), "shutdown notification");
         }
         if this.begun.get() && turn.next_step(driver.context()).is_some() {
             *this.remaining = this.remaining.saturating_sub(1);
@@ -150,7 +151,7 @@ unsafe impl<'d> executor::raw::Drain<'d> for DrainProbe<'d> {
     fn begin(
         self: pin::Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         self.project().begun.set(true);
     }
@@ -176,7 +177,7 @@ unsafe impl<'d> executor::raw::Drain<'d> for DrainProbe<'d> {
     fn force(
         self: pin::Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         let this = self.project();
         this.forced.set(true);

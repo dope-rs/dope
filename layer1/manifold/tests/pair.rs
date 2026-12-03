@@ -1,7 +1,7 @@
 use dope_core::io::transfer;
-use dope_manifold::network::connection::egress;
+use dope_manifold::network::conn::egress;
 use dope_net::link::egress::data;
-use dope_manifold::network::connection::egress::pair;
+use dope_manifold::network::conn::egress::pair;
 use dope_net::link::egress::data::raw::Payload as _;
 use dope_test::alloc::Tracker;
 use o3::buffer::{

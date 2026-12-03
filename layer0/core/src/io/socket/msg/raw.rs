@@ -69,9 +69,7 @@ impl<'a, const N: usize> super::Vectored<'a, N> {
         // SAFETY: the graph retains the sole descriptor's admitted bytes for 'a.
         let bytes =
             unsafe { buffer::bytes::bounded::raw::Input::new(socket::raw::Iovec::as_slice(iovec)) };
-        Some(transfer::View::from_prefix(
-            buffer::bytes::Prefix::from_raw(bytes),
-        ))
+        Some(transfer::View::from_prefix(bytes.into_prefix()))
     }
 }
 

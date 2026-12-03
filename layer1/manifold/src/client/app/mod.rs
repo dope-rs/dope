@@ -12,7 +12,7 @@ use o3::{
 use crate::{
     app::receive,
     client::{attempt, close, conn, session},
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
 };
 
 pub mod connect;

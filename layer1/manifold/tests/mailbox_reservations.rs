@@ -1,5 +1,6 @@
 pub mod common;
 
+use o3::base::num::Epoch;
 use o3::depot::arena::slab::Vacancy;
 
 #[global_allocator]
@@ -7,7 +8,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 use dope_core::driver::{
     life::{creation::Attempt, domain},
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::ready::wake::Waker,
     settings::claim::Needs,
     storage::Create as _,

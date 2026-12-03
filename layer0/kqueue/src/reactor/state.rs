@@ -17,7 +17,7 @@ use dope_sys::{
     table::{Files as _, change, registry},
 };
 
-use crate::Kqueue;
+use crate::Backend;
 
 pub struct State<C: store::Context> {
     retries: C::Writes,
@@ -80,8 +80,8 @@ impl<C: store::Context> store::State<C> for State<C> {
         loop {
             let option = options.pop();
             match option.kind() {
-                ops::ControlFlow::Continue(kind) => Kqueue::set(fd, kind, option.value())?,
-                ops::ControlFlow::Break(kind) => return Kqueue::set(fd, kind, option.value()),
+                ops::ControlFlow::Continue(kind) => Backend::set(fd, kind, option.value())?,
+                ops::ControlFlow::Break(kind) => return Backend::set(fd, kind, option.value()),
             }
         }
     }

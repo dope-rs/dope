@@ -14,7 +14,7 @@ pub mod discover;
 pub mod health;
 pub mod sync;
 
-pub(crate) use pool::Pool;
+pub use pool::Pool;
 
 /// Exact failure to allocate service scheduling state.
 

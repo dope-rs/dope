@@ -1,41 +1,19 @@
-use o3::buffer::write::consume;
-use std::{cell::Cell, num::NonZero, ops::ControlFlow, rc::Rc};
+use std::{num::NonZero, ops::ControlFlow};
 
-use dope_core::{
-    driver::{self, route::KeyTag, schedule::ready},
-    io::transfer,
-};
-use dope_manifold::client::close::Request as _;
+use dope_core::io::transfer;
 use dope_manifold::{
     app::receive,
-    client::{
-        close, conn,
-        session::{
-            self,
-            codec::{
-                self, Codec,
-                staging::{Buffered, Limit},
-                storage,
-            },
-            response::{flow, work},
-        },
+    client::session::codec::{
+        self, Codec,
+        staging::{Buffered, Limit},
+        storage,
     },
-    network::{connection::egress, wire},
 };
 use dope_test::harness::signals::{Gate, Progress as _};
-use o3::{
-    buffer,
-    buffer::{
-        resident::{self, staging},
-        storage::Shared,
-        write::consume::scope,
-    },
-};
-
-use super::barrier::{Barrier, Mode};
-use crate::common::{
-    contract::Report,
-    manifold::client::{error, error::Error::Switch},
+use o3::buffer::{
+    self, hold,
+    resident::{self, staging},
+    write::consume::scope,
 };
 
 pub struct Decode {
@@ -45,17 +23,12 @@ pub struct Decode {
 }
 
 pub struct Storage<S> {
-    source: S,
+    pub(super) source: S,
     partials: usize,
 }
 
 pub struct Head {
     pub(crate) suffix: *const u8,
-}
-
-pub struct Pending {
-    head: Head,
-    settlements: Rc<Cell<usize>>,
 }
 
 pub struct State {
@@ -86,17 +59,17 @@ impl Codec for Decode {
 
     type State<'d> = State;
 
-    fn state<'d>(&self, _: resident::Budget<'d>) -> State {
-        State { parses: 0 }
-    }
-
     type Storage<S> = Storage<S>;
 
-    fn storage<'d, S>(&self, source: S, _: &State) -> Storage<S> {
-        Storage {
-            source,
-            partials: 0,
-        }
+    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (Storage<S>, State) {
+        let state = State { parses: 0 };
+        (
+            Storage {
+                source,
+                partials: 0,
+            },
+            state,
+        )
     }
 
     fn source<S: buffer::raw::Source>(storage: &Storage<S>) -> &S {
@@ -123,13 +96,13 @@ impl Decode {
         Result<
             (
                 Head,
-                buffer::raw::Input<&'input mut S, consume::scope::Prefix<{ transfer::MAX_BYTES as u32 }>>,
+                buffer::raw::Input<&'input mut S, scope::Prefix<{ transfer::MAX_BYTES as u32 }>>,
             ),
             Error,
         >,
     >
     where
-        S: buffer::hold::raw::Retain<'d> + buffer::raw::Consume,
+        S: hold::raw::Retain<'d> + buffer::raw::Consume,
     {
         if storage.source.as_ref() == b"P" || storage.source.as_ref() == b"Q" {
             if storage.partials != 0 {
@@ -137,13 +110,15 @@ impl Decode {
             }
             storage.partials += 1;
             if storage.source.as_ref() == b"P" {
-                let input =
-                    match buffer::raw::Input::from(&mut storage.source)
-                        .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, NonZero::<usize>::MIN)
-                    {
-                        Ok(input) => input,
-                        Err(cause) => return ControlFlow::Continue(Err(Error::Consume(cause))),
-                    };
+                let input = match buffer::raw::Input::from(&mut storage.source).try_prefix::<{
+                    transfer::MAX_BYTES as u32
+                }>(
+                    0,
+                    NonZero::<usize>::MIN,
+                ) {
+                    Ok(input) => input,
+                    Err(cause) => return ControlFlow::Continue(Err(Error::Consume(cause))),
+                };
                 self.prefix.hit();
                 self.growth.hit();
                 return ControlFlow::Break(codec::more(input, limit).map(|()| true));
@@ -181,171 +156,24 @@ impl Decode {
             Err(cause) => return ControlFlow::Continue(Err(Error::Consume(cause))),
         };
         let head = Head {
-            suffix: input.as_parts().0.as_ref().as_ptr().wrapping_add(count.get()),
+            suffix: input
+                .as_parts()
+                .0
+                .as_ref()
+                .as_ptr()
+                .wrapping_add(count.get()),
         };
         ControlFlow::Continue(Ok((head, input)))
     }
 
-    pub(super) fn finish(&self, state: &State, audit: &Report<error::Error, 16>) -> bool {
+    pub(super) fn finish(&self, state: &State) -> Result<(), Error> {
         if state.parses > self.attempts.get() {
-            audit.faults.record(error::Error::Decode(Error::Parses {
+            Err(Error::Parses {
                 actual: state.parses,
                 allowed: self.attempts,
-            }));
-            false
+            })
         } else {
-            true
+            Ok(())
         }
-    }
-}
-
-impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Barrier<'d> {
-    type Codec = Decode;
-    type Pending = Pending;
-
-    fn codec(&self) -> &Decode {
-        &self.decode
-    }
-
-    fn decode<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
-        close: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-    ) -> Result<bool, receive::Failure> {
-        let Some(duplex) = self.mode.get() else {
-            *input.parts().3 = flow::Pending::InputBlocked;
-            return Ok(false);
-        };
-        if !input.next(work, duplex)? {
-            return Ok(false);
-        }
-        let limit = input.limit();
-        let (storage, state, _, pending) = input.parts();
-        if duplex {
-            let source = &mut storage.source;
-            if source.as_ref().as_ptr() != self.bytes.suffix.get() {
-                self.audit.faults.record(Switch(super::Error::Suffix {
-                    actual: source.as_ref().as_ptr(),
-                    expected: self.bytes.suffix.get(),
-                }));
-            }
-            let Some(count) = NonZero::new(source.as_ref().len()) else {
-                self.audit.faults.record(Switch(super::Error::EmptyDuplex));
-                *pending = flow::Pending::InputBlocked;
-                return Ok(false);
-            };
-            let selected = buffer::raw::Input::from(source)
-                .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
-                .map_err(receive::Failure::Input)?;
-            let mut raw = self.bytes.raw.take();
-            raw.extend_from_slice(selected.as_parts().0.as_ref());
-            self.bytes.raw.set(raw);
-            self.gates.duplex.hit();
-            selected.commit();
-            input.direct();
-            return Ok(true);
-        }
-        match self.decode.decode(storage, state, limit) {
-            ControlFlow::Break(Ok(false)) => {
-                let next = input.wait(None);
-                input.direct();
-                next
-            }
-            ControlFlow::Break(more) => {
-                input.direct();
-                more?;
-                input.preserve()?;
-                Ok(true)
-            }
-            ControlFlow::Continue(Err(cause)) => {
-                self.audit.faults.record(error::Error::Decode(cause));
-                input.direct();
-                close.request(close::Directive::reconnect(close::Reason::Protocol));
-                Ok(false)
-            }
-            ControlFlow::Continue(Ok((head, selected))) => {
-                selected.commit();
-                let target = input.direct();
-                self.pending = true;
-                let pending = Pending {
-                    head,
-                    settlements: Rc::clone(&self.gates.settlements),
-                };
-                *target = match self.behavior {
-                    Mode::Duplex | Mode::Yield => flow::Pending::Ready(pending),
-                    Mode::Blocked => flow::Pending::Blocked(pending),
-                };
-                Ok(true)
-            }
-        }
-    }
-
-    fn decode_eof<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
-        close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-    ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
-            return Ok(false);
-        }
-        let ended = self.decode.finish(input.parts().1, &self.audit);
-        input.clear(&self.decode);
-        if !ended {
-            close.request(close::Directive::reconnect(close::Reason::Protocol));
-        }
-        Ok(true)
-    }
-
-    fn resume<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut A,
-        close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-    ) {
-        let (_, _, _, target) = input.parts();
-        let pending = match target {
-            flow::Pending::Ready(pending) | flow::Pending::Blocked(pending) => pending,
-            flow::Pending::Idle(_) | flow::Pending::InputReady | flow::Pending::InputBlocked => {
-                return;
-            }
-        };
-        pending.settlements.set(pending.settlements.get() + 1);
-        match self.behavior {
-            Mode::Duplex => {}
-            Mode::Yield | Mode::Blocked => {
-                let closing = matches!(close.status(), conn::CloseStatus::Closing(..));
-                let held = self.gates.quarantine.hits();
-                if !closing || held != 1 {
-                    self.audit.faults.record(Switch(super::Error::Settlement {
-                        closing,
-                        quarantines: held,
-                    }));
-                }
-                if pending.settlements.get() == 1 {
-                    return;
-                }
-            }
-        }
-        self.pending = false;
-        self.bytes.suffix.set(pending.head.suffix);
-        self.mode.set(None);
-        self.gates.head.hit();
-        *target = flow::Pending::InputBlocked;
     }
 }

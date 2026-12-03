@@ -1,8 +1,9 @@
+use o3::base::num::Epoch;
 use std::pin::pin;
 
 use dope::core::driver::schedule::ready::Readiness;
 use dope::core::driver::{
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule,
 };
 use dope_fiber::{

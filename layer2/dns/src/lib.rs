@@ -10,10 +10,10 @@ use dope::core::client;
 use dope::core::driver::route;
 use dope::core::io::datagram::ReceiveError;
 use dope::manifold::app::env;
+use dope::manifold::client::conn::engine::Machine;
 use dope::manifold::client::side;
-use dope::manifold::network::client::Engine;
 use dope::manifold::network::wire::Identity;
-use dope::manifold::service::{discover, sync};
+use dope::manifold::service::{self, discover, sync};
 use dope::manifold::timing;
 use dope::net::tcp;
 pub use net::stream::codec::{Error, Prefix};
@@ -32,16 +32,21 @@ mod wire;
 use lookup::{create, refresh};
 use net::{stream, udp};
 
-type Stream<'life, 's, 'd, ID, const LANES: usize, const N: usize> = Engine<
+type Stream<'life, 's, 'd, ID, const LANES: usize, const N: usize> = Machine<
     'd,
     'd,
     ID,
     stream::Logic<'life, 's, 'd, ID, LANES, N>,
-    sync::Replace,
-    index::Server,
+    service::Pool<
+        'd,
+        ID,
+        tcp::Tcp,
+        sync::Replace,
+        index::Server,
+        { config::MAX_SERVERS },
+        discover::Watched<stream::Set<'life, 's, 'd, LANES, N>>,
+    >,
     env::Bundle<tcp::Tcp, Identity, timing::Balanced>,
-    { config::MAX_SERVERS },
-    discover::Watched<stream::Set<'life, 's, 'd, LANES, N>>,
     side::Disabled,
 >;
 
@@ -50,10 +55,6 @@ type Stream<'life, 's, 'd, ID, const LANES: usize, const N: usize> = Engine<
 /// Named implementations carry application policy without an indirect function pointer.
 pub trait Report {
     fn receive(&mut self, cause: ReceiveError);
-}
-
-impl Report for () {
-    fn receive(&mut self, _: ReceiveError) {}
 }
 
 #[pin_project::pin_project]

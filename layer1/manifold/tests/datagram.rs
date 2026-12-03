@@ -1,13 +1,17 @@
+use o3::base::num::Epoch;
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
-use std::{net, num::NonZero, time::Duration};
+use std::{cell::Cell, net, num::NonZero, time::Duration};
 
 use common::{
-    manifold::datagram::{Receive, group, handler, senders::Busy},
+    manifold::datagram::{
+        Receive, group,
+        handler::{self, Busy},
+    },
     scenario::Runtime,
 };
-use dope_core::driver::route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table};
+use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table};
 use dope_manifold::{
     ConfigError,
     network::datagram::plan::{Config, Plan},
@@ -47,6 +51,7 @@ fn send_bounds_progress() {
 
 #[test]
 fn shares_one_credit() {
+    let errors = Cell::new(Vec::new());
     let peer = udp::Socket::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("peer socket");
     peer.nonblock(true);
     let handled = Gate::new();
@@ -70,13 +75,14 @@ fn shares_one_credit() {
                 (net::Ipv4Addr::LOCALHOST, 0).into(),
                 handler::State::Busy(Busy {
                     addr: peer.local_addr().expect("peer address"),
-                    pending: [1, 2, 3].map(|byte| Some(vec![byte])),
+                    pending: [1, 2, 3].map(|byte| vec![byte]),
                     next: 0,
                     handled: handled.clone(),
                     received: received.clone(),
                     settled: settled.clone(),
                     rejected: rejected.clone(),
                 }),
+                &errors,
                 &mut driver,
             )
             .expect("endpoint bind");
@@ -86,15 +92,16 @@ fn shares_one_credit() {
                 let ((), allocs) = Tracker::usage(|| {
                     let mut bytes = [0; 2];
                     for expected in [1, 2, 3] {
-                        let (length, source, left) = app
-                            .drive_on(
-                                Duration::from_secs(2),
-                                group::Read {
-                                    socket: &peer,
-                                    bytes: &mut bytes,
-                                    credits: NonZero::<usize>::MIN,
-                                },
-                            )
+                        let result = app.drive_on(
+                            Duration::from_secs(2),
+                            group::Read {
+                                socket: &peer,
+                                bytes: &mut bytes,
+                                credits: NonZero::<usize>::MIN,
+                            },
+                        );
+                        assert_eq!(errors.take(), []);
+                        let (length, source, left) = result
                             .expect("progress under one credit")
                             .expect("native datagram");
                         assert_eq!(
@@ -109,6 +116,7 @@ fn shares_one_credit() {
                 assert!(handled.hits() >= 3);
                 assert!(rejected.hits() >= 1, "producer retried the full queue");
             });
+            assert_eq!(errors.take(), []);
             assert!(result.is_ok(), "endpoint quiescence");
         },
         |native| native.expect("native lifecycle"),

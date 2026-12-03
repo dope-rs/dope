@@ -1,7 +1,7 @@
 use std::{cell::Cell, marker, ptr::NonNull, rc::Rc};
 
 use dope_core::driver::storage;
-use dope_manifold::{app::creation, client::attempt::queue};
+use dope_manifold::{app::creation, client::attempt::queue::mailbox};
 use dope_net::tcp::Tcp;
 use o3::depot::capacity;
 
@@ -19,7 +19,10 @@ pub struct Failure<'a> {
 
 impl storage::Plan for Collision<'_> {
     type Output<'p, 'd>
-        = (queue::Source<'d, Tcp>, queue::Source<'d, Tcp>)
+        = (
+        mailbox::Domain<'d, Tcp, (), ()>,
+        mailbox::Domain<'d, Tcp, (), ()>,
+    )
     where
         Self: 'd,
         'd: 'p;
@@ -69,8 +72,8 @@ impl<'a> storage::Create for Collision<'a> {
             local,
         } = self;
         let result = (|| {
-            let first = queue::Source::try_new(capacity, &mut context.reborrow())?;
-            let second = queue::Source::try_new(capacity, &mut context)?;
+            let first = mailbox::Domain::try_new(capacity, &mut context.reborrow())?;
+            let second = mailbox::Domain::try_new(capacity, &mut context)?;
             Ok((first, second))
         })();
         result.map_err(|cause| Failure {

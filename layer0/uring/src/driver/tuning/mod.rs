@@ -19,7 +19,7 @@ pub struct State<E, const N: usize> {
     values: [libc::c_int; N],
     status: Status,
     /// Initialized by `begin`, read once after all option completions succeed.
-    connect: mem::MaybeUninit<sq::raw::Deferred>,
+    connect: mem::MaybeUninit<crate::raw::Deferred>,
     next: Option<sq::Fixed>,
     _pin: marker::PhantomPinned,
 }
@@ -116,8 +116,9 @@ impl<E, const N: usize> Cancelling<'_, E, N> {
     /// It matches before a later close/new chain in that SQ; only its CQ may outlive slot reuse, where retry_cancel changes no target or owner.
     pub(crate) fn try_submit<T: Codec>(self, queue: sq::raw::Queue<'_, T>) -> Result<(), Full> {
         let vacancy = queue.try_one()?;
-        let index =
-            <T::Context as Context>::Slot::from(bounded::raw::U32::clamp(self.slot.index() as usize));
+        let index = <T::Context as Context>::Slot::from(bounded::raw::U32::clamp(
+            self.slot.index() as usize,
+        ));
         let target = T::Tuning::new(index);
         vacancy.cancel::<true>(T::tuning(target), T::cancel_tune(target));
         // SAFETY: the published cancellation changes only the phase; the
@@ -248,7 +249,7 @@ impl<E, const N: usize> State<E, N> {
         self: pin::Pin<&mut Self>,
         target: E,
         count: num::NonZero<u32>,
-        terminal: Option<sq::raw::Deferred>,
+        terminal: Option<crate::raw::Deferred>,
     ) -> &mut [libc::c_int; N] {
         // SAFETY: the caller proves no previous chain remains; only fields are
         // mutated, and the pinned array stays at its original address.

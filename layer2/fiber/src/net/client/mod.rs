@@ -2,7 +2,7 @@ use std::mem;
 
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::manifold::client::open as opening;
-use dope::manifold::network::connection::pool::change;
+use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::Chunk;
 use dope::manifold::network::wire::{domain, open, terminal};

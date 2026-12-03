@@ -1,14 +1,13 @@
+use crate::common::manifold::client::Report;
 use dope_core::{
     driver::schedule::clock::Deadline,
     executor::{Build as _, session::Session},
 };
 pub mod common;
 
-use crate::common::manifold::client::reached;
-
 use std::{cell::Cell, net::Shutdown, rc::Rc, time::Duration};
 
-use dope_core::driver::route::KeyTag;
+use dope_core::driver::route::{KeyTag, Tag};
 use dope_manifold::network::wire;
 use dope_manifold::{
     app::{env::Bundle, receive},
@@ -19,17 +18,20 @@ use dope_manifold::{
     timing::Balanced,
 };
 use dope_net::tcp::Tcp;
-use dope_test::harness::{
-    GUARD, peer,
-    signals::{self, Progress as _},
+use dope_test::{
+    fibers,
+    harness::{
+        GUARD, peer,
+        signals::{self, Progress as _},
+    },
+    reclaim::Reports,
 };
 use o3::base::time::Positive;
 
 use crate::common::{
-    contract::Report,
     manifold::client::switch::{
         eof::{self, Stages, decode},
-        terminal::{Terminal, eof::Eof},
+        terminal::{Eof, Terminal},
     },
     manifold::root::until_hits,
     scenario::case::Connector,
@@ -53,27 +55,24 @@ fn eof_retries_finish() {
             let closed = signals::Gate::new();
             let audit = Rc::new(Report::default());
 
-            let scenario_connector = Connector::<1>::new(
+            let setup = Connector::<1>::new(
                 peer.addr(),
                 Duration::from_millis(10),
                 Duration::from_millis(50),
             );
-            let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+            let (config, plan, catalog) = setup
                 .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
                 .expect("prepare actual client layout");
 
             {
-                let mut reports = dope_test::reclaim::Reports::new(
-                    scenario_runtime,
-                    [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
-                );
+                let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
                 let output = ().run(
-                    scenario_runtime,
+                    config,
                     (),
                     (),
                     &mut reports,
                     |(), _, session| {
-                        let scenario_application = eof::Eof {
+                        let app = eof::Eof {
                             target: Cell::new(None),
                             audit: Rc::clone(&audit),
                             decode: decode::Decode {
@@ -90,43 +89,29 @@ fn eof_retries_finish() {
                             deferred: None,
                         };
 
-                        let scenario_host = Connector::build::<
+                        let host = Connector::build::<
                             KeyTag<0>,
                             _,
                             Bundle<Tcp, wire::Identity, Balanced>,
-                        >(
-                            scenario_plan,
-                            scenario_catalog,
-                            scenario_application,
-                            session.driver(),
-                        )
+                        >(plan, catalog, app, session.driver())
                         .expect("native preparation");
-                        Session::run_for(
-                            session,
-                            scenario_host,
-                            std::time::Duration::from_secs(2),
-                            |case| {
-                                reached(
-                                    dope_test::fibers::TEST.try_wait(case, &blocked, 1),
-                                    &audit,
-                                );
-                                reached(dope_test::fibers::TEST.try_wait(case, &commit, 1), &audit);
-                                reached(
-                                    dope_test::fibers::TEST.try_wait(case, &settled, 1),
-                                    &audit,
-                                );
-                                reached(dope_test::fibers::TEST.try_wait(case, &closed, 1), &audit);
-                            },
-                        )
+                        Session::run_for(session, host, Duration::from_secs(2), |case| {
+                            fibers::TEST.try_wait(case, &blocked, 1).expect("progress");
+                            fibers::TEST.try_wait(case, &commit, 1).expect("progress");
+                            fibers::TEST.try_wait(case, &settled, 1).expect("progress");
+                            fibers::TEST.try_wait(case, &closed, 1).expect("progress");
+                        })
                         .expect("application lifecycle")
                     },
                     |native| native.expect("native lifecycle"),
                 );
-                crate::common::manifold::client::assert_reclaimed(&reports);
+                assert!(matches!(reports.events(), Ok([])), "{reports:?}");
                 output
             };
 
-            audit.checked((0, 0));
+            assert!(matches!(audit.values(),
+                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+            ));
             assert_eq!(
                 [blocked.hits(), commit.hits(), settled.hits(), closed.hits()],
                 [1; 4]
@@ -141,7 +126,7 @@ fn eof_retries_finish() {
 }
 
 #[test]
-fn eof_blocked_waits_and_cancels() {
+fn eof_waits_and_cancels() {
     for cancel in [
         None,
         Some(Reason::Timeout(deadline::Kind::Lifetime)),
@@ -162,33 +147,29 @@ fn eof_blocked_waits_and_cancels() {
                 let release = signals::Gate::new();
                 let closed = signals::Gate::new();
                 let audit = Rc::new(Report::default());
-                let connector = Connector::<1>::new(
+                let setup = Connector::<1>::new(
                     peer.addr(),
                     Duration::from_millis(10),
                     Duration::from_millis(50),
                 );
                 let lifetime = Positive::from_millis::<250>();
-                let connector = if matches!(cancel, Some(Reason::Timeout(_))) {
-                    connector.lifetime(lifetime)
+                let setup = if matches!(cancel, Some(Reason::Timeout(_))) {
+                    setup.lifetime(lifetime)
                 } else {
-                    connector
+                    setup
                 };
-                let scenario_connector = connector;
-                let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+                let (config, plan, catalog) = setup
                     .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
                     .expect("prepare blocked EOF client");
                 {
-                    let mut reports = dope_test::reclaim::Reports::new(
-                        scenario_runtime,
-                        [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
-                    );
+                    let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
                     let output = ().run(
-                        scenario_runtime,
+                        config,
                         (),
                         (),
                         &mut reports,
                         |(), _, session| {
-                            let scenario_application = eof::Eof {
+                            let app = eof::Eof {
                                 target: Cell::new(None),
                                 audit: Rc::clone(&audit),
                                 decode: decode::Decode {
@@ -214,10 +195,7 @@ fn eof_blocked_waits_and_cancels() {
                                 _,
                                 Bundle<Tcp, wire::Identity, Balanced>,
                             >(
-                                scenario_plan,
-                                scenario_catalog,
-                                scenario_application,
-                                session.driver(),
+                                plan, catalog, app, session.driver()
                             )
                             .expect("native preparation");
                             let now = session.driver().driver_ref().clock().now();
@@ -227,14 +205,11 @@ fn eof_blocked_waits_and_cancels() {
                                 now.into(),
                                 Duration::from_secs(2),
                                 |app| {
-                                    // The root completes at blocked. The subsequent fixed
-                                    // point must observe the empty connection queue.
                                     app.drive_on(
                                         (Deadline::from(now), GUARD),
                                         until_hits(&blocked, 1),
                                     )
                                     .expect("blocked EOF reaches a fixed point");
-                                    audit.checked((0, 0));
                                     assert_eq!(waiting.hits(), 1, "blocked connection became idle");
                                     assert_eq!(finishes.get(), 1);
                                     assert_eq!(closed.hits(), 0);
@@ -254,10 +229,12 @@ fn eof_blocked_waits_and_cancels() {
                         },
                         |native| native.expect("native lifecycle"),
                     );
-                    crate::common::manifold::client::assert_reclaimed(&reports);
+                    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
                     output
                 };
-                audit.checked((0, 0));
+                assert!(matches!(audit.values(),
+                    Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+                ));
                 assert_eq!(closed.hits(), 1);
                 assert_eq!(finishes.get(), if cancel.is_none() { 2 } else { 1 });
                 assert_eq!(phase.get(), if cancel.is_none() { 4 } else { 1 });
@@ -291,83 +268,75 @@ fn eof_commits_then_settles() {
         let closed = terminal.closed.handle();
         let audit = &terminal.audit;
 
-        let scenario_connector = Connector::<1>::new(
+        let setup = Connector::<1>::new(
             listener.local_addr().expect("terminal peer address"),
             Duration::from_millis(10),
             Duration::from_millis(50),
         );
-        let scenario_application = &terminal;
-        let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+        let app = &terminal;
+        let (config, plan, catalog) = setup
             .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
             .expect("prepare actual client layout");
 
         let stream = {
-            let mut reports = dope_test::reclaim::Reports::new(
-                scenario_runtime,
-                [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
-            );
+            let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
             let output = ().run(
-                scenario_runtime,
+                config,
                 (),
                 (),
                 &mut reports,
                 |(), _, session| {
-                    let scenario_host =
-                        Connector::build::<KeyTag<0>, _, Bundle<Tcp, wire::Identity, Balanced>>(
-                            scenario_plan,
-                            scenario_catalog,
-                            scenario_application,
-                            session.driver(),
-                        )
-                        .expect("native preparation");
-                    Session::run_for(
-                        session,
-                        scenario_host,
-                        std::time::Duration::from_secs(2),
-                        |case| {
-                            reached(dope_test::fibers::TEST.try_wait(case, &conn, 1), audit);
-                            let stream = listener
-                                .accept_for(GUARD)
-                                .expect("accept terminal peer")
-                                .expect("connected terminal peer");
-                            stream.set_nodelay(true).expect("terminal nodelay");
-                            stream
-                                .read_wait(Some(GUARD))
-                                .expect("terminal read deadline");
-                            stream
-                                .write_wait(Some(GUARD))
-                                .expect("terminal write deadline");
-                            if split {
-                                stream.write_all(b"T").expect("write terminal input");
-                                reached(dope_test::fibers::TEST.try_wait(case, &partial, 1), audit);
-                                stream.write_all(b"T").expect("fill terminal input");
-                            } else {
-                                stream.write_all(b"TT").expect("write full terminal input");
-                            }
-                            reached(dope_test::fibers::TEST.try_wait(case, &full, 1), audit);
-                            if !split {
-                                assert_eq!(partial.hits(), 0, "first input fills the limit");
-                            }
-                            if excess {
-                                stream.write_all(b"X").expect("exceed terminal capacity");
-                            } else {
-                                stream.shutdown(Shutdown::Write).expect("terminal EOF");
-                                reached(dope_test::fibers::TEST.try_wait(case, &commit, 1), audit);
-                                reached(dope_test::fibers::TEST.try_wait(case, &settled, 1), audit);
-                            }
-                            reached(dope_test::fibers::TEST.try_wait(case, &closed, 1), audit);
-                            stream
-                        },
-                    )
+                    let host = Connector::build::<
+                        KeyTag<0>,
+                        _,
+                        Bundle<Tcp, wire::Identity, Balanced>,
+                    >(plan, catalog, app, session.driver())
+                    .expect("native preparation");
+                    Session::run_for(session, host, Duration::from_secs(2), |case| {
+                        fibers::TEST.try_wait(case, &conn, 1).expect("progress");
+                        let stream = listener
+                            .accept_for(GUARD)
+                            .expect("accept terminal peer")
+                            .expect("connected terminal peer");
+                        stream.set_nodelay(true).expect("terminal nodelay");
+                        stream
+                            .read_wait(Some(GUARD))
+                            .expect("terminal read deadline");
+                        stream
+                            .write_wait(Some(GUARD))
+                            .expect("terminal write deadline");
+                        if split {
+                            stream.write_all(b"T").expect("write terminal input");
+                            fibers::TEST.try_wait(case, &partial, 1).expect("progress");
+                            stream.write_all(b"T").expect("fill terminal input");
+                        } else {
+                            stream.write_all(b"TT").expect("write full terminal input");
+                        }
+                        fibers::TEST.try_wait(case, &full, 1).expect("progress");
+                        if !split {
+                            assert_eq!(partial.hits(), 0, "first input fills the limit");
+                        }
+                        if excess {
+                            stream.write_all(b"X").expect("exceed terminal capacity");
+                        } else {
+                            stream.shutdown(Shutdown::Write).expect("terminal EOF");
+                            fibers::TEST.try_wait(case, &commit, 1).expect("progress");
+                            fibers::TEST.try_wait(case, &settled, 1).expect("progress");
+                        }
+                        fibers::TEST.try_wait(case, &closed, 1).expect("progress");
+                        stream
+                    })
                     .expect("application lifecycle")
                 },
                 |native| native.expect("native lifecycle"),
             );
-            crate::common::manifold::client::assert_reclaimed(&reports);
+            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
             output
         };
 
-        audit.checked((0, 0));
+        assert!(matches!(audit.values(),
+            Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+        ));
         let accepted = u32::from(!excess);
         assert_eq!(
             [commit.hits(), settled.hits(), closed.hits()],

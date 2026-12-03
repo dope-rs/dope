@@ -1,18 +1,18 @@
 pub mod common;
 
 use common::{
-    recovery,
+    peer, recovery,
+    retry::{BIND, ENDPOINT, Events},
     runtime::relay,
     suite::peers::{packet::Session, tls::Authentication},
 };
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
-        executor::session,
+        executor::{Build as _, session},
         io::datagram::payload::Len,
     },
     runtime::shutdown,
@@ -29,19 +29,22 @@ use dope_quic::{
     errors::{self, Connect},
     proto::param,
     runtime::{
-        endpoint::{self, client, owner},
+        endpoint::{self, config::Config, client, owner::pool},
         receive,
     },
     security::crypto,
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{
+    peer::{Error, udp::Socket},
+    scenario::TIMEOUT,
+};
 use o3::base::time::Positive;
 use rustls::pki_types::ServerName;
 use std::{net::Ipv4Addr, num::NonZero, time::Duration};
 
 #[test]
-fn rejects_initial_before_tls_admission() {
-    let (identity, _) = common::peer::raw(0x5b).expect("raw identity");
+fn rejects_initial_pool() {
+    let (identity, _) = peer::raw(0x5b).expect("raw identity");
     let server = identity.server().expect("server configuration");
     let servers = servers::Pool::new(
         accept::Authority::new(server, Options::default()).expect("server authority"),
@@ -49,40 +52,39 @@ fn rejects_initial_before_tls_admission() {
     );
     let dcid = [0x51; 8];
     let scid = [0x52; 8];
-    let initial = common::peer::Initial::new(&dcid, &scid, 0)
+    let initial = peer::Initial::new(&dcid, &scid, 0)
         .seal(&[0_u8; 1200])
         .expect("Initial");
     let mut invalid = initial.clone();
     *invalid.last_mut().expect("AEAD tag") ^= 1;
-    let mut bad_first = invalid.clone();
-    bad_first.extend_from_slice(&initial);
+    let mut badhead = invalid.clone();
+    badhead.extend_from_slice(&initial);
     let mut bad_last = initial;
     bad_last.extend_from_slice(&invalid);
-    let payload = u32::try_from(bad_first.len()).expect("coalesced receive extent");
-    let plan = endpoint::Plan::<0, receive::Adaptive>::new(endpoint::config::Config {
+    let payload = u32::try_from(badhead.len()).expect("coalesced receive extent");
+    let plan = endpoint::Plan::<0, receive::Adaptive>::new(Config {
         packet_buffer_bytes: payload,
-        ..common::retry::ENDPOINT
+        ..ENDPOINT
     })
     .expect("server plan");
     let settings = Needs::from_tree(&plan)
         .expect("actual endpoint claim")
-        .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+        .apply_to(Config::driver(settings::Datagram::new(
             settings::Buffers::try_from(32u32).expect("receive entries"),
             Len::try_from(payload).expect("full coalesced receive extent"),
         )))
         .expect("native receive capacity");
-    let socket = Socket::bind(common::retry::BIND).expect("client socket");
+    let socket = Socket::bind(BIND).expect("client socket");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    source
         .run(
-            &mut native,
+            settings,
             (),
             (),
+            &mut teardown,
             |(), _, core| {
-                let mut relay_events = relay::Events::default();
+                let mut relaylog = relay::Events::default();
                 let (endpoint, timeout) = {
                     let driver = core.driver();
                     let timeout = driver
@@ -90,17 +92,16 @@ fn rejects_initial_before_tls_admission() {
                         .now()
                         .try_add(Duration::from_secs(5))
                         .expect("Initial deadline");
-                    let endpoint = owner::pool::Binding::<0>::new(&servers)
-                        .bind(common::retry::BIND, &mut relay_events, plan, driver)
+                    let endpoint = pool::Binding::<0>::new(&servers)
+                        .bind(BIND, &mut relaylog, plan, driver)
                         .expect("pooled server endpoint");
                     (endpoint, timeout)
                 };
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     for (index, (wire, created)) in [
                         (invalid.clone(), 0),
-                        (bad_first, 1),
+                        (badhead, 1),
                         (bad_last, 1),
                         (invalid, 1),
                     ]
@@ -161,34 +162,33 @@ fn rejects_initial_before_tls_admission() {
                 .expect("native retirement")
                 .expect("application");
                 assert!(
-                    relay_events.socket_failures.is_none(),
+                    relaylog.socket_failures.is_none(),
                     "{:?}",
-                    relay_events.socket_failures
+                    relaylog.socket_failures
                 );
-                assert_eq!(relay_events.received.len(), 4);
+                assert_eq!(relaylog.received.len(), 4);
                 assert!(
-                    relay_events.received.iter().all(|error| matches!(
+                    relaylog.received.iter().all(|error| matches!(
                         error,
                         errors::Receive::Packet(conn::Error::Crypto(crypto::Error::Decrypt(
                             rustls::Error::DecryptError
                         )))
                     )),
                     "{:?}",
-                    relay_events.received
+                    relaylog.received
                 );
             },
-            &mut teardown,
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
+            |result| result.expect("driver retirement"),
+        );
     teardown.verify().expect("endpoint retirement");
 }
 
 #[test]
-fn returns_client_timeout_lease() {
-    let (_, key) = common::peer::raw(0x5a).expect("raw identity");
-    let client = dope_tls::config::raw::Identity::client(key).expect("client configuration");
+fn returns_client_lease() {
+    use dope_tls::config::raw::Identity;
+
+    let (_, key) = peer::raw(0x5a).expect("raw identity");
+    let client = Identity::client(key).expect("client configuration");
     let clients = clients::Pool::new(
         clients::Authority::try_new(client, ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()))
             .expect("client authority"),
@@ -199,28 +199,27 @@ fn returns_client_timeout_lease() {
         .try_build()
         .expect("idle parameters");
     let plan = client::Plan::<0>::new(
-        common::retry::BIND,
-        endpoint::config::Config {
+        BIND,
+        Config {
             max_conns: 2,
             packet_buffer_bytes: 2048,
             opening_lifetime: Some(Positive::from_secs::<30>()),
-            ..common::retry::ENDPOINT
+            ..ENDPOINT
         },
     )
     .expect("client plan");
-    let settings = common::retry::Events::settings(32, plan.as_ref()).expect("endpoint claim");
-    let socket = Socket::bind(common::retry::BIND).expect("server socket");
+    let settings = Events::settings(32, plan.as_ref()).expect("endpoint claim");
+    let socket = Socket::bind(BIND).expect("server socket");
     socket.nonblock(true);
     let peer = socket.local_addr().expect("server address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    source
         .run(
-            &mut native,
+            settings,
             (),
             (),
+            &mut teardown,
             |(), _, core| {
                 let (endpoint, timeout) = {
                     let driver = core.driver();
@@ -235,8 +234,7 @@ fn returns_client_timeout_lease() {
                     (endpoint, timeout)
                 };
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     let (handle, admitted) = loop {
                         let mut turn = app.turn(()).expect("client admission turn");
                         if let Some((mut endpoint, step)) = turn.step() {
@@ -277,7 +275,7 @@ fn returns_client_timeout_lease() {
                     loop {
                         let mut buffer = [0; 2048];
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("native client Initial");
                                 assert_eq!(from, remote);
@@ -299,7 +297,7 @@ fn returns_client_timeout_lease() {
                             assert!(!timeout.is_due(step.now()), "client retirement deadline");
                             assert!(endpoint.handler().errors.is_empty());
                             let result = endpoint
-                                .with_conn(step.now(), handle, |connection| connection.map(|_| ()));
+                                .with_conn(step.now(), handle, |link| link.map(|_| ()));
                             if matches!(result, Err(errors::Access::InvalidHandle)) {
                                 assert!(step.now().into_raw() < admitted + Duration::from_secs(30));
                                 let next = endpoint
@@ -340,18 +338,17 @@ fn returns_client_timeout_lease() {
                 .expect("native retirement")
                 .expect("application");
             },
-            &mut teardown,
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
+            |result| result.expect("driver retirement"),
+        );
     teardown.verify().expect("endpoint retirement");
 }
 
 #[test]
-fn returns_server_timeout_lease() {
-    let (identity, key) = common::peer::raw(0x5a).expect("raw identity");
-    let client = dope_tls::config::raw::Identity::client(key).expect("client configuration");
+fn returns_server_lease() {
+    use dope_tls::config::raw::Identity;
+
+    let (identity, key) = peer::raw(0x5a).expect("raw identity");
+    let client = Identity::client(key).expect("client configuration");
     let server = identity.server().expect("server configuration");
     let params = param::Set::builder()
         .idle_ms(1)
@@ -367,40 +364,38 @@ fn returns_server_timeout_lease() {
     );
     let mut client = Session::try_new(client, &params).expect("TLS client");
     let initial = client.initial().expect("client Initial");
-    let plan = endpoint::Plan::<0, receive::Adaptive>::new(endpoint::config::Config {
+    let plan = endpoint::Plan::<0, receive::Adaptive>::new(Config {
         max_conns: 2,
         packet_buffer_bytes: 2048,
         opening_lifetime: Some(Positive::from_secs::<30>()),
-        ..common::retry::ENDPOINT
+        ..ENDPOINT
     })
     .expect("server plan");
-    let settings = common::retry::Events::settings(32, &plan).expect("endpoint claim");
-    let socket = Socket::bind(common::retry::BIND).expect("client socket");
+    let settings = Events::settings(32, &plan).expect("endpoint claim");
+    let socket = Socket::bind(BIND).expect("client socket");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    source
         .run(
-            &mut native,
+            settings,
             (),
             (),
+            &mut teardown,
             |(), _, core| {
-                let mut relay_events = relay::Events::default();
+                let mut relaylog = relay::Events::default();
                 let (endpoint, timeout, started) = {
                     let driver = core.driver();
                     let started = driver.clock().now();
                     let timeout = started
                         .try_add(Duration::from_secs(30))
                         .expect("idle deadline");
-                    let endpoint = owner::pool::Binding::<0>::new(&servers)
-                        .bind(common::retry::BIND, &mut relay_events, plan, driver)
+                    let endpoint = pool::Binding::<0>::new(&servers)
+                        .bind(BIND, &mut relaylog, plan, driver)
                         .expect("pooled server endpoint");
                     (endpoint, timeout, started.into_raw())
                 };
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     assert_eq!(
                         socket.send_to(&initial, remote).expect("client Initial"),
                         initial.len()
@@ -425,7 +420,7 @@ fn returns_server_timeout_lease() {
                             assert!(!timeout.is_due(step.now()), "server retirement deadline");
                             assert!(endpoint.handler().received.is_empty());
                             let result = endpoint
-                                .with_conn(step.now(), handle, |connection| connection.map(|_| ()));
+                                .with_conn(step.now(), handle, |link| link.map(|_| ()));
                             if matches!(result, Err(errors::Access::InvalidHandle)) {
                                 assert!(step.now().into_raw() < started + Duration::from_secs(30));
                                 assert!(endpoint.handler().established.is_empty());
@@ -483,20 +478,17 @@ fn returns_server_timeout_lease() {
                 .expect("native retirement")
                 .expect("application");
                 assert!(
-                    relay_events.socket_failures.is_none(),
+                    relaylog.socket_failures.is_none(),
                     "{:?}",
-                    relay_events.socket_failures
+                    relaylog.socket_failures
                 );
                 assert!(
-                    relay_events.received.is_empty(),
+                    relaylog.received.is_empty(),
                     "{:?}",
-                    relay_events.received
+                    relaylog.received
                 );
             },
-            &mut teardown,
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
+            |result| result.expect("driver retirement"),
+        );
     teardown.verify().expect("endpoint retirement");
 }

@@ -4,6 +4,7 @@ use dope::core::{driver::route, io::datagram::Payload};
 use dope::manifold::network::datagram::{
     self,
     send::{self, owners},
+    socket,
 };
 use o3::{
     base::marker::ThreadBound,
@@ -49,7 +50,7 @@ impl Flight {
     pub(in crate::runtime) fn send<'d, const ID: u8, Q>(
         self,
         mut socket: pin::Pin<
-            &mut datagram::Socket<'d, route::KeyTag<ID>, endpoint::Payload<Q>, send::Plain>,
+            &mut socket::raw::State<'d, route::KeyTag<ID>, endpoint::Payload<Q>, send::Plain>,
         >,
     ) -> Result<owners::Queued<'d, route::KeyTag<ID>>, (Self, datagram::RejectCause)>
     where
@@ -61,20 +62,20 @@ impl Flight {
         match payload {
             Kind::Suffix(value) => socket
                 .as_mut()
-                .queue_payload(Payload::from(value), address)
+                .sender_mut()
+                .payload(Payload::from(value), address)
                 .map_err(|rejected| {
                     let (value, cause) = rejected.into_parts();
                     (Self::suffix(address, value.into_payload()), cause)
                 }),
-            Kind::Admitted(value) => {
-                socket
-                    .as_mut()
-                    .queue_payload(value, address)
-                    .map_err(|rejected| {
-                        let (value, cause) = rejected.into_parts();
-                        (Self::admitted(address, value), cause)
-                    })
-            }
+            Kind::Admitted(value) => socket
+                .as_mut()
+                .sender_mut()
+                .payload(value, address)
+                .map_err(|rejected| {
+                    let (value, cause) = rejected.into_parts();
+                    (Self::admitted(address, value), cause)
+                }),
         }
     }
 
@@ -125,19 +126,5 @@ impl AsMut<[u8]> for Flight {
             Kind::Suffix(payload) => payload.as_mut(),
             Kind::Admitted(payload) => payload.as_mut(),
         }
-    }
-}
-
-impl crate::runtime::Gso<'_> {
-    pub(in crate::runtime) fn finish(mut self, address: SocketAddr) -> usize {
-        self.seal();
-        let payload = match self.batch.finish() {
-            Err(bytes) => {
-                self.slot.recycle(bytes);
-                return 0;
-            }
-            Ok(payload) => payload,
-        };
-        self.slot.commit(Flight::admitted(address, payload)).get()
     }
 }

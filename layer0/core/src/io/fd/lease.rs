@@ -101,7 +101,7 @@ impl<'d> Lease<'d, Unopened> {
 
     pub(super) fn begin(self) -> Lease<'d, Creating> {
         let (sink, id) = self.inner.into_parts();
-        sink.driver.descriptors().begin_create(id.slot());
+        domain::Outbound::from(sink.driver.descriptors().domain()).begin_create(id.slot());
         Lease::new(sink.driver, id)
     }
 
@@ -121,7 +121,7 @@ impl<'d> Lease<'d, Creating> {
     }
 
     pub(super) fn slot(&self) -> handles::PhysicalSlot {
-        self.inner.item().slot().physical()
+        self.inner.item().slot().into()
     }
 }
 

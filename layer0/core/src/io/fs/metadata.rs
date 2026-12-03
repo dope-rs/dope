@@ -1,8 +1,9 @@
 use std::mem;
 
-pub use dope_sys::io::file::{Identity, MetadataError as Error, Owner};
+use dope_sys::io::file::Kind;
+pub use dope_sys::io::file::{Identity, MetadataError as Error};
 
-use crate::io::fs::{Kind, Len};
+use crate::io::fs::Len;
 
 pub type Output = <crate::Backend as dope_sys::io::file::File>::Metadata;
 pub type Value = (Kind, Len, Option<Identity>);
@@ -33,7 +34,6 @@ const _: () = {
 pub struct Metadata {
     kind: Kind,
     length: i64,
-    owner: Owner,
 }
 
 impl Metadata {
@@ -41,16 +41,11 @@ impl Metadata {
         Self {
             kind: value.kind(),
             length: value.size(),
-            owner: value.owner(),
         }
     }
 
     pub const fn kind(&self) -> Kind {
         self.kind
-    }
-
-    pub const fn owner(&self) -> Owner {
-        self.owner
     }
 
     pub fn len(&self) -> Result<Len, Negative> {

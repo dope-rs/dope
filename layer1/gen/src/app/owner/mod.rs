@@ -62,7 +62,7 @@ pub(crate) struct Owner {
     name: syn::Ident,
     inner: syn::Type,
     optional: bool,
-    controlled: bool,
+    control: bool,
 }
 
 impl Owner {
@@ -93,7 +93,7 @@ impl Owner {
             return Err(Failure::new(extra, App::Lifecycle));
         }
 
-        let (optional, controlled) = match &attr.meta {
+        let (optional, control) = match &attr.meta {
             syn::Meta::Path(_) => (false, false),
             syn::Meta::List(list) if list.tokens.is_empty() => {
                 return Err(Failure::new(list, App::EmptyOwner));
@@ -116,8 +116,13 @@ impl Owner {
             name: name.clone(),
             inner: inner.clone(),
             optional,
-            controlled,
+            control,
         })
+    }
+
+    pub(super) fn loan(&mut self, head: bool) -> Result<(), Failure> {
+        self.inner = form::parse_loan(&self.inner, head)?.clone();
+        Ok(())
     }
 
     pub(crate) fn name(&self) -> &syn::Ident {
@@ -133,6 +138,6 @@ impl Owner {
     }
 
     pub(crate) const fn is_control(&self) -> bool {
-        self.controlled
+        self.control
     }
 }

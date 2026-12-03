@@ -10,8 +10,11 @@ use crate::{
         env::{self, quota},
     },
     network::{
-        connection::{egress::exec, pool::change},
-        listener::{self, IOV_CAP, config, conn, handler, runtime::accept, writer::memory},
+        conn::{egress::exec, pool::change},
+        listener::{
+            self, IOV_CAP, config, conn::state, handler, runtime::accept,
+            writer::memory::{self, geometry::Geometry},
+        },
     },
 };
 
@@ -93,15 +96,14 @@ where
             wire,
             bound,
             lifetime,
-            application,
-            env,
+            application: timing,
+            env: _,
             owner,
         } = self;
         let conns = plan.connections();
         let count = conns.entries().get();
-        let shape =
-            memory::geometry::Geometry::<M>::resolve(plan.egress, plan.direct_flights, conns)
-                .map_err(creation::Error::Config)?;
+        let shape = Geometry::<M>::resolve(plan.egress, plan.direct_flights, conns)
+            .map_err(creation::Error::Config)?;
         let maximum = driver.driver_ref().accept_cap().count().get();
         if count > maximum {
             return Err(creation::Error::Config(
@@ -118,20 +120,18 @@ where
         let (writes, setup) =
             memory::Arena::<ID, B, K>::try_new(shape, conns.into(), driver.driver_ref())
                 .map_err(creation::Error::Allocation)?;
-        let pool =
-            change::raw::Storage::<ID, _, K, IOV_CAP, _, conn::state::Control<'d, B, K>>::try_new(
-                setup, driver,
-            )?;
+        let pool = change::raw::Storage::<ID, _, K, IOV_CAP, _, state::Control<'d, B, K>>::try_new(
+            setup, driver,
+        )?;
         Ok(listener::Prepared {
             config: plan,
             wire,
             bound,
             lifetime,
-            application,
+            application: timing,
             accept,
             writes,
             pool,
-            env,
             owner,
         })
     }

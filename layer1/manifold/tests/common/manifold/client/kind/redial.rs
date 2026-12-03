@@ -1,18 +1,13 @@
 use std::{cell::Cell, convert::Infallible, rc::Rc, time::Duration};
 
 use crate::common::{
-    contract::{Report, codec},
-    manifold::client::{
-        error::{self, Error::Kind},
-        kind::Error,
-    },
+    contract::codec,
+    manifold::client::{self, Error::Kind, Report, kind::Error},
 };
-use dope_core::{
-    driver::{
-        self,
-        route::KeyTag,
-        schedule::{self, ready},
-    },
+use dope_core::driver::{
+    self,
+    route::KeyTag,
+    schedule::{app::Work, ready},
 };
 use dope_manifold::{
     app::receive,
@@ -20,11 +15,11 @@ use dope_manifold::{
         app::{self, connect::Full, failure::Observed, request, resume},
         attempt,
         close::{self, Capacity, Directive, LocalOrigin, Reason},
-        conn, open as opening,
+        conn, open,
         session::{self, response::work},
     },
     network::{
-        connection::{egress, event},
+        conn::{egress, event},
         wire,
     },
 };
@@ -38,26 +33,27 @@ use o3::{
     mem::slot,
 };
 
-pub type Exhaustion = (opening::Exhaustion, u32, u32);
-
 pub const BACKOFF: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy)]
 pub enum Mode {
     Reconnect,
     Permanent,
-    Exhausted(opening::Exhaustion),
+    Exhausted(open::Exhaustion),
 }
 
 pub struct Redial<'test> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
 
     pub(crate) kind: Mode,
     pub(crate) conn: LocalGateRef<'test>,
     pub(crate) begun: LocalGateRef<'test>,
     pub(crate) steps: LocalGateRef<'test>,
     pub(crate) closed: LocalGateRef<'test>,
-    pub(crate) exhausted: Option<(LocalGateRef<'test>, &'test Trace<Exhaustion, 2>)>,
+    pub(crate) exhausted: Option<(
+        LocalGateRef<'test>,
+        &'test Trace<(open::Exhaustion, u32, u32), 2>,
+    )>,
     pub(crate) pending: Cell<bool>,
 }
 
@@ -114,7 +110,7 @@ impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Redi
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(client::Error::Receive(error));
     }
     fn quarantine(
         &self,
@@ -132,7 +128,7 @@ impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Redi
         &self,
         _: conn::Id<'d, KeyTag<0>>,
         _: Reason,
-        _: schedule::app::Work<'_, 'd>,
+        _: Work<'_, 'd>,
         _: &mut driver::Local<'d>,
     ) -> egress::Cleared {
         self.steps.hit();
@@ -172,10 +168,10 @@ impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Requests<'w, 'd, W> for Redial<
             requests.close(match self.kind {
                 Mode::Reconnect => Directive::reconnect(Reason::Local(LocalOrigin::ApiRequest)),
                 Mode::Permanent => Directive::permanent(Reason::Local(LocalOrigin::ApiRequest)),
-                Mode::Exhausted(opening::Exhaustion::Identity) => {
+                Mode::Exhausted(open::Exhaustion::Identity) => {
                     Directive::cut_final(Reason::Capacity(Capacity::IdentityExhausted))
                 }
-                Mode::Exhausted(opening::Exhaustion::Submission(error)) => {
+                Mode::Exhausted(open::Exhaustion::Submission(error)) => {
                     Directive::cut_final(Reason::Receive(event::ParkError::Submit(error)))
                 }
             });
@@ -206,7 +202,7 @@ impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Redial<'t
         error: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(error));
+        self.audit.faults.record(client::Error::Connect(error));
     }
 }
 
@@ -214,14 +210,14 @@ impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Redial
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
+        error: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
         if let Some((notice, events)) = self.exhausted {
             events.record((error, self.conn.hits(), self.closed.hits()));
             notice.hit();
         } else {
-            self.audit.faults.record(error::Error::Exhaust(error));
+            self.audit.faults.record(client::Error::Exhaust(error));
         }
     }
 }

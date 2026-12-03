@@ -27,11 +27,18 @@ use dope_quic::client::Dialer;
 use dope_quic::client::SlotId;
 use dope_quic::client::auth;
 use dope_quic::client::protocol;
-use dope_quic::conn::{id, scope, stream::Event};
+use dope_quic::conn::{
+    id,
+    life::{options, status},
+    scope,
+    stream::Event,
+    wire::ingress::events,
+};
 use dope_quic::errors::{self, Connect, detail};
 use dope_quic::proto::cid;
-use dope_quic::runtime::endpoint::Endpoint;
 use dope_quic::runtime::mux::handler::{self, writable::Off};
+use dope_quic::runtime::{endpoint::Endpoint, routing};
+use dope_quic::stream::release;
 use dope_quic::wire::stream::Id;
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::hold::evidence;
@@ -86,8 +93,8 @@ impl<'d, const READY: bool> handler::Handler<'d, SERVER_ROUTE, Vec<u8>, id::Driv
         self: Pin<&'scope mut Self>,
         _: scope::Access<'scope, 'd, SERVER_ROUTE, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
-    ) -> Option<()> {
-        Some(())
+    ) -> Result<(), handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(
@@ -121,18 +128,15 @@ impl<'d, const READY: bool> handler::Handler<'d, SERVER_ROUTE, Vec<u8>, id::Driv
     }
 }
 
-impl<'d, const READY: bool>
-    dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, SERVER_ROUTE>>
+impl<'d, const READY: bool> release::Sink<id::Handle<id::Driver<'d>, SERVER_ROUTE>>
     for Pin<&mut Close<READY>>
 {
     type Mode = evidence::Off;
 }
 
 impl<'peer, 'd, const READY: bool>
-    dope_quic::conn::wire::ingress::events::Sink<
-        id::Handle<id::Driver<'d>, SERVER_ROUTE>,
-        &'peer SocketAddr,
-    > for Pin<&mut Close<READY>>
+    events::Sink<id::Handle<id::Driver<'d>, SERVER_ROUTE>, &'peer SocketAddr>
+    for Pin<&mut Close<READY>>
 {
     const DIAGNOSTICS: bool = true;
 
@@ -215,7 +219,7 @@ impl Events {
         events.finish.fire();
     }
 
-    fn slot(&self, callback: &'static str, slot: &client::SlotScope<'_>, expected: usize) {
+    fn slot(&self, callback: Call, slot: &client::SlotScope<'_>, expected: usize) {
         if slot.id() != SlotId::from_index(0) || slot.generation() != expected as u32 {
             self.errors.violations.push(Violation::Slot {
                 callback,
@@ -263,7 +267,7 @@ impl<'d> protocol::Protocol<'d> for Events {
     fn connect<'scope>(mut self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
         self.as_ref().observe();
         let connects = self.attempts.connects.get() + 1;
-        self.slot("connect", &slot, connects);
+        self.slot(Call::Connect, &slot, connects);
         if slot.attempt_id().generation() != slot.generation() {
             self.errors.violations.push(Violation::Generation {
                 attempt: slot.attempt_id().generation(),
@@ -287,7 +291,7 @@ impl<'d> protocol::Protocol<'d> for Events {
         data: Self::Receive,
     ) {
         self.as_ref().observe();
-        self.slot("datagram", &slot, self.attempts.connects.get());
+        self.slot(Call::Datagram, &slot, self.attempts.connects.get());
         if data.as_slice() != [0x42] {
             self.errors.violations.push(Violation::Datagram(data));
         }
@@ -310,7 +314,7 @@ impl<'d> protocol::Protocol<'d> for Events {
 
     fn close<'scope>(mut self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
         self.as_ref().observe();
-        self.slot("close", &slot, self.attempts.connects.get());
+        self.slot(Call::Close, &slot, self.attempts.connects.get());
         assert_eq!(self.attempts.closing.take(), Some(slot.attempt_id()));
         self.as_mut().project().attempts.connected = false;
     }
@@ -318,7 +322,7 @@ impl<'d> protocol::Protocol<'d> for Events {
     fn closing<'scope, const DOMAIN: u8>(
         self: Pin<&'scope mut Self>,
         slot: client::SlotScope<'scope>,
-        state: dope_quic::conn::life::status::View<'scope, 'd, DOMAIN, Vec<u8>>,
+        state: status::View<'scope, 'd, DOMAIN, Vec<u8>>,
     ) {
         if self.attempts.connected {
             assert!(state.peer_certificates().is_some());
@@ -350,7 +354,7 @@ impl<'d> protocol::Protocol<'d> for Events {
     }
 }
 
-impl<'d> protocol::Control<'d> for Events {
+impl<'d> client::raw::Control<'d> for Events {
     type View<'step>
         = Pin<&'step mut Self>
     where
@@ -407,10 +411,17 @@ pub struct Errors {
 }
 
 #[derive(Debug)]
+pub enum Call {
+    Connect,
+    Datagram,
+    Close,
+}
+
+#[derive(Debug)]
 pub enum Violation {
     Moved(*const Events, *const Events),
     Slot {
-        callback: &'static str,
+        callback: Call,
         timed_out: bool,
         id: SlotId,
         generation: u32,
@@ -442,15 +453,15 @@ impl Errors {
 }
 
 pub struct Routed {
-    pub route: dope_quic::runtime::routing::Shard,
-    pub options: dope_quic::conn::life::options::Options,
+    pub route: routing::Shard,
+    pub options: options::Options,
 }
 
 impl client::ConfigSource for Routed {
     fn config<'scope, 'd>(
         &'scope mut self,
         attempt: client::AttemptScope<'scope, 'd>,
-    ) -> Option<dope_quic::conn::life::options::Options> {
+    ) -> Option<options::Options> {
         if attempt.id().slot().index() == u32::from(self.route.index()) {
             client::ConfigSource::config(&mut self.options, attempt)
         } else {
@@ -459,9 +470,9 @@ impl client::ConfigSource for Routed {
     }
 }
 
-pub struct ImmediateRoute;
+pub struct Zero;
 
-impl client::Backoff for ImmediateRoute {
+impl client::Backoff for Zero {
     fn retry_after<'scope>(&'scope self, _: client::RetryScope<'scope>) -> Duration {
         Duration::ZERO
     }

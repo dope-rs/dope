@@ -5,9 +5,9 @@ use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 use dope_core::{
     driver::{self, route},
     io::transfer,
-    random::Seed,
+    driver::Seed,
 };
-use dope_manifold::network::connection::egress;
+use dope_manifold::network::conn::egress;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::{receive, receive::Outcome},
@@ -59,7 +59,7 @@ impl Wake {
                 let mut place = std::mem::MaybeUninit::uninit();
                 let value = o3::mem::slot::raw::Vacant::new(&mut place)
                     .insert((egress::NonEmpty::from_array(b"C"), ()));
-                match conn.admit(value, driver) {
+                match conn.try_send(value, driver) {
                     Ok(()) => {
                         callback = Some(*state);
                         *state += 1;
@@ -84,13 +84,13 @@ impl Wake {
                 }
             } else {
                 let mut output_slot = std::mem::MaybeUninit::uninit();
-                match conn.try_prefix(driver, &mut output_slot) {
+                match write::raw::Output::try_prefix(conn, driver, &mut output_slot) {
                     Ok(mut output) => {
                         let mut prefix = output.get_mut().header();
                         prefix.write_byte(b'A' + *state).unwrap();
                         *state += 1;
                         commits.set(commits.get() + 1);
-                        write::Output::finish(output, write::End::Open);
+                        write::raw::Output::finish(output, write::End::Open);
                         Ok(())
                     }
                     Err(cause) => Err(cause),
@@ -234,16 +234,15 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
             assert!(match source {
                 Some(source) => {
                     let mut output_slot = std::mem::MaybeUninit::uninit();
-                    let mut output = conn
-                        .try_output(driver, &mut output_slot)
+                    let mut output = write::raw::Output::try_new(&mut conn, driver, &mut output_slot)
                         .expect("output admission");
                     output
                         .get_mut()
                         .header()
                         .write_byte(b'X')
                         .expect("prefix capacity");
-                    let cause = write::Output::try_publish(
-                        write::Output::stage(output, source),
+                    let cause = write::raw::Output::try_publish(
+                        write::raw::Output::stage(output, source),
                         (),
                         write::End::Open,
                     )
@@ -257,15 +256,15 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
                 None => false,
             });
             assert_eq!(conn.work().remaining(), before);
-            assert!(matches!(conn.pending_output(), egress::Pending::Absent));
+            assert!(matches!(conn.pending(), egress::Pending::Absent));
         }
         let mut capacity = None;
         let measure = Tracker::begin();
         let mut output_slot = std::mem::MaybeUninit::uninit();
-        let zero = match conn.try_prefix(driver, &mut output_slot) {
+        let zero = match write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot) {
             Ok(mut output) => {
                 capacity = Some(output.get_mut().header().remaining());
-                write::Output::finish(output, write::End::Open);
+                write::raw::Output::finish(output, write::End::Open);
                 Ok(7)
             }
             Err(cause) => Err(cause),
@@ -278,14 +277,14 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
             result: zero,
             allocations: (activity.allocations, activity.allocated_bytes),
             remaining: conn.work().remaining(),
-            pending: conn.pending_output(),
+            pending: conn.pending(),
         };
         let measure = Tracker::begin();
         let mut output_slot = std::mem::MaybeUninit::uninit();
-        let sent = match conn.try_prefix(driver, &mut output_slot) {
+        let sent = match write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot) {
             Ok(mut output) => {
                 output.get_mut().header().write_byte(b'Z').unwrap();
-                write::Output::finish(output, write::End::Close);
+                write::raw::Output::finish(output, write::End::Close);
                 Ok(())
             }
             Err(cause) => Err(cause),

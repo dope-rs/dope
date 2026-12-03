@@ -1,10 +1,10 @@
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::conn::egress::exec::Fallible;
 use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
 use dope_core::{
     driver::{self, route::KeyTag},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::{
     app::{env::Bundle, receive},
@@ -72,7 +72,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     ) -> receive::Outcome
     where 'w: 'call {
         assert!(
-            !conn.is_closing(),
+            !conn.control().is_closing(),
             "stale close marked current connection draining"
         );
         self.received.hit();

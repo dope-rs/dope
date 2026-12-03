@@ -2,12 +2,18 @@
 
 pub mod common;
 
-use common::{macros::Text, native, renames::Check};
-use dope_test::scope::Driver;
+use common::{
+    fibers::{App, Dummy},
+    macros::Text,
+    native, renames,
+};
+use dope_test::harness::scenario::TIMEOUT;
 use engine::{
-    core::driver::{ settings::claim},
+    core::{
+        driver::settings::claim,
+        executor::{Build as _, session::Session},
+    },
     manifold::timing,
-    core::executor::session::Completion,
 };
 
 #[test]
@@ -18,14 +24,21 @@ fn compile_alone() {
     let config = needs
         .resolve::<timing::Throughput>()
         .expect("resolve renamed storage layout");
-    let mut report = Completion::new();
-    Driver::new(config).try_run(
+    ().run(
+        config,
         plan,
-        Check { report: &mut report },
-        native::shutdown,
+        (),
+        &mut native::Report,
+        |_, storage, session| {
+            let domain = storage.pinned().get_ref();
+            assert_eq!((domain.0.0, domain.1), ("renamed", 7));
+            Session::run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
+                app.drive(fibers::fiber!('_, crate = ::fibers => async move {}))?;
+                app.drive(renames::attributed())
+            })
+        },
         |result| {
             result
-                .ok()
                 .expect("renamed native lifecycle")
                 .expect("renamed fiber runtime completed")
                 .expect("renamed fibers completed")

@@ -1,5 +1,7 @@
 use std::time;
 
+use dope_sys::{engine::Mode, io::reactor::event};
+
 use crate::{
     driver::schedule::{self, ready},
     executor::{
@@ -7,27 +9,29 @@ use crate::{
         drive::{
             self,
             clock::{self, Bound, End, Time as _},
-            turn::modes,
         },
-        raw,
+        session,
     },
+    topology::lending,
 };
 
-pub(crate) fn run<'app, 'env: 'd, 'd: 'app, D, Q, Report: crate::io::Report>(
-    state: &mut executor::session::App<'app, 'env, 'd, D, Report, Q>,
+pub(crate) fn run<'app, 'env: 'd, 'd: 'app, D, Q, Report: event::Report<Event = crate::Reported>>(
+    state: &mut session::App<'app, 'env, 'd, D, Report, Q>,
     source: Bound<End>,
 ) -> Result<drain::Outcome, drive::Error>
 where
-    D: raw::Drain<'d>,
+    D: executor::raw::Drain<'d>,
     Q: executor::Startup,
 {
     let observer = state.core.source;
     {
         let (mut core, pending) = state.begin(source.start());
-        let (_events, _shutdown) = core.dispatch::<Q, Q>(pending, observer)?;
+        let (_events, _status) = core.dispatch::<Q, Q>(pending, observer)?;
         ready::activate(&mut core, None);
         D::begin(
-            core.mode.token.pin_mut(core.mode.stored).project().app,
+            lending::raw::Project::exclusive(
+                core.mode.token.pin_mut(core.mode.stored).project().app,
+            ),
             core.turn.turn(),
             &mut *core.driver,
         );
@@ -37,10 +41,12 @@ where
             Ok(tick) => tick,
             Err(clock::Elapsed) => {
                 let (mut core, pending) = state.begin(source.start());
-                let (_events, _shutdown) = core.dispatch::<Q, Q>(pending, observer)?;
+                let (_events, _status) = core.dispatch::<Q, Q>(pending, observer)?;
                 ready::activate(&mut core, None);
                 D::force(
-                    core.mode.token.pin_mut(core.mode.stored).project().app,
+                    lending::raw::Project::exclusive(
+                        core.mode.token.pin_mut(core.mode.stored).project().app,
+                    ),
                     core.turn.turn(),
                     &mut *core.driver,
                 );
@@ -50,21 +56,23 @@ where
         let (mut core, pending) = state.begin(tick);
         let (events, _) = core.dispatch::<Q, Q>(pending, observer)?;
         ready::activate(&mut core, None);
-        modes::Mode::park(&mut core);
+        <_ as Mode<'d>>::park(&mut core);
         if !core.quiesce(events)? {
             continue;
         }
         let mut waits = schedule::Waits::new();
-        let drain = <D as raw::Drain<'d>>::progress(
-            core.mode
-                .token
-                .borrow_pin(core.mode.stored)
-                .project_ref()
-                .app,
+        let drain = <D as executor::raw::Drain<'d>>::progress(
+            lending::raw::Project::shared(
+                core.mode
+                    .token
+                    .borrow_pin(core.mode.stored)
+                    .project_ref()
+                    .app,
+            ),
             &core.driver.local.region.0,
             Some(&mut waits),
         );
-        let span = if core.quiet() {
+        let span = if core.is_quiet() {
             if drain.is_continue() && waits.as_ref().is_none() {
                 return Ok(drain::Outcome::Quiesced);
             }

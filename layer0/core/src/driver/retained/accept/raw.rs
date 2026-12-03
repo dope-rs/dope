@@ -1,12 +1,13 @@
+use dope_sys::io::reactor::event::kind;
 use dope_sys::io::socket::addr::{Length, Storage};
+use dope_sys::table::Slots as _;
 
 use crate::{
     driver,
     driver::{
-        flight,
+        retained::flight,
         retained::{accept, arm},
         route,
-        route::kind,
     },
     io::fd::handles,
 };
@@ -27,14 +28,13 @@ where
         Self { entry }
     }
 
-    /// Defers admission until prior descriptor retirements return.
     /// # Safety
     /// `fd` and `slots` belong to `driver`. Retain this pinned lane and descriptor
     /// through terminal completion or quiescence.
     pub unsafe fn submit(
         mut self,
         driver: &mut driver::Local<'d>,
-        slots: &flight::Slots<'d, Tag>,
+        slots: &flight::raw::Slots<'d, Tag>,
         fd: &handles::Descriptor<'d>,
     ) -> arm::Submission
     where
@@ -52,8 +52,7 @@ where
         let closed = driver.driver_ref().descriptors().retirement().completed();
         // SAFETY: the caller retains this exact pinned lane through terminal
         // completion or owner quiescence.
-        let flight =
-            unsafe { slots.try_accept_one(&mut *driver, fd, peer, lane.state.operation()) };
+        let flight = unsafe { slots.try_accept(&mut *driver, fd, peer, lane.state.operation()) };
         self.entry.apply(flight, closed)
     }
 }

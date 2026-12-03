@@ -1,11 +1,11 @@
 use dope_core::driver::result::SubmitError;
 use dope_test::harness::observe;
 
-pub mod batch;
 pub mod dial;
 pub mod open;
 pub mod ports;
-pub mod rejected;
+mod rejected;
+pub use rejected::Rejected;
 pub mod resolve;
 
 #[derive(Debug)]

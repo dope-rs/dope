@@ -1,3 +1,4 @@
+use dope_sys::io::reactor::event;
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -101,7 +102,7 @@ pub struct App<'signal, 'app, 'env: 'd, 'd: 'app, D: executor::raw::Layout<'d>, 
     wake: &'signal Slot<'d>,
 }
 
-impl<'app, 'env: 'd, 'd: 'app, 'source, 'process, D, Report: crate::io::Report>
+impl<'app, 'env: 'd, 'd: 'app, 'source, 'process, D, Report: event::Report<Event = crate::Reported>>
     App<'_, 'app, 'env, 'd, D, Report, &'source mut Signal<'process>>
 where
     D: executor::raw::App<'d>,
@@ -126,7 +127,7 @@ where
     }
 }
 
-impl<'app, 'env: 'd, 'd: 'app, D, Report: crate::io::Report, Q>
+impl<'app, 'env: 'd, 'd: 'app, D, Report: event::Report<Event = crate::Reported>, Q>
     App<'_, 'app, 'env, 'd, D, Report, Q>
 where
     D: executor::raw::App<'d>,

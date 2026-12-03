@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use dope_core::io::fd::handles::Descriptor;
 use dope_core::{
     Backend, Errno,
     dope_sys::io::socket::Socket as _,
@@ -32,7 +31,7 @@ fn adopts_known_listener() {
                 Install::adopt_bound(driver.context(), listener).expect("install listener");
             assert_eq!(address, local);
             let _peer = TcpStream::connect(address).expect("installed listener");
-            Descriptor::close(listener, driver);
+            driver.release(listener);
         },
         &mut reports,
         finish,
@@ -74,8 +73,7 @@ fn connected_admission() {
                 Err(install::Error::Address(socket::Error::Unsupported { family, .. }))
                     if family == libc::AF_UNIX
             ));
-            let installed =
-                Install::adopt_peer(&mut *driver, stream.into()).expect("returned slot");
+            let socket = Install::adopt_peer(&mut *driver, stream.into()).expect("returned slot");
             assert_eq!(control.local_addr().expect("preserved source"), source);
             assert_eq!(control.peer_addr().expect("preserved peer"), address);
             assert!(matches!(
@@ -94,7 +92,7 @@ fn connected_admission() {
                 Backend::recv_now::<Errno>(peer.as_fd(), &mut [0]),
                 Err(error) if error.is_block()
             ));
-            Descriptor::close(installed, scope.lifecycle());
+            scope.lifecycle().release(socket);
         });
     assert_eq!(peer.read(&mut [0]).expect("retired connection"), 0);
 }

@@ -1,16 +1,19 @@
 //! Statically dispatched runtime probes for integration tests.
 
+use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
 use std::{marker, ops, pin};
 
 use dope_core::driver::{
-    self, route,
+    self,
+    life::{self, finish},
+    route,
     route::Identity,
     schedule,
     schedule::{clock, ready},
     settings,
 };
-use dope_core::{executor, io};
+use dope_core::executor;
 use o3::base::cell::region;
 use route::kind;
 
@@ -189,7 +192,7 @@ where
     unsafe fn park<'app, 'driver, 'turn>(
         app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        _: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -202,25 +205,25 @@ where
         mut app: pin::Pin<&'app mut Self>,
         target: route::Erased<'d, kind::Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ops::ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
         if !Self::WAKE_ROUTES.has_route(target.route()) {
-            return false;
+            return ops::ControlFlow::Continue(());
         }
         let this = app.as_mut().get_mut();
         this.hooks
             .activate(&mut this.ready, target, turn, driver.context());
-        true
+        ops::ControlFlow::Break(())
     }
 
     fn dispatch<'event>(
         app: pin::Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = app.get_mut();
         this.hooks.dispatch(&mut this.ready, event)
@@ -239,7 +242,7 @@ where
     fn shutdown(
         mut app: pin::Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         let this = app.as_mut().get_mut();
         this.hooks.shutdown(&mut this.ready);
@@ -247,8 +250,8 @@ where
 
     fn finish(
         mut app: pin::Pin<&mut Self>,
-        _: driver::life::Install<'_, 'd>,
-        _: &mut driver::life::finish::Finish<'_, 'd, impl io::Report>,
+        _: life::Install<'_, 'd>,
+        _: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         let this = app.as_mut().get_mut();
         this.hooks.finish(&mut this.ready);

@@ -30,8 +30,8 @@ impl<'d, const ID: u8> Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Capture {
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<()> {
-        Some(())
+    ) -> Result<(), handler::Rejected> {
+        Ok(())
     }
 }
 

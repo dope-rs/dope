@@ -89,7 +89,7 @@ fn retained_packet_lifetime() {
                     if let Some((mut pair, step)) = turn.step() {
                         let handles = [1u64, 2].map(|cid| {
                             pair.client
-                                .connect_with(
+                                .connect(
                                     step.now(),
                                     remote,
                                     &auth,
@@ -400,7 +400,7 @@ fn retained_packet_lifetime() {
                     if let Some((mut pair, step)) = turn.step() {
                         let next = pair
                             .client
-                            .connect_with(
+                            .connect(
                                 step.now(),
                                 remote,
                                 &auth,

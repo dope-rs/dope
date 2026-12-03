@@ -2,22 +2,25 @@ use dope::core::executor::{Build as _, session::Session};
 use std::{cell::Cell, num::NonZero, pin, rc::Rc};
 
 use dope::core::driver::{
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::ready::task::owner,
     settings::Config,
 };
 use dope::core::executor::task::{
     context::wake::RootWaker,
     storage::{
+        Scope,
         fixed::{
             local::Removal,
-            schedule::{Storage, result::Selection},
+            schedule::{Pool, result::Selection},
         },
-        scope::Scope,
     },
 };
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT, reclaim::Events};
-use o3::{base::cell::region, depot::capacity::Count};
+use o3::{
+    base::{cell::region, num::Epoch},
+    depot::capacity::Count,
+};
 
 pub mod common;
 use common::{
@@ -25,7 +28,7 @@ use common::{
     schedule::tasks::fixtures::WakeProbe,
     storage::policies::{
         self,
-        owner::{AfterTransfer, Parents, Stamp, Tasks},
+        owner::{Parents, Resumed, Stamp, Tasks},
     },
 };
 
@@ -52,7 +55,7 @@ fn transfer_rearms_parent() {
                 let roots = routes.map(|route| view.ready().make_slot(route).expect("parent slot"));
                 let owners =
                     [0, 1].map(|lane| owner::Owner::from(Stamp::try_new(lane, 0).expect("owner")));
-                let plane = Storage::<'_, WakeProbe<'_>, (), usize, Tasks>::try_owned(
+                let plane = Pool::<'_, WakeProbe<'_>, (), usize, Tasks>::try_owned(
                     Count::new(4),
                     owner::Capacity::new(NonZero::new(2).expect("owners")),
                 )
@@ -109,13 +112,13 @@ fn transfer_rearms_parent() {
                         plane,
                         routes,
                         owners,
-                        first: true,
+                        first: Ok(true),
                     };
                     let (observed, alloc) = Session::run(session, &mut parents, |app| {
                         Tracker::usage(|| {
                             app.drive_on(
                                 TIMEOUT,
-                                AfterTransfer {
+                                Resumed {
                                     first: true,
                                     polls: &polls[2],
                                 },
@@ -123,6 +126,7 @@ fn transfer_rearms_parent() {
                         })
                     })
                     .expect("parent application");
+                    assert_eq!(parents.first, Ok(false), "first parent activation");
                     assert_eq!(alloc, (0, 0));
                     assert_eq!(
                         observed.expect("bounded parent activation"),

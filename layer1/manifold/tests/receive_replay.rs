@@ -1,8 +1,6 @@
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
-use common::manifold::listener::reached;
-
 use std::{io::Write as _, net::TcpStream, rc::Rc, time::Duration};
 
 use common::{
@@ -23,7 +21,7 @@ use dope_test::{
     harness::{
         observe::Trace,
         peer::Peer,
-        signals::{Gate, Progress as _},
+        signals::Gate,
     },
     reclaim::Reports,
 };
@@ -50,8 +48,8 @@ fn replays_owner() {
                 |case| {
                     Peer::at(case.inspect().local_addr())
                         .exchange(b"one receive owner".to_vec(), |peer| {
-                            reached(fibers::TEST.try_wait(case, &closed, 1), closed.hits(), 1);
-                            reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                            fibers::TEST.try_wait(case, &closed, 1).expect("drive progress");
+                            fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
                             let reply = peer.finish().expect("peer finish").expect("peer I/O");
                             assert!(reply.is_empty());
                         })
@@ -116,11 +114,7 @@ fn replay_preserves_wake() {
                 |app| {
                     let mut peer = TcpStream::connect(addr).expect("connect peer");
                     peer.write_all(b"A").expect("write parked receive");
-                    reached(
-                        fibers::TEST.try_wait(app, &state.received, 2),
-                        state.received.hits(),
-                        2,
-                    );
+                    fibers::TEST.try_wait(app, &state.received, 2).expect("drive progress");
                     assert_eq!(state.bytes.get(), 1);
                 },
             );

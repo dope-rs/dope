@@ -7,7 +7,7 @@ use o3::{base::marker::ThreadBound, buffer::resident};
 
 use crate::{
     client::{app, conn},
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
 };
 
 use response::work;

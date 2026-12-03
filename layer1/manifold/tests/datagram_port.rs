@@ -1,3 +1,4 @@
+use o3::base::num::Epoch;
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
@@ -11,7 +12,7 @@ use std::{
 use dope_core::executor::drive;
 use dope_core::{
     driver::{
-        route::{Epoch, FrameworkTag, KeyTag, Tag, kind, lease},
+        route::{FrameworkTag, KeyTag, Tag, kind, lease},
         settings,
     },
     io::socket::install,
@@ -29,7 +30,7 @@ use o3::base::marker::ThreadBound;
 
 use crate::common::{
     manifold::datagram::{
-        Idle, handler,
+        handler,
         owners::{Owners, Reinstallation},
     },
     scenario::{self, app::Empty},
@@ -37,6 +38,7 @@ use crate::common::{
 
 #[test]
 fn binds_concurrently() {
+    let errors = Cell::new(Vec::new());
     let received = Gate::new();
     let in_use = dope_core::Errno::try_from(libc::EADDRINUSE).expect("errno");
     (0..5)
@@ -55,7 +57,8 @@ fn binds_concurrently() {
                 (),
                 &mut events1,
                 |(), _, first| {
-                    let endpoint = Idle(received.clone()).bind(addr, first.driver())?;
+                    let endpoint =
+                        handler::Handler::idle(received.clone(), addr, &errors, first.driver())?;
                     let result = Session::run_for(first, endpoint, Duration::from_secs(2), |_| {
                         let config = scenario::quic::<4096, 2048>();
                         let mut events2 =
@@ -67,20 +70,22 @@ fn binds_concurrently() {
                             (),
                             &mut events2,
                             |(), _, second| {
-                                let endpoint = Idle(received.clone())
-                                    .bind(addr, second.driver())
-                                    .expect("SO_REUSEPORT must permit a second live bind");
+                                let endpoint = handler::Handler::idle(
+                                    received.clone(),
+                                    addr,
+                                    &errors,
+                                    second.driver(),
+                                )
+                                .expect("SO_REUSEPORT must permit a second live bind");
                                 assert_eq!(endpoint.local_addr(), addr);
-                                assert!(
-                                    Session::run_for(
-                                        second,
-                                        endpoint,
-                                        Duration::from_secs(2),
-                                        |_| {}
-                                    )
-                                    .is_ok(),
-                                    "second endpoint teardown"
+                                let result = Session::run_for(
+                                    second,
+                                    endpoint,
+                                    Duration::from_secs(2),
+                                    |_| {},
                                 );
+                                assert_eq!(errors.take(), []);
+                                assert!(result.is_ok(), "second endpoint teardown");
                             },
                             |native| native.expect("native lifecycle"),
                         );
@@ -89,6 +94,7 @@ fn binds_concurrently() {
                             "unexpected reclaimed operations: {events2:?}"
                         );
                     });
+                    assert_eq!(errors.take(), []);
                     assert!(result.is_ok(), "first endpoint teardown");
                     Ok(())
                 },
@@ -117,6 +123,7 @@ fn binds_concurrently() {
 
 #[test]
 fn finish_reuses_slot() {
+    let errors = Cell::new(Vec::new());
     let config = scenario::quic::<64, 2048>()
         .with_files(settings::FileSlots::fixed::<0, 1>())
         .with_domains(settings::Domain::fixed::<8>());
@@ -132,14 +139,17 @@ fn finish_reuses_slot() {
             for _ in 0..8 {
                 let endpoint = {
                     let driver = session.driver();
-                    Idle(received.clone())
-                        .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
-                        .expect("fixed slot must be reclaimed")
+                    handler::Handler::idle(
+                        received.clone(),
+                        (Ipv4Addr::LOCALHOST, 0).into(),
+                        &errors,
+                        driver,
+                    )
+                    .expect("fixed slot must be reclaimed")
                 };
-                assert!(
-                    Session::run_for(session, endpoint, Duration::from_secs(2), |_| {}).is_ok(),
-                    "endpoint teardown"
-                );
+                let result = Session::run_for(session, endpoint, Duration::from_secs(2), |_| {});
+                assert_eq!(errors.take(), []);
+                assert!(result.is_ok(), "endpoint teardown");
             }
         },
         |native| native.expect("native lifecycle"),
@@ -153,6 +163,7 @@ fn finish_reuses_slot() {
 
 #[test]
 fn reinstall_keeps_identity() {
+    let errors = Cell::new(Vec::new());
     let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("peer socket");
     let addr = peer.local_addr().expect("peer address");
     let config = scenario::quic::<64, 2048>()
@@ -214,22 +225,18 @@ fn reinstall_keeps_identity() {
                             },
                             settled: settled.clone(),
                         }),
+                        &errors,
                         driver,
                     )
                     .expect("reinstalled endpoint")
                 };
-                assert!(
-                    Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(app, &settled, 1)
-                                .expect("send completion"),
-                            fibers::Wait::Reached
-                        );
-                    },)
-                    .is_ok(),
-                    "endpoint retirement"
-                );
+                let result = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+                    let progress = fibers::TEST.try_wait(app, &settled, 1);
+                    assert_eq!(errors.take(), []);
+                    progress.expect("send completion");
+                });
+                assert_eq!(errors.take(), []);
+                assert!(result.is_ok(), "endpoint retirement");
             }
         },
         |native| native.expect("native lifecycle"),
@@ -301,6 +308,7 @@ fn retains_exhaustion() {
 
 #[test]
 fn shutdown_reaps_slot() {
+    let errors = Cell::new(Vec::new());
     let config = scenario::quic::<64, 2048>()
         .with_files(settings::FileSlots::fixed::<0, 1>())
         .with_domains(settings::Domain::fixed::<2>());
@@ -310,11 +318,11 @@ fn shutdown_reaps_slot() {
     ().run( config, (), (), &mut reports, |(), _, session| {
         let endpoint = {
             let driver = session.driver();
-            Idle(received.clone())
-                .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
+            handler::Handler::idle(received.clone(), (Ipv4Addr::LOCALHOST, 0).into(), &errors, driver)
                 .expect("first endpoint bind failed")
         };
         let result = Session::run_for(session, endpoint, Duration::ZERO, |_| {});
+        assert_eq!(errors.take(), []);
         assert!(
             matches!(result, Err(dope_core::executor::session::Error::Quiesce { output: (), drive, disarm: None })
                     if matches!(drive, drive::Error::QuiescenceTimeout))
@@ -322,15 +330,12 @@ fn shutdown_reaps_slot() {
 
         let endpoint = {
             let driver = session.driver();
-            Idle(received.clone())
-                .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
+            handler::Handler::idle(received.clone(), (Ipv4Addr::LOCALHOST, 0).into(), &errors, driver)
                 .expect("forced endpoint must release its only fixed slot")
         };
-        assert!(
-            Session::run_for(session, endpoint, Duration::from_secs(2), |_| {})
-                .is_ok(),
-            "endpoint teardown"
-        );
+        let result = Session::run_for(session, endpoint, Duration::from_secs(2), |_| {});
+assert_eq!(errors.take(), []);
+assert!(result.is_ok(), "endpoint teardown");
     }, |native| native.expect("native lifecycle"));
     assert!(
         reports.events().expect("reclaim validation").is_empty(),

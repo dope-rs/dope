@@ -1,29 +1,24 @@
-use std::{cell::Cell, marker::PhantomData, pin, task::Poll};
+use dope::core::dope_sys::io::reactor::event::Report;
+use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, pin, task::Poll};
 
 use dope::core::executor::task::storage::{
-    fixed::schedule::{Storage, result::Selection},
-    scope::Scope,
+    Scope,
+    fixed::schedule::{Pool, result::Selection},
 };
 use dope::core::{
     driver::{
-        self,
-        route::KeyTag,
+        life,
+        route::{self, KeyTag, kind::Any},
         schedule::{
             self,
-            ready::task::{
-                owner,
-                owner::{Generation, Lane},
-            },
+            ready::task::owner::{self, Generation, Lane},
         },
         settings,
     },
-    executor::{
-        raw::{App, Layout},
-        root,
-    },
+    executor::{self, root},
 };
 
-use crate::common::schedule::tasks::fixtures::WakeProbe;
+use crate::common::{Reported, schedule::tasks::fixtures::WakeProbe};
 
 #[derive(Clone, Copy)]
 pub struct Stamp(pub(crate) owner::Lane, pub(crate) owner::Generation);
@@ -48,40 +43,44 @@ impl owner::Source for Tasks {
 }
 
 pub struct Parents<'s, 'd: 's> {
-    pub plane: Scope<'s, pin::Pin<&'s mut Storage<'d, WakeProbe<'d>, (), usize, Tasks>>>,
-    pub routes: [driver::route::Operation<'d, KeyTag<0>>; 2],
+    pub plane: Scope<'s, pin::Pin<&'s mut Pool<'d, WakeProbe<'d>, (), usize, Tasks>>>,
+    pub routes: [route::Operation<'d, KeyTag<0>>; 2],
     pub owners: [owner::Owner<Tasks>; 2],
-    pub first: bool,
+    pub first: Result<bool, Option<usize>>,
 }
 
-impl<'s, 'd: 's> Layout<'d> for &mut Parents<'s, 'd> {
+impl<'s, 'd: 's> executor::raw::Layout<'d> for &mut Parents<'s, 'd> {
     type Scope = PhantomData<KeyTag<0>>;
     type ParkPlan = ();
 }
 
 // SAFETY: this installed borrow retains the same pinned plane and its two root routes.
-unsafe impl<'s, 'd: 's> App<'d> for &mut Parents<'s, 'd> {
+unsafe impl<'s, 'd: 's> executor::raw::App<'d> for &mut Parents<'s, 'd> {
     const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
 
     unsafe fn activate<'app, 'driver, 'turn>(
         app: pin::Pin<&'app mut Self>,
-        event: driver::route::Erased<'d, driver::route::kind::Any>,
+        event: route::Erased<'d, Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::life::Lifecycle<'d, impl dope::core::io::Report>,
-    ) -> bool
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
         let this = app.get_mut();
-        let index = this
-            .routes
-            .iter()
-            .position(|route| route.matches(event))
-            .expect("parent event");
-        if this.first {
-            assert_eq!(index, 0, "foreign parent dispatch must be consumed first");
-            this.first = false;
+        let Some(index) = this.routes.iter().position(|route| route.matches(event)) else {
+            if this.first.is_ok() {
+                this.first = Err(None);
+            }
+            return ControlFlow::Continue(());
+        };
+        if this.first == Ok(true) {
+            this.first = if index == 0 {
+                Ok(false)
+            } else {
+                Err(Some(index))
+            };
         }
         let owner = owner::Scope::Exact(this.owners[index]);
         {
@@ -92,16 +91,16 @@ unsafe impl<'s, 'd: 's> App<'d> for &mut Parents<'s, 'd> {
             }
         }
         this.plane.as_mut().wake(owner);
-        true
+        ControlFlow::Break(())
     }
 }
 
-pub struct AfterTransfer<'a> {
+pub struct Resumed<'a> {
     pub first: bool,
     pub polls: &'a Cell<usize>,
 }
 
-impl<'d> root::Root<'d> for AfterTransfer<'_> {
+impl<'d> root::Root<'d> for Resumed<'_> {
     type Output = usize;
 
     fn poll(context: root::Context<'_, 'd, Self>) -> Poll<usize> {

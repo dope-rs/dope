@@ -19,3 +19,7 @@ targets = ["aarch64-apple-darwin"]
 dope-sys.workspace = true
 libc.workspace = true
 o3.workspace = true
+
+[dev-dependencies]
+dope-core.workspace = true
+dope-test.workspace = true

@@ -2,32 +2,28 @@ use std::{cell::Cell, net::SocketAddr, rc::Rc};
 
 use dope_core::driver::{self, route::KeyTag, schedule::ready};
 use dope_manifold::{
-    app::receive,
+    app::receive::{self, limits::Retention},
     client::{
         app::{self, Application, connect::Full, failure::Observed, request, resume},
         attempt::{self, queue::mailbox},
         close::{self, Reason},
-        conn, open as opening, session,
+        conn,
+        open::Exhaustion,
+        session,
     },
     network::{
-        connection::egress,
-        wire::{self, Identity},
+        conn::egress,
+        wire::{Identity, receive::Chunk},
     },
 };
 use dope_net::tcp::Tcp;
 use dope_test::harness::{observe::Trace, signals::Gate};
-use o3::{base::cell::region, buffer::storage::Shared, depot::queue::pool::fair};
+use o3::{base::cell::region, buffer::storage::Shared, depot::queue::pool::fair, mem::slot};
 
-use crate::common::manifold::client::{
-    Report,
-    error::{self, Error::Send},
-    send::Error,
-};
-
-type Request = egress::NonEmpty<Shared>;
+use crate::common::manifold::client::{self, Error::Send, Report, send::Error};
 
 pub struct Requests<'d> {
-    pub(crate) pending: fair::Lanes<'d, Request, usize>,
+    pub(crate) pending: fair::Lanes<'d, egress::NonEmpty<Shared>, usize>,
     pub(crate) assigned: [Cell<bool>; 4],
     pub(crate) peers: [Option<(conn::Id<'d, KeyTag<0>>, SocketAddr)>; 4],
     pub(crate) next: Rc<Cell<usize>>,
@@ -59,13 +55,12 @@ impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
 
     fn settled(
         &mut self,
-        connection: conn::Id<'d, KeyTag<0>>,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        conn: conn::Id<'d, KeyTag<0>>,
+        payload: slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
-        let index = connection.index().into_usize();
-        let (expected, _) = self.requests.peers[index].expect("connected endpoint");
-        assert_eq!(connection, expected);
+        let index = conn.index().into_usize();
+        assert!(matches!(self.requests.peers[index], Some((id, _)) if id == conn));
         assert_eq!(payload.as_ref().first().copied(), Some(b'0' + index as u8));
         self.settled.hit();
     }
@@ -84,7 +79,7 @@ impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
 
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        payload: slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -101,7 +96,7 @@ impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(client::Error::Receive(error));
     }
 
     fn quarantine(
@@ -128,7 +123,10 @@ impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
         if !self.requests.assigned[index].get() {
             self.audit.faults.record(Send(Error::Unassigned(index)));
         }
-        let lane = self.requests.pending.bind(index).expect("request lane");
+        let Some(lane) = self.requests.pending.bind(index) else {
+            self.audit.faults.record(Send(Error::Lane(index)));
+            return;
+        };
         let view = lane.view(&driver.regions().0);
         if let Some(value) = view.front() {
             self.audit.faults.record(Send(Error::Pending {
@@ -141,12 +139,12 @@ impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
 }
 
 impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Lane<'d> {
-    const RETENTION: receive::limits::Retention = receive::limits::Retention::NONE;
+    const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        chunk: wire::receive::Chunk<'w, 'd, Identity>,
+        chunk: Chunk<'w, 'd, Identity>,
         _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
@@ -164,18 +162,38 @@ impl<'w, 'd: 'w> app::Requests<'w, 'd, Identity> for Lane<'d> {
     ) {
         let index = requests.connection().index().into_usize();
         let assigned = &self.requests.assigned[index];
-        let lane = self.requests.pending.bind(index).expect("request lane");
+        let Some(lane) = self.requests.pending.bind(index) else {
+            self.audit.faults.record(Send(Error::Lane(index)));
+            return;
+        };
         if !assigned.get() {
             let position = self.requests.next.get();
             let length = Lane::REQUESTS[position];
             let marker = b'0' + index as u8;
-            let value =
-                Shared::try_from(&mut vec![marker; length]).expect("request storage freeze");
-            let value = egress::NonEmpty::try_new(value)
-                .ok()
-                .expect("assigned request is nonempty");
+            let value = match Shared::try_from(&mut vec![marker; length]) {
+                Ok(value) => value,
+                Err(cause) => {
+                    self.audit.faults.record(Send(Error::Allocation(cause)));
+                    return;
+                }
+            };
+            let value = match egress::NonEmpty::try_new(value) {
+                Ok(value) => value,
+                Err(cause) => {
+                    self.audit
+                        .faults
+                        .record(client::Error::Enqueue((*cause.error()).into()));
+                    return;
+                }
+            };
+            let permit = match lane.reserve() {
+                Ok(value) => value,
+                Err(cause) => {
+                    self.audit.faults.record(Send(Error::Capacity(cause)));
+                    return;
+                }
+            };
             self.requests.next.set(position + 1);
-            let permit = lane.reserve().expect("source capacity");
             *permit.state_mut(requests.region()) = length;
             permit.insert::<false, 0>(requests.region(), value);
             assigned.set(true);
@@ -188,14 +206,18 @@ impl<'w, 'd: 'w> app::Requests<'w, 'd, Identity> for Lane<'d> {
             (value.as_inner().len(), *view.state().value())
         };
         let (released, result) = requests.drain_from(lane);
-        result.expect("source admission");
+        if let Err(cause) = result {
+            self.audit.faults.record(client::Error::Admit(cause));
+            return;
+        }
         if released {
             assert_eq!(weight, length);
             self.requests.order.record(length);
-            self.requests.admitted.record((
-                self.requests.peers[index].expect("connected endpoint").1,
-                b'0' + index as u8,
-            ));
+            let Some((_, addr)) = self.requests.peers[index] else {
+                self.audit.faults.record(Send(Error::Endpoint(index)));
+                return;
+            };
+            self.requests.admitted.record((addr, b'0' + index as u8));
             self.moved.hit();
         }
     }
@@ -207,17 +229,23 @@ impl<'source, 'w, 'd: 'w>
 {
     fn connect(
         &mut self,
-        activation: conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>,
+        opened: conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>,
         _: &mut (),
         _: &conn::Closing,
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        let (completion, peer, lifetime, _) = activation.into_parts();
-        let _ = completion.try_settle(());
-        let connection = lifetime.connection();
-        self.requests.peers[connection.index().into_usize()] =
-            Some((connection, peer.into_std().expect("TCP peer address")));
+        let (done, peer, lifetime, _) = opened.into_parts();
+        let _ = done.try_settle(());
+        let conn = lifetime.connection();
+        let addr = match peer.into_std() {
+            Ok(value) => value,
+            Err(cause) => {
+                self.audit.faults.record(Send(Error::Peer(cause)));
+                return;
+            }
+        };
+        self.requests.peers[conn.index().into_usize()] = Some((conn, addr));
         self.conn.hit();
     }
 }
@@ -228,17 +256,12 @@ impl<'source, 'w, 'd: 'w>
 {
     fn failed(
         &mut self,
-        completion: attempt::Completion<
-            '_,
-            'd,
-            KeyTag<0>,
-            &'source mailbox::Domain<'d, Tcp, u64, ()>,
-        >,
+        done: attempt::Completion<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>,
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        let _ = completion.try_settle(());
-        self.audit.faults.record(error::Error::Connect(cause));
+        let _ = done.try_settle(());
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -248,16 +271,11 @@ impl<'source, 'w, 'd: 'w>
 {
     fn exhaust(
         &mut self,
-        completion: attempt::Completion<
-            '_,
-            'd,
-            KeyTag<0>,
-            &'source mailbox::Domain<'d, Tcp, u64, ()>,
-        >,
-        cause: opening::Exhaustion,
+        done: attempt::Completion<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>,
+        cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        let _ = completion.try_settle(());
-        self.audit.faults.record(error::Error::Open(cause));
+        let _ = done.try_settle(());
+        self.audit.faults.record(client::Error::Open(cause));
     }
 }

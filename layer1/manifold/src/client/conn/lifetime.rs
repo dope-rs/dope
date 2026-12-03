@@ -1,7 +1,7 @@
+use o3::base::num::Epoch;
 use std::mem;
 
 use dope_core::driver::{
-    route,
     route::{Identity, KeyTag},
     schedule::clock,
 };
@@ -36,7 +36,7 @@ impl<'d, ID: Identity> Lifetime<'d, ID> {
     }
 
     /// Projects one exact connection identity into its route generation.
-    pub const fn generation(id: conn::Id<'d, ID>) -> route::Epoch {
+    pub const fn generation(id: conn::Id<'d, ID>) -> Epoch {
         id.0.epoch()
     }
 

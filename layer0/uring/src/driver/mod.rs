@@ -1,12 +1,18 @@
-pub(crate) use closing::Closing;
-use dope_sys::table::token::{Codec, host};
-pub(crate) use engine::Engine;
+use crate::reactor::{Held, ring::Ready};
+use dope_sys::{
+    engine::ring::Context,
+    io::Close,
+    table::token::{Codec, host},
+};
 
-mod closing;
-mod engine;
+pub(crate) mod engine;
 pub(crate) mod poll;
 mod shutdown;
 pub(crate) mod token;
 pub(crate) mod tuning;
 
-pub(crate) type Key<T> = <<T as Codec>::Context as host::Context>::Key;
+type Key<T> = <<T as Codec>::Context as host::Context>::Key;
+type Closing<C> = Held<
+    <Ready<<C as Context>::Token, <C as Context>::Layout> as Close>::State,
+    <C as Context>::Tuning,
+>;

@@ -1,10 +1,12 @@
 pub mod common;
 
+use dope::core::executor::Build as _;
+
 use common::{
     peer, recovery,
     runtime::loopback::{
         App, CLIENT_ROUTE, ENDPOINT, SERVER_ROUTE,
-        capture::{Capture, Connect, Events, Failure, Network, Observed},
+        capture::{Capture, Connect, Events, Failure, Observed},
         load::{Fairness, Load},
     },
     suite::peers::tls,
@@ -13,7 +15,6 @@ use dope::{
     core::executor::session,
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -66,14 +67,13 @@ fn retains_scalar_failure() {
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let stop = Rc::new(Cell::new(Some(stop)));
-    let generation = recovery::executor(source, config);
     let mut teardown =
         recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
-    let mut native = domain::Teardown::default();
-    let result = generation.run(
-        &mut native,
+    source.run(
+        config,
         (),
         (),
+        &mut teardown,
         |_, _, core| {
             let srv = Rc::new(Events::default());
             let cli = Rc::new(Events::default());
@@ -82,7 +82,6 @@ fn retains_scalar_failure() {
             let elapsed = Rc::new(Cell::new(false));
             let fairness = Rc::new(Fairness::saturated().expect("fixture scenario"));
             let gso = Rc::new(Cell::new(Some(false)));
-            let ingress = Rc::new(Cell::new(0));
             let (server, client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -101,10 +100,7 @@ fn retains_scalar_failure() {
                         timed_out: Rc::clone(&elapsed),
                         fairness: Rc::clone(&fairness),
                         gso_active: Rc::clone(&gso),
-                        network: Network {
-                            observed: srv_net.clone(),
-                            ingress: Rc::clone(&ingress),
-                        },
+                        network: srv_net.clone(),
                     },
                     endpoint::Run::new(Load {
                         fairness: Rc::clone(&fairness),
@@ -125,19 +121,15 @@ fn retains_scalar_failure() {
                             timed_out: Rc::clone(&elapsed),
                             fairness: Rc::clone(&fairness),
                             gso_active: Rc::clone(&gso),
-                            network: Network {
-                                observed: cli_net.clone(),
-                                ingress: Rc::clone(&ingress),
-                            },
+                            network: cli_net.clone(),
                         },
                         driver,
                     )
                     .expect("bound client");
                 (server, client, timeout)
             };
-            let mut done = session::Completion::new();
-            core.with_quiesce(
-                &mut done,
+            session::Session::run_for(
+                core,
                 App {
                     server,
                     client,
@@ -161,7 +153,7 @@ fn retains_scalar_failure() {
             assert_eq!(before, 0, "failure must precede scalar removal");
             assert_eq!(srv.closed.take(), [handle]);
             assert!(cli.transmit.take().is_empty());
-            let failure = srv_net.finish().expect_err("server transmit failure");
+            let failure = srv_net.finish().err().expect("server transmit failure");
             assert!(
                 matches!(&failure, Failure::Transmit(cause) if cause == &expected),
                 "{failure:?}"
@@ -173,12 +165,8 @@ fn retains_scalar_failure() {
                 "fixture or shutdown failure: {failures:?}"
             );
         },
-        &mut teardown,
+        |native| native.expect("driver retirement"),
     );
-    result
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
     teardown
         .verify()
         .expect("endpoint receive owners retire exactly once");

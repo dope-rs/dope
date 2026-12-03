@@ -1,24 +1,22 @@
 use dope_sys::{
-    Errno,
     engine::admit,
     io::{
         reactor::{
             complete::Vacancy,
             read::Arm as _,
             ready::{
-                self,
                 delivery::entry::Create as _,
                 store::{Exec, State as _, submit},
             },
             retry,
         },
         request,
-        socket::{Domain, Kind, Prepare as _, option},
+        socket::{Domain, Kind, Prepare as _},
     },
 };
 
 use crate::{
-    Kqueue,
+    Backend,
     reactor::{Key, Slot},
     sockets::Handle,
 };
@@ -43,7 +41,7 @@ impl<'a, S, V> Guard<'a, S, V> {
 
 impl<'a, C, V> admit::Guard<C> for Guard<'a, C::State, V>
 where
-    C: submit::Context<Handle = Handle> + admit::Context<Native = Kqueue, Key = Key<C>>,
+    C: submit::Context<Handle = Handle> + admit::Context<Native = Backend, Key = Key<C>>,
     C::Context: 'a,
     V: Vacancy<Event = <C::Context as Exec>::Event>,
     C::Inputs: request::Context<Target = Slot<C>, Outbound = C::Outbound>,
@@ -52,7 +50,7 @@ where
         self.vacant.push(C::Created::created(
             key,
             slot,
-            Kqueue::open(domain, Kind::Stream),
+            Backend::open(domain, Kind::Stream),
         ));
     }
 
@@ -73,12 +71,3 @@ where
     }
 }
 
-impl<C, V> admit::Options<C> for Guard<'_, C::State, V>
-where
-    C: ready::Driver + admit::Context<Native = Kqueue>,
-    C::Inputs: request::Context<Target = Slot<C>>,
-{
-    fn set<O: option::Cursor>(&self, target: Slot<C>, options: Option<O>) -> Result<(), Errno> {
-        self.state.set(target, options)
-    }
-}

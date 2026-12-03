@@ -3,7 +3,7 @@ pub mod common;
 
 use std::{array, iter, num::NonZeroUsize, os::fd::AsRawFd as _, time::Duration};
 
-use dope_kqueue::Kqueue;
+use dope_kqueue::Backend;
 use dope_sys::{
     Errno,
     io::{
@@ -28,19 +28,18 @@ use crate::common::{
         Context, Event,
         pending::{Pending, insert},
     },
-    reserve_budget,
     slots::{Slots, inputs::Physical},
 };
 
-type Poll = <Kqueue as ready::Source>::Poll<Slots, Failure>;
-type Files = <Kqueue as table::Source>::Files<Slots>;
-type Entry = <Kqueue as read::Source>::Entry<Context>;
-type Registry = <Kqueue as read::Source>::Registry<Context>;
+type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
+type Files = <Backend as table::Source>::Files<Slots>;
+type Entry = <Backend as read::Source>::Entry<Context>;
+type Registry = <Backend as read::Source>::Registry<Context>;
 type Id = <Entry as registry::Entry>::File;
-type Arm<'a> = <Kqueue as read::Source>::Arm<'a, Context, Event, Poll>;
+type Arm<'a> = <Backend as read::Source>::Arm<'a, Context, Event, Poll>;
 
 #[test]
-fn accept_keeps_registration_cause() {
+fn accept_keeps_cause() {
     for cause in [
         registry::Failure::Slot,
         registry::Failure::TargetOccupied,
@@ -286,7 +285,7 @@ fn receipts_full() {
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     let Failures { first, rest } = poll
         .revoke(&mut files)
-        .expect_err("invalid descriptor changes must fail");
+        .err().expect("invalid descriptor changes must fail");
     let write = Failure::Revoke {
         fd: usize::MAX,
         filter: change::Filter::Write,
@@ -303,7 +302,7 @@ fn receipts_full() {
     assert_eq!(poll.check(), Err(write));
     let Failures { first, rest } = poll
         .revoke(&mut files)
-        .expect_err("failed reactor must retain retirement failure");
+        .err().expect("failed reactor must retain retirement failure");
     assert_eq!(first, write);
     assert!(rest.into_iter().all(|entry| entry.is_none()));
     assert_eq!(files.changes().len(), 2);
@@ -325,7 +324,7 @@ fn missing_update_fails() {
         errno: Errno::NOT_FOUND,
     };
     assert_eq!(
-        poll.revoke(&mut files).expect_err("missing filter").first,
+        poll.revoke(&mut files).err().expect("missing filter").first,
         failure
     );
     assert_eq!(poll.check(), Err(failure));
@@ -344,7 +343,7 @@ fn mixed_error_keeps_edits() {
         .expect("invalid write cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     let source = quota::Ledger::new(2);
-    let mut budget = reserve_budget(&source);
+    let mut budget = quota::Lease::reserve_all(&source);
     let mut storage = Poll::storage();
     let failure = Failure::Ready(ready::Cause::Wait(Errno::BAD_DESCRIPTOR));
     assert_eq!(

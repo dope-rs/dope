@@ -9,22 +9,22 @@ use std::{
 };
 
 use dope::core::{
+    driver::Seed,
     driver::{
         self,
         route::{Identity, KeyTag},
         schedule::ready,
     },
     io::socket,
-    random::Seed,
 };
 use dope::manifold::app::env::Bundle;
 use dope::manifold::app::receive::{Borrowed, End, Outcome};
-use dope::manifold::network::listener::{Listener, conn, handler};
+use dope::manifold::network::conn::egress::{self, exec};
 use dope::manifold::network::listener::handler::{Application, failures};
-use dope::manifold::timing;
-use dope::manifold::network::connection::egress::{self, exec};
-use dope::net::tcp::Tcp;
+use dope::manifold::network::listener::{Listener, conn, handler};
 use dope::manifold::network::wire::{open, terminal};
+use dope::manifold::timing;
+use dope::net::tcp::Tcp;
 use dope_test::harness::{peer, signals::Gate};
 use dope_tls::tls::{Tls, roles::Server};
 use o3::{
@@ -83,7 +83,16 @@ pub enum Event {
 impl Reply<'_> {
     fn reply<'d, ID: Identity>(
         &self,
-        conn: &mut conn::Ctx<'_, '_, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<bound::AtMost<LEN>>>,
+        conn: &mut conn::Ctx<
+            '_,
+            '_,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<LEN>>,
+        >,
         driver: &mut driver::Local<'d>,
     ) {
         let bytes = match Shared::try_copy(&self.body) {
@@ -94,22 +103,37 @@ impl Reply<'_> {
                 return;
             }
         };
-        let event = Self::send(conn, driver, storage::Shared::<resident::State<'_>>::from(bytes));
+        let event = Self::send(
+            conn,
+            driver,
+            storage::Shared::<resident::State<'_>>::from(bytes),
+        );
         (self.observe)(event);
     }
 
     fn send<'d, ID: Identity, G: bound::Bound>(
-        conn: &mut conn::Ctx<'_, '_, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<G>>,
+        conn: &mut conn::Ctx<
+            '_,
+            '_,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<G>,
+        >,
         driver: &mut driver::Local<'d>,
         bytes: storage::Shared<resident::State<'d>>,
     ) -> Event {
         let mut place = MaybeUninit::uninit();
-        let event = match conn.try_output(driver, &mut place) {
+        let event = match write::raw::Output::try_new(conn, driver, &mut place) {
             Ok(mut output) => {
                 let head = output.get_mut().header().write_slice(PREFIX);
                 match head {
-                    Ok(()) => match write::Output::try_publish(
-                        write::Output::stage(output, bytes), (), write::End::Open,
+                    Ok(()) => match write::raw::Output::try_publish(
+                        write::raw::Output::stage(output, bytes),
+                        (),
+                        write::End::Open,
                     ) {
                         Ok(()) => Event::Write(Ok(())),
                         Err(cause) => Event::Publication(cause),
@@ -144,7 +168,16 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Reply<'_> {
     fn eof(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<bound::AtMost<LEN>>>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<LEN>>,
+        >,
         _: End,
         driver: &mut driver::Local<'d>,
     ) {
@@ -155,22 +188,29 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Reply<'_> {
         }
     }
 
-    fn close(
-        self: Pin<&mut Self>,
-        _: &mut bool,
-        _: conn::Id<'d, ID>,
-    ) {
+    fn close(self: Pin<&mut Self>, _: &mut bool, _: conn::Id<'d, ID>) {
         self.get_mut().closes.hit();
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<bound::AtMost<LEN>>>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<LEN>>,
+        >,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         let this = self.get_mut();
         (this.observe)(Event::Input(chunk.as_ref().to_vec()));
         if *state {
@@ -204,7 +244,16 @@ impl<'r, 'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, Reply<'r>, ID> for R
     fn wire_failed<'e>(
         app: Pin<&mut Reply<'r>>,
         _: &mut bool,
-        _: conn::Ctx<'e, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<bound::AtMost<LEN>>>,
+        _: conn::Ctx<
+            'e,
+            'w,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<LEN>>,
+        >,
         cause: terminal::Error<'w, Wire>,
     ) {
         (app.get_mut().observe)(Event::Wire(cause.into_parts()));
@@ -267,7 +316,16 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>>,
+        mut conn: conn::Ctx<
+            'e,
+            'w,
+            'd,
+            KeyTag<0>,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>,
+        >,
         driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
@@ -281,34 +339,41 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
                         (this.observe)(Change::Activated(index));
                     }
                     event => (this.reply.observe)(event),
-                }
+                },
                 None => (this.reply.observe)(Event::Missing(index)),
             }
             conn.close_after();
         }
     }
 
-    fn close(
-        self: Pin<&mut Self>,
-        _: &mut bool,
-        _: conn::Id<'d, KeyTag<0>>,
-    ) {
+    fn close(self: Pin<&mut Self>, _: &mut bool, _: conn::Id<'d, KeyTag<0>>) {
         self.get_mut().reply.closes.hit();
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut bool,
-        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>>,
+        conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            KeyTag<0>,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>,
+        >,
         chunk: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         let this = self.get_mut();
         (this.reply.observe)(Event::Input(chunk.as_ref().to_vec()));
-        (this.observe)(Change::Ready(conn.pending_output()));
+        (this.observe)(Change::Ready(conn.pending()));
         let mut targets = this.targets.get();
-        targets[conn.id().index().into_usize()] = Some(conn.wake_target());
+        targets[conn.id().index().into_usize()] = Some(conn.control().wake_target());
         this.targets.set(targets);
         this.ready.hit();
         Outcome::Continue
@@ -327,7 +392,16 @@ impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for C
     fn wire_failed<'e>(
         app: Pin<&mut Capacity<'r, 'd>>,
         _: &mut bool,
-        _: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>>,
+        _: conn::Ctx<
+            'e,
+            'w,
+            'd,
+            KeyTag<0>,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>,
+        >,
         cause: terminal::Error<'w, Wire>,
     ) {
         (app.get_mut().reply.observe)(Event::Wire(cause.into_parts()));
@@ -340,8 +414,7 @@ impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for C
 pub struct App<'r, 'n, 'w, 'd: 'w> {
     #[pin]
     #[app]
-    pub listener:
-        Listener<'n, 'w, 'd, KeyTag<0>, Reply<'r>, Bundle<Tcp, Wire, timing::Throughput>>,
+    pub listener: Listener<'n, 'w, 'd, KeyTag<0>, Reply<'r>, Bundle<Tcp, Wire, timing::Throughput>>,
 }
 
 #[derive(Default)]
@@ -434,9 +507,7 @@ fn receive(mut peer: Peer<'_>, mode: Mode) -> Result<(bool, Vec<u8>, Records), E
     if matches!(mode, Mode::Local) {
         peer.try_send(AFTER)?;
         shut(&mut peer)?;
-        peer.socket
-            .shutdown(Shutdown::Write)
-            .map_err(Error::Peer)?;
+        peer.socket.shutdown(Shutdown::Write).map_err(Error::Peer)?;
     }
     Ok((closed, got, frames))
 }

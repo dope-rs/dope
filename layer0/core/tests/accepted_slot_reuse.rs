@@ -1,39 +1,39 @@
 use std::{cell::Cell, time::Duration};
+use {
+    dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::kind},
+    o3::base::num::Epoch,
+};
 
 use crate::common::{
-    driver::accept::{Capture, Eof, connect},
-    rt::{Runtime, finish},
+    driver::accept::{Capture, Eof, Next},
+    rt,
 };
 use dope_core::{
     driver::{
         retained::flight,
-        route::{Epoch, KeyTag, indices::SlotIndex, kind},
+        route::{KeyTag, Tag, indices::SlotIndex},
         schedule::ready,
         settings,
     },
-    executor::session,
-    io::{
-        event::{batch::Flow, net::accept::Outcome},
-        fd::handles::Descriptor,
-        socket::{Listener, install::Install},
-    },
+    executor::{Build as _, session::Session},
+    io::socket::{Listener, install::Install},
 };
-use dope_test::scope::{Driver, Run};
+use dope_test::reclaim::Reports;
 
 pub mod common;
 
 /// Reuses the native slot before host close dispatch and rejects stale readiness.
 #[test]
 fn multishot_slot_reuse() {
-    Driver::new(
-        Runtime::quic::<2, 8>()
-            .file_slots(settings::FileSlots::fixed::<1, 2>())
-            .config(),
-    )
-    .run(
+    let config = rt::quic::<2, 8>().with_files(settings::FileSlots::fixed::<1, 2>());
+    let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
+    ().run(
+        config,
         (),
-        Run::new(|_, mut session| {
-            let driver = session.scope().lifecycle();
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.split().1;
             let target = driver
                 .driver_ref()
                 .targets::<KeyTag<0, kind::Accept>>()
@@ -44,7 +44,7 @@ fn multishot_slot_reuse() {
             let listener = Listener::bind(common::LOCALHOST).expect("listener");
             let (listener, address) =
                 Install::adopt_bound(driver.context(), listener).expect("install listener");
-            Descriptor::close(spare, driver);
+            driver.release(spare);
             let flights = driver
                 .context()
                 .storage()
@@ -60,34 +60,31 @@ fn multishot_slot_reuse() {
                     target.operation::<kind::Accept>(),
                 )
                 .expect("multishot accept");
-            let completed = Cell::new(None);
-            let mut completion = session::Completion::new();
-            assert!(session
-                .with_app(
-                    &mut completion,
+            let captured = Cell::new(None);
+            assert!(
+                Session::run(
+                    core,
                     Capture {
                         flights: &flights,
-                        done: &completed,
+                        done: &captured,
                     },
-                    |mut app| {
+                    |app| {
                         let mut previous: Option<ready::Handle<'_>> = None;
                         for round in 0..8 {
-                            let (mut peer, done) = connect(&mut app, &completed, address);
-                            let (token, flow, outcome) = done.into_parts();
+                            let (mut peer, done) =
+                                Next(&captured).connect(app, address).expect("accept peer");
+                            let (token, flow, outcome) = done.into_batch();
                             assert!(accept.matches(token));
                             assert_eq!(flow, Flow::More);
-                            let fd = match outcome {
-                                Outcome::Accepted(fd) => Ok(fd),
-                                Outcome::Failed(error) => Err(error),
-                            }
-                            .expect("accepted slot");
+                            let fd = outcome.expect("accepted slot");
                             assert_eq!(fd.index(), SlotIndex::ZERO);
                             if round == 7 {
-                                let (_peer, done) = connect(&mut app, &completed, address);
-                                let (token, flow, outcome) = done.into_parts();
+                                let (_peer, done) =
+                                    Next(&captured).connect(app, address).expect("accept peer");
+                                let (token, flow, outcome) = done.into_batch();
                                 assert!(accept.matches(token));
                                 assert_eq!(flow, Flow::Last);
-                                assert!(matches!(outcome, Outcome::Failed(error) if error.is_resource()));
+                                assert!(matches!(outcome, Err(error) if error.is_resource()));
                             }
                             let driver = fd.driver();
                             let current = fd.ready_handle();
@@ -114,11 +111,15 @@ fn multishot_slot_reuse() {
                         }
                     },
                 )
-                .is_ok());
+                .is_ok()
+            );
             drop(accept);
-            Descriptor::close(listener, session.scope().lifecycle());
-        }),
-        &mut (),
-        finish,
+            core.split().1.release(listener);
+        },
+        |native| native.expect("native retirement"),
+    );
+    assert!(
+        reports.events().expect("valid reclamation").is_empty(),
+        "unexpected reclamation: {reports:?}"
     );
 }

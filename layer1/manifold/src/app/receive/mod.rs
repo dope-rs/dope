@@ -1,4 +1,4 @@
-use crate::network::connection::pool::recv::input;
+use crate::network::conn::pool::recv::input;
 use crate::network::wire;
 use dope_core::driver::{self, settings::Domain, storage};
 use o3::buffer::resident;

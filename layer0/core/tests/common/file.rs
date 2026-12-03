@@ -1,12 +1,20 @@
 use dope_core::io::event::Dispatch;
-use std::{mem, path::Path};
+use dope_core::{
+    dope_sys::io::reactor::event::{Report, kind},
+    driver::route::kind::{Any, Flight},
+};
+use std::{
+    cell::Cell, marker::PhantomData, mem,
+    os::fd::{BorrowedFd, OwnedFd}, path::Path, pin::Pin,
+};
 
 use dope_core::{
-    driver,
-    driver::{retained::flight, route, route::kind},
-    io::{fs, socket::msg},
+    Backend,
+    driver::{self, life::Lifecycle, retained::flight, route, schedule, settings},
+    executor::{self, boot},
+    io::{event::Selected, fd::handles::Descriptor, fs::{self, path}, socket::msg, transfer},
 };
-use dope_sys::io::socket::msg::{Header, Iovec};
+use dope_sys::{io::socket::msg::{Header, Iovec}, kernel};
 use o3::depot::array;
 
 use crate::common::contract::submit::Error;
@@ -18,7 +26,7 @@ pub struct Identity {
 
 #[derive(Debug)]
 pub enum IdentityError {
-    Path(fs::path::CopyError),
+    Path(path::CopyError),
     Syscall(Errno),
 }
 
@@ -32,7 +40,7 @@ impl Identity {
         let result = unsafe { libc::stat(path.as_ptr(), stat.as_mut_ptr()) };
         // SAFETY: stat returns zero or -1 with this thread's unchanged errno.
         unsafe {
-            dope_sys::kernel::raw::Status::new(result).try_zero::<dope_core::Backend, Errno>()
+            kernel::raw::Status::new(result).try_zero::<Backend, Errno>()
         }
         .map_err(IdentityError::Syscall)?;
         // SAFETY: successful stat initialized the complete value.
@@ -62,7 +70,7 @@ use dope_core::Errno;
 pub trait Submit<'d> {
     /// # Safety
     /// The exact owner must retain every submitted resource through quiescence.
-    unsafe fn submit<'borrow, Tag: route::Tag, C: kind::Flight>(
+    unsafe fn submit<'borrow, Tag: route::Tag, C: Flight>(
         &'borrow mut self,
         op: fs::Submission<'borrow, 'd, Tag, C>,
     ) -> Result<(), Error>
@@ -71,7 +79,7 @@ pub trait Submit<'d> {
 }
 
 impl<'d> Submit<'d> for driver::Local<'d> {
-    unsafe fn submit<'borrow, Tag: route::Tag, C: kind::Flight>(
+    unsafe fn submit<'borrow, Tag: route::Tag, C: Flight>(
         &'borrow mut self,
         op: fs::Submission<'borrow, 'd, Tag, C>,
     ) -> Result<(), Error>
@@ -91,13 +99,13 @@ impl<'d> Submit<'d> for driver::Local<'d> {
     }
 }
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 /// A consuming fixture supplies its exact descriptor identity predicate.
 pub trait Inspect {
-    fn contains(&self, fd: std::ffi::c_int) -> bool;
+    fn contains(&self, fd: libc::c_int) -> bool;
 
-    fn collect(&self, bounds: Range<std::ffi::c_int>) -> Vec<std::ffi::c_int> {
+    fn collect(&self, bounds: Range<libc::c_int>) -> Vec<libc::c_int> {
         bounds.filter(|fd| self.contains(*fd)).collect()
     }
 }
@@ -141,162 +149,158 @@ impl Message {
     }
 }
 
-pub fn cleanup(result: Result<(), dope_test::harness::support::file::Error>) {
-    result.expect("fixture directory cleanup");
-}
-
 pub struct Flushed;
 
-impl<'d> dope_core::executor::boot::Root<'d> for Flushed {
+impl<'d> boot::Root<'d> for Flushed {
     type Output = ();
 
     fn poll(
         self,
-        _: dope_core::executor::boot::Context<'_, 'd>,
-    ) -> dope_core::executor::boot::Poll<Self, ()> {
-        dope_core::executor::boot::Poll::Ready(())
+        _: boot::Context<'_, 'd>,
+    ) -> boot::Poll<Self, ()> {
+        boot::Poll::Ready(())
     }
 
     fn cancel(self) {}
 }
 
 pub struct Activated<'a, 'd> {
-    pub _fd: dope_core::io::fd::handles::Descriptor<'d>,
+    pub _fd: Descriptor<'d>,
     pub target: route::Operation<'d, route::KeyTag<7>>,
-    pub seen: &'a std::cell::Cell<usize>,
+    pub seen: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for Activated<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+impl<'d> executor::raw::Layout<'d> for Activated<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<7>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the exact descriptor and target stay owned until the installed
 // application has quiesced. Only its declared route records activation.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for Activated<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<7>>();
-    const DISPATCH_ROUTES: driver::settings::Routes = driver::settings::Routes::EMPTY;
-    const WAKE_ROUTES: driver::settings::Routes = Self::ROUTES;
+unsafe impl<'d> executor::raw::App<'d> for Activated<'_, 'd> {
+    const ROUTES: settings::Routes =
+        settings::Routes::singleton::<route::KeyTag<7>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
 
     unsafe fn activate<'app, 'driver, 'turn>(
-        this: std::pin::Pin<&'app mut Self>,
-        target: route::Erased<'d, kind::Any>,
-        _: driver::schedule::Turn<'turn, 'd>,
-        _: &'driver mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> bool
+        this: Pin<&'app mut Self>,
+        target: route::Erased<'d, Any>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
         assert!(this.target.matches(target));
         this.seen.set(this.seen.get() + 1);
-        true
+        ControlFlow::Break(())
     }
 }
 
 pub struct Synced<'a, 'd> {
-    pub file: std::os::fd::BorrowedFd<'a>,
+    pub file: BorrowedFd<'a>,
     pub target: route::Operation<'d, route::KeyTag<7>, kind::Sync>,
-    pub result: &'a std::cell::Cell<Option<Result<(), Errno>>>,
-    pub count: &'a std::cell::Cell<usize>,
+    pub result: &'a Cell<Option<Result<(), Errno>>>,
+    pub count: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for Synced<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+impl<'d> executor::raw::Layout<'d> for Synced<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<7>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the exact file descriptor remains borrowed through this owner's
 // native completion and final quiescence.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for Synced<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+unsafe impl<'d> executor::raw::App<'d> for Synced<'_, 'd> {
+    const ROUTES: settings::Routes =
+        settings::Routes::singleton::<route::KeyTag<7>>();
 
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> std::ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        _: schedule::Turn<'_, 'd>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
-            dope_core::io::event::Selected::Sync(member) => member,
-            other => return std::ops::ControlFlow::Break(other.dispatch()),
+            Selected::Sync(member) => member,
+            other => return ControlFlow::Break(other.dispatch()),
         };
         assert!(this.target.matches(member.get().token()));
         assert!(this.result.replace(Some(member.get().outcome())).is_none());
         this.count.set(this.count.get() + 1);
-        std::ops::ControlFlow::Continue(())
+        ControlFlow::Continue(())
     }
 }
 
 pub struct Read<'a, 'd> {
-    pub file: std::os::fd::BorrowedFd<'a>,
+    pub file: BorrowedFd<'a>,
     pub output: &'a mut [mem::MaybeUninit<u8>],
     pub target: route::Operation<'d, route::KeyTag<7>, kind::Read>,
-    pub result: &'a std::cell::Cell<Option<Result<dope_core::io::transfer::Len, Errno>>>,
-    pub count: &'a std::cell::Cell<usize>,
+    pub result: &'a Cell<Option<Result<transfer::Len, Errno>>>,
+    pub count: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for Read<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+impl<'d> executor::raw::Layout<'d> for Read<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<7>>;
     type ParkPlan = ();
 }
 
 // SAFETY: both the descriptor and exclusive output borrow remain installed
 // until the native read has completed and the executor has quiesced.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for Read<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+unsafe impl<'d> executor::raw::App<'d> for Read<'_, 'd> {
+    const ROUTES: settings::Routes =
+        settings::Routes::singleton::<route::KeyTag<7>>();
 
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> std::ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        _: schedule::Turn<'_, 'd>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
-            dope_core::io::event::Selected::Read(member) => member,
-            other => return std::ops::ControlFlow::Break(other.dispatch()),
+            Selected::Read(member) => member,
+            other => return ControlFlow::Break(other.dispatch()),
         };
         assert!(this.target.matches(member.get().token()));
         assert!(this.result.replace(Some(member.get().outcome())).is_none());
         this.count.set(this.count.get() + 1);
-        std::ops::ControlFlow::Continue(())
+        ControlFlow::Continue(())
     }
 }
 
 pub struct Opened<'a, 'd> {
     pub request: &'a fs::OpenRequest,
     pub target: route::Operation<'d, route::KeyTag<7>, kind::Open>,
-    pub result: &'a std::cell::Cell<Option<dope_core::io::event::file::open::Outcome>>,
-    pub count: &'a std::cell::Cell<usize>,
+    pub result: &'a Cell<Option<Result<OwnedFd, Errno>>>,
+    pub count: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for Opened<'_, 'd> {
-    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+impl<'d> executor::raw::Layout<'d> for Opened<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<7>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the exact directory/path request remains borrowed by its installed
 // owner through native completion and final quiescence.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for Opened<'_, 'd> {
-    const ROUTES: driver::settings::Routes =
-        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+unsafe impl<'d> executor::raw::App<'d> for Opened<'_, 'd> {
+    const ROUTES: settings::Routes =
+        settings::Routes::singleton::<route::KeyTag<7>>();
 
     fn dispatch<'event>(
-        this: std::pin::Pin<&mut Self>,
+        this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: driver::schedule::Turn<'_, 'd>,
-        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> std::ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        _: schedule::Turn<'_, 'd>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
-            dope_core::io::event::Selected::Open(member) => member,
-            other => return std::ops::ControlFlow::Break(other.dispatch()),
+            Selected::Open(member) => member,
+            other => return ControlFlow::Break(other.dispatch()),
         };
         assert!(this.target.matches(member.get().token()));
         let (done, _) = member.take();
         assert!(this.result.replace(Some(done.into_parts().1)).is_none());
         this.count.set(this.count.get() + 1);
-        std::ops::ControlFlow::Continue(())
+        ControlFlow::Continue(())
     }
 }

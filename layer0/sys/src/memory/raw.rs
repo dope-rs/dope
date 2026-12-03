@@ -37,3 +37,11 @@ pub unsafe trait Receive: Layout {
 pub unsafe trait Canary: Receive {
     const LAYOUT: Self;
 }
+
+/// Returns a receive slot to its original native storage owner.
+pub trait Release<T> {
+    /// # Safety
+    /// The buffer is unique, has no live projections, and was issued by this owner.
+    /// Retain that storage until the return is consumed or published.
+    unsafe fn release(&mut self, buffer: T);
+}

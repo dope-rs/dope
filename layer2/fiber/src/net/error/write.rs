@@ -1,6 +1,6 @@
 use o3::buffer::storage;
-use dope::manifold::network::connection::egress::{self, reserve::exact};
-use dope::manifold::network::connection::pool::send;
+use dope::manifold::network::conn::egress::{self, reserve::exact};
+use dope::manifold::network::conn::pool::send;
 use o3::buffer::resident;
 
 #[must_use]

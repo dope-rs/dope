@@ -1,11 +1,15 @@
 use dope_core::executor::Build as _;
-use std::hash::{BuildHasher, Hasher as _};
+use std::{
+    array,
+    hash::{BuildHasher, Hasher as _},
+    mem,
+};
 
-use dope_core::driver::life::creation::Attempt;
 use dope_runtime::random::Entropy;
+use dope_test::reclaim::Events;
 pub mod common;
 
-use dope_core::{driver::settings, random::Seed};
+use dope_core::{driver::Seed, driver::settings};
 use dope_runtime::random;
 
 use crate::common::{
@@ -29,9 +33,9 @@ fn preserves_hash_namespace() {
     assert_eq!(name.hash_bytes(input.0), same.hash_bytes(input.0));
     assert_ne!(name.hash_bytes(input.0), exact.hash_bytes(input.0));
 
-    let bytes: [u8; 32] = std::array::from_fn(|index| index as u8);
+    let bytes: [u8; 32] = array::from_fn(|index| index as u8);
     let expected = name.hash_bytes(&bytes);
-    let width = std::mem::size_of::<usize>();
+    let width = mem::size_of::<usize>();
     for prefix in 0..8 {
         let mut hash = name.build_hasher();
         hash.write(&bytes[..prefix]);
@@ -64,63 +68,44 @@ fn preserves_hash_namespace() {
 
 #[test]
 fn separates_roots() {
-    let mut create = Attempt::new();
-    let executor = ().try_build(
-        &mut create,
+    let mut reports = Events::default();
+    ().run(
         Configured::quic::<2, 8>()
             .config()
             .with_domains(settings::Domain::ONE),
+        (),
+        (),
+        &mut reports,
+        |(), _, core| {
+            let local = core.driver();
+            let domain = HASH_DOMAIN.instance(0);
+            let hash = random::HashState::new(&local, domain);
+            let seed = random::HashSeed::from_seed(local.driver_ref().random_seed(), domain);
+            assert_eq!(hash.hash_one(HASH_INPUT), seed.hash_one(HASH_INPUT));
+            let driver = random::Root::<Purpose>::try_acquire(&local).expect("root identity");
+            let root = random::Root::<Purpose>::try_acquire(&local).expect("root identity");
+            assert_eq!(
+                root.word::<0x7061_7468>(17).into_bytes(),
+                root.word::<0x7061_7468>(17).into_bytes()
+            );
+            assert_ne!(
+                driver.word::<0x7061_7468>(17).into_bytes(),
+                root.word::<0x7061_7468>(17).into_bytes()
+            );
+            assert_ne!(
+                driver.permute::<0x7061_7468>(17).into_bytes(),
+                root.permute::<0x7061_7468>(17).into_bytes()
+            );
+            let hash = root.hash_seed::<0x7061_7468>().hash(&HASH_INPUT);
+            assert_eq!(hash, root.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
+            assert_ne!(hash, root.hash_seed::<0x7061_7469>().hash(&HASH_INPUT));
+            assert_ne!(hash, driver.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
+        },
+        |result| result.expect("random scope"),
     );
-    executor
-        .as_ref()
-        .map_err(|error| error.kind())
-        .expect("executor creation");
-    let executor = executor.ok().expect("validated executor");
-    let mut reports = Vec::new();
-
-    {
-        let generation = executor;
-        let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        let result = dope_core::executor::enter(
-            generation,
-            &mut teardown,
-            (),
-            dope_test::scope::Run::new(|_, mut session| {
-                let domain = HASH_DOMAIN.instance(0);
-                let hash = random::HashState::new(&session.driver(), domain);
-                let seed = random::HashSeed::from_seed(
-                    session.driver().driver_ref().random_seed(),
-                    domain,
-                );
-                assert_eq!(hash.hash_one(HASH_INPUT), seed.hash_one(HASH_INPUT));
-                let driver =
-                    random::Root::<Purpose>::try_acquire(&session.driver()).expect("root identity");
-                let root =
-                    random::Root::<Purpose>::try_acquire(&session.driver()).expect("root identity");
-                assert_eq!(
-                    root.word::<0x7061_7468>(17).into_bytes(),
-                    root.word::<0x7061_7468>(17).into_bytes()
-                );
-                assert_ne!(
-                    driver.word::<0x7061_7468>(17).into_bytes(),
-                    root.word::<0x7061_7468>(17).into_bytes()
-                );
-                assert_ne!(
-                    driver.permute::<0x7061_7468>(17).into_bytes(),
-                    root.permute::<0x7061_7468>(17).into_bytes()
-                );
-                let hash = root.hash_seed::<0x7061_7468>().hash(&HASH_INPUT);
-                assert_eq!(hash, root.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
-                assert_ne!(hash, root.hash_seed::<0x7061_7469>().hash(&HASH_INPUT));
-                assert_ne!(hash, driver.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
-            }),
-            |event| reports.push(event),
-        );
-        assert!(
-            reports.is_empty(),
-            "unexpected reclaimed operations: {reports:?}"
-        );
-
-        assert!(result.is_ok(), "random domain must finish");
-    };
+    assert!(
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
+    );
 }

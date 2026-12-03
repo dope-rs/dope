@@ -1,19 +1,19 @@
 use dope::core::driver::settings::Config;
-use dope::manifold::timing::Throughput;
 use dope::core::executor::Build as _;
+use dope::manifold::timing::Throughput;
 use dope_fiber::reply::{self, recv::attach::Error, usage};
 use dope_test::reclaim::Events;
 
-use crate::common::runtime;
 pub mod common;
 
 use dope_fiber::reply::{LaneIndex, recv};
-use o3::{base::cell::region, mem::{credit::fair, slot}};
+use o3::{
+    base::cell::region,
+    mem::{credit::fair, slot},
+};
 use std::{mem::MaybeUninit, task::Poll};
 
-use crate::common::storage::replies::support::{
-    self, Cause, Counted, Drops, Maintenance,
-};
+use crate::common::storage::replies::support::{self, Cause, Counted, Drops, Maintenance};
 
 #[test]
 fn deferral_holds_credit() {
@@ -25,11 +25,10 @@ fn deferral_holds_credit() {
     region::Token::scope(|mut token| {
         let layout =
             layout::Layout::single(layout::Entries::new(2), limit(1, 1, 1)).expect("reply layout");
-        let arena =
-            reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, token.proof())
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
+        let arena = reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, token.proof())
+            .expect("reply storage")
+            .try_arena::<Counted<'_>, ()>()
+            .expect("reply arena");
         let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
         let source = lane
             .register(&mut token, [recv::Accepted::Payload], ())
@@ -68,13 +67,10 @@ fn attach_credit() {
     region::Token::scope(|mut token| {
         let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
         {
-            let arena = reply::Storage::<Counted<'_>, usage::Usage>::try_new(
-                layout,
-                token.proof(),
-            )
-            .expect("reply storage")
-            .try_arena::<Counted<'_>, ()>()
-            .expect("reply arena");
+            let arena = reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, token.proof())
+                .expect("reply storage")
+                .try_arena::<Counted<'_>, ()>()
+                .expect("reply arena");
             let lane = arena.try_lane(LaneIndex::ZERO);
             let lane = (lane).expect("lane exists");
 
@@ -167,8 +163,8 @@ fn terminal_follows_values() {
                 );
 
                 for expected in 1..=2 {
-                    let Poll::Ready(Ok(Some(row))) =
-                        response.poll_stream::<support::Error>(session.driver().region_token(), None)
+                    let Poll::Ready(Ok(Some(row))) = response
+                        .poll_stream::<support::Error>(session.driver().region_token(), None)
                     else {
                         panic!("queued row")
                     };
@@ -202,7 +198,7 @@ fn terminal_follows_values() {
             result.expect("driver lifecycle");
         },
     );
-    runtime::check_reclaimed(&reports.0);
+    reports.assert_stop();
 
     assert_eq!(drops.count(), 3);
 }
@@ -221,11 +217,10 @@ fn reuse_waits_for_owner() {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(1, 1, [[4, 1, 4]; 2]).expect("reply layout");
             {
-                let arena =
-                    reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
-                        .expect("reply storage")
-                        .try_arena::<Counted<'_>, ()>()
-                        .expect("reply arena");
+                let arena = reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
+                    .expect("reply storage")
+                    .try_arena::<Counted<'_>, ()>()
+                    .expect("reply arena");
                 let lane = (arena.try_lane(LaneIndex::ZERO)).expect("lane exists");
                 assert!(lane.registration(session.driver().region_token()).is_ok());
                 let response = lane
@@ -302,7 +297,7 @@ fn reuse_waits_for_owner() {
             result.expect("driver lifecycle");
         },
     );
-    runtime::check_reclaimed(&reports.0);
+    reports.assert_stop();
 
     assert_eq!(drops.count(), 2);
 }
@@ -321,11 +316,10 @@ fn releases_stay_distinct() {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
-                let arena =
-                    reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
-                        .expect("reply storage")
-                        .try_arena::<Counted<'_>, ()>()
-                        .expect("reply arena");
+                let arena = reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
+                    .expect("reply storage")
+                    .try_arena::<Counted<'_>, ()>()
+                    .expect("reply arena");
                 let left = (arena.try_lane(LaneIndex::ZERO)).expect("left lane");
                 let right = (arena.try_lane(LaneIndex::new::<1>())).expect("right lane");
                 {
@@ -361,5 +355,5 @@ fn releases_stay_distinct() {
             result.expect("driver lifecycle");
         },
     );
-    runtime::check_reclaimed(&reports.0);
+    reports.assert_stop();
 }

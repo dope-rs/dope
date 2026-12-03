@@ -1,16 +1,20 @@
+use dope::core::dope_sys::io::reactor::event::Report;
 use dope::core::io::event::Dispatch;
-use std::{ops::ControlFlow, pin::Pin};
+use std::{marker::PhantomData, ops::ControlFlow, pin::Pin};
 
-use dope::{
-    core::driver::{life, schedule, settings, settings::Routes},
-    core::{executor, io},
+use dope::core::{
+    driver::{
+        life, schedule,
+        settings::{self, Routes},
+    },
+    executor,
 };
 use dope_core::driver::route::KeyTag;
 
 pub struct Empty;
 
 impl<'d> executor::raw::Layout<'d> for Empty {
-    type Scope = std::marker::PhantomData<KeyTag<0>>;
+    type Scope = PhantomData<KeyTag<0>>;
     type ParkPlan = ();
 }
 
@@ -24,7 +28,7 @@ unsafe impl<'d> executor::raw::App<'d> for Empty {
         _: Pin<&mut Self>,
         _: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         ControlFlow::Continue(())
     }

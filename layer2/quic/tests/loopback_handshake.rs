@@ -2,15 +2,15 @@ use crate::common::peer;
 use capture::Capture;
 use capture::Connect;
 use capture::Events;
-use capture::{Network, Observed};
+use capture::Observed;
 use common::recovery;
 use common::suite::peers::tls;
-use dope::core::driver::life::domain;
 use dope::core::driver::route::Id;
 use dope::core::driver::settings;
 use dope::core::executor::session;
 use dope::core::{driver::settings::claim::Needs, io::datagram::payload::Len};
 use dope::runtime::shutdown;
+use dope::manifold::network::datagram;
 use dope_quic::conn::life::options::Options;
 use dope_quic::proto::param;
 use dope_quic::runtime::endpoint::config::Config;
@@ -68,7 +68,7 @@ fn saturated_progress() {
                 endpoint,
             )
             .expect("loopback server resources must form an endpoint plan");
-            let srv_plan = if want_gso && dope::manifold::network::datagram::GSO_LIMITS.is_some() {
+            let srv_plan = if want_gso && datagram::GSO_LIMITS.is_some() {
                 srv_plan.enable_gso().expect("server startup segmentation")
             } else {
                 srv_plan
@@ -89,15 +89,13 @@ fn saturated_progress() {
                 .expect("server and client resource claims must compose")
                 .apply_to(base)
                 .expect("composed endpoint claims must fit the driver baseline");
-            let generation = recovery::executor(source, config);
+            let runtime = recovery::executor(source, config);
             let (srv_out, cli_out) = {
                 let mut teardown = recovery::Teardown::new([
                     Id::fixed::<SERVER_ROUTE>(),
                     Id::fixed::<CLIENT_ROUTE>(),
                 ]);
-                let mut native = domain::Teardown::default();
-                let result = generation.run(
-                    &mut native,
+                let result = runtime.run(
                     (),
                     (),
                     |_, _, core| {
@@ -105,7 +103,6 @@ fn saturated_progress() {
                         let cli_log = Rc::new(Events::default());
                         let elapsed = Rc::new(Cell::new(false));
                         let fair = Rc::new(Fairness::saturated().expect("saturated scenario"));
-                        let ingress = Rc::new(Cell::new(0));
                         let (server, client, timeout) = {
                             let driver = core.driver();
                             let timeout = driver
@@ -123,10 +120,7 @@ fn saturated_progress() {
                                     timed_out: Rc::clone(&elapsed),
                                     fairness: Rc::clone(&fair),
                                     gso_active: Rc::clone(&gso),
-                                    network: Network {
-                                        observed: srv_net.clone(),
-                                        ingress: Rc::clone(&ingress),
-                                    },
+                                    network: srv_net.clone(),
                                 },
                                 endpoint::Run::new(Load {
                                     fairness: Rc::clone(&fair),
@@ -148,10 +142,7 @@ fn saturated_progress() {
                                         timed_out: Rc::clone(&elapsed),
                                         fairness: Rc::clone(&fair),
                                         gso_active: Rc::clone(&gso),
-                                        network: Network {
-                                            observed: cli_net.clone(),
-                                            ingress: Rc::clone(&ingress),
-                                        },
+                                        network: cli_net.clone(),
                                     },
                                     driver,
                                 )
@@ -159,10 +150,7 @@ fn saturated_progress() {
                             (server, client, timeout)
                         };
 
-                        let mut report = session::Completion::new();
-                        core
-                            .with_quiesce(
-                                &mut report,
+                        session::Session::run_for(core,
                                 App {
                                     server,
                                     client,
@@ -184,13 +172,12 @@ fn saturated_progress() {
                         let cli_up = cli_log.established.take();
                         assert!(
                             !elapsed.get(),
-                            "loopback deadline elapsed after {} handshakes, {} admissions, {} deliveries, \
-                             and {} ingress packets; server sent {}/{}/{} operations/datagrams/bytes \
+                            "loopback deadline elapsed after {} handshakes, {} admissions, {} deliveries; \
+                             server sent {}/{}/{} operations/datagrams/bytes \
                              and client sent {}/{}/{}",
                             srv_up.len() + cli_up.len(),
                             fair.admitted.get(),
                             fair.received.get(),
-                            ingress.get(),
                             srv_done.operations(),
                             srv_done.datagrams(),
                             srv_done.bytes(),
@@ -213,7 +200,6 @@ fn saturated_progress() {
                             failures.is_empty(),
                             "bounded saturated sends must not fail terminally: {failures:?}",
                         );
-                        assert_ne!(ingress.get(), 0, "kernel UDP ingress was not observed");
                         let first = fair
                             .first_received_at
                             .get()

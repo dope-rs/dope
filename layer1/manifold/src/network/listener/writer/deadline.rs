@@ -3,7 +3,7 @@
 use std::ptr;
 
 use crate::network::{
-    connection::{pool, slot::types},
+    conn::{pool, slot::types},
     wire,
 };
 use dope_core::driver::{route::Identity, schedule::clock};
@@ -114,7 +114,7 @@ pub(in crate::network::listener) struct Schedule<'d, ID: Identity> {
 }
 
 impl<'d, ID: Identity> Schedule<'d, ID> {
-    pub(in crate::network::listener::writer) fn try_new<P: timing::Policy>(
+    pub(in crate::network::listener) fn try_new<P: timing::Policy>(
         cap: capacity::Count,
         life: handler::Lifetime,
         times: handler::Timing,

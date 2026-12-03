@@ -1,9 +1,10 @@
+use o3::base::num::Epoch;
 use dope::core::executor::Build as _;
 use std::{num::NonZero, pin};
 
 use dope::core::{
     driver::{
-        route::{Epoch, KeyTag, indices::SlotIndex},
+        route::{KeyTag, indices::SlotIndex},
         schedule::ready::task::owner::{Capacity, Generation, Lane, Owner},
         settings::Config,
     },
@@ -11,6 +12,7 @@ use dope::core::{
         Ready,
         context::wake::RootWaker,
         storage::{
+            Scope,
             fixed::{
                 local::Removal,
                 schedule::{
@@ -18,7 +20,6 @@ use dope::core::{
                     queue::{Error, OwnerError},
                 },
             },
-            scope::Scope,
         },
     },
 };

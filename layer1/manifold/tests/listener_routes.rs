@@ -1,3 +1,4 @@
+use dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
 use dope_core::executor::Build as _;
 use dope_core::{
     Backend,
@@ -19,11 +20,7 @@ use dope_core::{
         route::{self, FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
         settings::{Resource as _, claim::Needs},
     },
-    io::{
-        Reclaimed,
-        event::{batch::Flow, net::accept},
-        socket::Backlog,
-    },
+    io::{event::net::accept, socket::Backlog},
 };
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{
@@ -38,7 +35,7 @@ use dope_manifold::{
 use dope_net::tcp::Tcp;
 use dope_runtime::random;
 use dope_test::{
-    fibers::{self, Wait},
+    fibers,
     harness::{
         peer::Peer,
         signals::{Gate, Progress as _},
@@ -131,12 +128,9 @@ fn local_slots_reuse() {
                         let extra = burst.then(|| a.connect_n(2).expect("burst peers"));
                         let waiting =
                             burst.then(|| Peer::at(b).try_connect().expect("queued second peer"));
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(host, &accepted[0], 1)
-                                .expect("first accept"),
-                            Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(host, &accepted[0], 1)
+                            .expect("first accept");
                         let peer = waiting
                             .unwrap_or_else(|| Peer::at(b).try_connect().expect("second peer"));
                         if let Some(extra) = extra {
@@ -145,68 +139,44 @@ fn local_slots_reuse() {
                             }
                             Backend::reset::<Error>(peer).expect("second reset");
                             drop(held);
-                            assert_eq!(
-                                fibers::TEST
-                                    .try_wait(host, &first.closed, 1)
-                                    .expect("first close"),
-                                Wait::Reached
-                            );
+                            fibers::TEST
+                                .try_wait(host, &first.closed, 1)
+                                .expect("first close");
                             let want = accepted[1].hits();
                             if want != 0 {
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(host, &second.closed, want)
-                                        .expect("second close"),
-                                    Wait::Reached
-                                );
+                                fibers::TEST
+                                    .try_wait(host, &second.closed, want)
+                                    .expect("second close");
                             }
                             let peer = Peer::at(a).try_connect().expect("first recovery");
                             peer.write_all(b"first").expect("first data");
-                            assert_eq!(
-                                fibers::TEST
-                                    .try_wait(host, &first.received, 1)
-                                    .expect("first receive"),
-                                Wait::Reached
-                            );
+                            fibers::TEST
+                                .try_wait(host, &first.received, 1)
+                                .expect("first receive");
                             let peer = Peer::at(b).try_connect().expect("second recovery");
                             peer.write_all(b"second").expect("second data");
-                            assert_eq!(
-                                fibers::TEST
-                                    .try_wait(host, &second.received, 1)
-                                    .expect("second receive"),
-                                Wait::Reached
-                            );
+                            fibers::TEST
+                                .try_wait(host, &second.received, 1)
+                                .expect("second receive");
                             return;
                         }
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(host, &accepted[1], 1)
-                                .expect("second accept"),
-                            Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(host, &accepted[1], 1)
+                            .expect("second accept");
                         assert_eq!(first.closed.hits(), 0);
                         drop(peer);
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(host, &second.closed, 1)
-                                .expect("second close"),
-                            Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(host, &second.closed, 1)
+                            .expect("second close");
                         let peer = Peer::at(b).try_connect().expect("reused peer");
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(host, &accepted[1], 2)
-                                .expect("reuse accept"),
-                            Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(host, &accepted[1], 2)
+                            .expect("reuse accept");
                         assert_eq!(first.closed.hits(), 0);
                         drop(peer);
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(host, &second.closed, 2)
-                                .expect("reuse close"),
-                            Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(host, &second.closed, 2)
+                            .expect("reuse close");
                         drop(held);
                     },
                 )
@@ -236,7 +206,7 @@ fn control_keeps_failure() {
         os::fd::AsFd as _,
     };
 
-    use common::manifold::listener::accept_error;
+    use common::manifold::listener::Native;
     use dope_core::executor::{drive, task::Ready};
     use dope_core::{
         Backend, Errno,
@@ -281,8 +251,10 @@ fn control_keeps_failure() {
             &mut (),
             |(), _, session| {
                 let install =
-                    listener::Install::<KeyTag<0>, accept_error::Env, _>::new(config, Identity)
-                        .with_bound(Some(bound));
+                    listener::Install::<KeyTag<0>, Bundle<Native, Identity, Throughput>, _>::new(
+                        config, Identity,
+                    )
+                    .with_bound(Some(bound));
                 let hash =
                     random::HashState::new(session.driver(), listener::Domain::for_listener(0));
                 let mut watched = listener::Watch::new();
@@ -406,28 +378,19 @@ fn burst_recovers() {
                     let extra = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("burst peer");
-                    assert_eq!(
-                        fibers::TEST.try_wait(case, &gate, 1).expect("first accept"),
-                        Wait::Reached
-                    );
+                    fibers::TEST.try_wait(case, &gate, 1).expect("first accept");
                     Backend::reset::<Error>(extra).expect("surplus reset");
                     drop(held);
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(case, &trace.closed, 1)
-                            .expect("first close"),
-                        Wait::Reached
-                    );
+                    fibers::TEST
+                        .try_wait(case, &trace.closed, 1)
+                        .expect("first close");
                     let peer = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("recovery peer");
                     peer.write_all(b"recovered").expect("recovery data");
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(case, &trace.received, 1)
-                            .expect("recovery receive"),
-                        Wait::Reached
-                    );
+                    fibers::TEST
+                        .try_wait(case, &trace.received, 1)
+                        .expect("recovery receive");
                 })
                 .map_err(Failure::Application)
             },

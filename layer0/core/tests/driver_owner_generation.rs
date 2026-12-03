@@ -3,10 +3,8 @@ pub mod common;
 
 use std::num::NonZero;
 
-use dope_core::driver::{
-    route::Epoch,
-    schedule::ready::task::owner::{self, Generation, Lane},
-};
+use dope_core::driver::schedule::ready::task::owner::{self, Generation, Lane};
+use o3::base::num::Epoch;
 
 #[test]
 fn distinguishes_last() {

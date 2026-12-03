@@ -1,5 +1,7 @@
 pub mod common;
 
+use dope::core::executor::Build as _;
+
 use common::{
     peer,
     receive::{Events, State},
@@ -9,7 +11,11 @@ use common::{
 use dope::{
     core::{
         control,
-        driver::{life::domain, route::Id, schedule::clock, settings},
+        driver::{
+            route::Id,
+            schedule::clock,
+            settings::{self, claim::Needs},
+        },
         executor::session,
         io::datagram::payload::Len,
     },
@@ -22,16 +28,22 @@ use dope_quic::{
             options::Options,
             tls::{clients, servers},
         },
+        output::transmit::Admission,
         stream::event::Item,
     },
     errors::SendFailure,
     proto::{cid::Rotation, param},
     runtime::{
-        endpoint::{self, client, config::Config, owner, server},
+        endpoint::{
+            self, client,
+            config::Config,
+            owner::{self, pool},
+            server,
+        },
         receive,
     },
     stream::RecvBuffer,
-    wire::stream::Id as StreamId,
+    wire::stream,
 };
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT};
 use o3::buffer::Residency;
@@ -59,14 +71,14 @@ enum Pending {
     Large,
     LargeRead,
     Stream,
-    StreamRead { data: StreamId, gate: StreamId },
+    StreamRead { data: stream::Id, gate: stream::Id },
 }
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
 #[coordinate]
-struct ReceiveOwners<'d> {
+struct Receiver<'d> {
     #[pin]
     #[app(control)]
     server: endpoint::Endpoint<'d, 0, Events<'d, 0, State<'d>>, RecvBuffer<'d>>,
@@ -83,16 +95,16 @@ struct ReceiveOwners<'d> {
     timeout: clock::Deadline<'d>,
 }
 
-impl<'d> ReceiveOwners<'d> {
-    fn coordinate(mut this: receive_owners_coord::Fields<'_, 'd>) -> control::Flow {
+impl<'d> Receiver<'d> {
+    fn coordinate(mut this: receiver_coord::Fields<'_, 'd>) -> control::Flow {
         if this.stop.is_none() {
             return control::Flow::Idle;
         }
         let now = this.step.now();
         assert!(!this.timeout.is_due(now), "receive owner deadline");
-        if let Some((peer, authority, params)) = this.connect.take() {
+        if let Some((peer, auth, params)) = this.connect.take() {
             this.client
-                .connect(now, peer, &authority, params, CID.to_vec())
+                .connect(now, peer, &auth, params, CID.to_vec())
                 .expect("owned native connection");
         }
         let (Some(server), Some(client)) =
@@ -104,26 +116,24 @@ impl<'d> ReceiveOwners<'d> {
             return control::Flow::Idle;
         };
         let pending = &mut *this.pending;
-        let client_control = &mut this.client;
+        let sender = &mut this.client;
         let flow = this
             .server
-            .select_application(now, server)
+            .select(now, server)
             .expect("original receive connection")
             .run(|state, mut conn| {
                 match step {
                     Pending::Queue => {
-                        client_control.with_conn(now, client, |connection| {
-                            let mut conn = connection.expect("original datagram sender");
+                        sender.with_conn(now, client, |access| {
+                            let mut conn = access.expect("original datagram sender");
                             let payload = vec![0x51; 32];
                             let pointer = payload.as_ptr();
                             let capacity = payload.capacity();
                             let failed = Tracker::fail_after(0, || conn.try_datagram(payload))
-                                .expect_err("first pending allocation");
+                                .err()
+                                .expect("first pending allocation");
                             let payload = match failed {
-                                SendFailure::Admission(
-                                    payload,
-                                    dope_quic::conn::output::transmit::Admission::Datagrams(_),
-                                ) => payload,
+                                SendFailure::Admission(payload, Admission::Datagrams(_)) => payload,
                                 error => panic!("pending allocation failure: {error:?}"),
                             };
                             assert_eq!(payload.as_ptr(), pointer);
@@ -144,8 +154,8 @@ impl<'d> ReceiveOwners<'d> {
                         *pending = Some(Pending::Compact);
                     }
                     Pending::Compact => {
-                        client_control.with_conn(now, client, |connection| {
-                            let mut conn = connection.expect("compact sender");
+                        sender.with_conn(now, client, |access| {
+                            let mut conn = access.expect("compact sender");
                             conn.try_datagram(b"compact".to_vec())
                                 .expect("compact payload");
                             conn.try_datagram(b"owner lifetime barrier".to_vec())
@@ -176,8 +186,8 @@ impl<'d> ReceiveOwners<'d> {
                         *pending = Some(Pending::Large);
                     }
                     Pending::Large => {
-                        client_control.with_conn(now, client, |connection| {
-                            let mut conn = connection.expect("large sender");
+                        sender.with_conn(now, client, |access| {
+                            let mut conn = access.expect("large sender");
                             conn.try_datagram(vec![0xa5; 1000]).expect("large payload");
                             conn.try_datagram(b"owner lifetime barrier".to_vec())
                                 .expect("next input");
@@ -207,8 +217,8 @@ impl<'d> ReceiveOwners<'d> {
                         *pending = Some(Pending::Stream);
                     }
                     Pending::Stream => {
-                        let (data, gate) = client_control.with_conn(now, client, |connection| {
-                            let mut conn = connection.expect("stream sender");
+                        let (data, gate) = sender.with_conn(now, client, |access| {
+                            let mut conn = access.expect("stream sender");
                             let data = conn.open_uni().expect("data stream");
                             let gate = conn.open_uni().expect("next stream");
                             conn.send(data, &[0xd8; 1000]).expect("stream payload");
@@ -271,7 +281,7 @@ impl<'d> ReceiveOwners<'d> {
 #[test]
 fn retains_receive_owners() {
     let (signing, key) = peer::raw(0x52).expect("original identity");
-    let authority = tls::client(key).expect("client TLS");
+    let auth = tls::client(key).expect("client TLS");
     let params = param::Set::builder()
         .idle_ms(30_000)
         .datagram(Some(2048))
@@ -289,7 +299,7 @@ fn retains_receive_owners() {
     )
     .expect("server plan");
     let client = client::Plan::<1, receive::Adaptive>::new(bind, ENDPOINT).expect("client plan");
-    let settings = settings::claim::Needs::from_tree(&(server.as_ref(), client.as_ref()))
+    let settings = Needs::from_tree(&(server.as_ref(), client.as_ref()))
         .expect("endpoint claims")
         .apply_exact(Config::driver(settings::Datagram::new(
             settings::Buffers::try_from(64_u32).expect("original receive slots"),
@@ -297,60 +307,54 @@ fn retains_receive_owners() {
         )))
         .expect("native resources");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    let mut native = domain::Teardown::default();
-    generation
-        .run(
-            &mut native,
-            (),
-            (),
-            |(), _, core| {
-                let (server, client, timeout) = {
-                    let driver = core.driver();
-                    let timeout = driver
-                        .clock()
-                        .now()
-                        .try_add(Duration::from_secs(2))
-                        .expect("original receive deadline");
-                    let server = server
-                        .bind(Events::default(), driver)
-                        .expect("installed server");
-                    let client = client
-                        .bind(Events::default(), driver)
-                        .expect("installed client");
-                    (server, client, timeout)
-                };
-                let peer = server.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(
-                    &mut completion,
-                    ReceiveOwners {
-                        server,
-                        client,
-                        timeout,
-                        connect: Some((peer, authority, params)),
-                        pending: Some(Pending::Queue),
-                        stop: Some(stop),
-                    },
-                    TIMEOUT,
-                    |app| {
-                        let result = app.run(TIMEOUT);
-                        assert!(
-                            app.inspect().get_ref().stop.is_none(),
-                            "original owners consumed"
-                        );
-                        result.map(|_| ())
-                    },
-                )
-                .expect("native session retirement")
-                .expect("receive application");
-            },
-            &mut teardown,
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("native driver retirement");
+    source.run(
+        settings,
+        (),
+        (),
+        &mut teardown,
+        |(), _, core| {
+            let (server, client, timeout) = {
+                let driver = core.driver();
+                let timeout = driver
+                    .clock()
+                    .now()
+                    .try_add(Duration::from_secs(2))
+                    .expect("original receive deadline");
+                let server = server
+                    .bind(Events::default(), driver)
+                    .expect("installed server");
+                let client = client
+                    .bind(Events::default(), driver)
+                    .expect("installed client");
+                (server, client, timeout)
+            };
+            let peer = server.local_addr();
+            session::Session::run_for(
+                core,
+                Receiver {
+                    server,
+                    client,
+                    timeout,
+                    connect: Some((peer, auth, params)),
+                    pending: Some(Pending::Queue),
+                    stop: Some(stop),
+                },
+                TIMEOUT,
+                |app| {
+                    let result = app.run(TIMEOUT);
+                    assert!(
+                        app.inspect().get_ref().stop.is_none(),
+                        "original owners consumed"
+                    );
+                    result.map(|_| ())
+                },
+            )
+            .expect("native session retirement")
+            .expect("receive application");
+        },
+        |native| native.expect("driver retirement"),
+    );
     teardown
         .verify()
         .expect("both endpoint receives retire once");
@@ -360,7 +364,7 @@ fn retains_receive_owners() {
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
 #[coordinate]
-struct PooledReceive<'d, 'tls> {
+struct Pooled<'d, 'tls> {
     #[pin]
     #[app(control)]
     server: endpoint::Endpoint<
@@ -391,8 +395,8 @@ struct PooledReceive<'d, 'tls> {
     timeout: clock::Deadline<'d>,
 }
 
-impl<'d, 'tls> PooledReceive<'d, 'tls> {
-    fn coordinate(mut this: pooled_receive_coord::Fields<'_, 'd, 'tls>) -> control::Flow {
+impl<'d, 'tls> Pooled<'d, 'tls> {
+    fn coordinate(mut this: pooled_coord::Fields<'_, 'd, 'tls>) -> control::Flow {
         if this.stop.is_none() {
             return control::Flow::Idle;
         }
@@ -409,8 +413,8 @@ impl<'d, 'tls> PooledReceive<'d, 'tls> {
             return control::Flow::Idle;
         };
         if let Some(payload) = this.payload.take() {
-            this.client.with_conn(now, client, |connection| {
-                let mut conn = connection.expect("pooled sender");
+            this.client.with_conn(now, client, |access| {
+                let mut conn = access.expect("pooled sender");
                 conn.try_datagram(payload).expect("pooled payload");
                 conn.try_datagram(b"pooled owner lifetime barrier".to_vec())
                     .expect("next input");
@@ -419,7 +423,7 @@ impl<'d, 'tls> PooledReceive<'d, 'tls> {
         }
         let stop = &mut *this.stop;
         this.server
-            .select_application(now, server)
+            .select(now, server)
             .expect("original pooled receive connection")
             .run(|state, mut conn| {
                 let Some(first) = state.take() else {
@@ -452,20 +456,19 @@ fn reuses_pooled_tls() {
         .datagram(Some(2048))
         .try_build()
         .expect("original pooled parameters");
-    let authority = accept::Authority::new(
+    let auth = accept::Authority::new(
         signing.server().expect("server TLS"),
         Options::try_from(params.clone()).expect("pooled options"),
     )
     .expect("pooled authority");
-    let server_pool = servers::Pool::<0>::new(authority, NonZero::<usize>::MIN);
-    let client_pool =
-        clients::Pool::new(tls::client(key).expect("client TLS"), NonZero::<usize>::MIN);
+    let srv_pool = servers::Pool::<0>::new(auth, NonZero::<usize>::MIN);
+    let cli_pool = clients::Pool::new(tls::client(key).expect("client TLS"), NonZero::<usize>::MIN);
     for _ in 0..2 {
         let bind = ([127, 0, 0, 1], 0).into();
         let server = endpoint::Plan::<0, receive::Adaptive>::new(ENDPOINT).expect("server plan");
         let client =
             client::Plan::<1, receive::Adaptive>::new(bind, ENDPOINT).expect("client plan");
-        let settings = settings::claim::Needs::from_tree(&(&server, client.as_ref()))
+        let settings = Needs::from_tree(&(&server, client.as_ref()))
             .expect("endpoint claims")
             .apply_exact(Config::driver(settings::Datagram::new(
                 settings::Buffers::try_from(64_u32).expect("original receive slots"),
@@ -473,60 +476,54 @@ fn reuses_pooled_tls() {
             )))
             .expect("native resources");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        let mut native = domain::Teardown::default();
-        generation
-            .run(
-                &mut native,
-                (),
-                (),
-                |(), _, core| {
-                    let (server, client, timeout) = {
-                        let driver = core.driver();
-                        let timeout = driver
-                            .clock()
-                            .now()
-                            .try_add(Duration::from_secs(2))
-                            .expect("original pooled deadline");
-                        let server = owner::pool::Binding::new(&server_pool)
-                            .bind(bind, Events::default(), server, driver)
-                            .expect("installed pooled server");
-                        let client = client
-                            .bind(Events::default(), driver)
-                            .expect("installed pooled client");
-                        (server, client, timeout)
-                    };
-                    let peer = server.local_addr();
-                    let mut completion = session::Completion::new();
-                    core.with_quiesce(
-                        &mut completion,
-                        PooledReceive {
-                            server,
-                            client,
-                            timeout,
-                            connect: Some((peer, &client_pool, params.clone())),
-                            payload: Some(vec![0x7c; 1000]),
-                            stop: Some(stop),
-                        },
-                        TIMEOUT,
-                        |app| {
-                            let result = app.run(TIMEOUT);
-                            assert!(
-                                app.inspect().get_ref().stop.is_none(),
-                                "pooled owners consumed"
-                            );
-                            result.map(|_| ())
-                        },
-                    )
-                    .expect("pooled session retirement")
-                    .expect("pooled native application");
-                },
-                &mut teardown,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("pooled driver retirement");
+        source.run(
+            settings,
+            (),
+            (),
+            &mut teardown,
+            |(), _, core| {
+                let (server, client, timeout) = {
+                    let driver = core.driver();
+                    let timeout = driver
+                        .clock()
+                        .now()
+                        .try_add(Duration::from_secs(2))
+                        .expect("original pooled deadline");
+                    let server = pool::Binding::new(&srv_pool)
+                        .bind(bind, Events::default(), server, driver)
+                        .expect("installed pooled server");
+                    let client = client
+                        .bind(Events::default(), driver)
+                        .expect("installed pooled client");
+                    (server, client, timeout)
+                };
+                let peer = server.local_addr();
+                session::Session::run_for(
+                    core,
+                    Pooled {
+                        server,
+                        client,
+                        timeout,
+                        connect: Some((peer, &cli_pool, params.clone())),
+                        payload: Some(vec![0x7c; 1000]),
+                        stop: Some(stop),
+                    },
+                    TIMEOUT,
+                    |app| {
+                        let result = app.run(TIMEOUT);
+                        assert!(
+                            app.inspect().get_ref().stop.is_none(),
+                            "pooled owners consumed"
+                        );
+                        result.map(|_| ())
+                    },
+                )
+                .expect("pooled session retirement")
+                .expect("pooled native application");
+            },
+            |native| native.expect("driver retirement"),
+        );
         teardown
             .verify()
             .expect("both pooled endpoint receives retire once");

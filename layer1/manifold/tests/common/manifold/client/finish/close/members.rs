@@ -8,10 +8,10 @@ use dope_core::{
     executor::root,
     io::socket::{self, option, option::Set},
 };
-use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::env::Bundle,
-    network::client,
+    client::conn::engine::Machine,
+    network::wire::Identity,
     service::{
         self, Endpoint, Revision, Snapshot, discover,
         discover::{Action, Reason},
@@ -22,7 +22,7 @@ use dope_manifold::{
 use dope_net::Transport;
 use dope_net::tcp::Tcp;
 use dope_test::harness::{
-    observe::Trace,
+    observe::{Error, Trace},
     signals::{Gate, Progress as _},
 };
 use o3::base::cell::region;
@@ -30,8 +30,12 @@ use o3::base::cell::region;
 use crate::common::{
     contract::codec,
     manifold::client::{
-        finish::close::observe::{Events, Session},
-        side::limited::Limited,
+        Error::Finish,
+        finish::{
+            Error::Membership,
+            close::observe::{Events, Session},
+        },
+        side::Limited,
     },
 };
 
@@ -119,18 +123,28 @@ impl<'d, const N: usize> observe::Failure<'d, u32, SocketAddr, Source<N>, N> for
     }
 }
 
-type Connection<'d, R> = client::Engine<
+type Connection<'d, R> = Machine<
     'd,
     'd,
     KeyTag<0>,
     Session<'d, codec::Outbound>,
-    R,
-    u32,
+    service::Pool<'d, KeyTag<0>, Tcp, R, u32, 2, discover::Refreshing<'d, Source<2>, Watch>>,
     Bundle<Tcp, Identity, Balanced>,
-    2,
-    discover::Refreshing<'d, Source<2>, Watch>,
-    dope_manifold::client::side::Disabled,
 >;
+
+#[derive(Debug)]
+pub enum Failure {
+    Trace(Error),
+    Address(socket::Error),
+    Lane,
+    Endpoint,
+    Marker,
+    Quarantined,
+    Closed,
+    Inactive,
+    Withdrawal(u32),
+    Epoch,
+}
 
 pub struct Check<'step, 'd: 'step, R: sync::Policy>(Pin<&'step mut Limited<Connection<'d, R>>>);
 
@@ -151,57 +165,76 @@ unsafe impl<'d, R: sync::Policy> control::Control<'d> for Limited<Connection<'d,
 }
 
 impl<R: sync::Policy> Check<'_, '_, R> {
-    fn check(&mut self, changes: &Trace<Notice, 16>, checked: &Gate, removed: SocketAddr) {
+    fn try_check(
+        &mut self,
+        changes: &Trace<Notice, 16>,
+        checked: &Gate,
+        removed: SocketAddr,
+    ) -> Result<(), Failure> {
+        let session = self.0.as_ref().project_ref().inner.get_ref().session();
+        if !session
+            .audit
+            .faults
+            .values()
+            .is_ok_and(|faults| faults.is_empty())
+        {
+            return Ok(());
+        }
         let pass = checked.hits();
         match pass {
             0 => {
                 if !changes
                     .values()
-                    .expect("discovery observations")
+                    .map_err(Failure::Trace)?
                     .iter()
                     .any(|notice| {
                         matches!(notice, Notice::Reconciled(rev, _) if *rev == Revision::new(2))
                     })
                 {
-                    return;
+                    return Ok(());
                 }
             }
             1 if R::AUTHORITATIVE => {}
             2 if !R::AUTHORITATIVE => {
-                let unvisited = {
+                let held = {
                     let session = self.0.as_ref().project_ref().inner.get_ref().session();
                     let observed = Events::snapshot(&session.events);
-                    let unvisited = *observed
+                    let held = *observed
                         .conn
                         .iter()
                         .find(|id| id.index().get() == 1)
-                        .expect("second live lane");
-                    assert!(observed.quarantined.iter().all(|(id, _, _)| *id != unvisited));
-                    assert!(observed.closed.iter().all(|(id, _)| *id != unvisited));
-                    unvisited
+                        .ok_or(Failure::Lane)?;
+                    if observed.quarantined.iter().any(|(id, _, _)| *id == held) {
+                        return Err(Failure::Quarantined);
+                    }
+                    if observed.closed.iter().any(|(id, _)| *id == held) {
+                        return Err(Failure::Closed);
+                    }
+                    held
                 };
-                assert!(self.0.as_mut().project().inner.conn_mut(unvisited).is_some());
+                if self.0.as_mut().project().inner.conn_mut(held).is_none() {
+                    return Err(Failure::Inactive);
+                }
                 checked.hit();
-                return;
+                return Ok(());
             }
-            _ => return,
+            _ => return Ok(()),
         }
         let session = self.0.as_ref().project_ref().inner.get_ref().session();
         let observed = Events::snapshot(&session.events);
-        let index = observed.peers[..2]
-            .iter()
-            .position(|peer| peer.into_std().expect("TCP peer") == removed)
-            .expect("removed endpoint connected");
-        let old = observed.conn[index];
+        let mut old = None;
+        for (index, peer) in observed.peers[..2].iter().enumerate() {
+            if peer.into_std().map_err(Failure::Address)? == removed {
+                old = Some(observed.conn[index]);
+                break;
+            }
+        }
+        let old = old.ok_or(Failure::Endpoint)?;
         if pass == 0 {
-            assert_eq!(
-                session
-                    .wait_reply
-                    .as_ref()
-                    .expect("withdrawal marker")
-                    .hits(),
-                0
-            );
+            let hits = session.wait_reply.as_ref().ok_or(Failure::Marker)?.hits();
+            if hits != 0 {
+                return Err(Failure::Withdrawal(hits));
+            }
             let mut observed = session.events.take();
             observed.replies = Some(1);
             session.events.set(observed);
@@ -210,11 +243,14 @@ impl<R: sync::Policy> Check<'_, '_, R> {
                 .iter()
                 .find(|id| id.index() == old.index())
             else {
-                return;
+                return Ok(());
             };
-            assert_ne!(new, old);
+            if new == old {
+                return Err(Failure::Epoch);
+            }
         }
         checked.hit();
+        Ok(())
     }
 }
 
@@ -236,7 +272,21 @@ pub struct Admission<'d, R: sync::Policy> {
 
 impl<'d, R: sync::Policy> Admission<'d, R> {
     fn coordinate(mut this: admission_coord::Fields<'_, 'd, R>) -> control::Flow {
-        this.pool.check(this.changes, this.checked, *this.removed);
+        if let Err(cause) = this
+            .pool
+            .try_check(this.changes, this.checked, *this.removed)
+        {
+            this.pool
+                .0
+                .as_ref()
+                .project_ref()
+                .inner
+                .get_ref()
+                .session()
+                .audit
+                .faults
+                .record(Finish(Membership(cause)));
+        }
         control::Flow::Idle
     }
 }
@@ -317,13 +367,13 @@ impl<'d> discover::Demand<'d> for Demand {
     }
 }
 
-pub struct LimitedDemand {
+pub struct Quota {
     pub(crate) inner: Demand,
     pub(crate) chosen: Rc<Trace<SocketAddr, 4>>,
     pub(crate) limit: Rc<Cell<NonZero<usize>>>,
 }
 
-impl<'d> discover::Demand<'d> for LimitedDemand {
+impl<'d> discover::Demand<'d> for Quota {
     type Endpoint = u32;
 
     fn is_needed(&self, token: &region::Token<region::Identity<'d, 1>>) -> bool {

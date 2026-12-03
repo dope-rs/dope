@@ -1,5 +1,5 @@
-use crate::network::connection::pool::recv::storage;
-use crate::network::connection::{event, pool::recv, slot};
+use crate::network::conn::pool::recv::storage;
+use crate::network::conn::{Duplex, event, pool::recv};
 use receive::reserve::Outcome;
 use std::marker;
 
@@ -54,7 +54,7 @@ impl<W: wire::Spec> Kind<W> for Direct {
         block: std::convert::Infallible,
         _: &mut M::Bound<'storage, 'd, C>,
         _: &mut recv::Rearm<'_, 'd, ID>,
-        _: &mut slot::Engine<'d, W>,
+        _: &mut Duplex<'d, <W::Receive as receive::Policy<W>>::Discard>,
         _: event::Data<'d, C>,
     ) -> event::ParkRecv
     where

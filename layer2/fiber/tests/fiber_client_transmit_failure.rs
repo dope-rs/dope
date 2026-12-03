@@ -6,7 +6,7 @@ use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::{settings::claim::Needs, storage::Value};
 use dope::core::executor::{Build as _, drive};
-use dope::manifold::network::connection::event::SendFailure;
+use dope::manifold::network::conn::event::SendFailure;
 use dope::manifold::network::wire::Identity;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;

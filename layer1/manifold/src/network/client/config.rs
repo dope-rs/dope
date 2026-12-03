@@ -1,12 +1,14 @@
 use std::marker::PhantomData;
 
-use crate::network::connection::pool::change;
+use crate::network::conn::pool::change;
 use dope_core::{driver, driver::route::Identity};
+use dope_net::link::egress;
 use o3::base::time::Positive;
 
 use crate::{
     app::{creation, env},
     client::{
+        conn::engine::Machine,
         session::{self, codec::staging, ingress},
         side,
         side::startup,
@@ -24,7 +26,7 @@ pub struct Config<'d, W> {
     pub(super) caps: side::Capacities,
     pub(super) backoff: health::Backoff,
     pub(super) wire: W,
-    pub(super) egress: dope_net::link::egress::Config,
+    pub(super) egress: egress::Config,
     pub(super) connection_lifetime: Option<Positive>,
     pub(super) _domain: PhantomData<fn(&'d ()) -> &'d ()>,
 }
@@ -43,7 +45,19 @@ impl<'d, W> Config<'d, W> {
         >,
         aux: X,
         driver: &mut driver::Local<'d>,
-    ) -> Result<super::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, F, X, H>, creation::Error>
+    ) -> Result<
+        Machine<
+            'w,
+            'd,
+            ID,
+            N,
+            service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, F>,
+            E,
+            X,
+            H,
+        >,
+        creation::Error,
+    >
     where
         'd: 'w,
         N: session::Parser<'w, 'd, E::Wire, ID>,
@@ -82,7 +96,7 @@ impl<'d, W> Config<'d, W> {
                 return Err(cause);
             }
         };
-        crate::client::conn::engine::Machine::prepare(
+        Machine::prepare(
             wire, ingress, failure, app, ctl, aux, caps, egress, ttl, driver,
         )
     }

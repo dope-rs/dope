@@ -5,7 +5,7 @@ use std::{mem::MaybeUninit, num};
 
 use crate::tls::receive::stream::{Retained, Staged};
 use dope::core::driver::route::Identity;
-use dope::core::io::{recv, transfer};
+use dope::core::io::transfer;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive;
 use o3::buffer::write::consume::{self, Consume};
@@ -165,7 +165,7 @@ impl<R: roles::Protocol> receive::Policy<tls::Tls<R>> for tls::Tls<R> {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         transaction: Transaction<'a, 'w, 'd, R, ID>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -294,7 +294,7 @@ unsafe impl<'w, 'd> hold::raw::Retain<'d> for Retained<'w, 'd> {
         } else if let Some(plain) = &source.plain {
             // SAFETY: the cursor's authenticated range is within this same backing.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, plain.backing()) };
-            <recv::Shared<'d> as hold::raw::Retain<'d>>::try_copy(view, budget, place)
+            <crate::Shared<'d> as hold::raw::Retain<'d>>::try_copy(view, budget, place)
         } else {
             place.write(T::from(storage::Owned::default()));
             Ok(())
@@ -316,7 +316,7 @@ unsafe impl<'w, 'd> hold::raw::Retain<'d> for Retained<'w, 'd> {
         } else if let Some(plain) = &source.plain {
             // SAFETY: the cursor's authenticated range is within this same backing.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, plain.backing()) };
-            <recv::Shared<'d> as hold::raw::Retain<'d>>::try_retain(view, budget, place)
+            <crate::Shared<'d> as hold::raw::Retain<'d>>::try_retain(view, budget, place)
         } else {
             place.write(T::from(storage::Shared::<hold::Owner<'_>>::EMPTY));
             Ok(())
@@ -339,7 +339,7 @@ unsafe impl<'w, 'd> hold::raw::Retain<'d> for Retained<'w, 'd> {
         } else if let Some(plain) = &source.plain {
             // SAFETY: the cursor's authenticated range is within this same backing.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, plain.backing()) };
-            <recv::Shared<'d> as hold::raw::Retain<'d>>::try_share(view, budget, limit, place)
+            <crate::Shared<'d> as hold::raw::Retain<'d>>::try_share(view, budget, limit, place)
         } else {
             Ok(false)
         }

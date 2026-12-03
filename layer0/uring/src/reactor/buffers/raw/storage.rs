@@ -63,7 +63,7 @@ impl<L: memory::raw::Canary> canary::raw::Storage for Canary<L> {
             Ok(selected) => selected,
             Err((selected, actual, capacity)) => {
                 // SAFETY: the rejected length retains this producer's unique slot.
-                unsafe { buffer::raw::Release::release(&mut self.producer, selected) };
+                unsafe { memory::raw::Release::release(&mut self.producer, selected) };
                 self.producer.flush();
                 return Err(canary::Failure::Length { actual, capacity });
             }
@@ -72,7 +72,7 @@ impl<L: memory::raw::Canary> canary::raw::Storage for Canary<L> {
         // its paired context remains live and completion admitted this prefix.
         let result = check(unsafe { self.context.bytes(&selected) });
         // SAFETY: inspection ended every projection of this producer's unique slot.
-        unsafe { buffer::raw::Release::release(&mut self.producer, selected) };
+        unsafe { memory::raw::Release::release(&mut self.producer, selected) };
         self.producer.flush();
         result.map_err(canary::Failure::Inspect)
     }

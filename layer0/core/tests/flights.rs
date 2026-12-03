@@ -1,4 +1,4 @@
-use o3::base::num::Step;
+use o3::base::num::{Epoch, Step};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -210,7 +210,7 @@ fn native_route_encoding() {
     use dope_core::driver::{route, route::kind};
 
     fn round_trip<C: kind::Flight>() {
-        let epoch = route::Epoch::INITIAL.next().expect("second epoch");
+        let epoch = Epoch::INITIAL.next().expect("second epoch");
         let parts = Parts::<route::KeyTag<17, C>>::new(indices::SlotIndex::MAX, epoch);
         let token = route::Token::from_parts(parts);
         assert_eq!(token.kind(), Ok(C::KIND));

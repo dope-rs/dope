@@ -4,7 +4,7 @@ pub mod common;
 
 use std::{
     cell::Cell,
-    fs,
+    env, fs, io,
     num::NonZero,
     os::fd::{AsFd as _, AsRawFd as _},
     pin::Pin,
@@ -16,29 +16,42 @@ use dope::{
     core::{
         Errno,
         driver::{route::KeyTag, storage::Resident},
-        executor::task::{self, PollFn, Task},
+        executor::task::{PollFn, Task},
         io::{
-            fs::{Dir, Len, Offset, OpenRequest, path::Component},
+            fs::{
+                Dir, Len, Offset, OpenRequest,
+                open::{Access, Options},
+                path::Component,
+            },
             transfer,
         },
     },
     manifold::file::read::{self, Operation},
 };
-use dope_test::{fibers, harness::scenario, reclaim::Events};
+use dope_test::{
+    fibers,
+    harness::{scenario, support::file::Directory},
+    reclaim::Events,
+};
 use o3::{
-    buffer::pool::{Pool, state::Initialized},
+    buffer::{
+        pool::{Pool, state::Initialized},
+        storage::Owned,
+    },
     mem::{Lease, Rejected},
 };
 
-use common::{
-    file::{Capture, Coordinate, Observed, Profile, buffer, fixture, open},
-    runtime,
-};
+use common::file::{Capture, Observed, Profile};
 
 #[test]
-fn returns_pooled_slot() {
-    let dir = fixture("fiber_file_pool");
+fn returns_pooled_slot() -> io::Result<()> {
+    let dir = Directory::try_with(&env::temp_dir(), "fiber_file_pool", |result| {
+        result.expect("remove fixture")
+    })
+    .expect("file fixture");
+    fs::write(dir.path().join("data"), b"abc")?;
     let root = Dir::open(dir.path()).expect("directory owner");
+    let data = Component::parse_os("data".as_ref()).expect("file name");
     let pool = Pool::<Initialized>::try_new(1, 8).expect("file pool");
     let layout = read::Layout::<KeyTag<41>>::try_new(NonZero::<u32>::MIN).expect("one request");
 
@@ -59,7 +72,10 @@ fn returns_pooled_slot() {
                         let port = &port;
                         fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                                 let (_, result) =
-                                    Operation::new(port, open(&root, "data"))
+                                    Operation::new(port, OpenRequest::new(
+                                        root.confine_name(data).expect("confined path"),
+                                        Options::new(Access::Read),
+                                    ))
                                         .await.map_err(Rejected::discard).expect("open admission");
                                 let mut request = read::Read::try_new(
                                     result.expect("opened file"), output, Offset::fixed::<0>(),
@@ -69,7 +85,7 @@ fn returns_pooled_slot() {
                                     (Offset::fixed::<0>(), 3, b"abcabc".as_slice()),
                                     (Offset::fixed::<3>(), 0, b"abcabc".as_slice()),
                                 ] {
-                                    request = request.try_append_at(offset)
+                                    request = request.try_append(offset)
                                         .map_err(Rejected::discard).expect("remaining output");
                                     let (returned, result) =
                                         Operation::new(port, request)
@@ -98,16 +114,22 @@ fn returns_pooled_slot() {
             reports.0
         );
     };
+    Ok(())
 }
 
 #[test]
-fn returns_charged_owner() {
-    let dir = fixture("fiber_file_read");
+fn returns_charged_owner() -> io::Result<()> {
+    let dir = Directory::try_with(&env::temp_dir(), "fiber_file_read", |result| {
+        result.expect("remove fixture")
+    })
+    .expect("file fixture");
+    fs::write(dir.path().join("data"), b"abc")?;
     let bundle = dir.path().join("bundle");
     let retired = dir.path().join("retired");
     fs::create_dir(&bundle).expect("bundle directory");
     fs::rename(dir.path().join("data"), bundle.join("data")).expect("bundle contents");
     let root = Dir::open(dir.path()).expect("directory owner");
+    let data = Component::parse_os("data".as_ref()).expect("file name");
     let name = Component::parse_os("bundle".as_ref()).expect("bundle name");
     let request = OpenRequest::directory(root.confine_name(name).expect("bundle path"));
     let layout =
@@ -128,23 +150,16 @@ fn returns_charged_owner() {
                     .storage()
                     .budget(Resident::bytes(8))
                     .expect("resident budget");
-                let output = Lease::open(read::Release::default(), buffer(&budget));
+                let output = Lease::open(
+                    read::Release::default(),
+                    Owned::try_allocate(&budget, 8).expect("charged output"),
+                );
                 let address = output.item().as_ref().as_ptr();
-                let input = Cell::new(None);
-                let finished = Cell::new(None);
-                let waker = Cell::new(None);
                 let done = Session::run_for(core,
-                        Coordinate {
-                            reader,
-                            ticket: None,
-                            input: &input,
-                            output: &finished,
-                            waker: &waker,
-                        },
+                        reader,
                         scenario::TIMEOUT,
                         |app| {
-                            let (port, input, finished, waker) =
-                                (&port, &input, &finished, &waker);
+                            let port = &port;
                             fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                                 let (path, result) =
                                     Operation::new(&port, request)
@@ -154,17 +169,18 @@ fn returns_charged_owner() {
                                 fs::rename(&bundle, &retired).expect("retire directory name");
                                 fs::create_dir(&bundle).expect("replacement directory");
                                 fs::write(bundle.join("data"), b"wrong").expect("replacement contents");
-                                let name = Component::parse_os("data".as_ref())
-                                    .expect("file name");
                                 let request = OpenRequest::directory(
-                                    root.confine_name(name).expect("confined file"),
+                                    root.confine_name(data).expect("confined file"),
                                 );
                                 let (_, result) =
                                     Operation::new(&port, request)
                                         .await.map_err(Rejected::discard).expect("directory error admission");
                                 assert!(matches!(result, Err(read::Error::System(Errno::NOT_DIRECTORY))));
                                 let (request, result) =
-                                    Operation::new(&port, open(&root, "data"))
+                                    Operation::new(&port, OpenRequest::new(
+                                        root.confine_name(data).expect("confined path"),
+                                        Options::new(Access::Read),
+                                    ))
                                         .await.map_err(Rejected::discard).expect("open admission");
                                 drop(request);
                                 let file = result.expect("open succeeds");
@@ -189,33 +205,32 @@ fn returns_charged_owner() {
                                     (Offset::fixed::<0>(), true, 2, b"abcabcab".as_slice()),
                                 ] {
                                     request = if append {
-                                        request.try_append_at(offset).ok().expect("remaining output")
+                                        request.try_append(offset).ok().expect("remaining output")
                                     } else {
                                         request.at(offset)
                                     };
-                                    input.set(Some(request));
-                                    let done = PollFn::new(|context| {
-                                        match finished.take() {
-                                            Some(output) => Poll::Ready(output),
-                                            None => {
-                                                waker.set(Some(context.completion()));
-                                                Poll::Pending
-                                            }
-                                        }
-                                    }).await;
-                                    let (returned, result) = done;
+                                    let (returned, result) = Operation::new(port, request)
+                                        .await.map_err(Rejected::discard).expect("read admission");
                                     assert_eq!(result.map(transfer::Len::into_raw), Ok(count));
                                     assert_eq!(returned.output().as_ref(), expected);
                                     request = returned;
                                 }
-                                let (request, cause) = request.try_append_at(Offset::fixed::<0>())
+                                let (request, cause) = request.try_append(Offset::fixed::<0>())
                                     .err().expect("full suffix").into_parts();
                                 assert_eq!(cause, read::SizeError::Empty);
                                 let (_, result) = Operation::new(
-                                    &port, open(&root, "absent"),
+                                    &port, OpenRequest::new(
+                                        root.confine_name(
+                                            Component::parse_os("absent".as_ref()).expect("absent name"),
+                                        ).expect("confined path"),
+                                        Options::new(Access::Read),
+                                    ),
                                 ).await.ok().expect("error admission");
                                 assert!(matches!(result, Err(read::Error::System(Errno::NOT_FOUND))));
-                                let next = open(&root, "data");
+                                let next = OpenRequest::new(
+                                    root.confine_name(data).expect("confined path"),
+                                    Options::new(Access::Read),
+                                );
                                 let occupied = port
                                     .try_request(next)
                                     .ok().expect("occupy the only slot");
@@ -254,11 +269,16 @@ fn returns_charged_owner() {
             reports.0
         );
     };
+    Ok(())
 }
 
 #[test]
-fn cancel_preserves_owners() {
-    let dir = fixture("fiber_file_cancel");
+fn cancel_preserves_owners() -> io::Result<()> {
+    let dir = Directory::try_with(&env::temp_dir(), "fiber_file_cancel", |result| {
+        result.expect("remove fixture")
+    })
+    .expect("file fixture");
+    fs::write(dir.path().join("data"), b"abc")?;
     let path = dir.path().join("data");
     let layout = read::Layout::<KeyTag<42>>::try_new(NonZero::<u32>::MIN).expect("one request");
     for active in [false, true] {
@@ -282,7 +302,10 @@ fn cancel_preserves_owners() {
                     .expect("resident budget");
                 let request = read::Read::try_new(
                     fs::File::open(&path).expect("file").into(),
-                    Lease::open(Capture(&returned), buffer(&budget)),
+                    Lease::open(
+                        Capture(&returned),
+                        Owned::try_allocate(&budget, 8).expect("charged output"),
+                    ),
                     Offset::fixed::<0>(),
                 )
                 .ok()
@@ -379,14 +402,19 @@ fn cancel_preserves_owners() {
                 reports.0
             );
         } else {
-            runtime::check_reports(&reports.0);
+            reports.assert_empty();
         }
     }
+    Ok(())
 }
 
 #[test]
-fn cancel_returns_request() {
-    let dir = fixture("fiber_file_retained_cancel");
+fn cancel_returns_request() -> io::Result<()> {
+    let dir = Directory::try_with(&env::temp_dir(), "fiber_file_retained_cancel", |result| {
+        result.expect("remove fixture")
+    })
+    .expect("file fixture");
+    fs::write(dir.path().join("data"), b"abc")?;
     let path = dir.path().join("data");
     let layout = read::Layout::<KeyTag<42>>::try_new(NonZero::<u32>::MIN).expect("one request");
     for active in [false, true] {
@@ -411,7 +439,7 @@ fn cancel_returns_request() {
                         .expect("resident budget");
                     let file = fs::File::open(&path).expect("file");
                     let fd = file.as_raw_fd();
-                    let output = buffer(&budget);
+                    let output = Owned::try_allocate(&budget, 8).expect("charged output");
                     let address = output.as_ref().as_ptr();
                     let request = read::Read::try_new(
                         file.into(),
@@ -434,7 +462,7 @@ fn cancel_returns_request() {
                         );
                         if active {
                             let first = PollFn::new(|_| {
-                                match ticket.take().expect("original ticket").poll(None) {
+                                match ticket.take().expect("original ticket").poll::<false>(None) {
                                     read::Poll::Pending(pending) => {
                                         ticket = Some(pending);
                                         Poll::Pending
@@ -458,7 +486,7 @@ fn cancel_returns_request() {
                                     match ticket
                                         .take()
                                         .expect("retained ticket")
-                                        .cancel(Some(context.completion()))
+                                        .poll::<true>(Some(context.completion()))
                                     {
                                         read::Poll::Pending(pending) => {
                                             ticket = Some(pending);
@@ -498,12 +526,18 @@ fn cancel_returns_request() {
             );
         };
     }
+    Ok(())
 }
 
 #[test]
-fn cancel_reclaims_open() {
-    let dir = fixture("fiber_file_late_open");
+fn cancel_reclaims_open() -> io::Result<()> {
+    let dir = Directory::try_with(&env::temp_dir(), "fiber_file_late_open", |result| {
+        result.expect("remove fixture")
+    })
+    .expect("file fixture");
+    fs::write(dir.path().join("data"), b"abc")?;
     let root = Dir::open(dir.path()).expect("directory owner");
+    let data = Component::parse_os("data".as_ref()).expect("file name");
     let layout = read::Layout::<KeyTag<44>>::try_new(NonZero::<u32>::MIN).expect("one request");
 
     {
@@ -538,9 +572,12 @@ fn cancel_reclaims_open() {
                 };
                 let done = Session::run_for(core, observed, scenario::TIMEOUT, |app| {
                     ticket.set(Some(
-                        port.try_request(open(&root, "data"))
-                            .ok()
-                            .expect("open admission"),
+                        port.try_request(OpenRequest::new(
+                            root.confine_name(data).expect("confined path"),
+                            Options::new(Access::Read),
+                        ))
+                        .ok()
+                        .expect("open admission"),
                     ));
                     fibers::TEST
                         .try_run(
@@ -562,9 +599,12 @@ fn cancel_reclaims_open() {
                     );
 
                     drop(
-                        port.try_request(open(&root, "data"))
-                            .ok()
-                            .expect("reused admission"),
+                        port.try_request(OpenRequest::new(
+                            root.confine_name(data).expect("confined path"),
+                            Options::new(Access::Read),
+                        ))
+                        .ok()
+                        .expect("reused admission"),
                     );
                 });
                 assert!(done.is_ok(), "late open cancellation drains");
@@ -577,4 +617,5 @@ fn cancel_reclaims_open() {
             reports.0
         );
     };
+    Ok(())
 }

@@ -2,7 +2,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use dope_sys::io::socket::Setup;
 
-use crate::Kqueue;
+use crate::Backend;
 
 #[derive(Debug)]
 #[repr(transparent)]
@@ -23,7 +23,7 @@ const _: () = {
 
 impl Handle {
     pub(crate) fn prepare(file: OwnedFd) -> Result<Self, Setup> {
-        Kqueue::nosigpipe(file.as_fd()).map_err(Setup::sigpipe)?;
+        Backend::nosigpipe(file.as_fd()).map_err(Setup::sigpipe)?;
         Ok(Self(file))
     }
 }

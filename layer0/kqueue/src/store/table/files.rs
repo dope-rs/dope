@@ -17,13 +17,10 @@ use o3::{
 };
 
 use crate::{
-    Kqueue,
+    Backend,
     sockets::Handle,
     store::change::{Changes, Id, Interest},
 };
-
-/// A descriptor and its write interest borrowed together from one file table.
-pub(crate) type Output<'a, S> = (fd::BorrowedFd<'a>, Interest<'a, S, { libc::EVFILT_WRITE }>);
 
 pub struct Files<S: table::raw::Slots> {
     table: Box<[Option<Handle>]>,
@@ -52,7 +49,7 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
         })
     }
 
-    fn has_accept_capacity(&self) -> bool {
+    fn can_accept(&self) -> bool {
         !self.available.get::<0>().is_empty()
     }
 
@@ -91,7 +88,7 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
         // same immutable capacity as Changes; neither backing can resize.
         unsafe { change::raw::discard(&mut self.changes, offset) };
         self.availability(index, true);
-        closed::File::Closed(Kqueue::close(Kqueue::into_fd(handle)))
+        closed::File::Closed(Backend::close(Backend::into_fd(handle)))
     }
 
     fn install(&mut self, slot: S::Owned, handle: Handle) -> Result<(), Install<S::Index>> {
@@ -196,7 +193,10 @@ impl<S: table::raw::Slots> Files<S> {
     pub(crate) fn output(
         &mut self,
         slot: S::Physical,
-    ) -> Result<Output<'_, S>, Error<S::Index, S::Missing>> {
+    ) -> Result<
+        (fd::BorrowedFd<'_>, Interest<'_, S, { libc::EVFILT_WRITE }>),
+        Error<S::Index, S::Missing>,
+    > {
         let index = slot.into();
         let socket = Self::handle(&self.table, self.capacity, index)
             .map_err(Error::Missing)?

@@ -29,17 +29,16 @@ impl Codec for Decode {
 
     type State<'d> = ParseState;
 
-    fn state<'d>(&self, _: resident::Budget<'d>) -> ParseState {
-        ParseState {
-            parses: 0,
-            finishes: 0,
-        }
-    }
-
     type Storage<S> = S;
 
-    fn storage<'d, S>(&self, source: S, _: &ParseState) -> S {
-        source
+    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ParseState) {
+        (
+            source,
+            ParseState {
+                parses: 0,
+                finishes: 0,
+            },
+        )
     }
 
     fn source<S: buffer::raw::Source>(storage: &S) -> &S {

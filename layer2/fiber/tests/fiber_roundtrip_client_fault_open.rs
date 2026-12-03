@@ -1,5 +1,5 @@
 use dope::manifold::client::attempt::queue::mailbox::Error;
-use dope::manifold::network::connection::pool::change::opening::Failure;
+use dope::manifold::network::conn::pool::change::opening::Failure;
 use dope::core::executor::session::Completion;
 use dope_test::harness::scenario;
 

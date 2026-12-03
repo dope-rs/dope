@@ -3,7 +3,7 @@ use std::{alloc::Layout, mem, num, ptr};
 use dope_sys::{io::Close, kernel, memory::Error};
 use o3::{base::marker::ThreadBound, mem::Rejected};
 
-use crate::Uring;
+use crate::Backend;
 
 /// Thread-affine virtual storage whose writable pages were populated by the kernel.
 #[derive(Debug)]
@@ -54,7 +54,7 @@ impl<T> Mapping<T> {
         if element > supported {
             return Err(Open::Failure(Error::Alignment { element, supported }));
         }
-        let raw = Uring::try_map::<{ libc::MAP_NORESERVE }>(byte_len).map_err(|cause| {
+        let raw = Backend::try_map::<{ libc::MAP_NORESERVE }>(byte_len).map_err(|cause| {
             Open::Failure(Error::Map {
                 bytes: byte_len,
                 cause,
@@ -84,7 +84,7 @@ impl<T> Mapping<T> {
             )
         };
         // SAFETY: madvise returns exactly zero or -1 and sets errno on failure.
-        match unsafe { Status::new(result).try_zero::<Uring, dope_sys::Errno>() } {
+        match unsafe { Status::new(result).try_zero::<Backend, dope_sys::Errno>() } {
             Ok(()) => Ok(mapping),
             Err(cause) => Err(Open::close(
                 Error::Populate {
@@ -120,7 +120,7 @@ impl Close for Region {
     fn try_close(self) -> Result<(), Self::State> {
         let Self { ptr, bytes, thread } = self;
         // SAFETY: this owner retains the complete successful mapping.
-        match unsafe { Uring::try_unmap(ptr, bytes) } {
+        match unsafe { Backend::try_unmap(ptr, bytes) } {
             Ok(()) => Ok(()),
             Err(cause) => Err(Rejected::new(
                 Self { ptr, bytes, thread },

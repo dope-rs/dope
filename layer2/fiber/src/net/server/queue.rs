@@ -1,12 +1,12 @@
 use o3::buffer::storage;
 use std::{convert, pin};
 
+use dope::core::driver::Seed;
 use dope::core::driver::route::Identity;
-use dope::core::random::Seed;
-use dope::manifold::network::connection::egress;
-use dope::manifold::network::connection::egress::exec::Fallible;
-use dope::manifold::network::connection::event::ParkError;
-use dope::manifold::network::connection::slot::types::CloseGate;
+use dope::manifold::network::conn::egress;
+use dope::manifold::network::conn::egress::exec::Fallible;
+use dope::manifold::network::conn::event::ParkError;
+use dope::manifold::network::conn::slot::types::CloseGate;
 use dope::manifold::network::wire::receive::Chunk;
 use dope::manifold::network::wire::{self, open, terminal};
 use o3::buffer::resident;
@@ -31,9 +31,12 @@ pub struct Queue<'scope, 'w, 'd: 'w, W: wire::Spec, F, ID: Identity> {
 }
 
 impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'd, F, ID: Identity> Queue<'scope, 'w, 'd, W, F, ID> {
-    fn sync_send(&self, conn: &conn::Ctx<'_, '_, 'd, ID, W, storage::Shared<resident::State<'d>>, (), Fallible>) {
+    fn sync_send(
+        &self,
+        conn: &conn::Ctx<'_, '_, 'd, ID, W, storage::Shared<resident::State<'d>>, (), Fallible>,
+    ) {
         let id = conn.id();
-        let pending = conn.pending_output();
+        let pending = conn.pending();
         self.port.connections.channel().sync_send(id, pending);
     }
 }

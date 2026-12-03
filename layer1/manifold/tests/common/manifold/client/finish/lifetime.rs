@@ -1,8 +1,6 @@
 use std::{convert::Infallible, rc::Rc, time::Duration};
 
-use dope_core::{
-    driver::{self, route::KeyTag, schedule::ready, settings},
-};
+use dope_core::driver::{self, route::KeyTag, schedule::ready, settings};
 use dope_manifold::{
     app::receive,
     client::{
@@ -10,9 +8,10 @@ use dope_manifold::{
         attempt,
         close::{self, Reason},
         conn,
+        open::Exhaustion,
         session::{self, response::work},
     },
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
     timing::Policy,
 };
 use dope_test::harness::{
@@ -22,11 +21,12 @@ use dope_test::harness::{
 use o3::{
     base::{cell::region, time::Positive},
     buffer::{resident, storage::Shared},
+    mem::slot,
 };
 
 use crate::common::{
     contract::codec,
-    manifold::client::{Report, error},
+    manifold::client::{self, Report},
 };
 
 pub const MAX: usize = 1;
@@ -96,7 +96,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Lifetime<'_
 
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Shared>,
+        payload: slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -113,7 +113,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Lifetime<'_
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(client::Error::Receive(error));
     }
 
     fn quarantine(
@@ -144,13 +144,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Lifetime<'_
 impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Lifetime<'_> {
     fn connect(
         &mut self,
-        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        opened: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut (),
         _: &conn::Closing,
         _: egress::Queue<'_, 'd, Shared>,
         driver: &mut driver::Local<'d>,
     ) {
-        let (_, _, lifetime, _) = activation.into_parts();
+        let (_, _, lifetime, _) = opened.into_parts();
         let now = driver.driver_ref().clock().now();
         self.events.record(Event::Connected(
             lifetime.expires_at().map(|at| at.try_left(now)),
@@ -166,7 +166,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Lifetime<'_> {
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -174,10 +174,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Lifetime<'_> 
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: dope_manifold::client::open::Exhaustion,
+        cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }
 

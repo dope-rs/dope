@@ -3,7 +3,7 @@ use std::{
     os::fd::{AsFd as _, AsRawFd as _, RawFd},
 };
 
-use dope_kqueue::Kqueue;
+use dope_kqueue::Backend;
 use dope_sys::{
     Errno,
     io::reactor::{
@@ -30,11 +30,11 @@ use crate::common::{
 type Length = <Context as memory::raw::Extent>::Length;
 type Index = <Slots as change::raw::Slots>::Index;
 
-type Pending = <Kqueue as retry::Source>::Pending<Context>;
-type State = <Kqueue as retry::Source>::State<Pending>;
-type Retry<'a> = <Kqueue as retry::Source>::Retry<'a, Context, Write, Poll>;
-type Data = <Kqueue as retry::Source>::Send<Context>;
-type Queue = <Kqueue as complete::Source>::Queue<Write, NonZero<u32>>;
+type Pending = <Backend as retry::Source>::Pending<Context>;
+type State = <Backend as retry::Source>::State<Pending>;
+type Retry<'a> = <Backend as retry::Source>::Retry<'a, Context, Write, Poll>;
+type Data = <Backend as retry::Source>::Send<Context>;
+type Queue = <Backend as complete::Source>::Queue<Write, NonZero<u32>>;
 
 static PAYLOAD: [u8; 4096] = [43; 4096];
 

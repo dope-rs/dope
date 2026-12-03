@@ -37,8 +37,8 @@ impl<'d, const ID: u8, C: Default> handler::Handler<'d, ID, RecvBuffer<'d>, id::
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, RecvBuffer<'d>>,
         _: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<C> {
-        Some(C::default())
+    ) -> Result<C, handler::Rejected> {
+        Ok(C::default())
     }
 
     fn established<'scope>(

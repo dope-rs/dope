@@ -1,13 +1,13 @@
-use std::{convert, mem::MaybeUninit, pin::Pin, time};
+use std::{convert, mem::MaybeUninit, pin::Pin};
 
 use dope_core::{
     driver::{self, route::Identity},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
     network::{
-        connection::egress::{self, exec::Fallible},
+        conn::egress::{self, exec::Fallible},
         listener::{
             conn::{self, deadline, write, write::error},
             handler::{self, Application, failures},
@@ -60,14 +60,6 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
         Ok(0)
     }
 
-    fn timing(&self) -> handler::Timing {
-        if self.abandon {
-            handler::Timing::Timeout(time::Duration::from_millis(50))
-        } else {
-            handler::Timing::default()
-        }
-    }
-
     fn timeout(
         self: Pin<&mut Self>,
         _: &mut u8,
@@ -83,7 +75,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
         >,
         driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
-        let pending = matches!(conn.pending_output(), egress::Pending::Present);
+        let pending = matches!(conn.pending(), egress::Pending::Present);
         if !self.abandon || !pending {
             self.faults.record(Failure::Timeout { abandon: self.abandon, pending });
             return handler::Timeout::CloseAfter;
@@ -92,7 +84,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
         for _ in 0..2 {
             {
                 let mut slot = MaybeUninit::uninit();
-                let mut output = match conn.try_prefix(driver, &mut slot) {
+                let mut output = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
                     Ok(output) => output,
                     Err(cause) => {
                         self.faults.record(Failure::Admission(cause));
@@ -175,7 +167,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
             return Outcome::Continue;
         };
         let mut slot = MaybeUninit::uninit();
-        let mut output = match conn.try_prefix(driver, &mut slot) {
+        let mut output = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
             Ok(output) => output,
             Err(cause) => {
                 self.faults.record(Failure::Admission(cause));
@@ -192,9 +184,9 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
             self.faults.record(Failure::Output(cause));
             return Outcome::CloseAfter;
         }
-        write::Output::finish(output, write::End::Open);
+        write::raw::Output::finish(output, write::End::Open);
         if self.abandon {
-            match conn.try_ensure_deadline(driver.driver_ref().clock().now()) {
+            match conn.try_ensure(driver.driver_ref().clock().now()) {
                 Ok(()) => Outcome::Continue,
                 Err(cause) => {
                     self.faults.record(Failure::Deadline(cause));

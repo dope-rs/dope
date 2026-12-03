@@ -75,6 +75,8 @@ impl complete::Flags for Flags {
 }
 
 impl buffer::Index for Buffer {
+    type Error = o3::buffer::storage::provided::native::raw::Index;
+
     const ZERO: Self = Self(0);
 
     fn advance(&mut self) {
@@ -83,6 +85,13 @@ impl buffer::Index for Buffer {
 
     fn is_within(self, capacity: num::NonZero<u16>) -> bool {
         self.0 < capacity.get()
+    }
+
+    fn invalid(self, capacity: num::NonZero<u16>) -> Self::Error {
+        o3::buffer::storage::provided::native::raw::Index {
+            index: self.0,
+            capacity,
+        }
     }
 }
 

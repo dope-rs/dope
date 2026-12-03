@@ -26,7 +26,7 @@ use dope_sys::{
     },
     table::token,
 };
-use dope_uring::Uring;
+use dope_uring::Backend;
 use o3::base::num::bounded;
 
 use crate::common::{
@@ -38,8 +38,8 @@ use crate::common::{
     ring::{Ring as _, Token, prefix},
 };
 
-type HostToken = <Uring as token::Source>::Token<Host>;
-type Timeout<'a> = <<Uring as Source>::Enter<'a, Token> as Enter>::Timeout;
+type HostToken = <Backend as token::Source>::Token<Host>;
+type Timeout<'a> = <<Backend as Source>::Enter<'a, Token> as Enter>::Timeout;
 
 #[test]
 fn retire_waits_terminal() {
@@ -168,7 +168,7 @@ fn full_cancel_can_retry() {
     backend::with(|backend| {
         let mut observed = Vec::new();
         occupy(backend, num::NonZero::<u64>::MIN).expect("gate state");
-        let nop = Uring::nop(HostToken::prepare());
+        let nop = Backend::nop(HostToken::prepare());
         for _ in 0..16 {
             backend
                 .ring()
@@ -216,7 +216,7 @@ fn tuning_pins() {
         self, Create as _, Occupied as _, Quiesce as _, Table as _, raw::State as _,
     };
 
-    type Table = <Uring as tuning::Source>::Table<NonZero<u64>, 7>;
+    type Table = <Backend as tuning::Source>::Table<NonZero<u64>, 7>;
 
     let mut table = Table::try_new(NonZero::<u32>::MIN).expect("tuning table");
     assert!(table.is_quiescent());
@@ -268,10 +268,10 @@ fn reserves_exact_cells() {
     use dope_sys::io::socket::option::tuning::raw::Chain as _;
     use o3::depot::capacity;
 
-    type Target = <Uring as submit::Control>::Target;
+    type Target = <Backend as submit::Control>::Target;
 
     let sockets = net::UnixStream::pair().expect("unix stream pair");
-    let mut ring = Uring::try_ring::<8, 16>(false).expect("ring fixture");
+    let mut ring = Backend::try_ring::<8, 16>(false).expect("ring fixture");
     let slot = <Target as submit::Target>::ZERO;
     assert!(
         ring.registry()
@@ -345,9 +345,9 @@ fn split_options_complete() {
     use o3::depot::capacity;
 
     dope::core::platform::thread::raw::scope(|| {
-        type Target = <Uring as submit::Control>::Target;
+        type Target = <Backend as submit::Control>::Target;
 
-        let mut ring = Uring::try_ring::<4, 8>(false).expect("ring fixture");
+        let mut ring = Backend::try_ring::<4, 8>(false).expect("ring fixture");
         let slot = <Target as submit::Target>::ZERO;
         assert!(
             ring.registry()

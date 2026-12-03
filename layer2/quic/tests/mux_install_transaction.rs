@@ -1,17 +1,19 @@
 pub mod common;
 
 use common::{
-    peer, recovery,
+    peer::raw,
+    recovery,
+    retry::BIND,
     suite::{
         mux::install::{self, Counter},
         peers::packet::{self, Session, params},
     },
 };
+use dope::core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
 use dope::{
     core::{
         driver::{
-            life::domain,
-            route::Id,
+            route::{Id, Route},
             settings::{self, claim::Needs},
         },
         executor::{
@@ -32,7 +34,10 @@ use dope_quic::{
     },
     wire::packet::{cid, long::initial},
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{
+    peer::{self, udp::Socket},
+    scenario::TIMEOUT,
+};
 use std::{sync::Arc, time::Duration};
 
 const ENDPOINT: Config = Config {
@@ -47,9 +52,9 @@ const ENDPOINT: Config = Config {
 
 #[test]
 fn installs_then_rebinds() {
-    let (key, _) = peer::raw(0x7a).expect("server identity");
+    let (key, _) = raw(0x7a).expect("server identity");
     let plan = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         key.server().expect("server TLS"),
         Options::default(),
         ENDPOINT,
@@ -62,16 +67,14 @@ fn installs_then_rebinds() {
             Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
         )))
         .expect("native resources");
-    let socket = Socket::bind(common::retry::BIND).expect("peer socket");
+    let socket = Socket::bind(BIND).expect("peer socket");
     let dcid = [1_u8, 1, 2, 3, 4, 5, 6, 7];
     let initial = install::initial(&dcid, &[0x91; 8]).expect("alias Initial");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -80,8 +83,7 @@ fn installs_then_rebinds() {
                     .bind(&mut events, core.driver())
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     assert_eq!(
                         socket.send_to(&initial, remote).expect("first Initial"),
@@ -92,9 +94,9 @@ fn installs_then_rebinds() {
                         let admitted = turn.step().and_then(|(mut endpoint, step)| {
                             let handle = endpoint.sole()?;
                             assert_eq!(endpoint.handler().created, 1);
-                            let received = endpoint.with_conn(step.now(), handle, |connection| {
-                                let connection = connection.expect("installed row");
-                                let view = connection.view();
+                            let received = endpoint.with_conn(step.now(), handle, |conn| {
+                                let conn = conn.expect("installed row");
+                                let view = conn.view();
                                 let cids: Vec<_> = view.local_cids().map(<[u8]>::to_vec).collect();
                                 assert_eq!(cids.len(), 1);
                                 assert!(cids.iter().all(|cid| cid.as_slice() != dcid.as_slice()));
@@ -118,11 +120,9 @@ fn installs_then_rebinds() {
                         let consumed = turn.step().is_some_and(|(mut endpoint, step)| {
                             assert_eq!(endpoint.sole(), Some(first));
                             assert_eq!(endpoint.handler().created, 1);
-                            endpoint.with_conn(step.now(), first, |connection| {
-                                usize::try_from(
-                                    connection.expect("same alias row").view().received(),
-                                )
-                                .expect("received alias extent")
+                            endpoint.with_conn(step.now(), first, |conn| {
+                                usize::try_from(conn.expect("same alias row").view().received())
+                                    .expect("received alias extent")
                                     >= received + initial.len()
                             })
                         });
@@ -152,8 +152,8 @@ fn installs_then_rebinds() {
                             }
                             assert!(endpoint.inspect(first).is_none());
                             assert_eq!(endpoint.handler().closed, [first]);
-                            endpoint.with_conn(step.now(), first, |connection| {
-                                assert!(matches!(connection, Err(errors::Access::InvalidHandle)));
+                            endpoint.with_conn(step.now(), first, |conn| {
+                                assert!(matches!(conn, Err(errors::Access::InvalidHandle)));
                             });
                             true
                         });
@@ -172,7 +172,7 @@ fn installs_then_rebinds() {
                     );
                     loop {
                         let mut turn = app.turn(bound).expect("replacement turn");
-                        let installed = turn.step().is_some_and(|(endpoint, _)| {
+                        let present = turn.step().is_some_and(|(endpoint, _)| {
                             let Some(second) = endpoint.sole() else {
                                 return false;
                             };
@@ -183,7 +183,7 @@ fn installs_then_rebinds() {
                             assert_eq!(endpoint.handler().certificates, 0);
                             true
                         });
-                        if installed {
+                        if present {
                             let _ = turn.finish().expect("replacement settlement");
                             break;
                         }
@@ -224,9 +224,8 @@ fn shares_server_cid() {
         .reset(Some([0x5c; 32]))
         .try_build()
         .expect("server reset policy");
-    let plan =
-        server::Plan::<0, receive::Copied>::new(common::retry::BIND, server, options, ENDPOINT)
-            .expect("native server");
+    let plan = server::Plan::<0, receive::Copied>::new(BIND, server, options, ENDPOINT)
+        .expect("native server");
     let settings = Needs::from_tree(plan.as_ref())
         .expect("endpoint claim")
         .apply_exact(Config::driver(settings::Datagram::new(
@@ -234,15 +233,13 @@ fn shares_server_cid() {
             Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
         )))
         .expect("native resources");
-    let socket = Socket::bind(common::retry::BIND).expect("client socket");
+    let socket = Socket::bind(BIND).expect("client socket");
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -251,8 +248,7 @@ fn shares_server_cid() {
                     .bind(&mut events, core.driver())
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let mut scid = None;
                     let mut buffer = [0; 2048];
@@ -263,7 +259,7 @@ fn shares_server_cid() {
                     loop {
                         let turn = app.turn(bound).expect("handshake turn");
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("server flight");
                                 assert_eq!(from, remote);
@@ -289,7 +285,7 @@ fn shares_server_cid() {
                             .expect("handshake wait");
                     }
                     let scid = scid.expect("native server Initial");
-                    let server_params = param::Codec::decode(
+                    let offered = param::Codec::decode(
                         client
                             .tls
                             .quic_transport_parameters()
@@ -297,7 +293,7 @@ fn shares_server_cid() {
                     )
                     .expect("server parameter codec");
                     assert_eq!(
-                        server_params.identity().initial().map(|cid| cid.as_slice()),
+                        offered.identity().initial().map(|cid| cid.as_slice()),
                         Some(scid.as_slice()),
                     );
                     let finish = client.finish(None).expect("client Finished once");
@@ -307,13 +303,13 @@ fn shares_server_cid() {
                     );
                     loop {
                         let mut turn = app.turn(bound).expect("server established turn");
-                        let established = turn.step().is_some_and(|(mut endpoint, step)| {
+                        let ready = turn.step().is_some_and(|(mut endpoint, step)| {
                             let Some(handle) = endpoint.sole() else {
                                 return false;
                             };
-                            endpoint.with_conn(step.now(), handle, |connection| {
-                                let connection = connection.expect("live server row");
-                                let view = connection.view();
+                            endpoint.with_conn(step.now(), handle, |conn| {
+                                let conn = conn.expect("live server row");
+                                let view = conn.view();
                                 if !view.is_ready() {
                                     return false;
                                 }
@@ -321,7 +317,7 @@ fn shares_server_cid() {
                                 true
                             })
                         });
-                        if established {
+                        if ready {
                             let _ = turn.finish().expect("server established settlement");
                             break;
                         }
@@ -345,22 +341,19 @@ fn shares_server_cid() {
 
 #[test]
 fn rejects_foreign_close() {
-    use dope::core::{
-        Errno,
-        io::{Reclaimed, event::batch::Flow},
-    };
+    use dope::core::Errno;
     use dope_test::reclaim::Reports;
 
-    let (identity, _) = peer::raw(0x7a).expect("server identity");
+    let (identity, _) = raw(0x7a).expect("server identity");
     let first = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         identity.server().expect("first server TLS"),
         Options::default(),
         ENDPOINT,
     )
     .expect("first endpoint plan");
     let second = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         identity.server().expect("second server TLS"),
         Options::default(),
         ENDPOINT,
@@ -373,15 +366,13 @@ fn rejects_foreign_close() {
             Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
         )))
         .expect("native resources");
-    let socket = Socket::bind(common::retry::BIND).expect("peer socket");
+    let socket = Socket::bind(BIND).expect("peer socket");
     let initial = install::initial(&[0x31; 8], &[0x42; 8]).expect("Initial");
     let mut reports = Reports::<1>::new(settings, [Id::fixed::<0>()]);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
-    let mut native = domain::Teardown::default();
-    generation
+    let runtime = recovery::executor(source, settings);
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -390,54 +381,52 @@ fn rejects_foreign_close() {
                     .bind(&mut events, core.driver())
                     .expect("first native endpoint");
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                let first = core
-                    .with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
-                        let bound: Bound<Span> = TIMEOUT.into();
-                        assert_eq!(
-                            socket.send_to(&initial, remote).expect("first Initial"),
-                            initial.len()
-                        );
-                        let handle = loop {
-                            let mut turn = app.turn(bound).expect("first install turn");
-                            let handle = turn.step().and_then(|(mut endpoint, step)| {
-                                let handle = endpoint.sole()?;
-                                assert_eq!(endpoint.handler().created, 1);
-                                assert!(endpoint.handler().closed.is_empty());
-                                endpoint
-                                    .try_close(step.now(), handle)
-                                    .expect("first own close");
-                                Some(handle)
-                            });
-                            if let Some(handle) = handle {
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("first close progress");
-                                break handle;
-                            }
+                let first = session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    assert_eq!(
+                        socket.send_to(&initial, remote).expect("first Initial"),
+                        initial.len()
+                    );
+                    let handle = loop {
+                        let mut turn = app.turn(bound).expect("first install turn");
+                        let handle = turn.step().and_then(|(mut endpoint, step)| {
+                            let handle = endpoint.sole()?;
+                            assert_eq!(endpoint.handler().created, 1);
+                            assert!(endpoint.handler().closed.is_empty());
+                            endpoint
+                                .try_close(step.now(), handle)
+                                .expect("first own close");
+                            Some(handle)
+                        });
+                        if let Some(handle) = handle {
                             turn.wait(bound, Duration::from_millis(10))
-                                .expect("first install wait");
-                        };
-                        loop {
-                            let mut turn = app.turn(bound).expect("first retirement turn");
-                            let retired = turn.step().is_some_and(|(endpoint, _)| {
-                                if endpoint.len() != 0 {
-                                    return false;
-                                }
-                                assert_eq!(endpoint.handler().closed, [handle]);
-                                true
-                            });
-                            if retired {
-                                if !turn.finish().expect("first completion turn") {
-                                    app.complete(bound).expect("first native completion");
-                                }
-                                break;
-                            }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("first retirement wait");
+                                .expect("first close progress");
+                            break handle;
                         }
-                        handle
-                    })
-                    .expect("first native retirement");
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("first install wait");
+                    };
+                    loop {
+                        let mut turn = app.turn(bound).expect("first retirement turn");
+                        let retired = turn.step().is_some_and(|(endpoint, _)| {
+                            if endpoint.len() != 0 {
+                                return false;
+                            }
+                            assert_eq!(endpoint.handler().closed, [handle]);
+                            true
+                        });
+                        if retired {
+                            if !turn.finish().expect("first completion turn") {
+                                app.complete(bound).expect("first native completion");
+                            }
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("first retirement wait");
+                    }
+                    handle
+                })
+                .expect("first native retirement");
                 assert!(events.received.is_none(), "{:?}", events.received);
 
                 let mut events = Counter::default();
@@ -445,8 +434,7 @@ fn rejects_foreign_close() {
                     .bind(&mut events, core.driver())
                     .expect("second native endpoint");
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     assert_eq!(
                         socket.send_to(&initial, remote).expect("second Initial"),
@@ -466,11 +454,9 @@ fn rejects_foreign_close() {
                             assert_eq!(endpoint.len(), 1);
                             assert_eq!(endpoint.handler().created, 1);
                             assert!(endpoint.handler().closed.is_empty());
-                            let received = endpoint.with_conn(step.now(), second, |connection| {
-                                usize::try_from(
-                                    connection.expect("unaffected owner").view().received(),
-                                )
-                                .expect("received extent")
+                            let received = endpoint.with_conn(step.now(), second, |conn| {
+                                usize::try_from(conn.expect("unaffected owner").view().received())
+                                    .expect("received extent")
                             });
                             Some((second, received))
                         });
@@ -490,14 +476,11 @@ fn rejects_foreign_close() {
                     loop {
                         let mut turn = app.turn(bound).expect("same-owner alias turn");
                         let consumed = turn.step().is_some_and(|(mut endpoint, step)| {
-                            let received_now =
-                                endpoint.with_conn(step.now(), second, |connection| {
-                                    usize::try_from(
-                                        connection.expect("unchanged row").view().received(),
-                                    )
+                            let got = endpoint.with_conn(step.now(), second, |conn| {
+                                usize::try_from(conn.expect("unchanged row").view().received())
                                     .expect("received extent")
-                                });
-                            if received_now < received + initial.len() {
+                            });
+                            if got < received + initial.len() {
                                 return false;
                             }
                             assert_eq!(endpoint.sole(), Some(second));
@@ -542,7 +525,7 @@ fn rejects_foreign_close() {
         .map_err(|error| error.cause())
         .expect("driver retirement");
     let events = reports.events().expect("native ownership reports");
-    let route: dope::core::driver::route::Route = Id::fixed::<0>().into();
+    let route: Route = Id::fixed::<0>().into();
     assert_eq!(events.len(), 3);
     assert_eq!(
         events

@@ -1,4 +1,9 @@
-use std::{mem::MaybeUninit, ops::ControlFlow, pin, task};
+use dope_sys::{engine::Drain, io::reactor::event};
+use std::{
+    mem::{self, MaybeUninit},
+    ops::ControlFlow,
+    pin, task,
+};
 
 use o3::base::{
     cell::{brand, region},
@@ -8,7 +13,11 @@ use o3::mem::slot;
 
 use crate::{
     client,
-    driver::{self, life, result::poll, schedule::ready},
+    driver::{
+        life,
+        retained::flight,
+        schedule::{clock::Sample, ready},
+    },
     executor::{
         self, drain,
         drive::{
@@ -17,7 +26,6 @@ use crate::{
         },
         root,
     },
-    io::{self, Event},
     topology::lending,
 };
 
@@ -35,14 +43,19 @@ impl<O> Outcome<O> {
     }
 }
 
-pub struct App<'app, 'env: 'd, 'd: 'app, D: executor::raw::Layout<'d>, Report, Q = ()> {
+pub struct App<'app, 'env: 'd, 'd: 'app, D, Report, Q = (), S = mem::ManuallyDrop<D>>
+where
+    D: executor::raw::Layout<'d>,
+    S: lending::raw::Project<App = D>,
+{
     pub(crate) core: &'app mut life::Core<'env, 'd, Q, Report>,
     pub(crate) stored:
-        pin::Pin<&'app region::Value<brand::Identity<'d>, executor::raw::Stored<D, D::ParkPlan>>>,
+        pin::Pin<&'app region::Value<brand::Identity<'d>, executor::raw::Stored<S, D::ParkPlan>>>,
     pub(crate) install: life::Install<'app, 'd>,
 }
 
-impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: io::Report> App<'app, 'env, 'd, D, Report, Q>
+impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: event::Report<Event = crate::Reported>>
+    App<'app, 'env, 'd, D, Report, Q>
 where
     D: executor::raw::Layout<'d>,
 {
@@ -65,7 +78,9 @@ where
         D: lending::Root<'d>,
         D::Provider: 'app,
     {
-        let root = self.core.token.borrow_pin(self.stored).project_ref().app;
+        let root = lending::raw::Project::shared(
+            self.core.token.borrow_pin(self.stored).project_ref().app,
+        );
         let provider = lending::Root::provider(root);
         client::Provider::provide(client::Context::new(provider))
     }
@@ -78,17 +93,20 @@ where
         P: lending::Root<'d>,
         P::Provider: 'app,
     {
-        let root = select(self.core.token.borrow_pin(self.stored).project_ref().app);
+        let root = select(lending::raw::Project::shared(
+            self.core.token.borrow_pin(self.stored).project_ref().app,
+        ));
         let provider = lending::Root::provider(root);
         client::Provider::provide(client::Context::new(provider))
     }
 
     pub fn inspect(&mut self) -> pin::Pin<&D> {
-        self.core.token.borrow_pin(self.stored).project_ref().app
+        lending::raw::Project::shared(self.core.token.borrow_pin(self.stored).project_ref().app)
     }
 }
 
-impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: io::Report> App<'app, 'env, 'd, D, Report, Q>
+impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: event::Report<Event = crate::Reported>>
+    App<'app, 'env, 'd, D, Report, Q>
 where
     D: executor::raw::App<'d>,
     Q: executor::Startup,
@@ -100,7 +118,14 @@ where
         scope::Core<
             '_,
             'd,
-            modes::App<'_, 'app, 'd, D, (ControlFlow<(), poll::Drain>, ControlFlow<()>)>,
+            modes::App<
+                '_,
+                'app,
+                'd,
+                D,
+                mem::ManuallyDrop<D>,
+                (ControlFlow<(), Drain>, ControlFlow<()>),
+            >,
             Report,
         >,
         drive::Error,
@@ -199,42 +224,12 @@ where
     {
         match self.drive_until(root)? {
             ControlFlow::Break(output) => Ok(ControlFlow::Break(output)),
-            ControlFlow::Continue(requested) => {
+            ControlFlow::Continue(request) => {
                 let source = clock::Bound::until(clock::wall(), timeout.get())?;
                 let outcome = drain::run(self, source)?;
-                Ok(ControlFlow::Continue(drain::Report::new(
-                    requested, outcome,
-                )))
+                Ok(ControlFlow::Continue(drain::Report::new(request, outcome)))
             }
         }
-    }
-
-    pub(crate) fn begin(
-        &mut self,
-        tick: driver::schedule::clock::Sample,
-    ) -> (
-        scope::Core<'_, 'd, modes::App<'_, 'app, 'd, D>, Report>,
-        &mut Option<Event<'d>>,
-    ) {
-        let life::Core {
-            token,
-            lifecycle: driver,
-            work,
-            pending,
-            ..
-        } = &mut *self.core;
-        let turn = work.begin_at(tick);
-        let park = if D::PARK {
-            turn.turn().app().lease()
-        } else {
-            None
-        };
-        let mode = modes::App {
-            stored: self.stored,
-            token,
-            state: park,
-        };
-        (scope::Core { driver, turn, mode }, pending)
     }
 
     pub fn drive_until<R>(
@@ -349,3 +344,38 @@ where
     }
 }
 use crate::executor::drive::clock::Time as _;
+
+impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: event::Report<Event = crate::Reported>, S>
+    App<'app, 'env, 'd, D, Report, Q, S>
+where
+    D: executor::raw::App<'d>,
+    S: lending::raw::Project<App = D>,
+{
+    pub(crate) fn begin(
+        &mut self,
+        tick: Sample,
+    ) -> (
+        scope::Core<'_, 'd, modes::App<'_, 'app, 'd, D, S>, Report>,
+        &mut Option<event::raw::Completion<'d, flight::Complete<'d>>>,
+    ) {
+        let life::Core {
+            token,
+            lifecycle: driver,
+            work,
+            pending,
+            ..
+        } = &mut *self.core;
+        let turn = work.begin_at(tick);
+        let park = if D::PARK {
+            turn.turn().app().lease()
+        } else {
+            None
+        };
+        let mode = modes::App {
+            stored: self.stored,
+            token,
+            state: park,
+        };
+        (scope::Core { driver, turn, mode }, pending)
+    }
+}

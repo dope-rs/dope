@@ -2,9 +2,8 @@ use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use crate::common::{
-    contract::Report,
     manifold::{
-        client::{connect::dial::empty::Trace, error},
+        client::{Report, connect::dial::empty::Trace},
         root::Until,
     },
     scenario::{
@@ -21,7 +20,7 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::tcp;
-use dope_test::{alloc::Tracker, harness::GUARD};
+use dope_test::{alloc::Tracker, harness::GUARD, reclaim::Events};
 use o3::depot::{arena::slab::Vacancy, capacity::Count};
 use std::{cell::Cell, mem, ptr, rc::Rc, time::Duration};
 
@@ -32,12 +31,12 @@ type Dropped<'a> = ports::Dropped<Box<dyn FnOnce() + 'a>>;
 #[test]
 fn pending_drop_pins() {
     {
-        let mut native_reports = dope_test::reclaim::Events(Vec::new());
+        let mut reports = Events(Vec::new());
         ().run(
             Config::for_profile::<Throughput>(),
             (),
             (),
-            &mut native_reports,
+            &mut reports,
             |(), _, core| {
                 let source = Rc::new(
                     Domain::<tcp::Tcp, Dropped<'_>, u8>::try_new(
@@ -109,9 +108,9 @@ fn pending_drop_pins() {
             |native| native.expect("native lifecycle"),
         );
         assert!(
-            native_reports.0.is_empty(),
+            reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
-            native_reports.0
+            reports.0
         );
     };
 }
@@ -119,12 +118,12 @@ fn pending_drop_pins() {
 #[test]
 fn rejected_keeps_owner() {
     {
-        let mut native_reports = dope_test::reclaim::Events(Vec::new());
+        let mut reports = Events(Vec::new());
         ().run(
             Config::for_profile::<Throughput>(),
             (),
             (),
-            &mut native_reports,
+            &mut reports,
             |(), _, core| {
                 let source = Rc::new(
                     Domain::<tcp::Tcp, (), Dropped<'_>>::try_new(
@@ -213,9 +212,9 @@ fn rejected_keeps_owner() {
             |native| native.expect("native lifecycle"),
         );
         assert!(
-            native_reports.0.is_empty(),
+            reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
-            native_reports.0
+            reports.0
         );
     };
 }
@@ -223,12 +222,12 @@ fn rejected_keeps_owner() {
 #[test]
 fn reclaims_forgotten() {
     {
-        let mut native_reports = dope_test::reclaim::Events(Vec::new());
+        let mut reports = Events(Vec::new());
         ().run(
             Config::for_profile::<Throughput>(),
             (),
             (),
-            &mut native_reports,
+            &mut reports,
             |(), _, core| {
                 let pending = Rc::new(Cell::new(0));
                 let context = Rc::new(Cell::new(0));
@@ -283,9 +282,9 @@ fn reclaims_forgotten() {
             |native| native.expect("native lifecycle"),
         );
         assert!(
-            native_reports.0.is_empty(),
+            reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
-            native_reports.0
+            reports.0
         );
     };
 }
@@ -293,12 +292,12 @@ fn reclaims_forgotten() {
 #[test]
 fn retains_rejected_outcome() {
     {
-        let mut native_reports = dope_test::reclaim::Events(Vec::new());
+        let mut reports = Events(Vec::new());
         ().run(
             Config::for_profile::<Throughput>(),
             (),
             (),
-            &mut native_reports,
+            &mut reports,
             |(), _, core| {
                 let source = Domain::<tcp::Tcp, u64, Box<u64>>::try_new(
                     Count::new(1),
@@ -384,14 +383,14 @@ fn retains_rejected_outcome() {
             |native| native.expect("native lifecycle"),
         );
         assert!(
-            native_reports.0.is_empty(),
+            reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
-            native_reports.0
+            reports.0
         );
     };
 }
 
-fn checked(audit: &Report<error::Error, 16>, trace: &Trace, count: usize) {
+fn checked(audit: &Report, trace: &Trace, count: usize) {
     let failures = trace.failed.values().expect("failure observations");
     assert_eq!(failures.len(), count);
     assert!(

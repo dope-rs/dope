@@ -28,7 +28,7 @@ pub(super) use pending::Pending;
 use receiver::Receiver;
 
 use crate::{
-    Observed, Ring, Uring, error,
+    Observed, Ring, Backend, error,
     reactor::{
         buffers::{Canary, Payload},
         cq, register,
@@ -42,7 +42,7 @@ mod direct;
 mod pending;
 mod receiver;
 
-const GROUP: u16 = <Uring as provided::Source>::CANARY;
+const GROUP: u16 = <Backend as provided::Source>::CANARY;
 const SLOT: sq::Fixed = sq::Fixed::ZERO;
 
 type Identity<T> = <<T as token::Codec>::Context as host::Context>::Probe;
@@ -283,7 +283,7 @@ impl<T: token::Codec, L: memory::raw::Canary> session::Direct for Session<T, L, 
 
     fn close(self, probe: Identity<T>) -> Result<Self::Empty, Stopped<Self, Fault<T>>> {
         use dope_sys::probe::raw::Wait as _;
-        let entry = Uring::close(SLOT, T::probe(probe));
+        let entry = Backend::close(SLOT, T::probe(probe));
         let (state, done) = Waiting::submit(self, Self::ring, &entry, probe)?.finish(Self::ring)?;
         let (state, ()) = Stopped::attach(state, done.zero().map_err(Cause::Check))?;
         Ok(Session {

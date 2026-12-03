@@ -1,4 +1,4 @@
-use dope_manifold::network::connection::egress;
+use dope_manifold::network::conn::egress;
 use o3::base::Either;
 use dope_test::alloc::Tracker;
 use o3::buffer::{

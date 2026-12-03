@@ -1,18 +1,16 @@
+use dope_sys::io::reactor::event::kind;
 use std::{fs, marker, mem, os::fd};
 
 use dope_sys::io::{fd::Fd as _, file, request::Request};
 use file::File as _;
-use o3::{base::marker::ThreadBound, buffer::bytes};
+use o3::{
+    base::marker::ThreadBound,
+    buffer::bytes::{self, bounded},
+};
 
 use crate::{
     Backend, Errno,
-    driver::{
-        route,
-        route::{
-            kind,
-            kind::{Class, Open, Write},
-        },
-    },
+    driver::route::{self, kind::Class},
     io::{fs::metadata::Metadata, transfer},
 };
 
@@ -22,10 +20,8 @@ mod len;
 pub mod metadata;
 pub mod open;
 pub mod path;
-pub mod watch;
 
 pub use dir::Dir;
-pub use file::Kind;
 pub use len::Len;
 
 /// Absolute byte position representable by every file backend.
@@ -153,7 +149,7 @@ where
     }
 }
 
-impl<'a, 'd, Tag> Submission<'a, 'd, Tag, Write>
+impl<'a, 'd, Tag> Submission<'a, 'd, Tag, kind::Write>
 where
     Tag: route::Tag,
 {
@@ -165,29 +161,12 @@ where
         target: route::Target<'d, Tag>,
     ) -> Self
     where
-        Tag: route::Select<Write>,
+        Tag: route::Select<kind::Write>,
     {
         let input = bytes::Prefix::new(buffer);
         Self::bind(
             Request::write(fd, input, offset.0),
-            target.operation::<Write>(),
-        )
-    }
-
-    /// Writes at the descriptor's current position, honoring its append flag.
-    /// The descriptor's owner must serialize writes that share this position.
-    #[doc(hidden)]
-    pub fn write_current_prefix(
-        fd: fd::BorrowedFd<'a>,
-        buffer: bytes::Prefix<'a, { transfer::MAX_BYTES }>,
-        target: route::Target<'d, Tag>,
-    ) -> Self
-    where
-        Tag: route::Select<Write>,
-    {
-        Self::bind(
-            Request::write_current(fd, buffer),
-            target.operation::<Write>(),
+            target.operation::<kind::Write>(),
         )
     }
 }
@@ -196,12 +175,28 @@ impl<'a, 'd, Tag> Submission<'a, 'd, Tag, kind::Read>
 where
     Tag: route::Tag,
 {
+    pub fn watch(
+        watch: &'a <Backend as file::raw::Directory>::Watch,
+        output: bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
+        target: route::Target<'d, Tag>,
+    ) -> Self
+    where
+        Tag: route::Select<kind::Read>,
+    {
+        use file::File;
+
+        Self::bind(
+            <Backend as File>::Request::watch(watch, output),
+            target.operation::<kind::Read>(),
+        )
+    }
+
     /// Reads one bounded prefix without changing the descriptor's current position.
     /// A successful completion reports the exact short count; zero is EOF for
     /// nonempty output. The native file backend may complete during submission.
     pub fn read_at(
         fd: fd::BorrowedFd<'a>,
-        output: bytes::bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
+        output: bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
         offset: Offset,
         target: route::Target<'d, Tag>,
     ) -> Self
@@ -282,16 +277,6 @@ where
 impl OpenRequest {
     /// Keeps the confined path non-following and close-on-exec for every opening policy.
     pub fn new(path: path::Confined, options: open::Options) -> Self {
-        Self::with_options(path, options)
-    }
-
-    pub fn directory(path: path::Confined) -> OpenRequest<Dir> {
-        OpenRequest::with_options(path, open::Options::new(open::Access::Directory))
-    }
-}
-
-impl<T> OpenRequest<T> {
-    fn with_options(path: path::Confined, options: open::Options) -> Self {
         let (flags, mode) = options.nofollow().lower();
         Self {
             path,
@@ -300,12 +285,25 @@ impl<T> OpenRequest<T> {
         }
     }
 
+    pub fn directory(path: path::Confined) -> OpenRequest<Dir> {
+        let (flags, mode) = open::Options::new(open::Access::Directory)
+            .nofollow()
+            .lower();
+        OpenRequest {
+            path,
+            beneath: <<Backend as file::File>::Request<'_> as Request>::options(flags, mode),
+            output: marker::PhantomData,
+        }
+    }
+}
+
+impl<T> OpenRequest<T> {
     pub fn submission<'d, Tag>(
         &self,
         target: route::Target<'d, Tag>,
-    ) -> Submission<'_, 'd, Tag, Open>
+    ) -> Submission<'_, 'd, Tag, kind::Open>
     where
-        Tag: route::Tag + route::Select<Open>,
+        Tag: route::Tag + route::Select<kind::Open>,
     {
         let path = self.path.view();
         Submission::bind(
@@ -314,7 +312,7 @@ impl<T> OpenRequest<T> {
                 path.name(),
                 &self.beneath,
             ),
-            target.operation::<Open>(),
+            target.operation::<kind::Open>(),
         )
     }
 
@@ -356,16 +354,6 @@ impl File {
 
     pub fn metadata(&self) -> Result<Metadata, Errno> {
         Backend::metadata(fd::AsFd::as_fd(self)).map(Metadata::new)
-    }
-
-    /// Synchronously applies a native metadata snapshot's owner to this descriptor.
-    pub fn set_owner(&self, owner: metadata::Owner) -> Result<(), Errno> {
-        Backend::set_owner(fd::AsFd::as_fd(self), owner)
-    }
-
-    /// Synchronously applies permission bits to this descriptor.
-    pub fn set_permissions(&self, mode: file::Mode) -> Result<(), Errno> {
-        Backend::set_permissions(fd::AsFd::as_fd(self), mode)
     }
 
     /// Attempts an exclusive advisory lock without waiting for its current owner.

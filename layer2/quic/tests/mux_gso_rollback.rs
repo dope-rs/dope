@@ -122,7 +122,7 @@ fn journal_keeps_prefix() {
                             if let Some((mut peers, step)) = turn.step() {
                                 let handle = peers
                                     .client
-                                    .connect_with(
+                                    .connect(
                                         step.now(),
                                         remote,
                                         &auth,

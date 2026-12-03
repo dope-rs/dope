@@ -1,18 +1,16 @@
-use dope_core::{
-    driver::{self, route::KeyTag, schedule},
-};
+use dope_core::driver::{self, route::KeyTag, schedule::ready};
 use dope_manifold::{
     app::receive,
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
-        attempt, close, conn, open as opening,
+        attempt, close, conn, open,
         session::{
             self,
             response::{flow::Pending, work},
         },
     },
     network::{
-        connection::egress,
+        conn::egress,
         wire::{self, Identity},
     },
 };
@@ -23,11 +21,8 @@ use o3::{
     mem::slot,
 };
 
-use super::Terminal;
-use crate::common::manifold::client::{
-    error::{self, Error::Switch},
-    switch,
-};
+use crate::common::manifold::client::switch::terminal::{Limit, Terminal};
+use crate::common::manifold::client::{self, Error::Switch, switch};
 
 pub struct Eof {
     pub(crate) conn: LocalGate,
@@ -36,7 +31,7 @@ pub struct Eof {
     pub(crate) reason: close::Reason,
 }
 
-impl super::Limit for Eof {
+impl Limit for Eof {
     const MAX: usize = 2;
 }
 
@@ -54,7 +49,7 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for &Terminal<Eof> {
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &conn::Closing,
-        _: schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         sink: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
         _: session::Input,
@@ -91,11 +86,11 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for &Terminal<Eof> {
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(cause));
+        self.audit.faults.record(client::Error::Receive(cause));
     }
 
     fn quarantine(
@@ -143,7 +138,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &conn::Closing,
-        _: schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
@@ -167,7 +162,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
@@ -204,7 +199,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut A,
         _: &impl close::Request,
-        _: schedule::ready::Target<'d>,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
@@ -240,7 +235,7 @@ impl<'w, 'd: 'w> app::Failed<'w, 'd, Identity> for &Terminal<Eof> {
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -248,9 +243,9 @@ impl<'w, 'd: 'w> app::Exhausted<'w, 'd, Identity> for &Terminal<Eof> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: opening::Exhaustion,
+        cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }

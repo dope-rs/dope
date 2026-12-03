@@ -10,7 +10,7 @@ use dope_sys::{
 };
 use fd::AsFd as _;
 
-use crate::{Uring, sockets::probe};
+use crate::{Backend, sockets::probe};
 
 pub(crate) struct Pair {
     reader: fd::OwnedFd,
@@ -29,14 +29,14 @@ impl Pair {
         let reader = probe::bind(kind)?;
         let writer = probe::bind(kind)?;
         let mut storage = addr::Storage::<addr::Length>::empty();
-        let address = addr::Addr::local::<Uring, Errno>(reader.as_fd(), &mut storage)?;
-        address.try_connect::<Uring, Errno>(writer.as_fd())?;
+        let address = addr::Addr::local::<Backend, Errno>(reader.as_fd(), &mut storage)?;
+        address.try_connect::<Backend, Errno>(writer.as_fd())?;
         Ok(Self { reader, writer })
     }
 
     pub(crate) fn send(&self, payload: &[u8]) -> Result<(), receive::Send> {
         loop {
-            match Uring::send::<{ libc::MSG_NOSIGNAL }, Errno>(self.writer.as_fd(), payload) {
+            match Backend::send::<{ libc::MSG_NOSIGNAL }, Errno>(self.writer.as_fd(), payload) {
                 Ok(sent) => {
                     return match receive::Partial::classify(sent.len(), payload.len()) {
                         None => Ok(()),

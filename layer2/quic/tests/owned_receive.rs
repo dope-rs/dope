@@ -89,7 +89,7 @@ fn moves_received_owner() {
                         if let Some((mut peers, step)) = turn.step() {
                             let handle = peers
                                 .client
-                                .connect_with(
+                                .connect(
                                     step.now(),
                                     remote,
                                     &auth,

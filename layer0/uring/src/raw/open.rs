@@ -6,13 +6,13 @@ use dope_sys::io::{
 };
 
 use crate::{
-    Uring,
+    Backend,
     reactor::cq::{Invalid, Outcome},
 };
 
 // SAFETY: nonnegative native open results uniquely transfer their descriptor;
 // the returned OwnedFd delivers or closes it exactly once.
-unsafe impl file::raw::Completion for Uring {
+unsafe impl file::raw::Completion for Backend {
     type Outcome = Outcome;
     type Invalid = Invalid;
 

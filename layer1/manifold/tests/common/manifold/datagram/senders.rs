@@ -1,32 +1,35 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
 use std::{
-    marker::PhantomData,
-    net::{Ipv4Addr, SocketAddr},
-    num::NonZero,
-    ops::ControlFlow,
-    pin::Pin,
+    cell::Cell, marker::PhantomData, net::SocketAddr, num::NonZero, ops::ControlFlow, pin::Pin,
 };
 
+use crate::common::manifold::datagram::Error;
 use dope_core::{
-    dope_sys::io::socket::msg::source,
     driver::{
-        self, life,
-        route::{KeyTag, Tag},
+        self,
+        life::{self, finish},
+        route::{self, KeyTag, Tag, kind},
         schedule, settings,
     },
-    executor::raw,
+    executor,
     io::{
-        self,
-        datagram::{Payload, ReceiveError, source::Source},
+        datagram::{Payload, ReceiveError},
         event::Selected,
     },
+    topology::lending,
 };
-use dope_manifold::network::datagram::{self, Prepared, Socket, Step, send};
+use dope_manifold::network::datagram::{
+    Prepared, RejectCause,
+    packet::Packet,
+    send,
+    socket::{self, Complete as _, Step},
+};
 use dope_test::harness::{
+    observe::VecCellExt,
     peer::{self, udp},
     signals::Gate,
 };
-use o3::buffer::bytes::bounded;
 
 use dope_manifold::app::creation;
 
@@ -44,58 +47,47 @@ pub enum Collect {
     },
 }
 
-pub fn selected_source(peer: SocketAddr) -> Result<Source, source::Error> {
-    Source::try_new((Ipv4Addr::LOCALHOST, 0).into(), peer)
-}
+type Pending<A> = (Payload<Vec<u8>>, Payload<Vec<u8>>, A);
 
-type Pending<A> = (Vec<u8>, Option<NonZero<u16>>, A);
-
-pub struct State<M: send::Segmented = send::Plain> {
+pub struct State<'a, M: send::Segmented = send::Plain> {
     pub queued: Gate,
     pub received: Gate,
     pub(crate) pending: Option<Pending<M::Address>>,
+    pub errors: &'a Cell<Vec<Error>>,
 }
 
-pub struct Busy {
-    pub addr: SocketAddr,
-    pub pending: [Option<Vec<u8>>; 3],
-    pub next: usize,
-    pub handled: Gate,
-    pub received: Gate,
-    pub settled: Gate,
-    pub rejected: Gate,
-}
-
-pub fn collect(socket: &udp::Socket<'_>, count: NonZero<usize>) -> Result<Collected, Collect> {
-    let mut got = Vec::new();
-    let mut buf = [0u8; 2048];
-    let (received, source) = socket.recv_from(&mut buf).map_err(Collect::Io)?;
-    got.extend_from_slice(&buf[..received]);
-    for _ in 1..count.get() {
-        let (received, current) = socket.recv_from(&mut buf).map_err(Collect::Io)?;
-        if current != source {
-            return Err(Collect::Source {
-                expected: source,
-                actual: current,
-            });
-        }
+impl Collected {
+    pub fn read(socket: &udp::Socket<'_>, count: NonZero<usize>) -> Result<Self, Collect> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2048];
+        let (received, source) = socket.recv_from(&mut buf).map_err(Collect::Io)?;
         got.extend_from_slice(&buf[..received]);
+        for _ in 1..count.get() {
+            let (received, current) = socket.recv_from(&mut buf).map_err(Collect::Io)?;
+            if current != source {
+                return Err(Collect::Source {
+                    expected: source,
+                    actual: current,
+                });
+            }
+            got.extend_from_slice(&buf[..received]);
+        }
+        Ok(Self { source, bytes: got })
     }
-    Ok(Collected { source, bytes: got })
 }
 
 #[pin_project::pin_project]
-pub struct Sender<'d, M: send::Segmented> {
+pub struct App<'a, 'd, M: send::Segmented> {
     #[pin]
-    socket: Socket<'d, KeyTag<0>, Vec<u8>, M>,
-    state: State<M>,
+    socket: socket::raw::State<'d, KeyTag<0>, Vec<u8>, M>,
+    state: State<'a, M>,
 }
 
-impl<'d, M: send::Segmented> Sender<'d, M> {
+impl<'a, 'd, M: send::Segmented> App<'a, 'd, M> {
     pub fn bind(
         prepared: Prepared<'d, KeyTag<0>, Vec<u8>, M>,
         address: SocketAddr,
-        state: State<M>,
+        state: State<'a, M>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, creation::Error> {
         Ok(Self {
@@ -109,19 +101,19 @@ impl<'d, M: send::Segmented> Sender<'d, M> {
     }
 }
 
-impl<'d, M: send::Segmented> raw::Layout<'d> for Sender<'d, M> {
+impl<'d, M: send::Segmented> executor::raw::Layout<'d> for App<'_, 'd, M> {
     type Scope = PhantomData<KeyTag<0>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the same pinned socket retains all submitted owners through finish.
-unsafe impl<'d, M: send::Segmented> dope_core::topology::lending::raw::Resume<'d> for Sender<'d, M> where
+unsafe impl<'d, M: send::Segmented> lending::raw::Resume<'d> for App<'_, 'd, M> where
     M::Address: Copy
 {
 }
 
 // SAFETY: this root owns its one socket and reclaims it after native quiescence.
-unsafe impl<'d, M: send::Segmented> raw::App<'d> for Sender<'d, M>
+unsafe impl<'d, M: send::Segmented> executor::raw::App<'d> for App<'_, 'd, M>
 where
     M::Address: Copy,
 {
@@ -133,41 +125,38 @@ where
         owner: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let received = match event.select() {
             Selected::RecvData(member) => {
-                this.socket.as_mut().receive().data(member, &mut *driver)?
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
             }
             Selected::RecvEof(member) => {
-                this.socket.as_mut().receive().eof(member, &mut *driver)?
+                member.complete::<true>(this.socket.as_mut().receive(), &mut *driver)?
             }
-            Selected::RecvCancelled(member) => this
-                .socket
-                .as_mut()
-                .receive()
-                .cancelled(member, &mut *driver)?,
-            Selected::RecvExhausted(member) => this
-                .socket
-                .as_mut()
-                .receive()
-                .exhausted(member, &mut *driver)?,
-            Selected::RecvStarved(member) => this
-                .socket
-                .as_mut()
-                .receive()
-                .starved(member, &mut *driver)?,
-            Selected::RecvFailed(member) => this
-                .socket
-                .as_mut()
-                .receive()
-                .failed(member, &mut *driver)?,
-            Selected::SendOwned(member) => return this.socket.release(member),
+            Selected::RecvCancelled(member) => {
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
+            }
+            Selected::RecvExhausted(member) => {
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
+            }
+            Selected::RecvStarved(member) => {
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
+            }
+            Selected::RecvFailed(member) => {
+                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
+            }
+            Selected::SendOwned(member) => {
+                this.socket.sender_mut().complete(member)?;
+                return ControlFlow::Continue(());
+            }
             other => return ControlFlow::Break(other.dispatch()),
         };
         if let Some(received) = received {
-            this.state.packet(received);
+            if let Err(error) = this.state.packet(received) {
+                this.state.errors.push(error);
+            }
         }
         ControlFlow::Continue(())
     }
@@ -175,19 +164,27 @@ where
     unsafe fn park<'app, 'driver, 'turn>(
         owner: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
         let mut this = owner.project();
-        if !this.socket.is_accepting() {
-            while this.socket.as_mut().retire_drop(turn.maint()).is_some() {}
-            this.socket.as_mut().retry_stop(&mut *driver);
+        if !this.socket.sender().is_accepting() {
+            while this
+                .socket
+                .as_mut()
+                .sender_mut()
+                .retire(turn.maint())
+                .is_some()
+            {}
+            this.socket.as_mut().receive().retry_stop(&mut *driver);
         }
         for step in this.socket.as_mut().steps(turn.app()) {
             let result = match step {
                 Step::Application => {
-                    this.state.produce(this.socket.as_mut());
+                    if let Err(error) = this.state.produce(this.socket.as_mut()) {
+                        this.state.errors.push(error);
+                    }
                     Ok(())
                 }
                 Step::Receive => {
@@ -204,7 +201,9 @@ where
                 },
             };
             if let Err(error) = result {
-                this.state.packet(Err(ReceiveError::Submit(error)));
+                if let Err(error) = this.state.packet(Err(ReceiveError::Submit(error))) {
+                    this.state.errors.push(error);
+                }
                 return;
             }
         }
@@ -212,7 +211,7 @@ where
 
     fn progress<const STOP: bool>(
         owner: Pin<&Self>,
-        view: raw::Progress<'_, '_, 'd>,
+        view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         owner.socket.progress(&view.regions().0, state)?;
@@ -225,110 +224,84 @@ where
 
     unsafe fn activate<'app, 'driver, 'turn>(
         owner: Pin<&'app mut Self>,
-        target: driver::route::Erased<'d, driver::route::kind::Any>,
+        target: route::Erased<'d, kind::Any>,
         _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
         if target.route() != <KeyTag<0> as Tag>::ROUTE {
-            return false;
+            return ControlFlow::Continue(());
         }
-        owner.project().socket.resume();
-        true
+        owner.project().socket.receive().resume();
+        ControlFlow::Break(())
     }
 
     fn shutdown(
         owner: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         let mut this = owner.project();
         this.socket.as_mut().stop(&mut *driver);
-        while this.socket.as_mut().retire_drop(turn.maint()).is_some() {}
+        while this
+            .socket
+            .as_mut()
+            .sender_mut()
+            .retire(turn.maint())
+            .is_some()
+        {}
     }
 
     fn finish(
         owner: Pin<&mut Self>,
         _: life::Install<'_, 'd>,
-        proof: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         let mut this = owner.project();
-        let mut sends = this.socket.as_mut().finish_sends(proof);
+        let mut sends = this.socket.as_mut().sender_mut().finish(proof);
         while sends.next_drop().is_some() {}
         drop(sends);
-        this.socket.finish_receive(proof);
+        this.socket.receive().finish(proof);
     }
 }
 
-impl<M: send::Segmented> State<M>
+impl<M: send::Segmented> State<'_, M>
 where
     M::Address: Copy,
 {
     fn packet<'d>(
         &mut self,
-        received: Result<(SocketAddr, datagram::packet::Packet<'_, 'd>), ReceiveError>,
-    ) {
-        received.expect("receive a valid datagram");
+        received: Result<(SocketAddr, Packet<'_, 'd>), ReceiveError>,
+    ) -> Result<(), Error> {
+        received.map_err(Error::Receive)?;
         self.received.hit();
+        Ok(())
     }
 
-    fn produce<'d>(&mut self, mut socket: Pin<&mut Socket<'d, KeyTag<0>, Vec<u8>, M>>) {
-        let this = self;
-        let Some((payload, size, address)) = this.pending.take() else {
-            return;
+    fn produce<'d>(
+        &mut self,
+        mut socket: Pin<&mut socket::raw::State<'d, KeyTag<0>, Vec<u8>, M>>,
+    ) -> Result<(), Error> {
+        let Some((payload, retry, address)) = self.pending.take() else {
+            return Ok(());
         };
-        let retry = payload.clone();
-        let original = retry.as_ptr();
-        let (payload, size) = match size {
-            Some(size) if datagram::GSO_LIMITS.is_none() => {
-                let owner = payload.as_ptr();
-                let (payload, cause) = Payload::try_gso(payload, size)
-                    .err()
-                    .expect("GSO is unavailable")
-                    .into_parts();
-                assert_eq!(cause, io::datagram::GsoError::Unavailable);
-                assert_eq!(payload.as_ptr(), owner);
-                assert_eq!(payload, retry);
-                (payload, None)
-            }
-            _ => (payload, size),
-        };
-        let (payload, retry) = match size {
-            Some(size) => (
-                Payload::try_gso(payload, size)
-                    .map_err(o3::mem::Rejected::discard)
-                    .expect("admitted GSO shape"),
-                Payload::try_gso(retry, size)
-                    .map_err(o3::mem::Rejected::discard)
-                    .expect("admitted GSO shape"),
-            ),
-            None => (
-                Payload::from(
-                    bounded::Value::try_new(payload)
-                        .map_err(|rejected| rejected.into_parts().1)
-                        .expect("signed extent"),
-                ),
-                Payload::from(
-                    bounded::Value::try_new(retry)
-                        .map_err(|rejected| rejected.into_parts().1)
-                        .expect("signed extent"),
-                ),
-            ),
-        };
+        let original = retry.as_ref().as_ptr();
+        let size = retry.segment_size();
         let count = retry.packet_count();
         socket
             .as_mut()
-            .queue_payload(payload, address)
-            .map_err(|error| error.cause())
-            .expect("empty send queue");
+            .sender_mut()
+            .payload(payload, address)
+            .map_err(|error| Error::Rejected(error.cause()))?;
         let (returned, cause) = socket
-            .queue_payload(retry, address)
+            .sender_mut()
+            .payload(retry, address)
             .err()
-            .expect("one pending send fills the queue")
+            .ok_or(Error::Accepted)?
             .into_parts();
-        assert_eq!(cause, datagram::RejectCause::QueueFull);
+        assert_eq!(cause, RejectCause::QueueFull);
         assert_eq!(
             returned.as_ref().as_ptr(),
             original,
@@ -336,6 +309,7 @@ where
         );
         assert_eq!(returned.segment_size(), size);
         assert_eq!(returned.packet_count(), count);
-        this.queued.hit();
+        self.queued.hit();
+        Ok(())
     }
 }

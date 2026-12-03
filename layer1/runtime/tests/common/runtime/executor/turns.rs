@@ -6,7 +6,7 @@ use dope_core::driver::{
     route::{Erased, KeyTag, kind},
     schedule::{self, ready::Slot},
 };
-use dope_core::executor::{raw, root};
+use dope_core::executor::root;
 use dope_runtime::shutdown;
 
 use crate::common::scenario::dispatch;

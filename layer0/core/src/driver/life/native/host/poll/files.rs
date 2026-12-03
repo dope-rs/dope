@@ -2,7 +2,7 @@ use std::os::fd;
 
 use dope_sys::{
     Errno,
-    io::reactor::{read, retry},
+    io::reactor::{complete::flags::Flow, read, retry},
     table,
     table::change,
 };
@@ -17,7 +17,6 @@ use crate::{
         settings,
     },
     io::{
-        event::batch::Flow,
         fd::handles::{Accepted, OwnedSlot, PhysicalSlot},
         transfer,
     },
@@ -83,7 +82,7 @@ unsafe impl table::raw::Slots for Slots {
 
 impl read::Context for Slots {
     type Slots = Self;
-    type Key = flight::raw::Echo;
+    type Key = flight::Echo;
     type Flow = Flow;
     type Operation = Operation;
 
@@ -94,7 +93,7 @@ impl read::Context for Slots {
 
 impl retry::Context for Slots {
     type Slots = Self;
-    type Key = flight::raw::Echo;
+    type Key = flight::Echo;
     type Operation = Operation;
     type Extent = transfer::Extent;
     type Outcome = Result<transfer::Len, Errno>;

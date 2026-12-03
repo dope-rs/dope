@@ -5,14 +5,14 @@ use std::{num::NonZero, time::Duration};
 use dope::{
     core::{
         driver::{
-            life::domain,
+            route::Id,
             settings::{self, claim::Needs},
         },
         executor::{
             drive::clock::{Bound, Span},
             session,
         },
-        io::datagram::payload,
+        io::{Reclaimed, Report as _, datagram::payload},
     },
     runtime::shutdown,
 };
@@ -25,7 +25,10 @@ use dope_quic::{
     },
     security::relay::{Key, Ticket},
 };
-use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::{
+    harness::{peer::udp::Socket, scenario::TIMEOUT},
+    reclaim::Reports,
+};
 
 use common::{
     peer::Initial,
@@ -63,11 +66,9 @@ fn bind_precedes_app() {
             .expect("driver configuration");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let runtime = recovery::executor(source, settings);
-        let mut native = domain::Teardown::default();
-        let mut report = ();
+        let mut report = Reports::new(settings, [Id::fixed::<0>()]);
         let mut calls = 0;
         let returned = runtime.run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -92,6 +93,9 @@ fn bind_precedes_app() {
             Ok(result) => result,
             Err(error) => panic!("driver lifecycle: {:?}", error.cause()),
         };
+        for event in report.events().expect("native ownership reports") {
+            assert!(matches!(event, Reclaimed::Shutdown), "{event:?}");
+        }
         (calls, result)
     };
 
@@ -206,11 +210,9 @@ fn bind_rejects_framing() {
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let runtime = recovery::executor(source, settings);
-    let mut native = domain::Teardown::default();
-    let mut report = ();
+    let mut report = Reports::new(settings, [Id::fixed::<0>()]);
     runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -248,6 +250,9 @@ fn bind_rejects_framing() {
         .as_ref()
         .map_err(|error| error.cause())
         .expect("driver retirement");
+    for event in report.events().expect("native ownership reports") {
+        assert!(matches!(event, Reclaimed::Shutdown), "{event:?}");
+    }
 }
 
 #[test]
@@ -275,11 +280,9 @@ fn routed_rejects_framing() {
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let runtime = recovery::executor(source, settings);
-    let mut native = domain::Teardown::default();
-    let mut report = ();
+    let mut report = Reports::new(settings, [Id::fixed::<0>()]);
     runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -305,6 +308,9 @@ fn routed_rejects_framing() {
         .as_ref()
         .map_err(|error| error.cause())
         .expect("driver retirement");
+    for event in report.events().expect("native ownership reports") {
+        assert!(matches!(event, Reclaimed::Shutdown), "{event:?}");
+    }
 }
 
 #[test]
@@ -351,10 +357,8 @@ fn owned_routes_start_app() {
             .expect("driver configuration");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let runtime = recovery::executor(source, settings);
-        let mut native = domain::Teardown::default();
-        let mut report = ();
+        let mut report = Reports::new(settings, [Id::fixed::<0>(), Id::fixed::<1>()]);
         let returned = runtime.run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -388,26 +392,24 @@ fn owned_routes_start_app() {
                         .expect("send external Initial"),
                     wire.len(),
                 );
-                let mut finish = session::Completion::new();
-                let received = core
-                    .with_quiesce(&mut finish, first, TIMEOUT, |app| {
-                        let bound: Bound<Span> = TIMEOUT.into();
-                        loop {
-                            let mut turn = app.turn(bound).expect("native receive progress");
-                            if let Some((endpoint, _)) = turn.step() {
-                                if let Some(handle) = endpoint.sole() {
-                                    let (_, _, view) =
-                                        endpoint.inspect(handle).expect("live opening");
-                                    let opening = view.is_opening();
-                                    let _ = turn.finish().expect("finish opening observation");
-                                    break opening;
-                                }
+                let received = session::Session::run_for(core, first, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    loop {
+                        let mut turn = app.turn(bound).expect("native receive progress");
+                        if let Some((endpoint, _)) = turn.step() {
+                            if let Some(handle) = endpoint.sole() {
+                                let (_, _, view) =
+                                    endpoint.inspect(handle).expect("live opening");
+                                let opening = view.is_opening();
+                                let _ = turn.finish().expect("finish opening observation");
+                                break opening;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("native receive wait");
                         }
-                    })
-                    .expect("owned endpoint retirement");
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("native receive wait");
+                    }
+                })
+                .expect("owned endpoint retirement");
                 drop(second);
                 stop.fire().expect("shutdown");
                 received
@@ -418,6 +420,11 @@ fn owned_routes_start_app() {
             Ok(received) => received,
             Err(error) => panic!("driver retirement: {:?}", error.cause()),
         };
+        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+        for event in report.into_events().expect("native ownership reports") {
+            teardown.report(event);
+        }
+        teardown.verify().expect("native receive retirement");
     }
     assert_eq!(opened, [true, true], "direct and relayed Initial admission");
 }

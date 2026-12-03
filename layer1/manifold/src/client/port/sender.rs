@@ -1,8 +1,8 @@
 use dope_core::driver::route::{Identity, KeyTag};
 use dope_net::link::egress::data;
-use crate::network::connection::egress::metadata;
-use crate::network::connection::egress::metadata::{arena, batch};
-use crate::network::connection::egress::reserve::demand;
+use crate::network::conn::egress::metadata;
+use crate::network::conn::egress::metadata::{arena, batch};
+use crate::network::conn::egress::reserve::demand;
 use o3::base::cell::region;
 
 use crate::client::{
@@ -50,7 +50,7 @@ impl<'a, 'd, B: data::raw::Payload<'d>, ID: Identity> Sender<'a, 'd, B, ID> {
         if !self.slot.state().can_write(self.transaction) {
             return Err(Error::Inactive);
         }
-        self.slot.queue().try_batch(token, plan).map_err(Error::Admission)
+        batch::Draft::try_new(self.slot.queue(), token, plan).map_err(Error::Admission)
     }
 
     pub fn mark_ready(&self) {

@@ -1,27 +1,15 @@
-use o3::base::Either;
+use dope_core::dope_sys::io::reactor::event::kind;
 use dope_core::{
-    driver::{
-        self, result,
-        retained::flight,
-        route::{self, kind},
-    },
+    driver::{self, result, retained::flight, route},
     io::{fd::handles, socket::msg, transfer},
 };
+use o3::base::{Either, num::bounded};
 
 use crate::network::wire::send::{self, Submitted};
 
-pub(super) fn credit(total: transfer::Len, remaining: usize) -> transfer::Len {
+pub(super) fn credit(total: transfer::Len, left: usize) -> transfer::Len {
     // SAFETY: the private source cursor only advances within its admitted total.
-    unsafe { o3::base::num::bounded::raw::U32::from_proven((total.into_raw() - remaining) as u32) }.into()
-}
-
-impl<'a> send::Plain<'a> {
-    /// Constructs a retained direct-send view.
-    /// # Safety
-    /// The bytes stay fixed through completion or quiescence.
-    pub unsafe fn retain(view: transfer::View<'a>) -> Self {
-        Self { view }
-    }
+    unsafe { bounded::raw::U32::from_proven((total.into_raw() - left) as u32) }.into()
 }
 
 /// Borrowed send representation with an exact bounded byte count.
@@ -34,7 +22,7 @@ pub trait Payload<'a> {
         self,
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
-        slots: &flight::Slots<'d, Tag>,
+        slots: &flight::raw::Slots<'d, Tag>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError>;
 }
@@ -44,27 +32,27 @@ impl<'a> Payload<'a> for send::Empty {
         self,
         _: &handles::Descriptor<'d>,
         _: route::Target<'d, Tag>,
-        _: &flight::Slots<'d, Tag>,
+        _: &flight::raw::Slots<'d, Tag>,
         _: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError> {
         Ok(None)
     }
 }
 
-impl<'a, 'bytes: 'a> Payload<'a> for send::Plain<'bytes> {
+impl<'a, 'bytes: 'a> Payload<'a> for transfer::View<'bytes> {
     unsafe fn submit<'d: 'a, Tag: route::Tag + route::Select<kind::Send>>(
         self,
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
-        slots: &flight::Slots<'d, Tag>,
+        slots: &flight::raw::Slots<'d, Tag>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError> {
-        let Some(bytes) = self.view.len().nonzero() else {
+        let Some(bytes) = self.len().nonzero() else {
             return Ok(None);
         };
         // SAFETY: the caller retains the exact bytes and descriptor authority
         // through the terminal completion represented by the returned flight.
-        let flight = unsafe { slots.try_send(driver, fd, self.view, target) }?;
+        let flight = unsafe { slots.try_send(driver, fd, self, target) }?;
         Ok(Some(Submitted { bytes, flight }))
     }
 }
@@ -74,7 +62,7 @@ impl<'a, 'bytes: 'a, const N: usize> Payload<'a> for msg::Vectored<'bytes, N> {
         self,
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
-        slots: &flight::Slots<'d, Tag>,
+        slots: &flight::raw::Slots<'d, Tag>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError> {
         let Some(bytes) = self.bytes().nonzero() else {
@@ -97,7 +85,7 @@ impl<'a, L: Payload<'a>, R: Payload<'a>> Payload<'a> for Either<L, R> {
         self,
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
-        slots: &flight::Slots<'d, Tag>,
+        slots: &flight::raw::Slots<'d, Tag>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError> {
         // SAFETY: the active branch retains the exact graph covered by the
@@ -107,16 +95,4 @@ impl<'a, L: Payload<'a>, R: Payload<'a>> Payload<'a> for Either<L, R> {
             Self::Right(data) => unsafe { data.submit(fd, target, slots, driver) },
         }
     }
-}
-
-pub(crate) fn submit<'a, 'd: 'a, Tag: route::Tag + route::Select<kind::Send>>(
-    payload: impl Payload<'a>,
-    fd: &handles::Descriptor<'d>,
-    target: route::Target<'d, Tag>,
-    slots: &flight::Slots<'d, Tag>,
-    driver: &mut driver::Local<'d>,
-) -> Result<Option<Submitted<'d>>, result::SubmitError> {
-    // SAFETY: the installed pool retains wire and queue storage; direct callers
-    // additionally establish the original source graph's retention contract.
-    unsafe { payload.submit(fd, target, slots, driver) }
 }

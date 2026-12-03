@@ -9,7 +9,7 @@ use crate::{
     app::{creation, receive::Failure},
     client::{self, app, conn, session},
     network::{
-        connection::{
+        conn::{
             egress,
             pool::{pending, recv},
             slot::types,

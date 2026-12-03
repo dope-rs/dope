@@ -7,7 +7,7 @@ use common::{
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -24,7 +24,7 @@ use dope_test::harness::scenario::TIMEOUT;
 use std::{cell::Cell, net::UdpSocket, time::Duration};
 
 #[test]
-fn rejects_another_dialer_attempt() {
+fn rejects_foreign_attempt() {
     let (_, public) = peer::raw(0x4d).expect("raw identity");
     let receiver = UdpSocket::bind(BIND).expect("quiet peer");
     let address = receiver.local_addr().expect("peer address");
@@ -32,15 +32,13 @@ fn rejects_another_dialer_attempt() {
     let second = Plan::<2>::new(BIND, ENDPOINT).expect("second endpoint");
     let attempts = [Cell::new(None), Cell::new(None)];
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(16, (first.as_ref(), second.as_ref())).expect("driver claims"),
     );
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>(), Id::fixed::<2>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -82,15 +80,13 @@ fn rejects_another_dialer_attempt() {
                     .expect("second dialer");
                     (first, second, timeout, bound)
                 };
-                let mut report = session::Completion::new();
-                core.with_quiesce(
-                    &mut report,
+                session::Session::run_for(core,
                     domains::App { first, second },
                     TIMEOUT,
                     |app| {
                         loop {
                             let mut turn = app.turn(bound).expect("attempt-domain turn");
-                            let checked = if let Some((mut endpoints, step)) = turn.step() {
+                            let checked = if let Some((mut ends, step)) = turn.step() {
                                 if let [Some(first), Some(second)] =
                                     attempts.each_ref().map(Cell::get)
                                 {
@@ -98,7 +94,7 @@ fn rejects_another_dialer_attempt() {
                                     assert_eq!(first.generation(), second.generation());
                                     assert_ne!(first, second);
                                     let now = step.now();
-                                    let (life, state) = endpoints.first.connections();
+                                    let (life, state) = ends.first.connections();
                                     for (attempt, expected) in [
                                         (first, Ok(())),
                                         (second, Err(errors::Access::InvalidHandle)),
@@ -109,8 +105,8 @@ fn rejects_another_dialer_attempt() {
                                             Ok(handle) => state.with_conn(
                                                 handle,
                                                 now.into_raw(),
-                                                |connection| {
-                                                    let _ = connection?;
+                                                |conn| {
+                                                    let _ = conn?;
                                                     Ok(())
                                                 },
                                             ),
@@ -118,7 +114,7 @@ fn rejects_another_dialer_attempt() {
                                         };
                                         assert_eq!(result, expected);
                                     }
-                                    let (life, state) = endpoints.second.connections();
+                                    let (life, state) = ends.second.connections();
                                     for (attempt, expected) in [
                                         (second, Ok(())),
                                         (first, Err(errors::Access::InvalidHandle)),
@@ -129,8 +125,8 @@ fn rejects_another_dialer_attempt() {
                                             Ok(handle) => state.with_conn(
                                                 handle,
                                                 now.into_raw(),
-                                                |connection| {
-                                                    let _ = connection?;
+                                                |conn| {
+                                                    let _ = conn?;
                                                     Ok(())
                                                 },
                                             ),

@@ -1,4 +1,4 @@
-use crate::network::{connection::event, wire};
+use crate::network::{conn::event, wire};
 use app::failure::{self, Controlled, Observed};
 use dope_core::driver::{self, route::Identity};
 

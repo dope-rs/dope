@@ -6,7 +6,7 @@ use std::{
     task,
 };
 
-use crate::network::connection::egress::{
+use crate::network::conn::egress::{
     self, credit, metadata::pool::store::index::Index, reserve::exact,
 };
 use dope_core::driver::{
@@ -19,16 +19,22 @@ use o3::{base::cell::region, depot::queue::pool::fair, mem::Rejected};
 use crate::client::{close, conn};
 
 /// Static request-admission capability selected by an application.
-pub trait Mode {}
+pub trait Mode: Sized {
+    const ENABLED: Option<Self>;
+}
 
-/// Request admission is present. This type has no values or runtime state.
-pub enum Enabled {}
+/// Request admission is present without runtime state.
+pub struct Enabled;
 
 /// Request admission is absent. This type has no values or runtime state.
 pub enum Disabled {}
 
-impl Mode for Enabled {}
-impl Mode for Disabled {}
+impl Mode for Enabled {
+    const ENABLED: Option<Self> = Some(Self);
+}
+impl Mode for Disabled {
+    const ENABLED: Option<Self> = None;
+}
 
 const _: () = {
     assert!(mem::size_of::<Enabled>() == 0);
@@ -147,7 +153,7 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd,
             drop(permit);
             let cell = drain.region.borrow_mut(&queue.pool.store.node(index).cell);
             unsafe { cell.initialize(geometry, queue.lane) };
-            queue.append_reserved(drain.region, index);
+            queue.append(drain.region, index);
             released = true;
         }
     }
@@ -250,7 +256,7 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd,
         let queue = self.queue;
         let amount = credit::Amount::new(Entries::new(1), geometry.resident());
         let failure = 'admit: {
-            if !queue.fits(amount) {
+            if !credit::Lane::new(queue).account().fits(amount) {
                 break 'admit exact::Failure::Lane {
                     lane: queue.lane,
                     geometry,
@@ -275,9 +281,7 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd,
                 task::Poll::Ready(Ok(())) => {}
             }
             let Some(index) = queue.pool.store.take_one(self.region) else {
-                let lane = credit::Lane::new(queue);
-                unsafe { lane.account().release(amount) };
-                lane.released(self.region);
+                credit::Lane::new(queue).refund(self.region, amount);
                 break 'admit exact::Failure::Storage {
                     lane: queue.lane,
                     geometry,
@@ -306,7 +310,7 @@ impl<'d, B: data::raw::Payload<'d>> Ready<'_, '_, 'd, B> {
     pub fn push(self) {
         let mut ready = ManuallyDrop::new(self);
         let (queue, index) = (ready.queue, ready.index);
-        queue.append_reserved(ready.token, index);
+        queue.append(ready.token, index);
     }
 }
 

@@ -15,7 +15,7 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_test::{
-    fibers::{self, Wait},
+    fibers,
     harness::{
         GUARD,
         peer::Peer,
@@ -67,13 +67,9 @@ fn eof_holds_gated_tail() {
                         .try_read(GUARD)
                         .expect("connect peer");
                     peer.write_all(b"x").expect("write request");
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(case, &ready, 1)
-                            .expect("initial scoped input"),
-                        Wait::Reached,
-                        "initial scoped input"
-                    );
+                    fibers::TEST
+                        .try_wait(case, &ready, 1)
+                        .expect("initial scoped input");
                     fibers::TEST
                         .try_pause(case, Duration::from_millis(20))
                         .expect("settle pending send");
@@ -98,13 +94,9 @@ fn eof_holds_gated_tail() {
                     assert_eq!(close.hits(), 0);
 
                     release.hit();
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(case, &eof, 1)
-                            .expect("EOF after tail replay"),
-                        Wait::Reached,
-                        "EOF after tail replay"
-                    );
+                    fibers::TEST
+                        .try_wait(case, &eof, 1)
+                        .expect("EOF after tail replay");
                     assert_eq!(ready.hits(), 2, "one release must replay the tail once");
                     fibers::TEST
                         .try_pause(case, Duration::from_millis(20))
@@ -117,20 +109,12 @@ fn eof_holds_gated_tail() {
                     assert_eq!(close.hits(), 0, "Hold preserves the write direction");
 
                     end.hit();
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(case, &close, 1)
-                            .expect("explicit application close"),
-                        Wait::Reached,
-                        "explicit application close"
-                    );
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(case, &done, 1)
-                            .expect("native retirement"),
-                        Wait::Reached,
-                        "native retirement"
-                    );
+                    fibers::TEST
+                        .try_wait(case, &close, 1)
+                        .expect("explicit application close");
+                    fibers::TEST
+                        .try_wait(case, &done, 1)
+                        .expect("native retirement");
                     assert!(
                         Peer::try_read_all(&peer)
                             .expect("explicit close")
@@ -214,10 +198,7 @@ fn eof_flushes_control() {
                         .try_read(GUARD)
                         .expect("connect peer");
                     peer.write_all(b"x").expect("write request");
-                    assert_eq!(
-                        fibers::TEST.try_wait(case, &eof, 1).expect("wire EOF"),
-                        Wait::Reached
-                    );
+                    fibers::TEST.try_wait(case, &eof, 1).expect("wire EOF");
                     fibers::TEST
                         .try_pause(case, Duration::from_millis(20))
                         .expect("flush wire control");
@@ -227,10 +208,7 @@ fn eof_flushes_control() {
                     assert_eq!(close.hits(), 0, "control must precede explicit close");
                     assert_eq!(done.hits(), 0);
                     end.hit();
-                    assert_eq!(
-                        fibers::TEST.try_wait(case, &done, 1).expect("retirement"),
-                        Wait::Reached
-                    );
+                    fibers::TEST.try_wait(case, &done, 1).expect("retirement");
                     assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
                 },
                 |native| {

@@ -1,12 +1,12 @@
+use o3::base::num::Epoch;
 use std::task;
 
 use dope_core::driver::{
-    self, route,
+    self,
     route::{Identity, indices},
     schedule::{
         clock::{self, timer},
-        ready,
-        ready::wake,
+        ready::{self, wake},
     },
 };
 
@@ -22,7 +22,7 @@ impl<'d, ID: Identity> Timer<'d, ID> {
         let owner = driver.driver_ref();
         let target = owner
             .targets::<ID>()
-            .bind(indices::SlotIndex::ZERO, route::Epoch::INITIAL);
+            .bind(indices::SlotIndex::ZERO, Epoch::INITIAL);
         let ready = owner
             .ready()
             .make_slot(target.dispatch())

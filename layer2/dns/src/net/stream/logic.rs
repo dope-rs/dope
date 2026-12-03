@@ -8,7 +8,7 @@ use dope::manifold::client::app::{failure, request, resume};
 use dope::manifold::client::close::Request as _;
 use dope::manifold::client::session::{self, response};
 use dope::manifold::client::{app, attempt, close, conn, open};
-use dope::manifold::network::{connection::egress, wire};
+use dope::manifold::network::{conn::egress, wire};
 use o3::{
     base::{cell::region, time::Positive},
     buffer::{self, resident},

@@ -1,8 +1,8 @@
 use std::num::NonZero;
 
-use dope_manifold::network::connection::egress;
+use dope_manifold::network::conn::egress;
 use dope_net::link::egress::lane::Lane;
-use dope_manifold::network::connection::egress::metadata::{arena, batch};
+use dope_manifold::network::conn::egress::metadata::{arena, batch};
 use dope_test::alloc::Tracker;
 use o3::{alloc, base::cell::region};
 

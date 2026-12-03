@@ -1,9 +1,10 @@
+use o3::base::num::Epoch;
 use std::{num::NonZero, sync::Arc};
 
 use dope::core::{
     driver::{
         receive::credit::{self, Take, Wake},
-        route::{Epoch, KeyTag, indices::SlotIndex, table::conn::Capacity},
+        route::{KeyTag, indices::SlotIndex, table::conn::Capacity},
         settings,
     },
     io::transfer::Len,

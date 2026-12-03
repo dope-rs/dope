@@ -1,24 +1,50 @@
-use crate::{driver::life::finish, io::fd::handles};
+use crate::driver::life::finish;
+mod backing;
 pub mod cancel;
 mod complete;
-pub(crate) mod raw;
-mod slots;
+mod echo;
+pub mod raw;
 pub mod storage;
 use std::{marker, mem};
 
-pub(crate) use complete::Complete;
-use dope_sys::{engine::admit::Cancelled, table::token::host};
+pub use backing::Backing;
+pub use complete::Complete;
+use dope_sys::{
+    engine::admit::Cancelled,
+    io::reactor::event::{
+        self, Report, fault,
+        kind::{self, Native, Witness},
+    },
+    kernel,
+    table::token::host,
+};
+pub use echo::Echo;
+use o3::base::num::Epoch;
 use route::table;
-pub use slots::{Retained, RetainedFront, Slots};
-pub use storage::state::{RetainedDrain, Retiring};
+use storage::state;
 use table::conn;
 
-use crate::{
-    driver::{
+use crate::driver::{
+    self,
+    route::{
         self,
-        route::{self, kind},
+        indices::{SlotIndex, SlotOverflow},
+        kind::{Any, Class, Code, Kind},
     },
-    io::fd::domain::retire,
+};
+
+use crate::{
+    Backend,
+    driver::{
+        receive,
+        result::poll::{self, fault::Observation},
+    },
+    io::{
+        event::net::accept,
+        fd::handles,
+        socket::Create,
+        transfer::{Len, NonZero},
+    },
 };
 
 pub(crate) const INDEX_BITS: u32 = route::SLOT_BITS;
@@ -27,14 +53,14 @@ pub(crate) const GENERATION_BITS: u32 = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]
 pub(crate) struct Target {
-    epoch: route::Epoch,
-    slot: route::indices::SlotIndex,
-    kind: kind::Native,
+    epoch: Epoch,
+    slot: SlotIndex,
+    kind: Native,
     route: route::Route,
 }
 
 impl Target {
-    fn new<Tag: route::Tag, C: kind::Flight>(target: route::Operation<'_, Tag, C>) -> Self {
+    fn new<Tag: route::Tag, C: Class + kind::Flight>(target: route::Operation<'_, Tag, C>) -> Self {
         let parts = target.parts();
         Self {
             epoch: parts.epoch(),
@@ -44,16 +70,13 @@ impl Target {
         }
     }
 
-    pub(crate) fn bind<'d, C: kind::Class>(
+    pub(crate) fn bind<'d, C: Class>(
         self,
         driver: driver::Invariant<'d>,
-        flight: raw::Echo,
+        flight: Echo,
     ) -> route::Erased<'d, C> {
-        let code = if matches!(C::KIND, kind::Kind::Unspecified) {
-            match self.kind {
-                kind::Native::SendOwned => <kind::Send as kind::Class>::CODE,
-                native => kind::Code::new(native as u8),
-            }
+        let code = if matches!(C::KIND, Kind::Unspecified) {
+            Code::native(self.kind)
         } else {
             C::CODE
         };
@@ -64,33 +87,29 @@ impl Target {
             class: marker::PhantomData,
         }
     }
-}
 
-impl<'event, 'd, ID: route::Identity>
-    crate::io::event::Member<
-        'event,
-        'd,
-        crate::io::event::net::send::Owned<'d>,
-        marker::PhantomData<ID>,
-    >
-{
-    pub fn operation(&self) -> route::Operation<'d, <ID as route::Materialize<kind::Send>>::With> {
-        let owned = self.get();
-        let target = owned.completion.value();
-        route::Operation::new(
-            route::Token::from_flight(
-                target.epoch,
-                target.slot,
-                <kind::Send as kind::Class>::CODE,
-                ID::ROUTE,
+    pub(crate) fn bind_native<'d, K: kind::Flight>(
+        self,
+        driver: driver::Invariant<'d>,
+        flight: Echo,
+        _: Witness<K>,
+    ) -> route::Erased<'d, K> {
+        route::Erased {
+            token: route::Token::from_flight(
+                self.epoch,
+                self.slot,
+                Code::native(K::FLIGHT),
+                self.route,
             ),
-            route::Brand::new(owned.driver),
-        )
+            flight: Some(flight),
+            driver,
+            class: marker::PhantomData,
+        }
     }
 }
 
 #[repr(transparent)]
-pub(crate) struct Arena(storage::Flights<Target, INDEX_BITS, GENERATION_BITS>);
+pub struct Arena(storage::Flights<Target, INDEX_BITS, GENERATION_BITS>);
 
 /// Exact kernel-flight capacity derived from an existing typed resource bound.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -224,7 +243,7 @@ pub struct Prepared<'a, 'd, Tags, const GROUPS: usize = 1, B = ()> {
 
 #[must_use = "a reserved flight must be committed or released"]
 #[repr(transparent)]
-pub(crate) struct Reserved<'d, C: kind::Class = kind::Any> {
+pub(crate) struct Reserved<'d, C: Class = Any> {
     reservation: storage::Reserved<'d, Target, INDEX_BITS, GENERATION_BITS>,
     driver: driver::Invariant<'d>,
     class: marker::PhantomData<C>,
@@ -234,24 +253,15 @@ pub(crate) struct Reserved<'d, C: kind::Class = kind::Any> {
 /// Dropping this owner preserves any pending native completion.
 #[must_use = "a live flight must reach terminal completion or quiescence"]
 #[repr(transparent)]
-pub struct Flight<'d, C: kind::Class = kind::Any> {
+pub struct Flight<'d, C: Class = Any> {
     flight: storage::Lease<'d, Target, INDEX_BITS, GENERATION_BITS>,
     driver: driver::Invariant<'d>,
     class: marker::PhantomData<C>,
 }
 
-pub(crate) struct Drain<'d> {
-    drain: storage::Drain<'d, Target, INDEX_BITS, GENERATION_BITS>,
-    driver: driver::Reference<'d>,
-}
-
 impl Arena {
     pub(crate) fn new() -> Self {
         Self(storage::Flights::new())
-    }
-
-    pub(in crate::driver) fn is_pending(&self) -> bool {
-        self.0.is_pending()
     }
 
     pub(in crate::driver) fn finish(&self) {
@@ -263,7 +273,7 @@ impl<'d, Tags, const GROUPS: usize, B> Prepared<'_, 'd, Tags, GROUPS, B> {
     fn commit(
         self,
     ) -> (
-        [storage::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>; GROUPS],
+        [state::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>; GROUPS],
         driver::Invariant<'d>,
     ) {
         let Self {
@@ -277,93 +287,103 @@ impl<'d, Tags, const GROUPS: usize, B> Prepared<'_, 'd, Tags, GROUPS, B> {
 }
 
 impl<'d, Tag: route::Tag> Prepared<'_, 'd, Tag> {
-    pub fn slots(self) -> Slots<'d, Tag> {
+    pub fn slots(self) -> raw::Slots<'d, Tag> {
         let ([slots], driver) = self.commit();
-        Slots::new(slots, driver)
+        raw::Slots::new(slots, driver)
     }
 }
 
 impl<'d, A: route::Tag, B: route::Tag> Prepared<'_, 'd, (A, B), 2> {
-    pub fn slots(self) -> (Slots<'d, A>, Slots<'d, B>) {
+    pub fn slots(self) -> (raw::Slots<'d, A>, raw::Slots<'d, B>) {
         let ([first, second], driver) = self.commit();
-        (Slots::new(first, driver), Slots::new(second, driver))
+        (
+            raw::Slots::new(first, driver),
+            raw::Slots::new(second, driver),
+        )
     }
 }
 
 impl<'d, A: route::Tag, B: route::Tag, C: route::Tag> Prepared<'_, 'd, (A, B, C), 3> {
-    pub fn slots(self) -> (Slots<'d, A>, Slots<'d, B>, Slots<'d, C>) {
+    pub fn slots(self) -> (raw::Slots<'d, A>, raw::Slots<'d, B>, raw::Slots<'d, C>) {
         let ([first, second, third], driver) = self.commit();
         (
-            Slots::new(first, driver),
-            Slots::new(second, driver),
-            Slots::new(third, driver),
+            raw::Slots::new(first, driver),
+            raw::Slots::new(second, driver),
+            raw::Slots::new(third, driver),
         )
     }
 }
 
 impl<'d, A: route::Tag, C: route::Tag, B> Prepared<'_, 'd, (A, C), 2, B> {
-    pub fn retained_pair(self) -> (Slots<'d, A>, Retained<'d, C, B>) {
+    pub fn split(self) -> (raw::Slots<'d, A>, Backing<'d, C, B>) {
         let ([first, second], driver) = self.commit();
-        (Slots::new(first, driver), Retained::new(second, driver))
+        (raw::Slots::new(first, driver), Backing::new(second, driver))
     }
 }
 
-impl<'d, C: kind::Class> Reserved<'d, C> {
-    pub(crate) fn key(&self) -> raw::Echo {
-        raw::Echo::from_inner(self.reservation.echo())
-    }
-
-    pub(crate) fn commit(self) -> Flight<'d, C> {
-        Flight {
-            flight: self.reservation.commit(),
-            driver: self.driver,
-            class: marker::PhantomData,
-        }
-    }
-}
-
-impl<'d> Drain<'d> {
-    pub(crate) fn new(arena: &'d Arena, driver: driver::Reference<'d>) -> Self {
+impl<'d, C: Class> From<Reserved<'d, C>> for Flight<'d, C> {
+    fn from(reserved: Reserved<'d, C>) -> Self {
         Self {
-            drain: arena.0.drain(),
-            driver,
+            flight: reserved.reservation.commit(),
+            driver: reserved.driver,
+            class: marker::PhantomData,
         }
     }
 }
 
-impl<'d> host::Drain for Drain<'d> {
-    type Driver = driver::Reference<'d>;
+impl host::raw::Drain for Arena {
+    type Driver<'d> = driver::Reference<'d>;
+    type Key = Echo;
+    type Flight<'d> = Complete<'d>;
+    type Fault = fault::Fault<
+        Observation,
+        fault::Subject<route::Token, route::Control, fault::Echo<Echo>, SlotIndex>,
+        fault::Violation<
+            receive::Selection,
+            fault::Echo<Echo>,
+            Len,
+            NonZero,
+            <Backend as kernel::Source>::Returned,
+            SlotIndex,
+            SlotOverflow,
+            table::Capacity,
+            handles::Retirement,
+        >,
+    >;
+    type Reported = event::Reclaimed<
+        Self::Fault,
+        poll::Cause,
+        cancel::Failure,
+        route::Token,
+        handles::PhysicalSlot,
+        accept::Failure,
+        fault::Echo<Echo>,
+        Len,
+        poll::Missing,
+        handles::Reclaimed,
+        Create,
+    >;
 
-    fn driver(&self) -> Self::Driver {
-        self.driver
-    }
-
-    type Key = raw::Echo;
-    type Returned = retire::Returned;
-    type Flight = Complete<'d>;
-    type Echo = retire::Echo<'d>;
-    type Class = handles::Retirement;
-
-    fn bind(&self, key: raw::Echo) -> Option<Complete<'d>> {
-        self.drain.bind(key.into_inner()).map(|bound| Complete {
+    unsafe fn bind<'d>(&'d self, key: Echo, driver: &Self::Driver<'d>) -> Option<Self::Flight<'d>> {
+        let bound = self.0.drain().bind(key.into_inner())?;
+        Some(Complete {
             completion: bound,
-            driver: self.driver,
-            class: marker::PhantomData,
+            driver: *driver,
         })
     }
 
-    fn retired(&self, returned: Self::Returned) -> host::Closed<Self::Echo, Self::Class> {
-        self.driver.descriptors().retirement().bind(returned)
+    fn is_pending(&self) -> bool {
+        self.0.is_pending()
     }
 }
 
-impl<'d, C: kind::Class> Flight<'d, C> {
+impl<'d, C: Class> Flight<'d, C> {
     pub(crate) fn is_pending(&self) -> bool {
         self.flight.is_pending()
     }
 
-    pub(crate) fn key(&self) -> raw::Echo {
-        raw::Echo::from_inner(self.flight.echo())
+    pub(crate) fn key(&self) -> Echo {
+        Echo::from_inner(self.flight.echo())
     }
 
     pub fn target(&self) -> route::Erased<'d, C> {
@@ -371,12 +391,12 @@ impl<'d, C: kind::Class> Flight<'d, C> {
     }
 
     pub fn matches(&self, target: route::Erased<'d, C, impl route::Selection>) -> bool {
-        self.target().matches_flight(target)
+        self.target().is_flight(target)
     }
 
     pub(in crate::driver) fn finish(
         mut self,
-        proof: &mut finish::Finish<'_, 'd, impl crate::io::Report>,
+        proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         self.driver = proof.brand();
     }
@@ -387,16 +407,15 @@ const _: () = {
     assert!(mem::align_of::<Arena>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Target>() == mem::size_of::<route::Token>());
     assert!(mem::align_of::<Target>() == mem::align_of::<route::Token>());
-    assert!(mem::size_of::<raw::Echo>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Echo>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Flight<'static>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Flight<'static>>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Reserved<'static>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Drain<'static>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Complete<'static>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Slots<'static, route::KeyTag<1>>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<raw::Slots<'static, route::KeyTag<1>>>() == mem::size_of::<usize>());
 };
 
-impl<'d, C: kind::Class> Flight<'d, C> {
+impl<'d, C: Class> Flight<'d, C> {
     /// Submits cancellation for this exact flight without releasing its owners.
     pub fn try_cancel(
         &mut self,
@@ -406,24 +425,12 @@ impl<'d, C: kind::Class> Flight<'d, C> {
     }
 }
 
-impl<'d, C: kind::Class> Flight<'d, C> {
+impl<'d, C: Class> Flight<'d, C> {
     /// Cancellation reserves no new flight, so capacity refusal is queue fullness.
     pub fn try_stop(
         &mut self,
         driver: &mut driver::Local<'d>,
     ) -> Result<cancel::Outcome, cancel::Failure> {
-        let status = match self.try_cancel(driver) {
-            Ok(status) => status,
-            Err(cancel::Error::Full(_)) => {
-                return Ok(cancel::Outcome::Deferred);
-            }
-            #[cfg(target_os = "macos")]
-            Err(cancel::Error::Rejected(cause)) => return Err(cause),
-        };
-        Ok(match status {
-            Cancelled::Submitted => cancel::Outcome::Submitted,
-            Cancelled::Queued => cancel::Outcome::Queued,
-            Cancelled::Completed => cancel::Outcome::Completed,
-        })
+        cancel::Outcome::try_from(self.try_cancel(driver))
     }
 }

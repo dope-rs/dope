@@ -2,12 +2,15 @@ use std::{mem, net, ops, pin, time, time::Instant};
 
 use dope::{
     core::{
-        driver::{route::Identity, schedule::{app, clock}},
+        driver::{
+            route::Identity,
+            schedule::{app, clock},
+        },
         io::datagram::source::Source,
     },
     manifold::{
         client::{app::request, close, deadline},
-        network::datagram::{self, send},
+        network::datagram::{send, socket},
     },
 };
 use o3::{
@@ -215,7 +218,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         work: app::Work<'_, '_>,
         value: pool::Cursor<pool::Width<{ frames::MAX_QUERY_BYTES }>>,
         random: &mut entropy::Datagram<'_>,
-        socket: pin::Pin<&mut datagram::Socket<'d, ID, frames::Datagram, send::Sourced>>,
+        socket: pin::Pin<&mut socket::raw::State<'d, ID, frames::Datagram, send::Sourced>>,
         sources: &[Source; config::MAX_SERVERS],
     ) -> quota::Admission<Submission> {
         let inner = self.get_mut(token);

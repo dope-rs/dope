@@ -1,17 +1,36 @@
-use std::{marker, mem, ops::ControlFlow, pin, ptr};
+use dope_sys::io::reactor::event::Report;
+use std::{marker, mem, ops::ControlFlow, pin};
 
-use crate::driver::{self, schedule};
-use crate::executor;
+use crate::driver::{self, life, life::finish::Finish, schedule};
+use crate::{
+    client,
+    executor::{self, drive::clock},
+    topology::lending,
+};
 use o3::base::cell::region;
 
-mod owner;
 mod project;
 mod resume;
 
-pub use owner::Owner;
-
 /// Lifecycle storage borrowing the exact pinned provider.
-pub type Borrowed<'a, T> = Owner<pin::Pin<&'a mut T>, T>;
+#[repr(transparent)]
+pub struct Borrowed<'a, T>(pin::Pin<&'a mut T>);
+
+impl<'loan, O> Borrowed<'loan, O> {
+    pub(crate) const fn new(owner: pin::Pin<&'loan mut O>) -> Self {
+        Self(owner)
+    }
+
+    pub fn root_client<'d>(&self) -> <O::Provider as client::Provider<'d>>::Client<'loan>
+    where
+        'd: 'loan,
+        O: lending::Root<'d>,
+        O::Provider: 'loan,
+    {
+        let provider = lending::Root::provider(self.0.as_ref());
+        client::Provider::provide(client::Context::<'_, 'loan, 'd, _>::new(provider))
+    }
+}
 pub use project::Project;
 pub use resume::Resume;
 
@@ -20,8 +39,8 @@ pub use resume::Resume;
 // the pair adds no operations or cleanup awaiting dispatch between them.
 unsafe impl<'d, A, B> Resume<'d> for crate::client::Pair<'d, A, B>
 where
-    A: crate::topology::lending::Root<'d> + Resume<'d>,
-    B: crate::topology::lending::Root<'d> + Resume<'d>,
+    A: lending::Root<'d> + Resume<'d>,
+    B: lending::Root<'d> + Resume<'d>,
 {
 }
 
@@ -34,10 +53,10 @@ pub struct Bound<'app, 'd, H, T> {
     driver: marker::PhantomData<driver::Reference<'d>>,
     #[pin]
     #[app]
-    head: Borrowed<'app, H>,
+    head: pin::Pin<&'app mut H>,
     #[pin]
     #[app]
-    tail: Owner<mem::ManuallyDrop<T>, T>,
+    tail: mem::ManuallyDrop<T>,
 }
 
 impl<'app, 'd, H, T> Bound<'app, 'd, H, T> {
@@ -49,8 +68,8 @@ impl<'app, 'd, H, T> Bound<'app, 'd, H, T> {
         }
         Self {
             driver: marker::PhantomData,
-            head,
-            tail: Owner::new(mem::ManuallyDrop::new(tail)),
+            head: head.0,
+            tail: mem::ManuallyDrop::new(tail),
         }
     }
 
@@ -59,14 +78,14 @@ impl<'app, 'd, H, T> Bound<'app, 'd, H, T> {
     }
 }
 
-impl<'d, H, T> crate::topology::lending::Root<'d> for Bound<'_, 'd, H, T>
+impl<'d, H, T> lending::Root<'d> for Bound<'_, 'd, H, T>
 where
-    T: crate::topology::lending::Root<'d>,
+    T: lending::Root<'d>,
 {
     type Provider = T::Provider;
 
     fn provider(self: pin::Pin<&Self>) -> pin::Pin<&Self::Provider> {
-        crate::topology::lending::Root::provider(self.tail())
+        lending::Root::provider(Project::shared(self.project_ref().tail))
     }
 }
 
@@ -80,7 +99,7 @@ where
     fn begin(
         self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         executor::raw::Drain::begin(Project::exclusive(self.project().tail), turn, driver);
     }
@@ -96,7 +115,7 @@ where
     fn force(
         self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         executor::raw::Drain::force(Project::exclusive(self.project().tail), turn, driver);
     }
@@ -111,14 +130,15 @@ where
     /// Consume this exact native-quiesced owner; never project or finish its backing again.
     pub(crate) unsafe fn finish_tail(
         app: pin::Pin<&mut Self>,
-        install: driver::life::Install<'_, 'd>,
-        finish: &mut driver::life::finish::Finish<'_, 'd, impl crate::io::Report>,
+        install: life::Install<'_, 'd>,
+        finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
         plan: &executor::raw::Flat,
     ) -> <H as executor::raw::Layout<'d>>::ParkPlan {
         let app = app.project();
-        <Owner<mem::ManuallyDrop<T>, T> as executor::raw::App<'d>>::finish(
-            app.tail, install, finish,
-        );
+        let mut tail = app.tail;
+        T::finish(Project::exclusive(tail.as_mut()), install, finish);
+        // SAFETY: the dependent finished natively before releasing this exact storage.
+        unsafe { Project::release(tail) };
         let head = Project::shared(app.head.as_ref());
         // SAFETY: only the dependent was destroyed; the same pinned head is ready to resume.
         unsafe { <H::ParkPlan as executor::raw::Plan>::resume::<H>(head, plan) }
@@ -132,20 +152,20 @@ const _: () = {
 };
 
 /// # Safety
-/// Retire the same joined backing once, after native completion, preserving the pinned head.
+/// Finish once after native completion, preserve the pinned head, and leave outer storage release to the caller.
 pub unsafe trait Head<'d>: Sized {
     type Joined<T: executor::raw::App<'d>>: executor::raw::App<'d>;
     type Retired;
-    type Time<C: executor::drive::clock::Time>;
+    type Time<C: clock::Time>;
 
-    fn retain<C: executor::drive::clock::Time>(source: C) -> Self::Time<C>;
+    fn retain<C: clock::Time>(source: C) -> Self::Time<C>;
 
     fn join<T: executor::raw::App<'d>>(self, tail: T) -> Self::Joined<T>;
 
     unsafe fn retire<T>(
         app: pin::Pin<&mut Self::Joined<T>>,
-        install: driver::life::Install<'_, 'd>,
-        finish: &mut driver::life::finish::Finish<'_, 'd, impl crate::io::Report>,
+        install: life::Install<'_, 'd>,
+        finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
         plan: &mut <Self::Joined<T> as executor::raw::Layout<'d>>::ParkPlan,
     ) -> Self::Retired
     where
@@ -155,24 +175,23 @@ pub unsafe trait Head<'d>: Sized {
 unsafe impl<'d> Head<'d> for () {
     type Joined<T: executor::raw::App<'d>> = T;
     type Retired = ();
-    type Time<C: executor::drive::clock::Time> = ();
+    type Time<C: clock::Time> = ();
 
-    fn retain<C: executor::drive::clock::Time>(_: C) {}
+    fn retain<C: clock::Time>(_: C) {}
 
     fn join<T: executor::raw::App<'d>>(self, tail: T) -> T {
         tail
     }
 
     unsafe fn retire<T>(
-        mut app: pin::Pin<&mut T>,
-        install: driver::life::Install<'_, 'd>,
-        finish: &mut driver::life::finish::Finish<'_, 'd, impl crate::io::Report>,
+        app: pin::Pin<&mut T>,
+        install: life::Install<'_, 'd>,
+        finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
         _: &mut T::ParkPlan,
     ) where
         T: executor::raw::App<'d>,
     {
-        T::finish(app.as_mut(), install, finish);
-        unsafe { ptr::drop_in_place(app.get_unchecked_mut()) };
+        T::finish(app, install, finish);
     }
 }
 
@@ -182,9 +201,9 @@ where
 {
     type Joined<T: executor::raw::App<'d>> = Bound<'parent, 'd, H, T>;
     type Retired = H::ParkPlan;
-    type Time<C: executor::drive::clock::Time> = C;
+    type Time<C: clock::Time> = C;
 
-    fn retain<C: executor::drive::clock::Time>(source: C) -> C {
+    fn retain<C: clock::Time>(source: C) -> C {
         source
     }
 
@@ -194,8 +213,8 @@ where
 
     unsafe fn retire<T>(
         app: pin::Pin<&mut Self::Joined<T>>,
-        install: driver::life::Install<'_, 'd>,
-        finish: &mut driver::life::finish::Finish<'_, 'd, impl crate::io::Report>,
+        install: life::Install<'_, 'd>,
+        finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
         plan: &mut <Self::Joined<T> as executor::raw::Layout<'d>>::ParkPlan,
     ) -> Self::Retired
     where

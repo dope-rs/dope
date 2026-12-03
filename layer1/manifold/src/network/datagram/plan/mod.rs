@@ -1,16 +1,20 @@
+use dope_core::dope_sys::io::reactor::event::kind::Recv;
 use std::{marker, mem, num};
 
 use dope_core::driver::{
     self,
     retained::flight,
-    route::{self, Identity, kind::Recv, table},
-    settings::{self, claim, demands, errors},
+    route::{self, Identity, table},
+    settings::{self, claim, demands},
 };
 use o3::buffer;
 
 use crate::{
     app::creation,
-    network::datagram::{self, packet, send, socket::sender},
+    network::datagram::{
+        self, packet,
+        send::{self, flights, pending},
+    },
 };
 
 pub(in crate::network::datagram) mod bounds;
@@ -85,13 +89,6 @@ impl Config {
         self
     }
 
-    const fn claim(&self, claim: claim::Claim) -> claim::Claim {
-        claim
-            .files(demands::Files::only_out(demands::Outbound::fixed::<1>()))
-            .domains(self.domains())
-            .schedule(demands::Schedule::fixed::<1, 1>())
-    }
-
     pub(super) const fn domains(&self) -> settings::Domain {
         match (
             self.retained_send_bytes == 0,
@@ -121,8 +118,10 @@ impl<ID: Identity, M: send::Mode> Plan<ID, M> {
 
     /// Exact base claim for callers that extend this route's resources.
     pub const fn claim(&self) -> claim::Claim {
-        let claim = claim::Claim::new(settings::Routes::singleton::<ID>());
-        self.config.claim(claim)
+        claim::Claim::new(settings::Routes::singleton::<ID>())
+            .files(demands::Files::only_out(demands::Outbound::fixed::<1>()))
+            .domains(self.config.domains())
+            .schedule(demands::Schedule::fixed::<1, 1>())
     }
 
     pub fn prepare<'d, B: buffer::raw::Source>(
@@ -145,28 +144,21 @@ impl<ID: Identity, M: send::Mode> Plan<ID, M> {
         let budget = datagram::Prepared::<ID, B, M>::budget(config.retained_send_bytes, driver)?;
         let retain =
             packet::Retainer::new(datagram::Prepared::<ID, B, M>::budget(retained, driver)?);
-        let sender = sender::Sender::try_new(
-            config.pending_sends,
-            budget,
-            config.in_flight_sends,
-            driver.receive().buffer_len().widen(),
-            driver.driver_ref().targets(),
-        )
-        .map_err(creation::Error::Allocation)?;
+        let bytes = driver.receive().buffer_len().widen();
+        let space = driver.driver_ref().targets();
+        let pending = pending::Pending::try_new(config.pending_sends.into_table(), budget)
+            .map_err(creation::Error::Allocation)?;
         let send = flight::Need::new(flight::Capacity::table(config.in_flight_sends.into_table()))
-            .with_tail::<send::flights::Backing<'d, B, M>>();
+            .with_tail::<flights::Backing<'d, B, M>>();
         let recv = flight::Need::<<ID as route::Materialize<Recv>>::With>::new(receive);
         Ok(datagram::Prepared {
-            sender,
+            pending,
+            capacity: config.in_flight_sends.into_table(),
+            bytes,
+            space,
             flights: recv.pair(send),
             retention: retain,
         })
-    }
-}
-
-impl<ID: Identity, M: send::Mode> settings::Resource for Plan<ID, M> {
-    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        needs.include(self.claim())
     }
 }
 

@@ -94,8 +94,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         self: Pin<&'scope mut Self>,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<Self::Connection> {
-        Some(())
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok(())
     }
 
     fn established<'scope>(
@@ -158,22 +158,10 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         self.get_mut().accepted.push((to, bytes, shape));
     }
 
-    fn settled_queued(
+    fn settled(
         self: Pin<&mut Self>,
         _: id::Domain<id::Driver<'d>, ID>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<ID>,
-        to: SocketAddr,
-        outcome: &send::Outcome,
-        payload: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-        self.get_mut().settle(to, outcome, payload);
-    }
-
-    fn settled_flight(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, ID>,
-        _: <id::Driver<'d> as id::Temporal>::Flight<ID>,
+        _: <id::Driver<'d> as id::Temporal>::Owner<ID>,
         to: SocketAddr,
         outcome: &send::Outcome,
         payload: &[u8],
@@ -271,7 +259,7 @@ impl Pair<'_, '_, '_> {
         ),
         finish: impl for<'error> FnOnce(
             Result<
-                Result<session::Result<Result<(), Error>>, Error>,
+                Result<Result<Result<(), Error>, session::Error<Result<(), Error>>>, Error>,
                 creation::Cause<'error, &'error Infallible>,
             >,
         ) -> Result<(), Error>,
@@ -315,7 +303,7 @@ impl Pair<'_, '_, '_> {
                             if let Some((mut peers, step)) = turn.step() {
                                 let handle = peers
                                     .client
-                                    .connect_with(
+                                    .connect(
                                         step.now(),
                                         remote,
                                         &auth,

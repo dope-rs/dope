@@ -126,7 +126,7 @@ impl Span {
         // SAFETY: the retained owner admits the range, and Len bounds the
         // resulting CID by CAPACITY without another dynamic admission.
         let proof = unsafe { Input::new(input.get_unchecked(self.range())) };
-        Ref(bytes::Prefix::from_raw(proof))
+        Ref(proof.into_prefix())
     }
 }
 

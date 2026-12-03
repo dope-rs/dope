@@ -11,10 +11,9 @@ pub mod packet;
 pub mod plan;
 mod prepared;
 pub mod send;
-mod socket;
+pub mod socket;
 
 pub use prepared::Prepared;
-pub use socket::{Drain, Receive, Socket, Step};
 pub const GSO_LIMITS: Option<datagram::GsoLimits> = datagram::GSO_LIMITS;
 
 pub enum Source<'g> {

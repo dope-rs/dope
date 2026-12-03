@@ -24,7 +24,7 @@ use dope_sys::{
 use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
 use crate::{
-    Kqueue,
+    Backend,
     output::{Data, Kind, Pending, Retry, State},
     store::table::Files,
 };
@@ -106,7 +106,7 @@ where
             ControlFlow::Continue(file) => file,
             ControlFlow::Break(()) => return,
         };
-        let errno = match addr.try_connect::<Kqueue, Errno>(socket) {
+        let errno = match addr.try_connect::<Backend, Errno>(socket) {
             Ok(()) => {
                 vacant.push(E::connected(key, C::connected(Ok(()))));
                 return;
@@ -132,7 +132,7 @@ where
         vacant: impl Vacancy<Event = E>,
     ) {
         let result = match self.files.borrow(slot) {
-            Some(file) => Kqueue::shutdown(file, socket::How::WRITE),
+            Some(file) => Backend::shutdown(file, socket::How::WRITE),
             None => Err(Errno::BAD_DESCRIPTOR),
         };
         let result = result.map(|()| bounded::raw::U32::<0, { MAX as u32 }>::exact::<0>().into());

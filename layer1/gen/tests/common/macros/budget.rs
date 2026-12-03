@@ -1,3 +1,4 @@
+use engine::core::dope_sys::io::reactor::event::Report;
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -7,8 +8,8 @@ use std::{
 };
 
 use engine::core::{
-    driver::{self, route::Identity, schedule, settings},
-    executor, io,
+    driver::{life, route::Identity, schedule, settings},
+    executor,
 };
 
 pub struct Budget<ID: Identity> {
@@ -32,7 +33,7 @@ unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Budget<ID> {
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        _: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {

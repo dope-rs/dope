@@ -20,10 +20,10 @@ use crate::{
 };
 
 #[derive(Debug)]
-pub(crate) struct File<N>(flight::raw::Echo, marker::PhantomData<N>);
+pub(crate) struct File<N>(flight::Echo, marker::PhantomData<N>);
 
 impl<N> File<N> {
-    pub(crate) const fn new(key: flight::raw::Echo) -> Self {
+    pub(crate) const fn new(key: flight::Echo) -> Self {
         Self(key, marker::PhantomData)
     }
 }

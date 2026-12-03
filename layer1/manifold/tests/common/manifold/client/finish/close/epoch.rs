@@ -1,8 +1,6 @@
 use std::{convert::Infallible, rc::Rc};
 
-use dope_core::{
-    driver::{self, route::KeyTag, schedule::ready},
-};
+use dope_core::driver::{self, route::KeyTag, schedule::ready};
 use dope_manifold::{
     app::receive,
     client::{
@@ -10,21 +8,24 @@ use dope_manifold::{
         attempt,
         close::{self, LocalOrigin, Reason},
         conn,
+        open::Exhaustion,
         session::{self, response::work},
     },
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
 };
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{
     base::cell::region,
     buffer::{resident, storage::Shared},
+    mem::slot,
 };
 
 use crate::common::{
     contract::codec,
     manifold::client::{
+        self,
+        Error::Finish,
         Report,
-        error::{self, Error::Finish},
         finish::{Error, shutdown::CONNECTIONS},
     },
 };
@@ -78,7 +79,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Application<'w, 
 
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Shared>,
+        payload: slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -95,7 +96,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Application<'w, 
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(client::Error::Receive(error));
     }
 
     fn quarantine(
@@ -184,7 +185,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Failed<'w, 'd, W
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -194,10 +195,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Exhausted<'w, 'd
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: dope_manifold::client::open::Exhaustion,
+        cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }
 

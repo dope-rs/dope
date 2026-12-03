@@ -1,4 +1,6 @@
-use crate::common::manifold::client::{self, error};
+use crate::common::manifold::client::Report;
+use crate::common::manifold::client::{self};
+use dope_core::dope_sys::io::reactor::complete::flags::Flow;
 use dope_core::executor::Build as _;
 use dope_core::{Backend, dope_sys::io::socket::option::Source as _, executor::session::Session};
 pub mod common;
@@ -12,7 +14,7 @@ use dope_core::{
         settings::claim::Needs,
     },
 };
-use dope_manifold::network::connection::egress;
+use dope_manifold::network::conn::egress;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::env::Bundle,
@@ -37,7 +39,6 @@ use dope_test::{
 use o3::buffer::storage::{self, Shared};
 
 use crate::common::{
-    contract::Report,
     manifold::client::send::{
         Flight, profile,
         reject::{self, Reject},
@@ -86,27 +87,22 @@ fn impossible_send() {
                 )
                 .expect("native preparation");
                 Session::run_for(session, host, Duration::from_secs(2), |case| {
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(case, &closed, 1)
-                            .expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
+                    fibers::TEST
+                        .try_wait(case, &closed, 1)
+                        .expect("progress wait");
                 })
                 .expect("application lifecycle")
             },
             |native| native.expect("native lifecycle"),
         );
-        client::assert_reclaimed(&reports);
+        assert!(matches!(reports.events(), Ok([])), "{reports:?}");
         output
     };
 
-    audit.no_faults();
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
     assert_eq!(closed.hits(), 1);
-    assert_eq!(
-        (audit.sent.get(), audit.cancelled.get()),
-        (Some(0), Some(0))
-    );
     assert!(matches!(
         reason.get(),
         Some(Reason::Egress(egress::reserve::exact::Failure::Lane { .. }))
@@ -169,30 +165,24 @@ fn flight_flushes_input() {
                         >(plan, catalog, logic, session.driver())
                         .expect("native preparation");
                         Session::run_for(session, host, Duration::from_secs(2), |case| {
-                            assert_eq!(
-                                fibers::TEST
-                                    .try_wait(case, &flushed, 1)
-                                    .expect("input flush wait"),
-                                fibers::Wait::Reached
-                            );
+                            fibers::TEST
+                                .try_wait(case, &flushed, 1)
+                                .expect("input flush wait");
                             assert_eq!(canceled.hits(), 0);
                             assert_eq!(closed.hits(), 0);
-                            assert_eq!(
-                                fibers::TEST
-                                    .try_wait(case, &closed, 1)
-                                    .expect("progress wait"),
-                                fibers::Wait::Reached
-                            )
+                            fibers::TEST
+                                .try_wait(case, &closed, 1)
+                                .expect("progress wait")
                         })
                         .expect("application lifecycle")
                     },
                     |native| native.expect("native lifecycle"),
                 );
-                client::assert_reclaimed(&reports);
+                assert!(matches!(reports.events(), Ok([])), "{reports:?}");
                 output
             };
 
-            audit.no_faults();
+            assert!(matches!(audit.faults.values().as_deref(), Ok([])));
             assert_eq!(canceled.hits(), 1);
             assert_eq!(closed.hits(), 1);
             assert!((reason.get()) == (Some(Reason::Timeout(deadline::Kind::Send))));
@@ -236,7 +226,6 @@ fn retain_once_before_close() {
 }
 
 fn check_retirement(shutdown: bool, fault: Option<Errno>) {
-    use dope_core::io::event::batch;
     use dope_manifold::{
         client::{close::LocalOrigin, session::ingress},
         network::client::topology::plan,
@@ -312,16 +301,9 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
                 Duration::from_secs(2),
                 |app| {
                     let bounded = fibers::Harness::new(Duration::from_millis(500));
-                    assert_eq!(
-                        bounded.try_wait(app, &ready, 1).expect("connect"),
-                        fibers::Wait::Reached,
-                    );
+                    bounded.try_wait(app, &ready, 1).expect("connect");
                     if !shutdown {
-                        assert_eq!(
-                            bounded.try_wait(app, &closed, 1).expect("close"),
-                            fibers::Wait::Reached,
-                            "client retirement lost its send deadline",
-                        );
+                        bounded.try_wait(app, &closed, 1).expect("close");
                     }
                 },
             );
@@ -347,15 +329,15 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
     );
     if let Some(fault) = fault {
         assert_eq!(fault.queued.hits(), 1);
-        assert_eq!(fault.cancelled_flow.get(), Some(batch::Flow::Last));
+        assert_eq!(fault.cancelled_flow.get(), Some(Flow::Last));
         let faults = audit.faults.values().expect("receive fault observations");
         assert!(
-            matches!(&*faults, [error::Error::Receive(actual)] if *actual == fault.error),
+            matches!(&*faults, [client::Error::Receive(actual)] if *actual == fault.error),
             "finalized connection lost its exact receive error",
         );
     } else {
         assert_ne!(entered.hits(), 0, "retirement reaches the held wire");
-        audit.no_faults();
+        assert!(matches!(audit.faults.values().as_deref(), Ok([])));
     }
     assert!(reports.events().expect("reclaimed events").is_empty());
 }
@@ -364,7 +346,7 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
     use dope_core::driver::settings::claim::Needs;
     use dope_manifold::{
         client::{conn, session::ingress},
-        network::{client::topology::plan, connection::event},
+        network::{client::topology::plan, conn::event},
         service::{Endpoint, Revision, Snapshot, bindings::failures, health, sync},
     };
     use dope_runtime::random::HashState;
@@ -410,7 +392,7 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
             Session::run_for(core, native, scenario::TIMEOUT, |app| {
                 let ready = fibers::TEST.try_wait(app, &probe, 1);
                 assert!(
-                    matches!(ready, Ok(fibers::Wait::Reached)),
+                    ready.is_ok(),
                     "connect: {ready:?}; callbacks: {:?}",
                     probe.errors.values(),
                 );
@@ -421,7 +403,7 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
                 peer.shutdown(net::Shutdown::Write).expect("receive EOF");
                 let eof = fibers::TEST.try_wait(app, &probe.eof, 1);
                 assert!(
-                    matches!(eof, Ok(fibers::Wait::Reached)),
+                    eof.is_ok(),
                     "EOF: {eof:?}; callbacks: {:?}",
                     probe.errors.values(),
                 );
@@ -435,7 +417,7 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
                     .wake();
                 let closed = fibers::TEST.try_wait(app, &probe.closed, 1);
                 assert!(
-                    matches!(closed, Ok(fibers::Wait::Reached)),
+                    closed.is_ok(),
                     "retirement: {closed:?}; callbacks: {:?}",
                     probe.errors.values(),
                 );

@@ -1,12 +1,16 @@
+use dope_sys::{io::reactor::event, table::Slots as _};
 use std::task::Poll;
 
-use dope_sys::Budget as _;
+use dope_sys::{
+    Budget as _,
+    table::{self, reclaim::Queue as _},
+};
 use state::lanes;
 
 use crate::{
-    driver,
+    Reported, driver,
     driver::{life::Lifecycle, route::queues, schedule::state},
-    io::{self, fd::domain::retire},
+    io::fd::domain::retire,
 };
 
 pub(crate) enum Lane {}
@@ -27,7 +31,7 @@ pub(in crate::driver) struct Drain<'a, 'd, Report> {
     cursor: Cursor,
 }
 
-impl<'a, 'd, Report: io::Report> Drain<'a, 'd, Report> {
+impl<'a, 'd, Report: event::Report<Event = Reported>> Drain<'a, 'd, Report> {
     pub(in crate::driver) fn reclaim(
         ctx: &'a mut Lifecycle<'d, Report>,
         budget: &mut lanes::Budget<'_, 'd, Lane>,
@@ -70,7 +74,10 @@ impl<'a, 'd, Report: io::Report> Drain<'a, 'd, Report> {
         };
         let ctx = &mut *self.context;
         match record {
-            Record::Descriptor(pending) => pending.submit(ctx),
+            Record::Descriptor(pending) => {
+                let view = ctx.local.driver.descriptors().retirement();
+                table::Retire::submit(&mut *ctx.local.backend, pending, view, &mut *ctx.report)
+            }
             Record::Route(id) => {
                 ctx.context().storage().release(id);
                 Poll::Ready(())

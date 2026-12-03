@@ -3,8 +3,6 @@ use dope_core::driver::{life::creation::Cause, settings::errors::Claim};
 use dope_test::reclaim::Reports;
 pub mod common;
 
-use common::manifold::listener::reached;
-
 use std::{
     net::Shutdown,
     rc::Rc,
@@ -16,7 +14,7 @@ use common::{
     scenario::case::{Failure, Listener},
 };
 use dope_core::io::socket::option;
-use dope_manifold::network::connection::egress::NonEmpty;
+use dope_manifold::network::conn::egress::NonEmpty;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::{env::Bundle, receive},
@@ -81,11 +79,7 @@ fn send_replays_receive() {
                     peer.set_nodelay(true).expect("peer nodelay");
                     peer.write_wait(Some(GUARD)).expect("peer write timeout");
                     peer.write_all(b"A").expect("first input");
-                    reached(
-                        fibers::TEST.try_wait(case, &first, 1),
-                        first.hits(),
-                        1,
-                    );
+                    fibers::TEST.try_wait(case, &first, 1).expect("drive progress");
                     peer.write_all(b"B").expect("second input");
                     peer.shutdown(Shutdown::Write).expect("peer half-close");
                     fibers::TEST
@@ -119,16 +113,8 @@ fn send_replays_receive() {
                         }
                     }
                     assert_eq!(received, BODY_LEN);
-                    reached(
-                        fibers::TEST.try_wait(case, &second, 1),
-                        second.hits(),
-                        1,
-                    );
-                    reached(
-                        fibers::TEST.try_wait(case, &closed, 1),
-                        closed.hits(),
-                        1,
-                    );
+                    fibers::TEST.try_wait(case, &second, 1).expect("drive progress");
+                    fibers::TEST.try_wait(case, &closed, 1).expect("drive progress");
                 },
                 |native| native.expect("native lifecycle").expect("application lifecycle"),
             )
@@ -220,33 +206,21 @@ fn receive_gated<const DRAIN: bool>(
             peer.set_nodelay(true).expect("peer nodelay");
             peer.write_wait(Some(GUARD)).expect("peer write timeout");
             peer.write_all(b"A").expect("first input");
-            reached(
-                fibers::TEST.try_wait(case, &first, 1),
-                first.hits(),
-                1,
-            );
+            fibers::TEST.try_wait(case, &first, 1).expect("drive progress");
             peer.write_all(b"B").expect("second input");
-            reached(
-                fibers::TEST.try_wait(case, &prefix, 1),
-                prefix.hits(),
-                1,
-            );
+            fibers::TEST.try_wait(case, &prefix, 1).expect("drive progress");
             fibers::TEST
                 .try_pause(case, Duration::from_millis(100))
                 .expect("drive pause");
             if !gate {
-                reached(
-                    fibers::TEST.try_wait(case, &second, 1),
-                    second.hits(),
-                    1,
-                );
+                fibers::TEST.try_wait(case, &second, 1).expect("drive progress");
             }
             assert_eq!(
                 &*seen.values().expect("gated observations"),
                 &if gate {
-                    vec![b"A".to_vec()]
+                    vec![Ok(b"A".to_vec())]
                 } else {
-                    vec![b"A".to_vec(), b"B".to_vec()]
+                    vec![Ok(b"A".to_vec()), Ok(b"B".to_vec())]
                 }
             );
             assert_eq!(drain.hits(), 0, "prefix progress forged a drain proof");
@@ -273,27 +247,15 @@ fn receive_gated<const DRAIN: bool>(
                 }
             }
             assert_eq!(received, BODY_LEN);
-            reached(
-                fibers::TEST.try_wait(case, &drain, 1),
-                drain.hits(),
-                1,
-            );
-            reached(
-                fibers::TEST.try_wait(case, &second, 1),
-                second.hits(),
-                1,
-            );
-            reached(
-                fibers::TEST.try_wait(case, &closed, 1),
-                closed.hits(),
-                1,
-            );
+            fibers::TEST.try_wait(case, &drain, 1).expect("drive progress");
+            fibers::TEST.try_wait(case, &second, 1).expect("drive progress");
+            fibers::TEST.try_wait(case, &closed, 1).expect("drive progress");
             assert_eq!(
                 &*seen.values().expect("gated observations"),
                 &if gate {
-                    vec![b"A".to_vec(), b"A".to_vec(), b"B".to_vec()]
+                    vec![Ok(b"A".to_vec()), Ok(b"A".to_vec()), Ok(b"B".to_vec())]
                 } else {
-                    vec![b"A".to_vec(), b"B".to_vec()]
+                    vec![Ok(b"A".to_vec()), Ok(b"B".to_vec())]
                 }
             );
         },
@@ -342,21 +304,13 @@ fn reservation_tracks_send() {
                 peer.set_nodelay(true).expect("peer nodelay");
                 peer.write_wait(Some(GUARD)).expect("peer write timeout");
                 peer.write_all(b"A").expect("first input");
-                reached(
-                    fibers::TEST.try_wait(case, &first, 1),
-                    first.hits(),
-                    1,
-                );
+                fibers::TEST.try_wait(case, &first, 1).expect("drive progress");
                 assert_eq!(&*written.values().expect("write result"), &[true]);
                 fibers::TEST
                     .try_pause(case, Duration::from_millis(100))
                     .expect("drive blocked send");
                 peer.write_all(b"B").expect("second input");
-                reached(
-                    fibers::TEST.try_wait(case, &second, 1),
-                    second.hits(),
-                    1,
-                );
+                fibers::TEST.try_wait(case, &second, 1).expect("drive progress");
                 assert_eq!(
                     &*reserves.values().expect("receive reservations"),
                     &[true, false],
@@ -386,11 +340,7 @@ fn reservation_tracks_send() {
                         }
                     }
                 }
-                reached(
-                    fibers::TEST.try_wait(case, &sent, 1),
-                    sent.hits(),
-                    1,
-                );
+                fibers::TEST.try_wait(case, &sent, 1).expect("drive progress");
                 assert_eq!(
                     &*released.values().expect("send release"),
                     &[true],
@@ -399,11 +349,7 @@ fn reservation_tracks_send() {
                 peer.nonblock(false);
                 peer.write_all(b"C").expect("completed input");
                 peer.shutdown(Shutdown::Write).expect("peer half-close");
-                reached(
-                    fibers::TEST.try_wait(case, &closed, 1),
-                    closed.hits(),
-                    1,
-                );
+                fibers::TEST.try_wait(case, &closed, 1).expect("drive progress");
                 peer.nonblock(true);
                 let started = Instant::now();
                 loop {

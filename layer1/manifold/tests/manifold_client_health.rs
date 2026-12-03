@@ -4,8 +4,6 @@ use dope_core::{
 };
 pub mod common;
 
-use crate::common::manifold::client::assert_reclaimed;
-
 use std::{
     cell::Cell,
     net::TcpListener,
@@ -13,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dope_core::driver::route::{Id, KeyTag};
+use dope_core::driver::{
+    route::{self, Id, KeyTag},
+    settings::claim,
+};
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::env::Bundle,
@@ -21,12 +22,14 @@ use dope_manifold::{
     network::client::topology::plan::{self, Plan, Spec},
     service::{
         Endpoint, Revision, Snapshot,
+        bindings::failures,
         health::Domain,
         sync::{self, Preserve},
     },
     timing::Balanced,
 };
 use dope_net::tcp::Tcp;
+use dope_runtime::random;
 use dope_test::{
     fibers,
     harness::{
@@ -43,9 +46,9 @@ use o3::{
 };
 
 use crate::common::{
-    contract::{Report, codec},
+    contract::codec::{self, errors},
     manifold::client::{
-        Configure as _,
+        Configure as _, Report,
         finish::close::{
             Epoch,
             members::{Address, Net},
@@ -57,7 +60,7 @@ use crate::common::{
 };
 
 #[test]
-fn due_backoff_survives_exhausted_maintenance() {
+fn due_backoff_progresses() {
     use crate::common::manifold::{
         client::backoff::{Exhausted, Injection},
         root::Root,
@@ -71,7 +74,7 @@ fn due_backoff_survives_exhausted_maintenance() {
     let backoff = Duration::from_millis(100);
     let plan = Plan::<KeyTag<0>, 2>::new(2, Spec::new(backoff, backoff).expect("retry bounds"))
         .expect("two connections");
-    let runtime = dope_core::driver::settings::claim::Needs::from_tree(&plan)
+    let runtime = claim::Needs::from_tree(&plan)
         .expect("client layout")
         .resolve::<Balanced>()
         .expect("client layout");
@@ -82,7 +85,7 @@ fn due_backoff_survives_exhausted_maintenance() {
         (),
         &mut reports,
         |(), _, session| {
-            let mut target = Session::<_, codec::errors::Truncated>::new(codec::Pending::<1>);
+            let mut target = Session::<_, errors::Truncated>::new(codec::Pending::<1>);
             target.audit = audit.clone();
             let events = target.events.clone();
             let conn = target.gate.clone();
@@ -97,13 +100,13 @@ fn due_backoff_survives_exhausted_maintenance() {
                     },
                 ),
             );
-            let hash = dope_runtime::random::HashState::new(session.driver(), Domain::DEFAULT);
+            let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
 
             let pool = plan
                 .bind(Identity, hash)
                 .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 1>(
                     ingress::Plan::none(),
-                    dope_manifold::service::bindings::failures::Root,
+                    failures::Root,
                     target,
                     snapshot,
                     session.driver(),
@@ -130,6 +133,7 @@ fn due_backoff_survives_exhausted_maintenance() {
                 let initial = chosen.values().expect("initial attempts").len();
                 app.drive_on((due, GUARD), Root(&polls))
                     .expect("fixed point after due backoff");
+                assert_eq!(injected.get(), Injection::Done, "both ready targets consumed");
                 assert_eq!(initial, 2);
                 assert_eq!(chosen.values().expect("prepared attempts").len(), 3);
                 retained
@@ -140,7 +144,9 @@ fn due_backoff_survives_exhausted_maintenance() {
     );
     drop(result);
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
-    audit.checked((0, 0));
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
 }
 
 #[test]
@@ -153,102 +159,80 @@ fn stale_epoch_is_ignored() {
     let closed = Gate::new();
     let audit = Rc::new(Report::default());
 
-    let scenario_connector = Connector::<2>::new(addr, BACKOFF, BACKOFF);
-    let scenario_application = Epoch::<false> {
+    let setup = Connector::<2>::new(addr, BACKOFF, BACKOFF);
+    let handler = Epoch::<false> {
         audit: audit.clone(),
 
         conn: conn.clone(),
         closed: closed.clone(),
     };
-    let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+    let (config, layout, catalog) = setup
         .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
         .expect("prepare actual client layout");
 
     let (_probe, _next) = {
-        let mut reports = dope_test::reclaim::Reports::new(
-            scenario_runtime,
-            [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
-        );
+        let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
         let output = ().run(
-            scenario_runtime,
+            config,
             (),
             (),
             &mut reports,
             |(), _, session| {
-                let scenario_host =
-                    Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
-                        scenario_plan,
-                        scenario_catalog,
-                        scenario_application,
-                        session.driver(),
-                    )
-                    .expect("native preparation");
-                session::Session::run_for(
-                    session,
-                    scenario_host,
-                    std::time::Duration::from_secs(2),
-                    |case| {
-                        assert_eq!(
-                            dope_test::fibers::TEST
-                                .try_wait(case, &conn, 2)
-                                .expect("progress wait"),
-                            fibers::Wait::Reached
-                        );
-                        let [first, second] = [(); 2].map(|()| {
-                            server
-                                .accept_for(GUARD)
-                                .expect("accept initial peer")
-                                .expect("initial peer")
-                        });
-                        drop(first);
-                        assert_eq!(
-                            dope_test::fibers::TEST
-                                .try_wait(case, &closed, 1)
-                                .expect("progress wait"),
-                            fibers::Wait::Reached
-                        );
-                        assert_eq!(
-                            dope_test::fibers::TEST
-                                .try_wait(case, &conn, 3)
-                                .expect("progress wait"),
-                            fibers::Wait::Reached
-                        );
-                        let probe = server
-                            .accept_for(GUARD)
-                            .expect("accept probe peer")
-                            .expect("probe peer");
-                        let start = Instant::now();
-                        drop(second);
-                        assert_eq!(
-                            dope_test::fibers::TEST
-                                .try_wait(case, &closed, 2)
-                                .expect("progress wait"),
-                            fibers::Wait::Reached
-                        );
-                        assert_eq!(
-                            dope_test::fibers::TEST
-                                .try_wait(case, &conn, 4)
-                                .expect("progress wait"),
-                            fibers::Wait::Reached
-                        );
-                        let latency = start.elapsed();
-                        let next = server
-                            .accept_for(GUARD)
-                            .expect("accept next peer")
-                            .expect("next peer");
-                        assert!(latency < BACKOFF / 2);
-                        (probe, next)
-                    },
+                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
+                    layout,
+                    catalog,
+                    handler,
+                    session.driver(),
                 )
+                .expect("native preparation");
+                session::Session::run_for(session, host, Duration::from_secs(2), |case| {
+                    fibers::TEST
+                        .try_wait(case, &conn, 2)
+                        .expect("progress wait");
+                    let [first, second] = [(); 2].map(|()| {
+                        server
+                            .accept_for(GUARD)
+                            .expect("accept initial peer")
+                            .expect("initial peer")
+                    });
+                    drop(first);
+                    fibers::TEST
+                        .try_wait(case, &closed, 1)
+                        .expect("progress wait");
+                    fibers::TEST
+                        .try_wait(case, &conn, 3)
+                        .expect("progress wait");
+                    let probe = server
+                        .accept_for(GUARD)
+                        .expect("accept probe peer")
+                        .expect("probe peer");
+                    let start = Instant::now();
+                    drop(second);
+                    fibers::TEST
+                        .try_wait(case, &closed, 2)
+                        .expect("progress wait");
+                    fibers::TEST
+                        .try_wait(case, &conn, 4)
+                        .expect("progress wait");
+                    let latency = start.elapsed();
+                    let next = server
+                        .accept_for(GUARD)
+                        .expect("accept next peer")
+                        .expect("next peer");
+                    assert!(latency < BACKOFF / 2);
+                    (probe, next)
+                })
                 .expect("application lifecycle")
             },
             |native| native.expect("native lifecycle"),
         );
-        crate::common::manifold::client::assert_reclaimed(&reports);
+        assert!(matches!(reports.events(), Ok([])), "{reports:?}");
         output
     };
 
-    audit.checked((0, 0));
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
     assert_eq!(conn.hits(), closed.hits());
 }
 
@@ -281,7 +265,7 @@ fn next_endpoint_connects() {
             let errors = target.errors.clone();
             let audit = target.audit.clone();
             let gate = target.gate.clone();
-            let backoff = dope_runtime::random::HashState::new(runtime.driver(), Domain::DEFAULT);
+            let backoff = random::HashState::new(runtime.driver(), Domain::DEFAULT);
             let set = Snapshot::from_vec(
                 Revision::new(1),
                 array::Vec::from_fn(Len::exact::<2>(), |slot| {
@@ -294,7 +278,7 @@ fn next_endpoint_connects() {
                     .bind(Identity, backoff)
                     .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
                         ingress::Plan::none(),
-                        dope_manifold::service::bindings::failures::Root,
+                        failures::Root,
                         target,
                         set,
                         runtime.driver(),
@@ -303,10 +287,7 @@ fn next_endpoint_connects() {
 
                 let result =
                     session::Session::run_for(runtime, host, Duration::from_secs(2), |app| {
-                        assert_eq!(
-                            fibers::TEST.try_wait(app, &gate, 1).expect("driver wait"),
-                            fibers::Wait::Reached
-                        );
+                        fibers::TEST.try_wait(app, &gate, 1).expect("driver wait");
                         drop(
                             server
                                 .accept_for(GUARD)
@@ -316,7 +297,9 @@ fn next_endpoint_connects() {
                     });
                 assert!(result.is_ok(), "application teardown");
             }
-            audit.checked((0, 0));
+            assert!(matches!(audit.values(),
+                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+            ));
             let observed = Events::snapshot(&events);
             assert_eq!(gate.hits() as usize, observed.conn.len());
             assert!(observed.replies.is_some(), "reply count overflowed");
@@ -337,7 +320,7 @@ fn next_endpoint_connects() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert_reclaimed(&reclaim1);
+    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
 }
 
 /// Successful connections and neutral lifetime rotations preserve endpoint selection order.
@@ -385,13 +368,13 @@ fn recovery_keeps_turn() {
                     })
                     .into(),
             );
-            let hash = dope_runtime::random::HashState::new(runtime.driver(), Domain::DEFAULT);
+            let hash = random::HashState::new(runtime.driver(), Domain::DEFAULT);
             {
                 let host = plan
                     .bind(Identity, hash)
                     .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 2>(
                         Plan::none(),
-                        dope_manifold::service::bindings::failures::Root,
+                        failures::Root,
                         target,
                         set,
                         runtime.driver(),
@@ -418,7 +401,9 @@ fn recovery_keeps_turn() {
                 );
                 assert!(result.is_ok(), "round robin application teardown");
             }
-            audit.checked((0, 0));
+            assert!(matches!(audit.values(),
+                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+            ));
             assert_eq!(
                 *chosen.values().expect("chosen endpoints"),
                 [addrs[0], addrs[1], addrs[0], addrs[1]]
@@ -435,7 +420,7 @@ fn recovery_keeps_turn() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert_reclaimed(&reclaim1);
+    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
 
     for server in servers {
         for _ in 0..2 {

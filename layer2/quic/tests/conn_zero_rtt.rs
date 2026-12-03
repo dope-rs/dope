@@ -1,21 +1,22 @@
 pub mod common;
 
 use common::{
+    retry::{BIND, ENDPOINT, Events},
     recovery,
     runtime::relay,
     suite::peers::{
         self, Authority,
-        packet::{self, Error as PeerError, Session, params},
+        packet::{self, Session, params},
     },
 };
 use dope::{
     core::{
         driver::{
-            life::domain,
-            route::Id,
+            route,
             settings::{self, claim::Needs},
         },
         executor::{
+            Build as _,
             drive::clock::{Bound, Span},
             session,
         },
@@ -32,19 +33,23 @@ use dope_quic::{
     errors::Code,
     proto::{early::ReplayCap, param},
     runtime::{
-        endpoint::{self, owner},
+        endpoint::{self, config::Config, owner::pool},
         receive,
     },
-    wire::{frame, packet::cid, stream::Id as StreamId, varint::VarInt},
+    wire::{frame::{self, decode::Cursor}, packet::cid, stream::Id, varint::VarInt},
 };
 use dope_test::{
     alloc::Tracker,
-    harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT},
+    harness::{
+        peer::{Error, udp::Socket},
+        scenario::TIMEOUT,
+    },
 };
 use o3::buffer::write::Sink as _;
 use rustls::{
     client::{ClientSessionMemoryCache, ClientSessionStore as _, Resumption},
     pki_types::ServerName,
+    quic,
 };
 use std::{net::Ipv4Addr, num::NonZero, sync::Arc, time::Duration};
 
@@ -52,11 +57,13 @@ use std::{net::Ipv4Addr, num::NonZero, sync::Arc, time::Duration};
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn early_streams_replay_and_ticket_loss() {
+fn early_replay_and_tickets() {
+    use dope_tls::config::raw::Identity;
+
     let warm = Authority::params().expect("original warm client parameters");
 
-    let ticket_cache = Arc::new(ClientSessionMemoryCache::new(16));
-    for (limit, close_code, original, local, frames, expected, counts, disable, foreign, cache) in [
+    let tickets = Arc::new(ClientSessionMemoryCache::new(16));
+    for (limit, close, original, local, frames, expected, counts, disable, foreign, cache) in [
         (
             Some(1024),
             None,
@@ -170,7 +177,7 @@ fn early_streams_replay_and_ticket_loss() {
             &[0][..],
             false,
             false,
-            Some(&ticket_cache),
+            Some(&tickets),
         ),
         (
             None,
@@ -200,12 +207,12 @@ fn early_streams_replay_and_ticket_loss() {
             params.try_build().expect("advertised receive credit")
         });
         let defaults = Options::default();
-        let (client, authority) = if let Some(cache) = cache {
+        let (client, auth) = if let Some(cache) = cache {
             let (signing, pin) = common::peer::raw(0x39).expect("original ticket identity");
             let mut server = signing.server().expect("ticket server configuration");
             server.send_tls13_tickets = 1;
             let mut client =
-                dope_tls::config::raw::Identity::client(pin).expect("ticket client configuration");
+                Identity::client(pin).expect("ticket client configuration");
             client.resumption = Resumption::store(Arc::<ClientSessionMemoryCache>::clone(cache));
             (
                 Arc::new(client),
@@ -220,13 +227,13 @@ fn early_streams_replay_and_ticket_loss() {
                 .local_uni(3)
                 .try_build()
                 .expect("three local slots per direction");
-            let authority = accept::Authority::with_early(
+            let auth = accept::Authority::with_early(
                 server,
                 options,
                 ReplayCap::new(8).expect("session capacity"),
             )
             .expect("server authority");
-            (Arc::new(client), authority)
+            (Arc::new(client), auth)
         } else {
             let Authority { server, client } =
                 Authority::try_default().expect("original identity authority");
@@ -237,7 +244,7 @@ fn early_streams_replay_and_ticket_loss() {
         } else {
             limited.as_ref().unwrap_or(&warm)
         };
-        let pool = servers::Pool::<0>::new(authority, NonZero::<usize>::MIN);
+        let pool = servers::Pool::<0>::new(auth, NonZero::<usize>::MIN);
         let foreign = if foreign {
             Some(servers::Pool::<0>::new(
                 Authority::try_default()
@@ -248,12 +255,12 @@ fn early_streams_replay_and_ticket_loss() {
         } else {
             None
         };
-        for &resumed in if cache.is_some() || close_code.is_some() {
+        for &resumed in if cache.is_some() || close.is_some() {
             &[false][..]
         } else {
             &[false, true][..]
         } {
-            let (original, local) = if resumed || close_code.is_some() {
+            let (original, local) = if resumed || close.is_some() {
                 (original, local)
             } else {
                 let id = if cache.is_some() {
@@ -293,22 +300,22 @@ fn early_streams_replay_and_ticket_loss() {
             } else {
                 None
             };
-            for &early_len in if resumed { counts } else { &[0] } {
-                let plan = endpoint::Plan::<0, receive::Adaptive>::new(common::retry::ENDPOINT)
+            for &earlylen in if resumed { counts } else { &[0] } {
+                let plan = endpoint::Plan::<0, receive::Adaptive>::new(ENDPOINT)
                     .expect("native server plan");
                 let payload = u32::try_from(initial.len()).expect("protected Initial extent");
                 let settings = Needs::from_tree(plan.as_ref())
                     .expect("actual endpoint claim")
-                    .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+                    .apply_to(Config::driver(settings::Datagram::new(
                         settings::Buffers::try_from(32u32).expect("receive entries"),
                         Len::try_from(payload).expect("actual protected receive extent"),
                     )))
                     .expect("actual native receive capacity");
-                let socket = Socket::bind(common::retry::BIND).expect("client socket");
+                let socket = Socket::bind(BIND).expect("client socket");
                 socket.nonblock(true);
                 let mut input = Vec::new();
                 if !resumed || limit.is_some() || counts == &[0] {
-                    let capacity = usize::try_from(common::retry::ENDPOINT.packet_buffer_bytes)
+                    let capacity = usize::try_from(ENDPOINT.packet_buffer_bytes)
                         .expect("native output capacity");
                     input
                         .try_reserve_exact(capacity)
@@ -316,43 +323,43 @@ fn early_streams_replay_and_ticket_loss() {
                     input.resize(capacity, 0);
                 }
                 let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-                let generation = recovery::executor(source, settings);
-                let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-                let mut native = domain::Teardown::default();
-                generation.run(
-                    &mut native, (), (),
+                let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
+                source.run(
+                    settings,
+                    (),
+                    (),
+                    &mut teardown,
                     |(), _, core| {
-                        let mut relay_events = relay::Events::default();
+                        let mut relaylog = relay::Events::default();
                         let (endpoint, bound) = {
                             let driver = core.driver();
                             let bound: Bound<Span> = Duration::from_secs(
-                                if (resumed && limit == Some(4)) || close_code.is_some() { 30 } else { 2 },
+                                if (resumed && limit == Some(4)) || close.is_some() { 30 } else { 2 },
                             ).into();
                             let target = if resumed { foreign.as_ref().unwrap_or(&pool) } else { &pool };
-                            let endpoint = owner::pool::Binding::<0>::new(target).bind(
-                                common::retry::BIND, &mut relay_events, plan, driver,
+                            let endpoint = pool::Binding::<0>::new(target).bind(
+                                BIND, &mut relaylog, plan, driver,
                             ).expect("same native server authority");
                             (endpoint, bound)
                         };
                         let remote = endpoint.local_addr();
-                        let mut completion = session::Completion::new();
-                        core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                        session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                             relay::send(&socket, remote, None, &initial).expect("Initial send");
                             if let Some(early) = early.as_ref() {
                                 relay::send(&socket, remote, None, early).expect("zero-RTT send");
                             }
-                            if (resumed && limit == Some(4)) || close_code.is_some() {
-                                let mut wire_bytes = 0u64;
-                                let mut received_bytes = (initial.len()
+                            if (resumed && limit == Some(4)) || close.is_some() {
+                                let mut sent = 0u64;
+                                let mut rxbytes = (initial.len()
                                     + early.as_ref().map_or(0, Vec::len)) as u64;
                                 let mut raw = [0u8; 1200];
                                 let (handle, mut long) = loop {
                                     match socket.recv_from(&mut input) {
-                                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                        Err(Error::Syscall(error)) if error.is_block() => {}
                                         result => {
                                             let (len, from) = result.expect("unacknowledged server flight");
                                             assert_eq!(from, remote);
-                                            wire_bytes += len as u64;
+                                            sent += len as u64;
                                         }
                                     }
                                     let mut turn = app.turn(bound).expect("amplification turn");
@@ -367,10 +374,10 @@ fn early_streams_replay_and_ticket_loss() {
                                             assert!(!view.is_ready());
                                             assert!(!view.is_valid());
                                             let received = view.received();
-                                            assert!(received <= received_bytes);
-                                            let left = (3 * received).checked_sub(wire_bytes)
+                                            assert!(received <= rxbytes);
+                                            let left = (3 * received).checked_sub(sent)
                                                 .expect("native amplification bound");
-                                            if received == received_bytes
+                                            if received == rxbytes
                                                 && left < raw.len() as u64
                                                 && view.next_timer().is_none()
                                                 && endpoint.deadline(now)
@@ -391,21 +398,21 @@ fn early_streams_replay_and_ticket_loss() {
                                         .expect("amplification wait");
                                 };
                                 for _ in 0..2 {
-                                    let left = (3 * received_bytes).checked_sub(wire_bytes)
+                                    let left = (3 * rxbytes).checked_sub(sent)
                                         .expect("observed amplification credit");
                                     let added = (raw.len() - usize::try_from(left)
                                         .expect("remaining wire credit")).div_ceil(3).max(9);
-                                    let before = wire_bytes;
+                                    let before = sent;
                                     relay::send(&socket, remote, None, &raw[..added])
                                         .expect("known-connection raw credit");
-                                    received_bytes += added as u64;
+                                    rxbytes += added as u64;
                                     loop {
                                         match socket.recv_from(&mut input) {
-                                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                            Err(Error::Syscall(error)) if error.is_block() => {}
                                             result => {
                                                 let (len, from) = result.expect("native PTO flight");
                                                 assert_eq!(from, remote);
-                                                wire_bytes += len as u64;
+                                                sent += len as u64;
                                             }
                                         }
                                         let mut turn = app.turn(bound).expect("native PTO turn");
@@ -418,13 +425,13 @@ fn early_streams_replay_and_ticket_loss() {
                                             assert!(!view.is_ready());
                                             assert!(!view.is_valid());
                                             let received = view.received();
-                                            assert!(received <= received_bytes);
-                                            let left = (3 * received).checked_sub(wire_bytes)
+                                            assert!(received <= rxbytes);
+                                            let left = (3 * received).checked_sub(sent)
                                                 .expect("native amplification bound");
                                             let next = view.unacked(Epoch::Initial)
                                                 + view.unacked(Epoch::Handshake);
-                                            if received == received_bytes
-                                                && wire_bytes > before && next > long
+                                            if received == rxbytes
+                                                && sent > before && next > long
                                                 && left < raw.len() as u64
                                                 && view.next_timer().is_none()
                                                 && endpoint.deadline(now)
@@ -439,15 +446,15 @@ fn early_streams_replay_and_ticket_loss() {
                                             .expect("native PTO wait");
                                     }
                                 }
-                                let left = (3 * received_bytes).checked_sub(wire_bytes)
+                                let left = (3 * rxbytes).checked_sub(sent)
                                     .expect("remaining native credit");
                                 assert!(left < 29);
                                 if left == 0 {
                                     relay::send(&socket, remote, None, &raw[..9])
                                         .expect("positive sub-packet credit");
-                                    received_bytes += 9;
+                                    rxbytes += 9;
                                 }
-                                let application = loop {
+                                let appwire = loop {
                                     let mut turn = app.turn(bound).expect("early credit turn");
                                     if let Some((mut endpoint, step)) = turn.step() {
                                         let now = step.now();
@@ -458,18 +465,18 @@ fn early_streams_replay_and_ticket_loss() {
                                         assert!(!view.is_ready());
                                         assert!(!view.is_valid());
                                         let received = view.received();
-                                        assert!(received <= received_bytes);
-                                        if received == received_bytes {
-                                            assert!((1..29).contains(&(3 * received - wire_bytes)));
+                                        assert!(received <= rxbytes);
+                                        if received == rxbytes {
+                                            assert!((1..29).contains(&(3 * received - sent)));
                                             assert_eq!(view.next_timer(), None);
-                                            let application = view.unacked(Epoch::Application);
-                                            endpoint.with_conn(now, handle, |connection| {
-                                                let mut conn = connection.expect("early receive owner");
-                                                if let Some(code) = close_code {
+                                            let appwire = view.unacked(Epoch::Application);
+                                            endpoint.with_conn(now, handle, |link| {
+                                                let mut conn = link.expect("early receive owner");
+                                                if let Some(code) = close {
                                                     conn.close(code, Vec::new());
                                                 } else {
                                                     let id = conn.resolve_recv(
-                                                        StreamId::new(0).expect("early bidirectional stream"),
+                                                        Id::new(0).expect("early bidirectional stream"),
                                                     ).expect("incoming stream direction");
                                                     let mut bytes = Vec::new();
                                                     assert_eq!(conn.recv(id, &mut bytes), Ok(4));
@@ -477,13 +484,13 @@ fn early_streams_replay_and_ticket_loss() {
                                                 }
                                             });
                                             let _ = turn.finish().expect("finish early credit return");
-                                            break application;
+                                            break appwire;
                                         }
                                     }
                                     turn.wait(bound, Duration::from_millis(10))
                                         .expect("positive credit wait");
                                 };
-                                if close_code.is_some() {
+                                if close.is_some() {
                                     let (deadline, bound) = loop {
                                         let mut turn = app.turn(bound).expect("blocked close turn");
                                         if let Some((endpoint, step)) = turn.step() {
@@ -494,7 +501,7 @@ fn early_streams_replay_and_ticket_loss() {
                                                 .expect("pending close owner");
                                             assert!(view.is_closing());
                                             assert!(!view.is_valid());
-                                            assert_eq!(view.received(), received_bytes);
+                                            assert_eq!(view.received(), rxbytes);
                                             if let Some(deadline) = view.next_timer()
                                                 && deadline > now.into_raw()
                                                 && endpoint.deadline(now) == Some(deadline)
@@ -511,18 +518,18 @@ fn early_streams_replay_and_ticket_loss() {
                                     };
                                     relay::send(&socket, remote, None, &raw)
                                         .expect("raw terminal credit");
-                                    received_bytes += raw.len() as u64;
-                                    let mut close_bytes = 0u64;
+                                    rxbytes += raw.len() as u64;
+                                    let mut closed = 0u64;
                                     loop {
                                         match socket.recv_from(&mut input) {
-                                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                            Err(Error::Syscall(error)) if error.is_block() => {}
                                             result => {
                                                 let (len, from) = result.expect("protected close");
                                                 assert_eq!(from, remote);
-                                                assert_eq!(close_bytes, 0);
+                                                assert_eq!(closed, 0);
                                                 assert!(len >= 29);
-                                                close_bytes = len as u64;
-                                                wire_bytes += close_bytes;
+                                                closed = len as u64;
+                                                sent += closed;
                                             }
                                         }
                                         let mut turn = app.turn(bound).expect("close publication turn");
@@ -534,9 +541,9 @@ fn early_streams_replay_and_ticket_loss() {
                                             assert!(view.is_closing());
                                             assert!(!view.is_valid());
                                             assert_eq!(view.next_timer(), Some(deadline));
-                                            assert!(view.received() <= received_bytes);
-                                            if view.received() == received_bytes && close_bytes != 0 {
-                                                assert!(wire_bytes <= 3 * received_bytes);
+                                            assert!(view.received() <= rxbytes);
+                                            if view.received() == rxbytes && closed != 0 {
+                                                assert!(sent <= 3 * rxbytes);
                                                 let _ = turn.finish().expect("finish protected close");
                                                 break;
                                             }
@@ -546,7 +553,7 @@ fn early_streams_replay_and_ticket_loss() {
                                     }
                                     loop {
                                         match socket.recv_from(&mut input) {
-                                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                            Err(Error::Syscall(error)) if error.is_block() => {}
                                             result => {
                                                 let (len, _) = result.expect("post-close socket");
                                                 panic!("unexpected repeated close: {len}");
@@ -578,11 +585,11 @@ fn early_streams_replay_and_ticket_loss() {
                                         assert!(endpoint.handler().socket_failures.is_none(), "{:?}", endpoint.handler().socket_failures);
                                         let (_, _, view) = endpoint.inspect(handle)
                                             .expect("same pending flow-control owner");
-                                        assert_eq!(view.received(), received_bytes);
+                                        assert_eq!(view.received(), rxbytes);
                                         assert!(!view.is_ready());
                                         assert!(!view.is_valid());
                                         assert_eq!(view.next_timer(), None);
-                                        assert_eq!(view.unacked(Epoch::Application), application);
+                                        assert_eq!(view.unacked(Epoch::Application), appwire);
                                         if endpoint.deadline(now)
                                             .is_none_or(|due| due > now.into_raw())
                                         {
@@ -595,19 +602,19 @@ fn early_streams_replay_and_ticket_loss() {
                                 }
                                 relay::send(&socket, remote, None, &raw)
                                     .expect("raw ingress credit");
-                                received_bytes += raw.len() as u64;
-                                let mut control_bytes = 0u64;
+                                rxbytes += raw.len() as u64;
+                                let mut control = 0u64;
                                 loop {
                                     match socket.recv_from(&mut input) {
-                                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                        Err(Error::Syscall(error)) if error.is_block() => {}
                                         result => {
                                             let (len, from) = result.expect("protected flow-control output");
                                             assert_eq!(from, remote);
                                             assert!(len >= 29);
-                                            wire_bytes += len as u64;
+                                            sent += len as u64;
                                             if input[0] & 0xc0 == 0x40 {
-                                                control_bytes += len as u64;
-                                                assert!(control_bytes < raw.len() as u64);
+                                                control += len as u64;
+                                                assert!(control < raw.len() as u64);
                                             }
                                         }
                                     }
@@ -619,11 +626,11 @@ fn early_streams_replay_and_ticket_loss() {
                                             .expect("same protected credit owner");
                                         assert!(!view.is_ready());
                                         assert!(!view.is_valid());
-                                        assert!(view.received() <= received_bytes);
-                                        if view.received() == received_bytes && control_bytes != 0
-                                            && view.unacked(Epoch::Application) > application
+                                        assert!(view.received() <= rxbytes);
+                                        if view.received() == rxbytes && control != 0
+                                            && view.unacked(Epoch::Application) > appwire
                                         {
-                                            assert!(wire_bytes <= 3 * received_bytes);
+                                            assert!(sent <= 3 * rxbytes);
                                             let _ = turn.finish().expect("finish protected credit publication");
                                             break;
                                         }
@@ -633,7 +640,7 @@ fn early_streams_replay_and_ticket_loss() {
                                 }
                                 relay::send(&socket, remote, None, &initial)
                                     .expect("repeated authenticated Initial");
-                                received_bytes += initial.len() as u64;
+                                rxbytes += initial.len() as u64;
                                 loop {
                                     let mut turn = app.turn(bound).expect("Initial replay accounting turn");
                                     if let Some((endpoint, _)) = turn.step() {
@@ -642,8 +649,8 @@ fn early_streams_replay_and_ticket_loss() {
                                         let (_, _, view) = endpoint.inspect(handle)
                                             .expect("same replayed Initial owner");
                                         assert!(!view.is_valid());
-                                        assert!(view.received() <= received_bytes);
-                                        if view.received() == received_bytes {
+                                        assert!(view.received() <= rxbytes);
+                                        if view.received() == rxbytes {
                                             let _ = turn.finish().expect("finish Initial replay accounting");
                                             break;
                                         }
@@ -654,22 +661,22 @@ fn early_streams_replay_and_ticket_loss() {
                                 stop.fire().expect("early control shutdown");
                                 return app.run(TIMEOUT).map(|_| ());
                             }
-                            let mut pending_finish = None;
+                            let mut tlsdone = None;
                             let mut received = Vec::new();
                             let (finish, handle) = loop {
                                 if !resumed || limit.is_some() || counts == &[0] {
                                     match socket.recv_from(&mut input) {
-                                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                        Err(Error::Syscall(error)) if error.is_block() => {}
                                         result => {
                                             let (len, from) = result.expect("server handshake flight");
                                             assert_eq!(from, remote);
                                             let _ = peer.receive(&mut input[..len], &socket, remote, None)
                                                 .expect("original handshake epochs");
-                                            if pending_finish.is_none() {
+                                            if tlsdone.is_none() {
                                                 match peer.finish(None) {
-                                                    Err(PeerError::NotDone) => {}
+                                                    Err(packet::Error::NotDone) => {}
                                                     result => {
-                                                        pending_finish = Some(result.expect("client Finished"));
+                                                        tlsdone = Some(result.expect("client Finished"));
                                                     }
                                                 }
                                             }
@@ -682,28 +689,28 @@ fn early_streams_replay_and_ticket_loss() {
                                     assert!(endpoint.handler().received.is_empty());
                                     assert!(endpoint.handler().socket_failures.is_none(), "{:?}", endpoint.handler().socket_failures);
                                     if let Some(handle) = endpoint.handler().created.first().copied() {
-                                        endpoint.with_conn(now, handle, |connection| {
-                                            let mut conn = connection.expect("same opening connection");
+                                        endpoint.with_conn(now, handle, |link| {
+                                            let mut conn = link.expect("same opening connection");
                                             assert!(!conn.view().is_ready());
                                             if resumed {
                                                 let stream = conn.resolve_recv(
-                                                    StreamId::new(0).expect("peer bidirectional stream"),
+                                                    Id::new(0).expect("peer bidirectional stream"),
                                                 ).expect("incoming stream direction");
                                                 conn.recv(stream, &mut received)
                                                     .expect("early receive capacity");
-                                                assert!(received.len() <= early_len);
+                                                assert!(received.len() <= earlylen);
                                             }
                                         });
                                         if resumed && !limit.is_some() && counts != &[0]
-                                            && received.len() == early_len
+                                            && received.len() == earlylen
                                         {
-                                            assert_eq!(received, &expected[..early_len]);
+                                            assert_eq!(received, &expected[..earlylen]);
                                             let _ = turn.finish().expect("finish early identity turn");
                                             stop.fire().expect("early identity shutdown");
                                             return app.run(TIMEOUT).map(|_| ());
                                         }
-                                        if !resumed || received.len() == early_len {
-                                            if let Some(finish) = pending_finish.take() {
+                                        if !resumed || received.len() == earlylen {
+                                            if let Some(finish) = tlsdone.take() {
                                                 if resumed && disable {
                                                     let (result, count) = Tracker::count(|| endpoint.reject_early());
                                                     result.expect("same live authority");
@@ -718,7 +725,7 @@ fn early_streams_replay_and_ticket_loss() {
                                 turn.wait(bound, Duration::from_millis(10)).expect("early wait");
                             };
                             if resumed {
-                                assert_eq!(received, &expected[..early_len]);
+                                assert_eq!(received, &expected[..earlylen]);
                             }
                             relay::send(&socket, remote, None, &finish).expect("Finished send");
                             loop {
@@ -730,11 +737,11 @@ fn early_streams_replay_and_ticket_loss() {
                                     let (_, _, view) = endpoint.inspect(handle).expect("same live connection");
                                     if view.is_ready() {
                                         if resumed {
-                                            assert_eq!(view.is_early(), early_len != 0);
+                                            assert_eq!(view.is_early(), earlylen != 0);
                                         }
                                         if resumed && limit.is_some() {
-                                            endpoint.with_conn(now, handle, |connection| {
-                                                let mut conn = connection.expect("same established connection");
+                                            endpoint.with_conn(now, handle, |link| {
+                                                let mut conn = link.expect("same established connection");
                                                 for expected in [1, 5] {
                                                     assert_eq!(
                                                         conn.open_bidi().map(|stream| stream.id().get()),
@@ -756,7 +763,7 @@ fn early_streams_replay_and_ticket_loss() {
                                                     Err(stream::Error::PeerLimit),
                                                 );
                                                 let stream = conn.resolve_bidi(
-                                                    StreamId::new(0).expect("original peer stream"),
+                                                    Id::new(0).expect("original peer stream"),
                                                 ).expect("original response stream");
                                                 conn.send(stream.send(), b"late-1rtt")
                                                     .expect("established response credit");
@@ -783,11 +790,11 @@ fn early_streams_replay_and_ticket_loss() {
                             }
                             let mut late = Vec::new();
                             let mut dropped = None;
-                            let mut acknowledgment = None;
-                            'application: loop {
-                                if (!resumed || limit.is_some()) && acknowledgment.is_none() {
+                            let mut ackwire = None;
+                            'appwire: loop {
+                                if (!resumed || limit.is_some()) && ackwire.is_none() {
                                     match socket.recv_from(&mut input) {
-                                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                        Err(Error::Syscall(error)) if error.is_block() => {}
                                         result => {
                                             let (len, from) = result.expect("server application flight");
                                             assert_eq!(from, remote);
@@ -799,14 +806,14 @@ fn early_streams_replay_and_ticket_loss() {
                                                 let mut rest = opened.body();
                                                 let mut elicits = false;
                                                 while let Some((&tag, tail)) = rest.split_first() {
-                                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                                    let mut cursor = Cursor::new(tail);
                                                     elicits |= !matches!(
                                                         tag, frame::TYPE_PADDING | frame::TYPE_ACK
                                                             | frame::TYPE_ACK_ECN | 0x1c | 0x1d,
                                                     );
-                                                    match tag {
+                                                    assert!(match tag {
                                                         frame::TYPE_PADDING | frame::TYPE_PING
-                                                            | frame::TYPE_HANDSHAKE_DONE => {}
+                                                            | frame::TYPE_HANDSHAKE_DONE => true,
                                                         frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
                                                             let largest = cursor.varint().expect("ACK largest");
                                                             cursor.skip().expect("ACK delay");
@@ -818,6 +825,7 @@ fn early_streams_replay_and_ticket_loss() {
                                                                     cursor.skip().expect("ECN counter");
                                                                 }
                                                             }
+                                                            true
                                                         }
                                                         frame::TYPE_CRYPTO => {
                                                             if let Some(cache) = cache {
@@ -845,14 +853,17 @@ fn early_streams_replay_and_ticket_loss() {
                                                                 peer.read_crypto(Epoch::Application, &mut cursor)
                                                                     .expect("native session ticket");
                                                             }
+                                                            true
                                                         }
                                                         frame::TYPE_MAX_STREAM_DATA => {
                                                             cursor.varint().expect("credit stream");
                                                             cursor.varint().expect("stream credit");
+                                                            true
                                                         }
                                                         frame::TYPE_NEW_TOKEN => {
                                                             let len = cursor.varint().expect("token length");
                                                             cursor.data(len).expect("token");
+                                                            true
                                                         }
                                                         frame::TYPE_NEW_CONNECTION_ID => {
                                                             cursor.skip().expect("CID sequence");
@@ -861,9 +872,11 @@ fn early_streams_replay_and_ticket_loss() {
                                                                 .expect("CID length")[0]);
                                                             cursor.bytes(len, len).expect("CID");
                                                             cursor.array::<16>().expect("reset token");
+                                                            true
                                                         }
                                                         frame::TYPE_RETIRE_CONNECTION_ID => {
                                                             cursor.varint().expect("retired CID sequence");
+                                                            true
                                                         }
                                                         0x08..=0x0f => {
                                                             assert!(resumed);
@@ -894,6 +907,7 @@ fn early_streams_replay_and_ticket_loss() {
                                                             if tag & 2 == 0 {
                                                                 break;
                                                             }
+                                                            true
                                                         }
                                                         0x1c | 0x1d => {
                                                             cursor.skip().expect("close code");
@@ -902,15 +916,14 @@ fn early_streams_replay_and_ticket_loss() {
                                                             }
                                                             let len = cursor.varint().expect("close reason length");
                                                             cursor.data(len).expect("close reason");
+                                                            true
                                                         }
-                                                        value => Err::<(), _>(
-                                                            frame::decode::error::Fault::BadType { value },
-                                                        ).expect("native application frame"),
-                                                    }
+                                                        _ => false,
+                                                    }, "native application frame {tag}");
                                                     rest = cursor.rest();
                                                 }
                                                 if elicits && (cache.is_none()
-                                                    || matches!(&peer.tls, rustls::quic::Connection::Client(tls)
+                                                    || matches!(&peer.tls, quic::Connection::Client(tls)
                                                         if tls.tls13_tickets_received() > 0))
                                                 {
                                                     let number = VarInt::try_from(number).expect("ACK number");
@@ -920,7 +933,7 @@ fn early_streams_replay_and_ticket_loss() {
                                                     ]).expect("ACK frame");
                                                     let ack = peer.packet(&ack).expect("same application number owner");
                                                     if cache.is_some() {
-                                                        acknowledgment = Some(ack);
+                                                        ackwire = Some(ack);
                                                     } else {
                                                         relay::send(&socket, remote, None, &ack).expect("ACK send");
                                                     }
@@ -941,7 +954,7 @@ fn early_streams_replay_and_ticket_loss() {
                                             assert_ne!(view.unacked(Epoch::Application), 0);
                                             assert!(view.next_timer().is_some(), "retained packet timer");
                                         }
-                                        if let Some(ack) = acknowledgment.take() {
+                                        if let Some(ack) = ackwire.take() {
                                             let pending = view.unacked(Epoch::Application);
                                             let _ = turn.finish().expect("finish ticket retransmission turn");
                                             relay::send(&socket, remote, None, &ack).expect("ticket ACK send");
@@ -958,7 +971,7 @@ fn early_streams_replay_and_ticket_loss() {
                                                             &ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()),
                                                         ).is_some());
                                                         let _ = turn.finish().expect("finish ticket ACK turn");
-                                                        break 'application;
+                                                        break 'appwire;
                                                     }
                                                 }
                                                 turn.wait(bound, Duration::from_millis(10)).expect("ticket ACK wait");
@@ -966,10 +979,10 @@ fn early_streams_replay_and_ticket_loss() {
                                         }
                                         false
                                     } else if resumed && !limit.is_some() {
-                                        endpoint.with_conn(now, handle, |connection| {
-                                            let mut conn = connection.expect("same rejected-early connection");
+                                        endpoint.with_conn(now, handle, |link| {
+                                            let mut conn = link.expect("same rejected-early connection");
                                             let stream = conn.resolve_recv(
-                                                StreamId::new(0).expect("original peer stream"),
+                                                Id::new(0).expect("original peer stream"),
                                             ).expect("incoming stream direction");
                                             conn.recv(stream, &mut late).expect("one-RTT receive capacity");
                                             assert!(late.len() <= expected.len());
@@ -977,8 +990,8 @@ fn early_streams_replay_and_ticket_loss() {
                                         })
                                     } else if resumed {
                                         if late.len() == 9 {
-                                            endpoint.with_conn(now, handle, |connection| {
-                                                let mut conn = connection.expect("same application connection");
+                                            endpoint.with_conn(now, handle, |link| {
+                                                let mut conn = link.expect("same application connection");
                                                 match conn.open_bidi().map(|stream| stream.id().get()) {
                                                     Ok(id) => {
                                                         assert_eq!(id, 9);
@@ -994,7 +1007,7 @@ fn early_streams_replay_and_ticket_loss() {
                                         } else {
                                             false
                                         }
-                                    } else if let rustls::quic::Connection::Client(client) = &peer.tls {
+                                    } else if let quic::Connection::Client(client) = &peer.tls {
                                         if client.tls13_tickets_received() > 0 {
                                             if disable {
                                                 endpoint.reject_early().expect("disable before resumed accept");
@@ -1021,11 +1034,11 @@ fn early_streams_replay_and_ticket_loss() {
                             stop.fire().expect("shutdown");
                             app.run(TIMEOUT).map(|_| ())
                         }).expect("native retirement").expect("application");
-                        assert!(relay_events.socket_failures.is_none(), "{:?}", relay_events.socket_failures);
-                        assert!(relay_events.received.is_empty(), "{:?}", relay_events.received);
+                        assert!(relaylog.socket_failures.is_none(), "{:?}", relaylog.socket_failures);
+                        assert!(relaylog.received.is_empty(), "{:?}", relaylog.received);
                     },
-                    &mut teardown,
-                ).as_ref().map_err(|error| error.cause()).expect("driver retirement");
+                    |result| result.expect("driver retirement"),
+                );
                 teardown.verify().expect("endpoint retirement");
             }
         }

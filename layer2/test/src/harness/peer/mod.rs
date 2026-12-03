@@ -7,7 +7,10 @@ use dope_core::{
         io::{
             fd::Fd as _,
             poll,
-            socket::{self, Prepare as _, Socket as _, addr, option::Source as _},
+            socket::{
+                self, Prepare as _, Socket as _, addr,
+                option::{self, Source as _},
+            },
         },
     },
     io::socket::install::adopt,
@@ -50,7 +53,7 @@ pub enum Error {
     Create(socket::Create),
     Setup(socket::Setup),
     Adopt(adopt::Error),
-    Listening(socket::ListeningError),
+    Listening(<Backend as option::Source>::Listening),
     Vectors(array::Error),
     Address(addr::Error),
     Local(addr::Local<Errno>),

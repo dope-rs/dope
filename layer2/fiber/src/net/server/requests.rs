@@ -1,13 +1,14 @@
 use std::pin;
 
+use dope::core::dope_sys::io::reactor::event::Report;
 use dope::core::driver::route::Identity;
 use dope::manifold::network::wire::{self, open, terminal};
 use dope::net;
 
 use crate::{
     core::{
-        driver::{self, schedule},
-        executor, io,
+        driver::{life, schedule},
+        executor,
     },
     manifold::network::listener::conn,
     net::{error, port::entry, server::Inner},
@@ -27,7 +28,7 @@ pub(super) fn apply<
     conn: conn::Id<'d, ID>,
     request: Option<&entry::Entry<'d, terminal::Error<'w, W>, conn::Id<'d, ID>>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     Inner<'watch, 'scope, 'w, 'd, ID, T, W, F>: executor::raw::App<'d>,
 {
@@ -57,7 +58,7 @@ pub(super) fn apply<
         }
     }
     // SAFETY: the caller retains the installed inner owner for this exact target.
-    unsafe {
+    let _ = unsafe {
         executor::raw::App::activate(inner, conn.target().dispatch().erase_route(), turn, driver)
     };
 }

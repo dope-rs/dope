@@ -1,11 +1,10 @@
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::conn::egress::exec::Fallible;
 use std::{convert, mem, pin::Pin, rc::Rc};
 
 use dope_core::{
     driver::{self, route::Identity, schedule::clock},
-    io::recv,
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::receive::mode;
@@ -53,7 +52,7 @@ impl receive::Policy<Control> for Recv {
     where
         Control: 'a;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         Control: 'w,
         'd: 'w;
@@ -88,7 +87,7 @@ impl receive::Policy<Control> for Recv {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<Control>>::Transaction<'a, 'w, 'd, ID>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -100,7 +99,7 @@ impl receive::Policy<Control> for Recv {
         wire.pending = Pending::Output;
         {
             drop(end);
-            Some(receive::Chunk::from_raw(bytes.into_shared()))
+            Some(receive::Chunk::from_raw(bytes.into()))
         }
     }
 }

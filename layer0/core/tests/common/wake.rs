@@ -1,10 +1,14 @@
-use std::{cell::Cell, marker, num, pin::Pin, task::Poll};
+use std::{cell::Cell, marker, num, ops::ControlFlow, pin::Pin, task::Poll};
+use {dope_core::dope_sys::io::reactor::event::Report, o3::base::num::Epoch};
 
-use dope_core::driver::{
-    self,
-    route::{Epoch, KeyTag, indices::SlotIndex},
-    schedule::ready,
-    settings,
+use dope_core::{
+    driver::{
+        life::Lifecycle,
+        route::{self, KeyTag, indices::SlotIndex, kind::Any},
+        schedule::{self, ready},
+        settings,
+    },
+    executor::{self, root},
 };
 
 pub const ONE_LANE: num::NonZero<usize> = num::NonZero::<usize>::MIN;
@@ -29,24 +33,24 @@ pub struct Ready<'a, 'd> {
     pub count: &'a Cell<usize>,
 }
 
-impl<'d> dope_core::executor::raw::Layout<'d> for Ready<'_, 'd> {
+impl<'d> executor::raw::Layout<'d> for Ready<'_, 'd> {
     type Scope = marker::PhantomData<KeyTag<0>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the slots retain this driver's admitted route until the installed
 // owner is retired. Activation only updates those slots and local observations.
-unsafe impl<'d> dope_core::executor::raw::App<'d> for Ready<'_, 'd> {
+unsafe impl<'d> executor::raw::App<'d> for Ready<'_, 'd> {
     const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
     const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
 
     unsafe fn activate<'app, 'driver, 'turn>(
         this: Pin<&'app mut Self>,
-        target: driver::route::Erased<'d, driver::route::kind::Any>,
-        _: driver::schedule::Turn<'turn, 'd>,
-        _: &'driver mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) -> bool
+        target: route::Erased<'d, Any>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
@@ -55,20 +59,23 @@ unsafe impl<'d> dope_core::executor::raw::App<'d> for Ready<'_, 'd> {
         this.seen.push(target.slot());
         this.count.set(this.seen.len());
         if this.seen.len() == 1 {
-            match this.action {
-                Action::None => {}
-                Action::Coalesce => this.slots[1].as_ref().expect("second slot").activate(),
-                Action::Repeat => this.slots[0].as_ref().expect("first slot").activate(),
-                Action::Defer => this
-                    .slots
-                    .last()
-                    .and_then(Option::as_ref)
-                    .expect("last slot")
-                    .activate(),
-                Action::Unlink => assert!(this.slots[1].take().is_some()),
+            let slot = match this.action {
+                Action::None => return ControlFlow::Break(()),
+                Action::Unlink => {
+                    assert!(this.slots[1].take().is_some());
+                    return ControlFlow::Break(());
+                }
+                Action::Coalesce => this.slots.get(1),
+                Action::Repeat => this.slots.first(),
+                Action::Defer => this.slots.last(),
+            }
+            .and_then(Option::as_ref);
+            assert!(slot.is_some(), "selected ready slot");
+            if let Some(slot) = slot {
+                slot.activate();
             }
         }
-        true
+        ControlFlow::Break(())
     }
 }
 
@@ -78,10 +85,10 @@ pub struct Seen<'a> {
     pub first: Option<usize>,
 }
 
-impl<'d> dope_core::executor::root::Root<'d> for Seen<'_> {
+impl<'d> root::Root<'d> for Seen<'_> {
     type Output = usize;
 
-    fn poll(context: dope_core::executor::root::Context<'_, 'd, Self>) -> Poll<usize> {
+    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<usize> {
         let (this, wake, _, _) = context.into_parts();
         let this = this.get_mut();
         let count = this.count.get();

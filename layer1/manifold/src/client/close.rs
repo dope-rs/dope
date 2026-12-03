@@ -1,5 +1,5 @@
-use crate::network::connection::egress::reserve::exact;
-use crate::network::connection::event;
+use crate::network::conn::egress::reserve::exact;
+use crate::network::conn::event;
 use dope_core::driver::result;
 
 use crate::{app::receive, client::deadline};

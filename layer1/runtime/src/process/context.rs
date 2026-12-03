@@ -6,19 +6,19 @@ use dope_core::{
         settings,
     },
     platform::{affinity, affinity::Binding},
-    random,
+    driver::Seed,
 };
 
 use crate::process::{self, gate, control};
 
 pub struct Context<'run> {
     affinity: Binding,
-    seed: random::Seed,
+    seed: Seed,
     shutdown: process::Shutdown<'run>,
 }
 
 impl<'run> Context<'run> {
-    pub(super) const fn new(bind: Binding, seed: random::Seed, tx: control::Tx<'run>) -> Self {
+    pub(super) const fn new(bind: Binding, seed: Seed, tx: control::Tx<'run>) -> Self {
         Self {
             affinity: bind,
             seed,

@@ -1,29 +1,31 @@
-use dope::core::executor::session::Completion;
-use dope_fiber::reply::{LaneIndex, recv};
+use dope::{
+    core::{driver::settings::Config, executor::Build as _},
+    manifold::timing::Throughput,
+};
+use dope_fiber::reply::{
+    self, LaneIndex, recv,
+    usage::{Bytes, Usage},
+};
 use dope_test::alloc::{self, Tracker};
 use dope_test::reclaim::Events;
-use std::task::Poll;
+use o3::{base::num::Epoch, mem::slot::raw::Vacant};
+use std::{mem, task::Poll};
 
-use crate::common::runtime;
 pub mod common;
 
-use crate::common::storage::replies::support::{
-    self, Counted, Drops, Error as ReplyError, Maintenance,
-};
+use crate::common::storage::replies::support::{self, Counted, Drops, Maintenance};
 
 #[global_allocator]
 static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
-fn wakes_after_same_reply_consumption() {
+fn same_reply_wakes() {
     use dope::core::driver::{
-        route::{Epoch, KeyTag, indices::SlotIndex},
+        route::{KeyTag, indices::SlotIndex},
         schedule,
     };
-    use dope_fiber::{
-        context::Context,
-        reply::{Work, layout, usage},
-    };
+    use dope::core::executor::task::context::Context;
+    use dope_fiber::reply::{Work, layout, usage};
 
     use crate::common::{
         runtime::profile,
@@ -35,12 +37,13 @@ fn wakes_after_same_reply_consumption() {
 
     let drops = Drops::new();
     let mut reports = Events::default();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        profile::Tasks,
-    >())
-    .with_scope(
-        |scope| {
-            let (_, context, control) = scope.split();
+    ().run(
+        Config::for_profile::<profile::Tasks>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let (_, context, control) = session.split();
             let core = context.driver_ref();
             let route = core
                 .targets::<KeyTag<0>>()
@@ -54,11 +57,13 @@ fn wakes_after_same_reply_consumption() {
             )
             .expect("reply layout");
             {
-                let arena =
-                    dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
-                        .expect("reply storage")
-                        .try_arena::<Counted<'_>, ()>()
-                        .expect("reply arena");
+                let arena = reply::Storage::<Scalar<'_>, Bytes>::try_new(
+                    layout,
+                    driver.region_token().proof(),
+                )
+                .expect("reply storage")
+                .try_arena::<Counted<'_>, ()>()
+                .expect("reply arena");
                 let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
                 lane.bind_retire(root.target());
                 let older = lane
@@ -128,7 +133,7 @@ fn wakes_after_same_reply_consumption() {
                         let mut context =
                             Context::new(root.target(), turn.turn().app(), &mut *driver);
                         let wake = context.completion();
-                        response.poll_stream::<ReplyError>(context.region_token(), Some(wake))
+                        response.poll_stream::<support::Error>(context.region_token(), Some(wake))
                     };
                     held[index] = Some(match result {
                         Poll::Ready(Ok(Some(value))) => value,
@@ -150,17 +155,16 @@ fn wakes_after_same_reply_consumption() {
                 older.retire();
             };
         },
-        &mut reports,
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports.0);
+    reports.assert_empty();
     assert_eq!(drops.count(), 3);
 }
 
 #[test]
 fn wakes_each_waiter() {
     use dope::core::driver::{
-        route::{Epoch, KeyTag, indices::SlotIndex},
+        route::{KeyTag, indices::SlotIndex},
         schedule,
     };
     use dope_fiber::reply::{Work, layout, usage};
@@ -169,12 +173,13 @@ fn wakes_each_waiter() {
 
     let drops = Drops::new();
     let mut reports = Events::default();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        profile::Tasks,
-    >())
-    .with_scope(
-        |scope| {
-            let (_, context, control) = scope.split();
+    ().run(
+        Config::for_profile::<profile::Tasks>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [0, 1, 2].map(|index| {
                 core.targets::<KeyTag<0>>()
@@ -199,11 +204,13 @@ fn wakes_each_waiter() {
             )
             .expect("reply layout");
             {
-                let arena =
-                    dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
-                        .expect("reply storage")
-                        .try_arena::<Counted<'_>, ()>()
-                        .expect("reply arena");
+                let arena = reply::Storage::<Counted<'_>, Usage>::try_new(
+                    layout,
+                    driver.region_token().proof(),
+                )
+                .expect("reply storage")
+                .try_arena::<Counted<'_>, ()>()
+                .expect("reply arena");
                 let lanes = [
                     LaneIndex::ZERO,
                     LaneIndex::new::<1>(),
@@ -226,11 +233,11 @@ fn wakes_each_waiter() {
                 );
                 lanes[0].complete(driver.region_token());
                 let retained = {
-                    let mut value_place = std::mem::MaybeUninit::uninit();
-                    let Poll::Ready(Ok(Some(value))) = source.poll_retained::<ReplyError>(
+                    let mut place = mem::MaybeUninit::uninit();
+                    let Poll::Ready(Ok(Some(value))) = source.poll_retained::<support::Error>(
                         driver.region_token(),
                         None,
-                        o3::mem::slot::raw::Vacant::new(&mut value_place),
+                        Vacant::new(&mut place),
                     ) else {
                         panic!("retained reply")
                     };
@@ -313,21 +320,20 @@ fn wakes_each_waiter() {
                     }
                 }
                 assert_eq!(done, [true; 2]);
-                for registration in replies {
-                    registration.retire();
+                for reply in replies {
+                    reply.retire();
                 }
             };
         },
-        &mut reports,
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports.0);
+    reports.assert_empty();
 }
 
 #[test]
 fn cancels_round_frontier() {
     use dope::core::driver::{
-        route::{Epoch, KeyTag, indices::SlotIndex},
+        route::{KeyTag, indices::SlotIndex},
         schedule,
     };
     use dope_fiber::reply::{Work, layout};
@@ -338,12 +344,14 @@ fn cancels_round_frontier() {
     };
 
     let drops = Drops::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        profile::Tasks,
-    >())
-    .with_scope(
-        |scope| {
-            let (_, context, control) = scope.split();
+    let mut reports = Events::default();
+    ().run(
+        Config::for_profile::<profile::Tasks>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [2, 3].map(|index| {
                 core.targets::<KeyTag<0>>()
@@ -355,11 +363,13 @@ fn cancels_round_frontier() {
             let layout = layout::Layout::new(capacity(4, 4, 8, 800, 8), limit(1, 500, 1))
                 .expect("reply layout");
             {
-                let arena =
-                    dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
-                        .expect("reply storage")
-                        .try_arena::<Counted<'_>, ()>()
-                        .expect("reply arena");
+                let arena = reply::Storage::<Counted<'_>, Usage>::try_new(
+                    layout,
+                    driver.region_token().proof(),
+                )
+                .expect("reply storage")
+                .try_arena::<Counted<'_>, ()>()
+                .expect("reply arena");
                 let lanes = [
                     LaneIndex::ZERO,
                     LaneIndex::new::<1>(),
@@ -437,27 +447,26 @@ fn cancels_round_frontier() {
                 fourth.retire();
             };
         },
-        &mut (),
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
+    reports.assert_empty();
 }
 
 #[test]
 fn keeps_release_order() {
-    let mut finish = Completion::new();
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
+    ().run(
+        Config::for_profile::<Throughput>(),
         (),
-        dope_test::scope::Run::new(|_, mut session| {
+        (),
+        &mut reports,
+        |(), _, session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, proof)
+                let arena = reply::Storage::<Counted<'_>, Usage>::try_new(layout, proof)
                     .expect("reply storage")
                     .try_arena::<Counted<'_>, ()>()
                     .expect("reply arena");
@@ -466,40 +475,42 @@ fn keeps_release_order() {
                 let [left_rx, right_rx] = [left, right].map(|lane| {
                     let driver = session.driver();
                     let region = driver.region_token();
-                    let registration = lane
+                    let reply = lane
                         .register(region, [recv::Accepted::Payload], ())
                         .expect("reply registration");
                     assert!(lane.select(region).try_push(Counted::data(&drops)).is_ok());
                     lane.complete(region);
-                    registration
+                    reply
                 });
-                let mut maintenance = Maintenance::new(&arena, &drops);
+                let mut drain = Maintenance::new(&arena, &drops);
                 let measure = {
                     let credit;
                     let measure = {
-                        let mut left_place = std::mem::MaybeUninit::uninit();
-                        let Poll::Ready(Ok(Some(left))) = left_rx.poll_retained::<ReplyError>(
+                        let mut lslot = mem::MaybeUninit::uninit();
+                        let Poll::Ready(Ok(Some(left))) = left_rx.poll_retained::<support::Error>(
                             session.driver().region_token(),
                             None,
-                            o3::mem::slot::raw::Vacant::new(&mut left_place),
+                            Vacant::new(&mut lslot),
                         ) else {
                             panic!("left reply retention")
                         };
-                        let mut right_place = std::mem::MaybeUninit::uninit();
-                        let Poll::Ready(Ok(Some(right))) = right_rx.poll_retained::<ReplyError>(
-                            session.driver().region_token(),
-                            None,
-                            o3::mem::slot::raw::Vacant::new(&mut right_place),
-                        ) else {
+                        let mut rslot = mem::MaybeUninit::uninit();
+                        let Poll::Ready(Ok(Some(right))) = right_rx
+                            .poll_retained::<support::Error>(
+                                session.driver().region_token(),
+                                None,
+                                Vacant::new(&mut rslot),
+                            )
+                        else {
                             panic!("right reply retention")
                         };
                         left_rx.retire();
                         right_rx.retire();
-                        maintenance
-                            .try_drain(&mut session, &mut finish)
+                        drain
+                            .try_drain(session)
                             .expect("retire while owners remain live");
                         assert_eq!(arena.inflight().get(), 2);
-                        assert!(maintenance.released.is_empty());
+                        assert!(drain.released.is_empty());
                         let left = left.into_inner().into_parts();
                         let (bytes, values) = left.1.into_parts();
                         assert!(bytes.is_none());
@@ -510,10 +521,10 @@ fn keeps_release_order() {
                     };
                     assert_eq!(measure.finish().allocations, 0);
                     assert!(credit.is_some(), "the left payload owns value credit");
-                    maintenance
-                        .try_drain(&mut session, &mut finish)
+                    drain
+                        .try_drain(session)
                         .expect("release the right lane first");
-                    let released = maintenance.released.drain(..);
+                    let released = drain.released.drain(..);
                     assert!(released.map(|lane| lane.index().get()).eq([1]));
                     assert_eq!(
                         arena.inflight().get(),
@@ -525,21 +536,18 @@ fn keeps_release_order() {
                 };
                 assert_eq!(measure.finish().allocations, 0);
 
-                maintenance
-                    .try_drain(&mut session, &mut finish)
-                    .expect("drain deferred releases");
-                let released = maintenance.released.drain(..);
+                drain.try_drain(session).expect("drain deferred releases");
+                let released = drain.released.drain(..);
                 assert!(
                     released.map(|lane| lane.index().get()).eq([0]),
                     "partial owners must not duplicate a queued release"
                 );
                 assert_eq!(arena.inflight().get(), 0);
             };
-        }),
-        &mut reports,
-        runtime::check_scope,
+        },
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reclaimed(&reports.0);
+    reports.assert_stop();
 
     assert_eq!(drops.count(), 2);
 }

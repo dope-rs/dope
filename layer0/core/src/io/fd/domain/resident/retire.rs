@@ -7,14 +7,14 @@ use crate::{
         route,
         route::{indices, indices::SlotIndex},
     },
-    io::fd::{domain::resident, handles, identity},
+    io::fd::{domain::resident, identity},
 };
 
 const SIDE_BIT: u32 = 1 << route::SLOT_BITS;
 
 pub(in crate::io::fd::domain) struct Retirement {
     index_and_side: u32,
-    generation: num::Generation,
+    pub(super) generation: num::Generation,
 }
 
 #[repr(u8)]
@@ -31,185 +31,6 @@ pub(in crate::io::fd::domain) struct Release<'a> {
     phase: resident::Phase,
 }
 
-impl resident::Store {
-    /// An exhausted slot stays occupied in the native file table until reactor
-    /// teardown; its quiescent, unleased entry cannot admit another owner or close.
-    pub(in crate::io::fd::domain) fn abandon(
-        &self,
-        accepted: handles::Accepted,
-    ) -> handles::Reclaimed {
-        let slot = handles::PhysicalSlot::from(accepted);
-        let index = SlotIndex::from(slot);
-        let entry = self.at(resident::Bound::slot(slot));
-        if entry.is_exhausted() {
-            entry.set_status(resident::Phase::QUARANTINED, false);
-            return handles::Reclaimed::Quarantined(slot);
-        }
-        entry.advance();
-        entry.set_status(resident::Phase::Pending, false);
-        queue(self, index, &entry);
-        handles::Reclaimed::Queued(slot)
-    }
-
-    pub(in crate::io::fd::domain) fn release(&self, id: identity::Identity<'_>) -> Release<'_> {
-        let slot = id.slot();
-        let index = SlotIndex::from(slot);
-        let entry = self.at(resident::Bound::slot(slot));
-        let phase = entry.phase();
-        Release {
-            store: self,
-            index,
-            phase,
-            entry,
-        }
-    }
-
-    pub(in crate::io::fd::domain) fn enqueue(&self, slot: handles::PhysicalSlot) {
-        let index = SlotIndex::from(slot);
-        let entry = self.at(resident::Bound::slot(slot));
-        entry.set_phase(resident::Phase::Pending);
-        queue(self, index, &entry);
-    }
-
-    pub(in crate::io::fd::domain) fn pending(&self) -> Option<Retirement> {
-        let (index, side) = self.pending.front()?;
-        let entry = self.entry(index)?;
-        if entry.phase() != resident::Phase::Pending {
-            return None;
-        }
-        let epoch = if entry.has_lease() {
-            entry.generation.get()
-        } else {
-            entry.retired()?
-        };
-        Some(Retirement::new(index, epoch, side))
-    }
-
-    pub(in crate::io::fd::domain) fn has_inflight(&self) -> bool {
-        !self.inflight.get().is_empty()
-    }
-
-    pub(in crate::io::fd::domain) fn bind(&self, token: Retirement) -> Option<Retirement> {
-        let entry = self.entry(token.index())?;
-        let meta = entry.words.meta().get();
-        let expected = resident::INFLIGHT_MASK | side(token.side());
-        if meta & resident::RETIREMENT_MASK != expected
-            || entry.generation.submitted() != token.generation
-        {
-            return None;
-        }
-        entry.words.meta().set(meta | resident::BOUND_MASK);
-        Some(token)
-    }
-
-    pub(in crate::io::fd::domain) fn submitted(&self, token: Retirement) {
-        let entry = self.at(resident::Bound::retirement(&token));
-        let link = (entry.words.identity().get() & resident::LINK_MASK) as u32;
-        self.pending.commit(token.side(), link);
-        self.inflight.set(self.inflight.get().submit());
-        entry.generation.submit(token.generation);
-        let meta = entry.words.meta().get() & !resident::RETIREMENT_MASK;
-        entry
-            .words
-            .meta()
-            .set(meta | resident::INFLIGHT_MASK | side(token.side()));
-        entry.set_phase(resident::Phase::InFlight);
-    }
-
-    pub(in crate::io::fd::domain) fn commit(&self, token: Retirement) {
-        let entry = self.at(resident::Bound::retirement(&token));
-        let link = (entry.words.identity().get() & resident::LINK_MASK) as u32;
-        self.pending.commit(token.side(), link);
-        settle(&entry);
-    }
-
-    pub(in crate::io::fd::domain) fn recycle(&self, token: Retirement) -> Reuse {
-        let entry = self.at(resident::Bound::retirement(&token));
-        let link = (entry.words.identity().get() & resident::LINK_MASK) as u32;
-        self.pending.commit(token.side(), link);
-        settle(&entry);
-        reuse(&entry)
-    }
-
-    pub(in crate::io::fd::domain) fn retry(&self, token: Retirement) {
-        let entry = self.consume(&token);
-        if is_current(&entry, token.generation) {
-            entry.set_phase(resident::Phase::Pending);
-        }
-        self.promote(&token, &entry);
-    }
-
-    pub(in crate::io::fd::domain) fn finish(&self, token: Retirement) {
-        let entry = self.consume(&token);
-        if is_current(&entry, token.generation) {
-            settle(&entry);
-        }
-        self.promote(&token, &entry);
-    }
-
-    pub(in crate::io::fd::domain) fn finish_reuse(&self, token: Retirement) -> Reuse {
-        let entry = self.consume(&token);
-        settle(&entry);
-        reuse(&entry)
-    }
-
-    /// Consumes the bound retirement independently of the current descriptor owner.
-    fn consume(&self, token: &Retirement) -> resident::Entry<'_> {
-        let entry = self.at(resident::Bound::retirement(token));
-        let meta = entry.words.meta().get() & !resident::RETIREMENT_MASK;
-        entry.words.meta().set(meta);
-        self.inflight.set(self.inflight.get().finish());
-        entry
-    }
-
-    fn promote(&self, token: &Retirement, entry: &resident::Entry<'_>) {
-        if entry.phase() == resident::Phase::Pending {
-            queue(self, token.index(), entry);
-        }
-    }
-}
-
-fn side(side: resident::Side) -> u64 {
-    match side {
-        resident::Side::Zero => 0,
-        resident::Side::One => resident::SIDE_MASK,
-    }
-}
-
-/// Defers replacement retirement until the preceding submitted echo is consumed.
-fn queue(store: &resident::Store, index: SlotIndex, entry: &resident::Entry<'_>) {
-    if entry.words.meta().get() & resident::INFLIGHT_MASK == 0 {
-        store.pending.push(index, entry.words.identity());
-    }
-}
-
-fn reuse(entry: &resident::Entry<'_>) -> Reuse {
-    if entry.is_exhausted() {
-        Reuse::Exhausted
-    } else {
-        Reuse::Reusable
-    }
-}
-
-fn is_current(entry: &resident::Entry<'_>, epoch: num::Generation) -> bool {
-    if !entry.phase().is_inflight() {
-        return false;
-    }
-    if entry.has_lease() {
-        entry.generation.get() == epoch
-    } else {
-        entry.retired() == Some(epoch)
-    }
-}
-
-fn settle(entry: &resident::Entry<'_>) {
-    if entry.has_lease() {
-        entry.set_phase(resident::Phase::Quiescent);
-    } else {
-        entry.recycle();
-    }
-}
-
 impl Release<'_> {
     pub(in crate::io::fd::domain) fn cancel(self) {
         self.entry.set_status(resident::Phase::Ready, false);
@@ -218,7 +39,7 @@ impl Release<'_> {
     pub(in crate::io::fd::domain) fn enqueue(self) {
         self.entry.advance();
         self.entry.set_status(resident::Phase::Pending, false);
-        queue(self.store, self.index, &self.entry);
+        self.entry.queue(self.store, self.index);
     }
 
     pub(in crate::io::fd::domain) fn release(self) {
@@ -268,6 +89,24 @@ impl Retirement {
             resident::Side::Zero
         } else {
             resident::Side::One
+        }
+    }
+}
+
+impl<'a> Release<'a> {
+    pub(in crate::io::fd::domain) fn new(
+        store: &'a resident::Store,
+        id: identity::Identity<'_>,
+    ) -> Self {
+        let slot = id.slot();
+        let index = SlotIndex::from(slot);
+        let entry = store.at(resident::Bound::slot(slot));
+        let phase = entry.phase();
+        Self {
+            store,
+            index,
+            phase,
+            entry,
         }
     }
 }

@@ -1,13 +1,14 @@
-use std::{cell, mem};
+use std::{cell, mem::size_of};
 
-use o3::mem::{quota, raw};
+use dope_sys::io::reactor::event::Report;
+use o3::mem::{self, quota};
 
 use crate::{
     driver,
     driver::{
         life::{
             self,
-            native::{Access, drain},
+            native::{Loan, drain},
         },
         schedule,
         schedule::{
@@ -15,7 +16,6 @@ use crate::{
             ready,
         },
     },
-    io,
 };
 
 pub(crate) mod lanes;
@@ -109,7 +109,7 @@ pub struct Guard<'turn, 'd> {
 
 #[must_use = "reactor authority must be consumed by Poll or Source"]
 pub struct Reactor<'turn, 'd> {
-    pub(crate) quota: raw::Shared<'turn, lanes::Domain<'d>>,
+    pub(crate) quota: mem::raw::Shared<'turn, schedule::Domain<'d>>,
     pub(in crate::driver::schedule) cursor: Cursor,
 }
 
@@ -143,13 +143,13 @@ impl<'turn, 'd> Guard<'turn, 'd> {
         self.split().0
     }
 
-    pub fn split(&mut self) -> (Reactor<'_, 'd>, schedule::Turn<'_, 'd>) {
+    pub fn split(&mut self) -> (Reactor<'turn, 'd>, schedule::Turn<'turn, 'd>) {
         let state = self.state;
         let cursor = state.cursor.get();
         state.cursor.set(cursor.next());
         (
             Reactor {
-                quota: raw::Shared::reserve_all(&state.reactor),
+                quota: mem::raw::Shared::reserve_all(&state.reactor),
                 cursor,
             },
             schedule::Turn::new(state),
@@ -173,13 +173,16 @@ impl<'turn, 'd> Guard<'turn, 'd> {
 
 impl<'turn, 'd> Reactor<'turn, 'd> {
     /// Returns native buffers and notifies current receive waiters.
-    pub(crate) fn reclaim(&self, ctx: &mut life::Lifecycle<'d, impl io::Report>) {
+    pub(crate) fn reclaim(
+        &self,
+        ctx: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) {
         const {
             assert!(REACTORS != 0);
             assert!(1 < REACTORS);
             assert!(REACTORS < usize::MAX);
         }
-        Access::new(&mut ctx.local).reclaim(schedule::LIMIT);
+        Loan::new(&mut ctx.local).reclaim(schedule::LIMIT);
         let total = self.quota.remaining();
         let base = total / REACTORS;
         let extra = total % REACTORS;
@@ -220,6 +223,6 @@ impl<'turn, 'd> Coord<'turn, 'd> {
 }
 
 const _: () = {
-    let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<Guard<'static, 'static>>() == word);
+    let word = size_of::<usize>();
+    assert!(size_of::<Guard<'static, 'static>>() == word);
 };

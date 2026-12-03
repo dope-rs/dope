@@ -1,24 +1,19 @@
 use std::{cell::Cell, convert::Infallible, ops::ControlFlow, rc::Rc};
 
-use dope_core::{
-    driver::{
-        self,
-        route::KeyTag,
-        schedule::{self, ready},
-    },
-};
+use dope_core::driver::schedule::app::Work;
+use dope_core::driver::{self, route::KeyTag, schedule::ready};
 use dope_manifold::client::close::Request as _;
 use dope_manifold::{
     app::receive,
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
-        attempt, close, conn, open as opening,
+        attempt, close, conn, open,
         session::{
             self,
             response::{flow, work},
         },
     },
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
 };
 use dope_test::harness::signals;
 use o3::{
@@ -28,8 +23,9 @@ use o3::{
 };
 
 use crate::common::manifold::client::{
+    self,
+    Error::Switch,
     Report,
-    error::{self, Error::Switch},
     switch::{Error, decode::Decode, terminal::queued},
 };
 
@@ -147,7 +143,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Retry<'d> {
         if let Some(terminal) = &self.stages.terminal {
             terminal.events.record(queued::Event::Failed(cause));
         } else {
-            self.audit.faults.record(error::Error::Receive(cause));
+            self.audit.faults.record(client::Error::Receive(cause));
         }
     }
 
@@ -169,7 +165,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Retry<'d> {
         _: conn::Id<'d, KeyTag<0>>,
         _: &(),
         _: close::Reason,
-        _: schedule::app::Work<'_, 'd>,
+        _: Work<'_, 'd>,
         _: &mut driver::Local<'d>,
     ) -> egress::Cleared {
         self.stages.cleared.hit();
@@ -263,7 +259,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Retry<'d> {
                 Ok(true)
             }
             ControlFlow::Continue(Err(cause)) => {
-                self.audit.faults.record(error::Error::Decode(cause));
+                self.audit.faults.record(client::Error::Decode(cause));
                 input.direct();
                 close.request(close::Directive::reconnect(close::Reason::Protocol));
                 Ok(false)
@@ -312,11 +308,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Retry<'d> {
         if !input.admit(work) {
             return Ok(false);
         }
-        let ended = self.decode.finish(input.parts().1, &self.audit);
-        input.clear(&self.decode);
-        if !ended {
+        if let Err(cause) = self.decode.finish(input.parts().1) {
+            self.audit.faults.record(client::Error::Decode(cause));
+            input.clear(&self.decode);
             close.request(close::Directive::reconnect(close::Reason::Protocol));
+            return Ok(true);
         }
+        input.clear(&self.decode);
         Ok(true)
     }
 }
@@ -329,13 +327,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Retry<'d> {
 
     fn connect(
         &mut self,
-        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        active: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut (),
         _: &conn::Closing,
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        let (_, _, _, ready) = activation.into_parts();
+        let (_, _, _, ready) = active.into_parts();
         if self.target.get() != Some(ready) {
             self.audit.faults.record(Switch(Error::TargetMismatch));
         }
@@ -355,7 +353,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Retry<'d> {
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -363,9 +361,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Retry<'d> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: opening::Exhaustion,
+        cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }

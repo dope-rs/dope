@@ -19,14 +19,14 @@ use dope_sys::{
 
 use o3::buffer::bytes;
 
-use crate::{Kqueue, reactor::Guard};
+use crate::{Backend, reactor::Guard};
 type Key<C> = <<C as ready::Driver>::Context as Exec>::Key;
 type Slot<C> =
     <<<C as ready::Driver>::Context as store::Context>::Slots as change::raw::Slots>::Physical;
 
 impl<'a, C, V> admit::raw::Retain<C> for Guard<'a, C::State, V>
 where
-    C: submit::Context + admit::Context<Native = Kqueue, Key = Key<C>>,
+    C: submit::Context + admit::Context<Native = Backend, Key = Key<C>>,
     C::Context: 'a,
     V: Vacancy<Event = <C::Context as Exec>::Event>,
     C::Inputs: request::Context<Target = Slot<C>>,
@@ -63,7 +63,7 @@ where
         retry::raw::Write::connect(&mut self.state.write(), key, slot, address, self.vacant);
     }
 
-    unsafe fn file(self, request: <Kqueue as file::File>::Request<'_>, key: Key<C>) {
+    unsafe fn file(self, request: <Backend as file::File>::Request<'_>, key: Key<C>) {
         self.vacant.push(request.execute(C::file(key)));
     }
 }

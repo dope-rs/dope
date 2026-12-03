@@ -7,7 +7,7 @@ use dope_sys::{
 };
 use fd::AsFd as _;
 
-use crate::{Uring, sockets::probe};
+use crate::{Backend, sockets::probe};
 
 pub(crate) struct Loopback {
     listener: fd::OwnedFd,
@@ -23,9 +23,9 @@ impl fd::AsFd for Loopback {
 impl Loopback {
     pub(crate) fn new() -> Result<Self, Creation> {
         let listener = probe::bind(socket::Kind::Stream.raw())?;
-        Uring::listen::<Errno>(listener.as_fd(), 1)?;
+        Backend::listen::<Errno>(listener.as_fd(), 1)?;
         let mut buffer = addr::Storage::<addr::Length>::empty();
-        let storage = addr::Storage::from_addr(addr::Addr::local::<Uring, Errno>(
+        let storage = addr::Storage::from_addr(addr::Addr::local::<Backend, Errno>(
             listener.as_fd(),
             &mut buffer,
         )?);
@@ -33,10 +33,10 @@ impl Loopback {
     }
 
     pub(crate) fn connect(&self) -> Result<fd::OwnedFd, Errno> {
-        let client = Uring::socket(socket::Domain::Inet4.raw(), socket::Kind::Stream.raw())?;
+        let client = Backend::socket(socket::Domain::Inet4.raw(), socket::Kind::Stream.raw())?;
         self.storage
             .as_addr()
-            .try_connect::<Uring, Errno>(client.as_fd())?;
+            .try_connect::<Backend, Errno>(client.as_fd())?;
         Ok(client)
     }
 }

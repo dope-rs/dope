@@ -1,6 +1,6 @@
 use std::mem::{self, ManuallyDrop};
 
-use crate::network::connection::pool;
+use crate::network::conn::pool;
 use dope_core::driver::route::Identity;
 
 use crate::client::attempt;

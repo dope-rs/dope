@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{num::NonZeroUsize, ops::ControlFlow, time::Duration};
 
-use dope_kqueue::Kqueue;
+use dope_kqueue::Backend;
 use dope_sys::{
     Errno,
     engine::admit,
@@ -26,7 +26,6 @@ use o3::mem::quota;
 use crate::common::{
     Failure,
     cancel::{Context, Event, pending::Pending},
-    reserve_budget,
     slots::{
         Slots,
         inputs::{Layout, Physical},
@@ -34,9 +33,9 @@ use crate::common::{
     socket::try_pair,
 };
 
-type Poll = <Kqueue as ready::Source>::Poll<Slots, Failure>;
-type Files = <Kqueue as table::Source>::Files<Slots>;
-type Arm<'a> = <Kqueue as read::Source>::Arm<'a, Context, Event, Poll>;
+type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
+type Files = <Backend as table::Source>::Files<Slots>;
+type Arm<'a> = <Backend as read::Source>::Arm<'a, Context, Event, Poll>;
 
 #[test]
 fn full_keeps_owner() {
@@ -67,7 +66,7 @@ fn full_keeps_owner() {
 
     use delivery::Event as _;
     let quota = quota::Ledger::new(1);
-    let mut budget = reserve_budget(&quota);
+    let mut budget = quota::Lease::reserve_all(&quota);
     let mut storage = Poll::storage();
     pending.peer.write_all(b"x").expect("peer write");
     let mut events = pending
@@ -171,7 +170,7 @@ fn cancels_unpublished_full() {
         .expect("pending read");
     assert!(pending.queue.vacant().is_none());
     let source = quota::Ledger::new(1);
-    let mut budget = reserve_budget(&source);
+    let mut budget = quota::Lease::reserve_all(&source);
     let mut storage = Poll::storage();
     assert!(
         pending
@@ -197,7 +196,7 @@ fn cancels_unpublished_full() {
 fn cancels_persistent_read() {
     let mut pending = Pending::try_new().expect("pending fixture");
     let source = quota::Ledger::new(2);
-    let mut budget = reserve_budget(&source);
+    let mut budget = quota::Lease::reserve_all(&source);
     let mut storage = Poll::storage();
     pending
         .poll
@@ -276,7 +275,7 @@ fn receipts_keep_readiness() {
         .arm(libc::EV_ADD | libc::EV_DISPATCH, key);
     peer.write_all(b"x").expect("second peer write");
     let source = quota::Ledger::new(2);
-    let mut budget = reserve_budget(&source);
+    let mut budget = quota::Lease::reserve_all(&source);
     let mut storage = Poll::storage();
     assert!(
         poll.wait(

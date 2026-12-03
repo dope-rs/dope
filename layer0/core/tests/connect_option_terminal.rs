@@ -6,14 +6,15 @@ use common::{
     wake::Seen,
 };
 use dope_core::{
+    dope_sys::io::reactor::event::kind,
     driver::{
-        retained::{self, flight},
-        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
+        retained::flight,
+        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind::Any},
     },
     executor::{Build as _, session::Session},
     io::{
         fd::handles::Descriptor,
-        socket::{Inet, install::Install, option, pending::Connection},
+        socket::{Inet, install::Install, option, pending},
     },
 };
 use dope_test::reclaim::Reports;
@@ -29,7 +30,7 @@ fn completed_connect_cancel() {
     let buffer = option::Buffer::try_from(4096_usize).expect("buffer size");
     let options = option::Set::new(Some(buffer), Some(buffer), None, None, None, None, None);
     let config = rt::quic::<2, 8>();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     ().run(
         config,
         (),
@@ -52,18 +53,16 @@ fn completed_connect_cancel() {
             let target = driver
                 .driver_ref()
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
-            let mut place = MaybeUninit::<Connection>::uninit();
-            // SAFETY: this is the full, correctly aligned repr(C) Connection backing;
+            let mut place = MaybeUninit::<pending::raw::Owner<'_, kind::Connect, ()>>::uninit();
+            // SAFETY: this is the full, correctly aligned repr(C) Owner backing;
             // only its Descriptor prefix is initialized before the flight is installed.
             let prefix = unsafe { &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>() };
             let fd = slot::raw::Vacant::new(prefix).insert(Descriptor::from(socket));
             // SAFETY: the exact descriptor and fixed address outlive native completion.
-            let flight = unsafe {
-                retained::raw::connect(driver, &flights, target, &fd, &options, &address)
-            }
-            .expect("connect submission");
+            let flight = unsafe { flights.try_connect(driver, target, &fd, &options, &address) }
+                .expect("connect submission");
             // SAFETY: the same full backing owns the matching descriptor and flight.
-            let pending = unsafe { Connection::install(fd, flight) };
+            let pending = unsafe { pending::raw::Owner::install(fd, flight) };
             let mut pending = [Some(pending)];
             let mut done = Ok([None]);
             let count = Cell::new(0);
@@ -100,12 +99,12 @@ fn completed_connect_cancel() {
                 })
                 .expect("matching connection completion");
             let done = done[0].take().expect("typed connection completion");
-            let (socket, outcome) = Connection::complete(pending, &done)
+            let (socket, outcome) = pending::raw::Owner::complete(pending, &done)
                 .ok()
                 .expect("matching connect");
             assert_eq!(outcome, Ok(()));
             assert_eq!(source.peer_addr().expect("connected source"), peer);
-            Descriptor::close(socket, core.split().1);
+            core.split().1.release(socket);
         },
         |native| native.expect("native retirement"),
     );
@@ -125,7 +124,7 @@ fn matches_native_flight() {
     let address = Inet::from(&dest.local_addr().expect("dest address"));
     let options = option::Set::default();
     let config = rt::quic::<2, 8>();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     ().run(
         config,
         (),
@@ -143,7 +142,10 @@ fn matches_native_flight() {
             let target = driver
                 .driver_ref()
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
-            let mut places = [MaybeUninit::<Connection>::uninit(), MaybeUninit::uninit()];
+            let mut places = [
+                MaybeUninit::<pending::raw::Owner<'_, kind::Connect, ()>>::uninit(),
+                MaybeUninit::uninit(),
+            ];
             let mut pending = [None, None];
             let mut done = Ok([None, None]);
             let count = Cell::new(0);
@@ -156,12 +158,11 @@ fn matches_native_flight() {
                 let prefix = unsafe { &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>() };
                 let fd = slot::raw::Vacant::new(prefix).insert(Descriptor::from(socket));
                 // SAFETY: the fixed address and original descriptor outlive both completions.
-                let flight = unsafe {
-                    retained::raw::connect(driver, &flights, target, &fd, &options, &address)
-                }
-                .expect("connect submission");
+                let flight =
+                    unsafe { flights.try_connect(driver, target, &fd, &options, &address) }
+                        .expect("connect submission");
                 // SAFETY: the supplied flight belongs to this exact initialized prefix.
-                pending[index] = Some(unsafe { Connection::install(fd, flight) });
+                pending[index] = Some(unsafe { pending::raw::Owner::install(fd, flight) });
                 Session::run(
                     core,
                     Connected {
@@ -194,19 +195,19 @@ fn matches_native_flight() {
             let [first_rx, next_rx] = done
                 .each_mut()
                 .map(|done| done.take().expect("typed connection completion"));
-            let mismatch = Connection::complete(second, &first_rx);
+            let mismatch = pending::raw::Owner::complete(second, &first_rx);
             let rejected = mismatch.is_err();
             let (first, second) = match mismatch {
                 Err(second) => (
-                    Connection::complete(first, &first_rx)
+                    pending::raw::Owner::complete(first, &first_rx)
                         .ok()
                         .expect("first connect"),
-                    Connection::complete(second, &next_rx)
+                    pending::raw::Owner::complete(second, &next_rx)
                         .ok()
                         .expect("second connect"),
                 ),
                 Ok(second) => (
-                    Connection::complete(first, &next_rx)
+                    pending::raw::Owner::complete(first, &next_rx)
                         .ok()
                         .expect("crossed connect"),
                     second,
@@ -216,8 +217,8 @@ fn matches_native_flight() {
                 first.1.is_ok() && second.1.is_ok(),
                 "both connects complete successfully"
             );
-            Descriptor::close(first.0, core.split().1);
-            Descriptor::close(second.0, core.split().1);
+            core.split().1.release(first.0);
+            core.split().1.release(second.0);
             assert!(
                 rejected,
                 "same-target completion from another native flight was accepted"

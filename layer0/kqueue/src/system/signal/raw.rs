@@ -7,7 +7,7 @@ use dope_sys::{
     thread::signal::{self, AcquireFault as Acquire},
 };
 
-use crate::{Kqueue, system::Queue};
+use crate::{Backend, system::Queue};
 
 #[derive(Debug)]
 pub struct Receiver {
@@ -46,7 +46,7 @@ impl Receiver {
         // previous is writable. Failure leaves this disposition unchanged.
         unsafe {
             kernel::raw::Status::new(libc::sigaction(signal, &action, previous.as_mut_ptr()))
-                .try_zero::<Kqueue, Errno>()
+                .try_zero::<Backend, Errno>()
         }
         .map_err(Acquire::Ignore)?;
         Ok(previous)
@@ -59,7 +59,7 @@ impl Receiver {
         // SAFETY: `previous` was initialized by a successful `ignore` call.
         unsafe {
             kernel::raw::Status::new(libc::sigaction(signal, previous.as_ptr(), ptr::null_mut()))
-                .try_zero::<Kqueue, Errno>()
+                .try_zero::<Backend, Errno>()
         }
     }
 }

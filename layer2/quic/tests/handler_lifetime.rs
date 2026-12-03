@@ -1,6 +1,7 @@
 pub mod common;
 
 use common::{
+    retry::BIND,
     peer, recovery,
     suite::{
         mux::pinned::{Capture, Counts},
@@ -10,7 +11,6 @@ use common::{
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -67,13 +67,13 @@ fn pin_keeps_address() {
         .try_build()
         .expect("fixture transport parameters");
     let server = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         signing.server().expect("fixture server TLS configuration"),
         Options::try_from(params.clone()).expect("fixture connection options"),
         ENDPOINT,
     )
     .expect("server plan");
-    let client = client::Plan::<1, receive::Copied>::new(common::retry::BIND, ENDPOINT)
+    let client = client::Plan::<1, receive::Copied>::new(BIND, ENDPOINT)
         .expect("client plan");
     let settings = Needs::from_tree(&(server.as_ref(), client.as_ref()))
         .expect("two endpoint claims")
@@ -83,12 +83,10 @@ fn pin_keeps_address() {
         )))
         .expect("native resources");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
@@ -104,17 +102,15 @@ fn pin_keeps_address() {
                     )
                 };
                 let remote = server.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(
-                    &mut completion,
+                session::Session::run_for(core,
                     Borrowed { server, client },
                     TIMEOUT,
                     |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let handle = loop {
                             let mut turn = app.turn(bound).expect("connection turn");
-                            if let Some((mut endpoints, step)) = turn.step() {
-                                let handle = endpoints
+                            if let Some((mut ends, step)) = turn.step() {
+                                let handle = ends
                                     .client
                                     .connect(
                                         step.now(),
@@ -149,8 +145,8 @@ fn pin_keeps_address() {
                         }
                         loop {
                             let mut turn = app.turn(bound).expect("datagram admission turn");
-                            if let Some((mut endpoints, step)) = turn.step() {
-                                endpoints
+                            if let Some((mut ends, step)) = turn.step() {
+                                ends
                                     .client
                                     .try_datagram(step.now(), handle, b"pinned e2e".to_vec())
                                     .expect("retained connection datagram");
@@ -172,8 +168,8 @@ fn pin_keeps_address() {
                         }
                         loop {
                             let mut turn = app.turn(bound).expect("close turn");
-                            if let Some((mut endpoints, step)) = turn.step() {
-                                assert_eq!(endpoints.client.try_close(step.now(), handle), Ok(()));
+                            if let Some((mut ends, step)) = turn.step() {
+                                assert_eq!(ends.client.try_close(step.now(), handle), Ok(()));
                                 turn.wait(bound, Duration::from_millis(10))
                                     .expect("close progress");
                                 break;

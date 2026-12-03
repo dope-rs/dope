@@ -10,7 +10,7 @@ use dope::core::{
     driver::{settings::claim::Needs, storage::Value},
     executor::Build as _,
 };
-use dope::manifold::network::connection::event::SendFailure;
+use dope::manifold::network::conn::event::SendFailure;
 use dope::manifold::network::listener::{Domain, Watch};
 use dope::manifold::network::wire::Identity;
 use dope::manifold::timing::Balanced;
@@ -29,7 +29,7 @@ use dope_test::{
 
 pub mod common;
 
-use common::network::rounds::client::try_into_vec;
+use common::network::rounds::CopyTo as _;
 use dope::runtime::random::HashState;
 
 #[test]
@@ -83,8 +83,8 @@ fn writes_after_eof() {
                     app.drive(dope_fiber::fiber!('_ => async move {
                         let mut io = handle.accept().await.ok().expect("accept");
                         let mut tail = Vec::new();
-                        while let Some(chunk) = io.read().await.ok().expect("receive") {
-                            tail.extend_from_slice(&try_into_vec(chunk).expect("consume tail"));
+                        while let Some(mut chunk) = io.read().await.ok().expect("receive") {
+                            chunk.try_copy_to(&mut tail, usize::MAX).expect("consume tail");
                         }
                         assert_eq!(tail, b"tail");
                         assert!(matches!(io.read().await, Ok(None)));

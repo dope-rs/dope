@@ -1,6 +1,6 @@
 use crate::client::{app::connect, conn};
 use crate::network::{
-    connection::{pool::outbound::AddressTable, slot::types},
+    conn::{pool::outbound::AddressTable, slot::types},
     wire,
 };
 use dope_core::driver::route::Identity;

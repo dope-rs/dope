@@ -1,6 +1,6 @@
 use std::{cell, mem};
 
-use dope::manifold::network::connection::event;
+use dope::manifold::network::conn::event;
 
 use crate::{
     core::driver::schedule::ready::wake::store,

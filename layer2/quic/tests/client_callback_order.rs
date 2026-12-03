@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, io, net::UdpSocket, sync::Arc, time::Duration};
+use std::{array, cell::Cell, io, net::UdpSocket, sync::Arc, time::Duration};
 
 use common::{
     peer, recovery,
@@ -9,7 +9,7 @@ use common::{
         traces::Immediate,
         writable::{Callback, Connected, Pull, PullControl},
     },
-    suite::peers::{packet, tls},
+    suite::peers::{packet::{self, params}, tls},
 };
 use dope::{
     core::driver::{route::Id, schedule::clock},
@@ -32,7 +32,7 @@ use dope_quic::{
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
-fn connects_before_stream_delivery() {
+fn connects_before_stream() {
     let (signing, public) = peer::raw(0x7d).expect("raw identity");
     let server = Arc::new(signing.server().expect("server TLS"));
     let params = param::Set::builder()
@@ -43,12 +43,12 @@ fn connects_before_stream_delivery() {
         .bidi_count(1)
         .try_build()
         .expect("stream parameters");
-    let peers: [UdpSocket; 2] = std::array::from_fn(|_| {
+    let peers: [UdpSocket; 2] = array::from_fn(|_| {
         let peer = UdpSocket::bind(BIND).expect("peer socket");
         peer.set_nonblocking(true).expect("nonblocking peer");
         peer
     });
-    let mut sessions: [Option<packet::params::Server>; 2] = [None, None];
+    let mut sessions: [Option<params::Server>; 2] = [None, None];
     let plan = Plan::<1>::new(
         BIND,
         Config {
@@ -62,47 +62,48 @@ fn connects_before_stream_delivery() {
         source,
         Events::settings(16, plan.as_ref()).expect("driver claims"),
     );
-    let connected = Cell::new(0u8);
-    let ready_in_turn = Cell::new(0usize);
-    let submitted = Cell::new(0u8);
+    let ready = Cell::new(0u8);
+    let in_turn = Cell::new(0usize);
+    let sent = Cell::new(0u8);
     let pending = Cell::new(0u8);
     let received = Cell::new(0u8);
-    let completed = Cell::new(false);
-    let ((), retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
+    let done = Cell::new(false);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
+    executor.run((), (), |(), _, core| {
         let (client, timeout, next) = {
-            let mut driver = session.driver();
+            let driver = core.driver();
             let now = driver.driver_ref().clock().now();
             let timeout = now.try_add(Duration::from_secs(2)).expect("test deadline");
-            let authority = tls::client(public).expect("client TLS");
+            let auth = tls::client(public).expect("client TLS");
             let paths = peers
                 .iter()
                 .map(|peer| peer.local_addr().expect("peer address"))
                 .collect();
             let client = build::Builder::<_, _, _, _, routing::Plain>::owned_dense(
                 paths,
-                authority,
+                auth,
                 Options::try_from(params.clone()).expect("client options"),
                 Connected::<_, true>::pull(|event| match event {
                     Ok(slot) => {
                         assert_eq!(
-                            ready_in_turn.replace(ready_in_turn.get() + 1),
+                            in_turn.replace(in_turn.get() + 1),
                             0,
                             "one ready callback per driver turn"
                         );
                         let bit = 1 << slot.index();
-                        assert!(submitted.get() & bit != 0);
+                        assert!(sent.get() & bit != 0);
                         assert_eq!(received.get() & bit, 0, "coalesced input was pending");
                         pending.set(pending.get() | bit);
-                        connected.set(connected.get() | bit);
+                        ready.set(ready.get() | bit);
                     }
                     Err(Callback::Stream(_, Some(data), _)) => {
                         let [slot] = data.as_slice() else {
                             panic!("one source byte");
                         };
                         assert!(
-                            connected.get() & (1 << *slot) != 0,
+                            ready.get() & (1 << *slot) != 0,
                             "stream before connect: source={slot}, connected={}",
-                            connected.get()
+                            ready.get()
                         );
                         let bit = 1 << *slot;
                         assert_eq!(received.get() & bit, 0);
@@ -118,31 +119,28 @@ fn connects_before_stream_delivery() {
                 },
             )
             .expect("dense client topology")
-            .bind(plan, &mut driver)
+            .bind(plan, driver)
             .expect("bound client");
             (client, timeout, now.into())
         };
         let mut stop = Some(stop);
-        let mut completion = session::Completion::new();
-        session
-            .with_quiesce(
-                &mut completion,
+        session::Session::run_for(core,
                 Pull {
                     client,
                     next,
                     poll: |client: &mut PullControl<'_, '_, '_, _>,
                            clock: clock::Clock<'_, '_>,
                            next: &mut clock::Deadline<'_>| {
-                        if completed.get() {
+                        if done.get() {
                             return control::Flow::Idle;
                         }
-                        ready_in_turn.set(0);
+                        in_turn.set(0);
                         let now = clock.now();
                         assert!(!timeout.is_due(now), "stream delivery timed out");
                         *next = now.try_add(Duration::from_millis(1)).expect("peer poll");
                         for (index, peer) in peers.iter().enumerate() {
                             let bit = 1 << index;
-                            if submitted.get() & bit != 0 {
+                            if sent.get() & bit != 0 {
                                 continue;
                             }
                             let mut input = [0; 4096];
@@ -166,7 +164,7 @@ fn connects_before_stream_delivery() {
                                         .encode(&mut encoded)
                                         .expect("server parameters");
                                     sessions[index] = Some(
-                                        packet::params::Server::try_initial(
+                                        params::Server::try_initial(
                                             Arc::clone(&server),
                                             local,
                                             original,
@@ -183,7 +181,7 @@ fn connects_before_stream_delivery() {
                                         .is_none()
                                 );
                                 let stream = [frame::TYPE_STREAM_BASE | 3, 1, 1, index as u8];
-                                let application = match session.packet(&stream) {
+                                let payload = match session.packet(&stream) {
                                     Ok(packet) => packet,
                                     Err(packet::Error::Epoch(Epoch::Application)) => continue,
                                     Err(error) => panic!("server application packet: {error:?}"),
@@ -195,20 +193,20 @@ fn connects_before_stream_delivery() {
                                     "Initial and Handshake precede application data"
                                 );
                                 let mut output = flights.into_iter().flatten().collect::<Vec<_>>();
-                                output.extend(application);
-                                assert_eq!(connected.get() & bit, 0);
+                                output.extend(payload);
+                                assert_eq!(ready.get() & bit, 0);
                                 assert_eq!(
                                     peer.send_to(&output, from).expect("coalesced native send"),
                                     output.len()
                                 );
-                                submitted.set(submitted.get() | bit);
+                                sent.set(sent.get() | bit);
                                 break;
                             }
                         }
                         if received.get() == 3 {
                             assert_eq!(pending.get(), 3);
                             client.seal();
-                            completed.set(true);
+                            done.set(true);
                             stop.take()
                                 .expect("shutdown owner")
                                 .fire()
@@ -222,7 +220,10 @@ fn connects_before_stream_delivery() {
             )
             .expect("session completion")
             .expect("application completion");
-    });
-    assert!(completed.get());
-    retirement.expect("exact receive retirement");
+    }, &mut teardown)
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("native driver retirement");
+    assert!(done.get());
+    teardown.verify().expect("exact receive retirement");
 }

@@ -1,37 +1,55 @@
-use std::mem;
+use crate::app::receive;
+use std::{
+    mem::{MaybeUninit, align_of, size_of},
+    task,
+};
 
 use dope_core::{
     driver::{
-        result,
+        self, result,
         retained::flight,
         route,
         route::{Identity, KeyTag, indices},
-        schedule::{app, clock, ready, ready::task::owner},
+        schedule::{app, clock, ready::task::owner},
     },
     io::transfer,
 };
-use dope_net::link::egress::data;
-use o3::base::num::bounded;
+use dope_net::link::egress::{Entries, Resident, data};
+use o3::{
+    base::{Either, num::bounded},
+    mem::{self, Rejected, slot},
+};
 
-use crate::{
-    network::connection::identity,
-    network::{
-        connection::{
-            egress::{self, credit, exec, metadata},
-            event,
-            pool::{self, pending},
-            slot::{transmit, types},
+use crate::network::{
+    conn::{
+        egress::{
+            self, credit, exec,
+            reserve::{error::Full, exact},
         },
-        listener::writer::{self, deadline as schedule, flow, memory},
-        wire::{
-            self,
-            receive::{self, discard, mode},
+        event, identity,
+        pool::{self, pending},
+        slot::{
+            transmit::{self, outcome},
+            types,
         },
     },
+    listener::{
+        Queue,
+        runtime::accept,
+        writer::{
+            deadline::Schedule,
+            flow,
+            memory::{
+                self,
+                direct::{Direct, Progress, advance_send},
+            },
+        },
+    },
+    wire::{self, receive::discard},
 };
 
 pub mod write;
-use write::body;
+use write::{body, direct};
 pub mod deadline;
 
 pub enum Failure {
@@ -39,7 +57,7 @@ pub enum Failure {
     Submit(result::SubmitError),
     Tuning(dope_core::Errno),
     Receive(dope_core::Errno),
-    Application(crate::app::receive::Failure),
+    Application(receive::Failure),
     Park(event::ParkError),
     Write(body::Failure),
     Timeout(deadline::Kind),
@@ -97,7 +115,10 @@ impl<ID: Identity> identity::Identity for Id<'_, ID> {
 
 pub(in crate::network::listener) mod state;
 
-pub(in crate::network::listener) use state::State;
+pub(in crate::network::listener) struct State<'d, ID: Identity, C> {
+    pub(in crate::network::listener) conn: C,
+    pub(in crate::network::listener) admission: Option<accept::Admission<'d, ID>>,
+}
 
 pub struct Ref<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> {
     control: &'a types::Control<'w, 'd, ID, W>,
@@ -167,16 +188,6 @@ impl<'a, 'd, ID: Identity> Retired<'a, 'd, ID> {
     }
 }
 
-pub(in crate::network::listener) type Queue<'a, 'd, B, K, M> = metadata::Queue<
-    'a,
-    'd,
-    writer::Payload<B>,
-    K,
-    credit::Ready<'d>,
-    writer::Reserve<M>,
-    <writer::Payload<B> as data::raw::Payload<'d>>::Position,
->;
-
 pub struct Ctx<
     'a,
     'w,
@@ -189,9 +200,9 @@ pub struct Ctx<
 > {
     pub(in crate::network::listener) source: &'a mut types::Control<'w, 'd, ID, W>,
     pub(in crate::network::listener) state: &'a mut state::Control<'d, B, K>,
-    pub(in crate::network::listener) schedule: Option<&'a mut schedule::Schedule<'d, ID>>,
+    pub(in crate::network::listener) schedule: Option<&'a mut Schedule<'d, ID>>,
     pub(in crate::network::listener) writes: &'a mut memory::Arena<'d, ID, B, K>,
-    pub(in crate::network::listener) slots: &'a flight::Slots<'d, ID>,
+    pub(in crate::network::listener) slots: &'a flight::raw::Slots<'d, ID>,
     pub(in crate::network::listener) pending: pending::Handle<'a, 'd, ID>,
     pub(in crate::network::listener) queue: Queue<'a, 'd, B, K, M>,
     pub(in crate::network::listener) work: app::Work<'a, 'd>,
@@ -208,12 +219,19 @@ where
         Id(self.source.key())
     }
 
-    pub fn negotiated_protocol(&self) -> std::task::Poll<Option<&[u8]>> {
-        W::negotiated_protocol::<ID>(self.source.wire())
+    pub fn control(&self) -> &types::Control<'w, 'd, ID, W> {
+        self.source
     }
 
-    pub fn pending_output(&self) -> egress::Pending {
-        if matches!(self.flow(self.queue.pending()), flow::Flow::Clear) {
+    pub fn pending(&self) -> egress::Pending {
+        if matches!(
+            flow::current(
+                &self.source.send_status(),
+                &self.state.send,
+                self.queue.pending()
+            ),
+            flow::Flow::Clear,
+        ) {
             egress::Pending::Absent
         } else {
             egress::Pending::Present
@@ -222,10 +240,6 @@ where
 
     pub fn failure(&self) -> Option<&Failure> {
         self.state.failure.as_ref()
-    }
-
-    pub fn transmit(&self) -> Option<Transmit> {
-        self.state.send.error()
     }
 
     pub fn close_after(&mut self) {
@@ -240,31 +254,16 @@ where
         self.source.try_discard(prefix)
     }
 
-    pub fn discard(&mut self, prefix: discard::Prefix) -> discard::Start
-    where
-        W::Receive: receive::Policy<W, Discard = mode::Enabled>,
-    {
-        self.source.try_discard(prefix)
-    }
-
     pub fn work(&self) -> app::Work<'a, 'd> {
         self.work
     }
 
-    pub fn wake_target(&self) -> ready::Target<'d> {
-        self.source.io().wake_target()
-    }
-
-    pub fn is_closing(&self) -> bool {
-        self.source.is_draining() || self.source.is_closing()
-    }
-
-    pub fn reject_write(&mut self, cause: body::Failure) {
-        self.state.fail(Failure::Write(cause));
+    pub fn reject(&mut self, cause: Failure) {
+        self.state.fail(cause);
         self.source.close_after();
     }
 
-    pub fn try_ensure_deadline(&mut self, now: clock::Moment<'d>) -> Result<(), deadline::Error> {
+    pub fn try_ensure(&mut self, now: clock::Moment<'d>) -> Result<(), deadline::Error> {
         let schedule = self
             .schedule
             .as_deref_mut()
@@ -272,7 +271,7 @@ where
         schedule.try_ensure(self.source, now)
     }
 
-    pub fn try_arm_deadline(&mut self, at: clock::Deadline<'d>) -> Result<(), deadline::Error> {
+    pub fn try_arm(&mut self, at: clock::Deadline<'d>) -> Result<(), deadline::Error> {
         let schedule = self
             .schedule
             .as_deref_mut()
@@ -280,48 +279,12 @@ where
         schedule.try_arm(self.source, at)
     }
 
-    pub fn cancel_deadline(&mut self) {
+    pub fn cancel(&mut self) {
         if let Some(schedule) = self.schedule.as_deref_mut() {
             schedule.cancel_app(self.source);
         }
     }
 
-    pub fn reject_deadline(&mut self, cause: deadline::Error) {
-        self.state.fail(Failure::Deadline(cause));
-        self.source.close_after();
-    }
-
-    pub(in crate::network::listener) fn flow(&self, pending: egress::Pending) -> flow::Flow {
-        let sending = self.source.send_status();
-        flow::unheld(&sending, &self.state.send, pending).observe(&sending)
-    }
-
-    pub(in crate::network::listener) fn progress(&mut self, now: clock::Moment<'d>) {
-        if let Some(schedule) = self.schedule.as_deref_mut() {
-            schedule.progress(self.source, now);
-        }
-    }
-
-    pub(in crate::network::listener) fn ensure_send(&mut self, now: clock::Moment<'d>) {
-        if let Some(schedule) = self.schedule.as_deref_mut() {
-            schedule.ensure_send(self.source, now);
-        }
-    }
-
-    pub(in crate::network::listener) fn cancel_send(&mut self) {
-        if let Some(schedule) = self.schedule.as_deref_mut() {
-            schedule.cancel_send(self.source);
-        }
-    }
-}
-
-impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M> Ctx<'a, 'w, 'd, ID, W, B, K, M>
-where
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-{
     pub(in crate::network::listener) fn reborrow(&mut self) -> Ctx<'_, 'w, 'd, ID, W, B, K, M> {
         Ctx {
             source: &mut *self.source,
@@ -335,8 +298,156 @@ where
         }
     }
 
+    pub fn try_send<'body, S, const BRANCH: u8>(
+        &mut self,
+        value: slot::Occupied<'body, (egress::NonEmpty<S, M::Bound>, K)>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<(), Rejected<slot::Occupied<'body, (egress::NonEmpty<S, M::Bound>, K)>, body::Error>>
+    where
+        B: 'd,
+        K: 'd,
+        S: mem::raw::Convert<B, BRANCH> + 'd,
+    {
+        use body::Error;
+
+        let Some(work) = self.work.lease() else {
+            self.source.io().wake_target().wake();
+            return Err(Rejected::new(value, Error::Deferred(write::Deferred::Turn)));
+        };
+        let now = driver.driver_ref().clock().now();
+        if self.source.send_status().is_closed() {
+            return Err(Rejected::new(value, Error::Closed));
+        }
+        let Some(schedule) = self.schedule.as_deref_mut() else {
+            return Err(Rejected::new(value, Error::Closed));
+        };
+        let target = self.source.io().wake_target();
+        let physical = pool::Physical::bind(self.source.key());
+        let queued = self.queue.pending();
+        let progress = match body::claim_direct::<ID, W, B, K, M>(
+            self.source,
+            &self.state.send,
+            self.writes,
+            self.queue,
+            queued,
+            physical,
+            target,
+            driver.region_token(),
+        ) {
+            Ok(home) => {
+                let geometry = value.0.geometry();
+                let (value, tag) = value.into_inner();
+                let frame = unsafe { &mut *home.home.as_ref().get() };
+                frame.source.write((
+                    <S as mem::raw::Convert<B, BRANCH>>::into(value.into_inner()),
+                    MaybeUninit::new(tag),
+                ));
+                frame.position.write(B::Position::default());
+                self.state.send.begin(Direct {
+                    home,
+                    body: Some(geometry.wire()),
+                    progress: Progress::new(geometry.wire()),
+                });
+                schedule.ensure_send(self.source, now);
+                advance_send(
+                    self.source,
+                    &mut self.state.send,
+                    self.slots,
+                    self.pending,
+                    driver,
+                )
+            }
+            Err(direct) => {
+                let geometry = value.0.geometry();
+                let amount = credit::Amount::new(Entries::new(1), geometry.resident());
+                if !credit::Lane::new(self.queue).account().fits(amount) {
+                    let cause = match direct {
+                        direct::Deferred::Absent => {
+                            self.writes.cancel_header(physical, target);
+                            None
+                        }
+                        direct::Deferred::Busy => self
+                            .writes
+                            .cancel_wait(physical, target)
+                            .then_some(write::Deferred::OrderedDrain),
+                        direct::Deferred::Capacity => Some(write::Deferred::Capacity),
+                    };
+                    credit::Lane::new(self.queue).cancel(driver.region_token());
+                    let cause = match cause {
+                        Some(cause) => {
+                            schedule.ensure_send(self.source, now);
+                            Error::Deferred(cause)
+                        }
+                        None => Error::Rejected(write::Reject::Geometry(Full::Reserve(
+                            exact::Failure::Lane {
+                                lane: self.queue.lane,
+                                geometry,
+                            },
+                        ))),
+                    };
+                    return Err(Rejected::new(value, cause));
+                }
+                self.writes.cancel_wait(physical, target);
+                let token = driver.region_token();
+                match self.queue.pool.credit.mode.poll(
+                    token,
+                    self.queue,
+                    credit::Queued::one(geometry.resident()),
+                    target,
+                ) {
+                    task::Poll::Pending => {
+                        schedule.ensure_send(self.source, now);
+                        return Err(Rejected::new(
+                            value,
+                            Error::Deferred(write::Deferred::Capacity),
+                        ));
+                    }
+                    task::Poll::Ready(Err(cause)) => {
+                        return Err(Rejected::new(
+                            value,
+                            Error::Unavailable(exact::Failure::Tickets {
+                                lane: self.queue.lane,
+                                cause,
+                            }),
+                        ));
+                    }
+                    task::Poll::Ready(Ok(())) => {}
+                }
+                let Some(index) = self.queue.pool.store.take_one(token) else {
+                    credit::Lane::new(self.queue).refund(token, amount);
+                    return Err(Rejected::new(
+                        value,
+                        Error::Unavailable(exact::Failure::Storage {
+                            lane: self.queue.lane,
+                            geometry,
+                        }),
+                    ));
+                };
+                let (value, tag) = value.into_inner();
+                token
+                    .borrow_mut(&self.queue.pool.store.node(index).cell)
+                    .value
+                    .write((
+                        Either::Right(<S as mem::raw::Convert<B, BRANCH>>::into(
+                            value.into_inner(),
+                        )),
+                        MaybeUninit::new(tag),
+                    ));
+                unsafe {
+                    self.queue.publish(token, index, geometry, Resident::ZERO);
+                }
+                outcome::Progress::Idle
+            }
+        };
+        let _permit = work.commit();
+        if !matches!(progress, outcome::Progress::Submitted) {
+            self.pending.wake();
+        }
+        Ok(())
+    }
+
     pub fn try_drain(self) -> Result<Drained<'a, 'w, 'd, ID, W>, Self> {
-        if matches!(self.pending_output(), egress::Pending::Present) {
+        if matches!(self.pending(), egress::Pending::Present) {
             return Err(self);
         }
         Ok(Drained {
@@ -345,11 +456,17 @@ where
     }
 }
 
-const _: () = assert!(mem::size_of::<Id<'static, KeyTag<0>>>() == mem::size_of::<route::Token>());
-const _: () = assert!(mem::align_of::<Id<'static, KeyTag<0>>>() == mem::align_of::<route::Token>());
+const _: () = assert!(size_of::<Id<'static, KeyTag<0>>>() == size_of::<route::Token>());
+const _: () = assert!(align_of::<Id<'static, KeyTag<0>>>() == align_of::<route::Token>());
 const _: () = assert!(
-    mem::size_of::<Retired<'static, 'static, KeyTag<0>>>()
-        == mem::size_of::<Id<'static, KeyTag<0>>>()
-            + mem::size_of::<Option<&'static Failure>>()
-            + mem::size_of::<Option<Transmit>>()
+    size_of::<Retired<'static, 'static, KeyTag<0>>>()
+        == size_of::<Id<'static, KeyTag<0>>>()
+            + size_of::<Option<&'static Failure>>()
+            + size_of::<Option<Transmit>>()
 );
+
+const _: () = {
+    type Stored<'d> = State<'d, KeyTag<0>, ()>;
+    let fields = size_of::<()>() + size_of::<Option<accept::Admission<'_, KeyTag<0>>>>();
+    assert!(size_of::<Stored<'_>>() == fields.next_multiple_of(align_of::<Stored<'_>>()));
+};

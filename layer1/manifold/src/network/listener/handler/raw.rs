@@ -1,14 +1,21 @@
+use crate::network::conn::slot::types::Readiness;
+use dope_core::dope_sys::io::reactor::event::Report;
 use std::{ops::ControlFlow, pin};
 
-use dope_core::driver::{self, route, route::Identity, schedule};
+use dope_core::driver::{
+    life,
+    route::{self, Identity},
+    schedule,
+};
 
 use crate::{
-    app::{env, receive::ingress::Ingress},
+    app::{env, receive::ingress::Consumer},
     network::{
-        connection::{pool, pool::recv::input, slot::types},
+        conn::{pool, pool::recv::input, slot::types},
         listener::{
             self, conn,
-            runtime::{control, policy},
+            handler::Application,
+            runtime::{control, policies},
             writer::{self, phase},
         },
     },
@@ -20,13 +27,13 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
     mut listener: pin::Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
     target: route::Target<'d, ID>,
     turn: schedule::Turn<'turn, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
-    A: super::Application<'w, 'd, ID>,
-    A::Input: policy::Input<A::Wire>,
+    A: Application<'w, 'd, ID>,
+    A::Input: policies::Input<A::Wire>,
     E: env::Spec<Wire = A::Wire>,
 {
-    <listener::Listener<'_, 'w, 'd, ID, A, E> as Ingress<
+    <listener::Listener<'_, 'w, 'd, ID, A, E> as Consumer<
         'd,
         ID,
         (<A::Input as input::Mode<A::Wire>>::Kind, ()),
@@ -45,9 +52,9 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
     }
     {
         let mut fields = listener.as_mut().project();
-        let writer::Owner {
+        let listener::Owner {
             pool,
-            deadlines,
+            deadlines: timers,
             writes,
         } = fields.owner;
         let pool::Connections {
@@ -65,15 +72,15 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
         let (output, queue) = egress.lanes.bind_mut(key);
         let close = {
             {
-                let types::Connection {
+                let types::Entry {
                     control: source,
                     state,
                 } = &mut **resident.get_mut();
                 let conn::State {
-                    conn: app_state,
+                    conn: app_conn,
                     admission: _,
                 } = state;
-                let schedule = source.has_owner().then_some(&mut *deadlines);
+                let schedule = source.io().has_owner().then_some(&mut *timers);
                 let scope = conn::Ctx {
                     source,
                     state: &mut *output,
@@ -84,7 +91,7 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
                     queue,
                     work: turn.reborrow().app(),
                 };
-                A::activate(fields.app.as_mut(), app_state, scope, driver.context());
+                A::activate(fields.app.as_mut(), app_conn, scope, driver.context());
             }
             phase::current::<ID, A>(
                 &mut resident,
@@ -94,17 +101,17 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
                 queue,
                 pending.bound(key),
                 None,
-            )
+            ) == Readiness::Due
         };
         if close {
-            writer::finish::<false, ID, A>(
+            let _ = writer::finish::<false, ID, A>(
                 resident,
                 recv,
-                std::ops::ControlFlow::Break(true),
+                ControlFlow::Break(true),
                 false,
                 fields.app,
                 fields.accept,
-                deadlines,
+                timers,
                 writes,
                 flights,
                 output,

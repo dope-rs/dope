@@ -1,13 +1,15 @@
 use std::marker;
 
 use o3::{
-    base::{cell::region, marker::ThreadBound},
-    depot::arena::slab::key,
+    base::{cell::region, marker::ThreadBound, num::Epoch},
+    depot::arena::slab::{external, key},
 };
+
+use crate::executor::task::storage::fixed::schedule::ready;
 
 #[must_use = "dropping a task identity does not remove its fiber"]
 pub struct Id<'s, 'd, D, K = key::Parts> {
-    pub(super) key: K,
+    pub(in crate::executor::task::storage) key: K,
     _proof: region::Identity<'s>,
     domain: marker::PhantomData<(&'d mut &'d (), fn(D) -> D, ThreadBound)>,
 }
@@ -19,6 +21,12 @@ impl<'s, 'd, D, K> Id<'s, 'd, D, K> {
             _proof: proof,
             domain: marker::PhantomData,
         }
+    }
+}
+
+impl<'s, 'd, D> Id<'s, 'd, D, external::Key<Epoch>> {
+    pub fn position(&self) -> ready::Global {
+        ready::Global::from_slot(self.key.index())
     }
 }
 

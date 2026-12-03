@@ -1,6 +1,6 @@
 use crate::client::open as opening;
 use crate::network::{
-    connection::{self as native, event},
+    conn::{event, pool::Connections},
     wire::{self, open},
 };
 use crate::{
@@ -236,7 +236,7 @@ where
             addresses,
             primary,
         } = links;
-        let native::pool::Connections {
+        let Connections {
             keys,
             flights,
             slab,

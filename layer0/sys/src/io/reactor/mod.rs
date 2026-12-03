@@ -1,4 +1,5 @@
 pub mod complete;
+pub mod event;
 pub mod read;
 pub mod ready;
 pub mod retry;

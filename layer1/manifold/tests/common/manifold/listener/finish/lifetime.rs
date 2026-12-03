@@ -1,4 +1,4 @@
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::conn::egress::exec::Fallible;
 use std::{cell::Cell, convert, mem::MaybeUninit, num::NonZero, pin::Pin, rc::Rc, time};
 
 use dope_core::{
@@ -6,9 +6,9 @@ use dope_core::{
         Local, route,
         schedule::{clock, ready},
     },
-    random::Seed,
+    driver::Seed,
 };
-use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_manifold::network::conn::slot::types::CloseGate;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::network::wire::receive::Chunk;
 use dope_manifold::network::wire::receive::mode::Disabled;
@@ -82,13 +82,13 @@ fn write<'d, ID: route::Identity>(
     driver: &mut Local<'d>,
 ) -> Result<(), Either<Admission, consume::Error>> {
     let mut slot = MaybeUninit::uninit();
-    let mut output = conn.try_prefix(driver, &mut slot).map_err(Either::Left)?;
+    let mut output = write::raw::Output::try_prefix(conn, driver, &mut slot).map_err(Either::Left)?;
     output
         .get_mut()
         .header()
         .write_byte(b'x')
         .map_err(Either::Right)?;
-    write::Output::finish(output, write::End::Open);
+    write::raw::Output::finish(output, write::End::Open);
     Ok(())
 }
 
@@ -120,15 +120,6 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
                 | Expiry::Reject => None,
             },
         })
-    }
-
-    fn timing(&self) -> handler::Timing {
-        match &self.expiry {
-            Expiry::Clear => handler::Timing::Timeout(time::Duration::from_millis(20)),
-            Expiry::Overflow => handler::Timing::Timeout(time::Duration::MAX),
-            Expiry::Discard | Expiry::Reject => handler::Timing::default(),
-            Expiry::Rearm { .. } | Expiry::Disabled => handler::Timing::Managed,
-        }
     }
 
     fn timeout(
@@ -191,17 +182,17 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         let this = self.as_ref().get_ref();
         if matches!(this.expiry, Expiry::Reject) {
             let now = conn.work().clock().now();
-            let result = conn.try_ensure_deadline(now);
+            let result = conn.try_ensure(now);
             (this.observe)(Observation::Rejected(result, conn.failure()));
             if let Err(cause) = result {
-                conn.reject_deadline(cause);
+                conn.reject(conn::Failure::Deadline(cause));
             }
         }
         if matches!(
             this.expiry,
             Expiry::Clear | Expiry::Rearm { .. } | Expiry::Overflow | Expiry::Disabled
         ) {
-            conn.wake_target().wake();
+            conn.control().wake_target().wake();
         } else {
             this.accept.hit();
         }
@@ -217,15 +208,15 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         let this = self.as_ref().get_ref();
         if matches!(this.expiry, Expiry::Clear) {
             let now = driver.driver_ref().clock().now();
-            (this.observe)(Observation::Deadline(conn.try_ensure_deadline(now)));
+            (this.observe)(Observation::Deadline(conn.try_ensure(now)));
             let at = now.clamp_add(time::Duration::from_millis(10));
             for _ in 0..2 {
-                (this.observe)(Observation::Deadline(conn.try_arm_deadline(at)));
+                (this.observe)(Observation::Deadline(conn.try_arm(at)));
             }
             this.accept.hit();
         } else if matches!(this.expiry, Expiry::Overflow | Expiry::Disabled) {
             let at = driver.driver_ref().clock().now().into();
-            (this.observe)(Observation::Deadline(conn.try_arm_deadline(at)));
+            (this.observe)(Observation::Deadline(conn.try_arm(at)));
             this.accept.hit();
         } else if let Expiry::Rearm { slot, .. } = &this.expiry
             && state.deadline.is_none()
@@ -233,7 +224,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
             let at = driver.driver_ref().clock().now().into();
             state.deadline = Some(at);
             if conn.id().index().into_usize() == *slot {
-                (this.observe)(Observation::Deadline(conn.try_arm_deadline(at)));
+                (this.observe)(Observation::Deadline(conn.try_arm(at)));
             }
             this.accept.hit();
         }
@@ -303,6 +294,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Owned;
+    const TIMING: handler::Timing = handler::Timing::Timeout(time::Duration::from_millis(10));
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<(), Self::Build> {
         Ok(())
@@ -312,23 +304,19 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         match cause {}
     }
 
-    fn timing(&self) -> handler::Timing {
-        handler::Timing::Timeout(time::Duration::from_millis(10))
-    }
-
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
         mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
     ) -> Outcome {
         let now = conn.work().clock().now();
-        (self.observe)(Observation::Deadline(conn.try_ensure_deadline(now)));
+        (self.observe)(Observation::Deadline(conn.try_ensure(now)));
         if self.postpone {
             (self.observe)(Observation::Deadline(
-                conn.try_arm_deadline(now.clamp_add(time::Duration::from_millis(20))),
+                conn.try_arm(now.clamp_add(time::Duration::from_millis(20))),
             ));
         }
-        self.target.set(Some(conn.wake_target()));
+        self.target.set(Some(conn.control().wake_target()));
         Outcome::Continue
     }
 
@@ -350,7 +338,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         _: &mut Local<'d>,
     ) {
         if self.activate.get() {
-            conn.cancel_deadline();
+            conn.cancel();
             self.completed.hit();
         }
     }
@@ -367,7 +355,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     where
         'w: 'call,
     {
-        conn.cancel_deadline();
+        conn.cancel();
         self.completed.hit();
         Outcome::Continue
     }
@@ -390,6 +378,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
+    const TIMING: handler::Timing = handler::Timing::Managed;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<bool, Self::Build> {
         Ok(false)
@@ -397,10 +386,6 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
-    }
-
-    fn timing(&self) -> handler::Timing {
-        handler::Timing::Managed
     }
 
     fn close(self: Pin<&mut Self>, state: &mut bool, _: conn::Id<'d, ID>) {
@@ -416,9 +401,9 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     ) {
         if *state {
             let at = driver.driver_ref().clock().now().into();
-            let armed = conn.try_arm_deadline(at);
+            let armed = conn.try_arm(at);
             let mut output = MaybeUninit::uninit();
-            let written = match conn.try_prefix(driver, &mut output) {
+            let written = match write::raw::Output::try_prefix(&mut conn, driver, &mut output) {
                 Ok(_) => Ok(()),
                 Err(cause) => Err(cause),
             };
@@ -442,7 +427,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
             .clock()
             .now()
             .clamp_add(time::Duration::from_secs(30));
-        (self.observe)(Observation::Deadline(conn.try_arm_deadline(at)));
+        (self.observe)(Observation::Deadline(conn.try_arm(at)));
         for _ in 0..2 {
             (self.observe)(Observation::Write(write(&mut conn, driver)));
         }

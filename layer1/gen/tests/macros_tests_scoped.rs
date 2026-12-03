@@ -1,49 +1,46 @@
 use dope_test::harness::scenario::TIMEOUT;
-use engine::core::executor::session::Completion;
+use engine::core::executor::{Build as _, session::Session};
 
 use crate::common::native;
 pub mod common;
 
 use std::marker::PhantomData;
 
-use fibers::{BlockOn as _, abi::Ready};
+use engine::core::executor::task::Ready;
 
 use crate::common::{fibers::Scoped, macros};
 
 #[test]
 fn repeated_awaits() {
-    let mut report = Completion::new();
-    native::run(|mut sess| {
-        let result = sess.with_quiesce(
-            &mut report,
-            macros::Dispatcher::default(),
-            TIMEOUT,
-            |mut app| {
+    ().run(
+        native::CONFIG,
+        (),
+        (),
+        &mut native::Report,
+        |_, _, sess| {
+            let result = Session::run_for(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
                 let output = app
-                    .block_on(sum_repeated())
+                    .drive(sum_repeated())
                     .expect("repeated fiber stalled");
                 assert_eq!(output, 10)
-            },
-        );
-        assert!(result.is_ok(), "application teardown");
-    }, |result| {
-        assert!(
-            result.is_ok(),
-            "{:?}",
-            result.as_ref().map_err(dope_test::scope::Error::cause),
-        );
-    });
+            });
+            assert!(result.is_ok(), "application teardown");
+        },
+        |result| {
+            assert!(result.is_ok(), "{result:?}");
+        },
+    );
 }
 
 #[test]
 fn impl_lifetime() {
-    let mut report = Completion::new();
-    native::run(|mut sess| {
-        let result = sess.with_quiesce(
-            &mut report,
-            macros::Dispatcher::default(),
-            TIMEOUT,
-            |mut app| {
+    ().run(
+        native::CONFIG,
+        (),
+        (),
+        &mut native::Report,
+        |_, _, sess| {
+            let result = Session::run_for(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
                 let value = String::from("application-scope");
                 let scoped = Scoped {
                     value: &value,
@@ -51,19 +48,16 @@ fn impl_lifetime() {
                 };
                 let fiber = scoped.ready();
                 {
-                    let output = app.block_on(fiber).expect("scoped fiber stalled");
+                    let output = app.drive(fiber).expect("scoped fiber stalled");
                     assert_eq!(output, value)
                 }
-            },
-        );
-        assert!(result.is_ok(), "application teardown");
-    }, |result| {
-        assert!(
-            result.is_ok(),
-            "{:?}",
-            result.as_ref().map_err(dope_test::scope::Error::cause),
-        );
-    });
+            });
+            assert!(result.is_ok(), "application teardown");
+        },
+        |result| {
+            assert!(result.is_ok(), "{result:?}");
+        },
+    );
 }
 
 #[fibers::fiber_fn('d, crate = ::fibers)]

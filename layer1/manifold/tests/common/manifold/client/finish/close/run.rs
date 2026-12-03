@@ -2,7 +2,10 @@ use dope_manifold::client::{
     close::Reason,
     session::codec::{Codec, staging::Buffered, storage::Edit},
 };
-use o3::{buffer, buffer::resident::{self, staging}};
+use o3::{
+    buffer,
+    buffer::resident::{self, staging},
+};
 
 pub struct Exhausted;
 
@@ -15,9 +18,8 @@ impl Codec for Exhausted {
         staging::Plan::new(1, 1)
     }
 
-    fn state<'d>(&self, _: resident::Budget<'d>) {}
-    fn storage<'d, S>(&self, source: S, _: &()) -> S {
-        source
+    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
+        (source, ())
     }
     fn source<S: buffer::raw::Source>(storage: &S) -> &S {
         storage

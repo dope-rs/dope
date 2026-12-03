@@ -26,7 +26,7 @@ impl Directory {
         let path = std::env::temp_dir().join(format!("du-{tag}-{}-{nonce}", std::process::id()));
         let encoded =
             std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(DirectoryError::Path)?;
-        dope_uring::Uring::mkdir::<dope_sys::Errno>(&encoded, Mode::new(0o700))
+        dope_uring::Backend::mkdir::<dope_sys::Errno>(&encoded, Mode::new(0o700))
             .map_err(DirectoryError::Syscall)?;
         Ok(Self(encoded, o3::base::marker::ThreadBound::NEW))
     }
@@ -46,7 +46,7 @@ impl Drop for Directory {
     fn drop(&mut self) {
         use dope_sys::io::file::File as _;
 
-        dope_uring::Uring::remove_dir_at::<dope_sys::Errno>(None, &self.0)
+        dope_uring::Backend::remove_dir_at::<dope_sys::Errno>(None, &self.0)
             .expect("fixture directory cleanup");
     }
 }

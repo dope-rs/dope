@@ -1,19 +1,22 @@
-use std::{ops::ControlFlow, pin};
+use std::{convert::Infallible, ops::ControlFlow, pin};
 
-use dope_core::driver::{route::Identity, schedule};
+use dope_core::driver::{
+    route::Identity,
+    schedule::{self, clock},
+};
 use dope_net::Transport;
 use o3::base::cell::region;
 
 use crate::{
     app::env,
     client::{
-        app,
+        app::{self, resume},
         attempt::{Control as _, queue::mailbox::Domain},
         conn::engine,
-        session, side,
+        session,
+        side::{self, mode},
     },
     network::{
-        client,
         client::work::{Task, Work},
         wire,
     },
@@ -21,6 +24,9 @@ use crate::{
 };
 
 pub(crate) trait Cycle<'d> {
+    type Prepare;
+    const PREPARE: Option<Self::Prepare> = None;
+
     fn is_retiring(self: pin::Pin<&Self>) -> bool {
         false
     }
@@ -35,10 +41,10 @@ pub(crate) trait Cycle<'d> {
 
     fn prepare<'turn>(
         self: pin::Pin<&mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-    }
+        turn: schedule::Turn<'turn, 'd>,
+        token: &mut region::Token<region::Identity<'d, 1>>,
+        proof: Self::Prepare,
+    );
 }
 
 impl<'source, 'w, 'd: 'w, ID: Identity + 'd, N, E, X, H, C, O> Cycle<'d>
@@ -47,26 +53,65 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
-    X: side::mode::Mode<'d, ID>,
+    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
+    X: mode::Mode<'d, ID>,
 {
+    type Prepare = Infallible;
+
+    fn prepare<'turn>(
+        self: pin::Pin<&mut Self>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+        proof: Infallible,
+    ) {
+        match proof {}
+    }
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, X, const ENDPOINTS: usize, const MAX: usize, H>
-    Cycle<'d> for client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Silent<MAX>, X, H>
+    Cycle<'d>
+    for engine::Machine<
+        'w,
+        'd,
+        ID,
+        N,
+        service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, discover::Silent<MAX>>,
+        E,
+        X,
+        H,
+    >
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
-    X: side::mode::Mode<'d, ID>,
+    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
+    X: mode::Mode<'d, ID>,
     R: sync::Policy,
     I: Eq,
 {
+    type Prepare = Infallible;
+
+    fn prepare<'turn>(
+        self: pin::Pin<&mut Self>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+        proof: Infallible,
+    ) {
+        match proof {}
+    }
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, const ENDPOINTS: usize, S, H> Cycle<'d>
-    for client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Watched<S>, side::Disabled, H>
+    for engine::Machine<
+        'w,
+        'd,
+        ID,
+        N,
+        service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, discover::Watched<S>>,
+        E,
+        side::Disabled,
+        H,
+    >
 where
     N: session::Parser<'w, 'd, E::Wire, ID>,
     S: discover::Demand<'d, Endpoint = I>,
@@ -76,6 +121,9 @@ where
     E::Wire: wire::Spec + 'd,
     E::Transport: Transport,
 {
+    type Prepare = ();
+    const PREPARE: Option<Self::Prepare> = Some(());
+
     fn is_retiring(self: pin::Pin<&Self>) -> bool {
         self.project_ref().state.controller.is_retiring()
     }
@@ -97,6 +145,7 @@ where
         mut self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'turn, 'd>,
         token: &mut region::Token<region::Identity<'d, 1>>,
+        _: (),
     ) {
         let this = self.as_ref().project_ref();
         let mut due = this.state.controller.is_stale(token);
@@ -105,7 +154,12 @@ where
         let _share = work.share::<2>();
         while let Some(task) = {
             let this = self.as_mut().project();
-            Work::next(&mut this.discovery.work, &mut this.state.controller, work, due)
+            Work::next(
+                &mut this.discovery.work,
+                &mut this.state.controller,
+                work,
+                due,
+            )
         } {
             match task {
                 Task::Discovery => {
@@ -145,16 +199,21 @@ where
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H> Cycle<'d>
-    for client::Engine<
+    for engine::Machine<
         'w,
         'd,
         ID,
         N,
-        R,
-        I,
+        service::Pool<
+            'd,
+            ID,
+            <E as env::Spec>::Transport,
+            R,
+            I,
+            ENDPOINTS,
+            discover::Refreshing<'d, S, O>,
+        >,
         E,
-        ENDPOINTS,
-        discover::Refreshing<'d, S, O>,
         side::Disabled,
         H,
     >
@@ -187,6 +246,9 @@ where
             ENDPOINTS,
         >,
 {
+    type Prepare = ();
+    const PREPARE: Option<Self::Prepare> = Some(());
+
     fn is_retiring(self: pin::Pin<&Self>) -> bool {
         self.project_ref().state.controller.is_retiring()
     }
@@ -212,6 +274,7 @@ where
         mut self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'turn, 'd>,
         token: &mut region::Token<region::Identity<'d, 1>>,
+        _: (),
     ) {
         let now = turn.clock().now();
         let this = self.as_ref().project_ref();
@@ -222,7 +285,12 @@ where
         let _share = work.share::<2>();
         while let Some(task) = {
             let this = self.as_mut().project();
-            Work::next(&mut this.discovery.work, &mut this.state.controller, work, due)
+            Work::next(
+                &mut this.discovery.work,
+                &mut this.state.controller,
+                work,
+                due,
+            )
         } {
             match task {
                 Task::Discovery => {
@@ -321,23 +389,28 @@ where
 
 fn reconcile<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H>(
     engine: pin::Pin<
-        &mut client::Engine<
+        &mut engine::Machine<
             'w,
             'd,
             ID,
             N,
-            R,
-            I,
+            service::Pool<
+                'd,
+                ID,
+                <E as env::Spec>::Transport,
+                R,
+                I,
+                ENDPOINTS,
+                discover::Refreshing<'d, S, O>,
+            >,
             E,
-            ENDPOINTS,
-            discover::Refreshing<'d, S, O>,
             side::Disabled,
             H,
         >,
     >,
     snapshot: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
     revision: service::Revision,
-    poll_at: Option<schedule::clock::Deadline<'d>>,
+    poll_at: Option<clock::Deadline<'d>>,
 ) where
     N: session::Parser<'w, 'd, E::Wire, ID>,
     S: discover::Output,

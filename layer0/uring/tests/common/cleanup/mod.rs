@@ -11,13 +11,13 @@ use dope_sys::{
         token::{self, host},
     },
 };
-use dope_uring::Uring;
+use dope_uring::Backend;
 use o3::base::num::bounded;
 
 use crate::common::ring::try_create;
 
-type Token = <Uring as token::Source>::Token<Host>;
-type Ring = <Uring as ring::Source>::Ring<Token>;
+type Token = <Backend as token::Source>::Token<Host>;
+type Ring = <Backend as ring::Source>::Ring<Token>;
 type Setup = create::Error<
     <Ring as create::Create>::Setup,
     <Ring as create::Create>::Map,

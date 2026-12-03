@@ -12,23 +12,35 @@ use std::{
     task::Poll,
     time::Duration,
 };
+use {
+    dope::core::{
+        dope_sys::io::reactor::{
+            complete::flags::Flow,
+            event::{Kind, Reclaimed, Report, kind},
+        },
+        driver::route::kind::Any,
+    },
+    o3::base::num::Epoch,
+};
 
 use crate::common::{fiber::Peer, native, state};
 use dope::core::{
     driver::{
-        self,
+        self, Seed,
         life::{self, creation::Cause, finish},
         result::{SubmitCause, SubmitError},
         retained::flight,
-        route::indices::SlotIndex,
-        route::{self, Epoch, KeyTag, kind},
+        route::{self, KeyTag, indices::SlotIndex},
         schedule::{self, ready},
         settings::{self, claim::Needs, errors},
         storage::{Exhausted, Resident},
     },
     executor::{self, drive, session},
-    io::{self, event, fd::handles::Descriptor, socket, socket::install},
-    random::Seed,
+    io::{
+        event,
+        fd::handles::Descriptor,
+        socket::{self, install},
+    },
 };
 use dope::manifold::{
     self,
@@ -38,7 +50,7 @@ use dope::manifold::{
         receive::{self, limits},
     },
     network::{
-        connection::egress::{Pending, exec},
+        conn::egress::{Pending, exec},
         listener::{
             self,
             config::Config,
@@ -61,6 +73,7 @@ use dope_test::{
         GUARD, peer,
         signals::{Gate, Progress},
     },
+    reclaim::Reports,
 };
 use dope_tls::tls::{Tls, endpoint, endpoint::layout::Staged, roles::Server};
 use o3::{
@@ -126,7 +139,7 @@ pub enum Error {
     Suffix,
     Staging,
     Session {
-        result: Box<session::Result<Result<(), Error>>>,
+        result: Box<Result<Result<(), Error>, session::Error<Result<(), Error>>>>,
         events: Vec<Error>,
     },
 }
@@ -245,7 +258,7 @@ struct App<'a, 'd> {
     bodies: [Option<Body<'d>>; 2],
     pressure: Option<(
         Descriptor<'d>,
-        flight::Slots<'d, Route>,
+        flight::raw::Slots<'d, Route>,
         route::Target<'d, Route>,
     )>,
 }
@@ -276,7 +289,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
         let index = conn.id().index().into_usize();
         let link = &seen.links[index];
         link.id.set(Some(conn.id()));
-        link.target.set(Some(conn.wake_target()));
+        link.target.set(Some(conn.control().wake_target()));
         receive::Outcome::Continue
     }
     fn is_blocked(
@@ -322,7 +335,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
                 }
                 this.seen.pressure.admitted.set(admitted);
             }
-            if conn.negotiated_protocol() != Poll::Ready(None) {
+            if conn.control().protocol() != Poll::Ready(None) {
                 this.seen.errors.borrow_mut().push(Error::Receive);
             }
             conn.shutdown();
@@ -347,7 +360,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
         let mut space = MaybeUninit::uninit();
         let value =
             slot::raw::Vacant::new(&mut space).insert((body, if index == 0 { 17 } else { 23 }));
-        match conn.admit(value, driver) {
+        match conn.try_send(value, driver) {
             Ok(()) => {
                 *used = true;
                 this.seen.links[index].output.started.hit();
@@ -422,7 +435,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
     {
         let seen = self.seen;
         let index = conn.id().index().into_usize();
-        if conn.negotiated_protocol() != Poll::Ready(None) {
+        if conn.control().protocol() != Poll::Ready(None) {
             seen.errors.borrow_mut().push(Error::Receive);
         }
         while let Some(head) = input.head() {
@@ -516,7 +529,7 @@ impl<'a, 'w, 'd: 'w> failures::Policy<'w, 'd, App<'a, 'd>, Route> for App<'a, 'd
         if app.seen.case != Case::Failed || conn.id().index().into_usize() != 0 {
             app.seen.errors.borrow_mut().push(Error::Receive);
         }
-        if conn.negotiated_protocol() != Poll::Ready(None) {
+        if conn.control().protocol() != Poll::Ready(None) {
             app.seen.errors.borrow_mut().push(Error::Receive);
         }
         match error.into_parts() {
@@ -554,7 +567,7 @@ impl<'w, 'd: 'w> Observed<'_, '_, 'w, 'd> {
     fn replay(
         self: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         let this = self.project();
         if let Some(done) = this.pending.take() {
@@ -579,7 +592,7 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
     unsafe fn park<'app, 'driver, 'turn>(
         mut app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -594,7 +607,7 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
     fn shutdown(
         mut app: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         app.as_mut().replay(turn.reborrow(), &mut *driver);
         executor::raw::App::shutdown(app.project().listener, turn, &mut *driver);
@@ -603,17 +616,17 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
     fn finish(
         app: Pin<&mut Self>,
         install: life::Install<'_, 'd>,
-        finish: &mut finish::Finish<'_, 'd, impl io::Report>,
+        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         executor::raw::App::finish(app.project().listener, install, finish);
     }
 
     unsafe fn activate<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        target: route::Erased<'d, kind::Any>,
+        target: route::Erased<'d, Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
@@ -635,12 +648,12 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
         owner: Pin<&mut Self>,
         done: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let mut sent = None;
         match done.as_ref() {
-            event::Kind::Send(item) => {
+            Kind::Send(item) => {
                 if this.seen.pressure.target.get().is_some_and(|target| {
                     target
                         .operation::<kind::Send>()
@@ -686,8 +699,8 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
                 }
                 sent = Some(index);
             }
-            event::Kind::RecvData(item) => {
-                let bytes = item.value();
+            Kind::RecvData(item) => {
+                let bytes = item.data().as_ref();
                 let index = this.seen.links.iter().position(|link| {
                     link.id.get().is_some_and(|id| {
                         id.target()
@@ -700,8 +713,8 @@ unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
                     return executor::raw::App::dispatch(this.listener, done, turn, &mut *driver);
                 };
                 let count = &this.seen.links[index].native.bytes;
-                count.set(count.get() + bytes.as_slice().len());
-                this.seen.scoped.native.set(bytes.as_slice().as_ptr());
+                count.set(count.get() + bytes.len());
+                this.seen.scoped.native.set(bytes.as_ptr());
                 this.seen.links[index].native.ready.hit();
             }
             _ => {}
@@ -746,14 +759,15 @@ impl Case {
         let config = Needs::from_tree(&layout)
             .and_then(|needs| needs.resolve::<timing::Throughput>())
             .map_err(Error::Claim)?;
-        ().run(
+        let mut reports = Reports::new(config, [<Route as route::Tag>::ROUTE]);
+        let result = ().run(
             config
                 .with_queues(state::QUEUES)
                 .with_receive(settings::Receive::fixed::<8, 4096>())
                 .with_domains(settings::Domain::fixed::<2>()),
             (),
             (),
-            &mut (),
+            &mut reports,
             |(), _, session| {
                 let seen = Seen::new(case);
                 let budget = session
@@ -870,13 +884,16 @@ impl Case {
                         GUARD
                     },
                     |running| {
-                        let accepted = TEST.try_wait(running, &seen, 2).map_err(Error::Drive)?;
+                        let accepted = TEST.try_wait(running, &seen, 2);
+                        if let Err(error @ (fibers::Run::Drive(_) | fibers::Run::Timer(_))) =
+                            accepted
+                        {
+                            return Err(Error::Drive(error));
+                        }
                         if !seen.errors.borrow().is_empty() {
                             return Ok(());
                         }
-                        if accepted != fibers::Wait::Reached {
-                            return Err(Error::Drive(fibers::Run::Deadline));
-                        }
+                        accepted.map_err(Error::Drive)?;
                         for (index, peer) in peers.iter_mut().enumerate() {
                             let mut received = 0;
                             for _ in 0..64 {
@@ -886,17 +903,12 @@ impl Case {
                                 }
                                 if seen.links[index].output.count.bytes.get() == received {
                                     let want = seen.links[index].output.count.ready.hits() + 1;
-                                    if TEST
-                                        .try_wait(
-                                            running,
-                                            &seen.links[index].output.count.ready,
-                                            want,
-                                        )
-                                        .map_err(Error::Drive)?
-                                        != fibers::Wait::Reached
-                                    {
-                                        return Err(Error::Drive(fibers::Run::Deadline));
-                                    }
+                                    TEST.try_wait(
+                                        running,
+                                        &seen.links[index].output.count.ready,
+                                        want,
+                                    )
+                                    .map_err(Error::Drive)?;
                                 }
                                 let ready = seen.links[index].output.count.bytes.get() - received;
                                 if ready == 0 {
@@ -938,13 +950,8 @@ impl Case {
                                     break;
                                 }
                                 let want = seen.links[index].input.ready.hits() + 1;
-                                if TEST
-                                    .try_wait(running, &seen.links[index].input.ready, want)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.links[index].input.ready, want)
+                                    .map_err(Error::Drive)?;
                             }
                             if seen.links[index].input.bytes.get() != expected {
                                 return Err(Error::Receive);
@@ -959,25 +966,15 @@ impl Case {
                                 }
                                 let before = seen.links[0].output.count.bytes.get();
                                 seen.delayed.release.set(true);
-                                if TEST
-                                    .try_wait(running, &seen.links[0].output.applied, 1)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.links[0].output.applied, 1)
+                                    .map_err(Error::Drive)?;
                                 for _ in 0..2 {
                                     if seen.links[0].output.count.bytes.get() - before == 54 {
                                         break;
                                     }
                                     let want = seen.links[0].output.count.ready.hits() + 1;
-                                    if TEST
-                                        .try_wait(running, &seen.links[0].output.count.ready, want)
-                                        .map_err(Error::Drive)?
-                                        != fibers::Wait::Reached
-                                    {
-                                        return Err(Error::Drive(fibers::Run::Deadline));
-                                    }
+                                    TEST.try_wait(running, &seen.links[0].output.count.ready, want)
+                                        .map_err(Error::Drive)?;
                                 }
                                 if seen.links[0].output.count.bytes.get() - before != 54 {
                                     return Err(Error::Send);
@@ -992,13 +989,8 @@ impl Case {
                                 let mut bad = peers[0].seal(b"bad").map_err(Error::Native)?;
                                 *bad.last_mut().ok_or(Error::Tag)? ^= 1;
                                 peers[0].socket.write_all(&bad).map_err(Error::Peer)?;
-                                if TEST
-                                    .try_wait(running, &seen.failures, 1)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.failures, 1)
+                                    .map_err(Error::Drive)?;
                                 seen.arm(1)?;
                             }
                             Case::Partial | Case::Released | Case::Close => {
@@ -1007,13 +999,8 @@ impl Case {
                                     .at
                                     .set(Some(seen.links[0].output.count.ready.hits() + after));
                                 seen.arm(0)?;
-                                if TEST
-                                    .try_wait(running, &seen.delayed.held, 1)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.delayed.held, 1)
+                                    .map_err(Error::Drive)?;
                                 if seen.links[0].output.returned.hits() != 0 {
                                     return Err(Error::Response(0));
                                 }
@@ -1022,13 +1009,8 @@ impl Case {
                                         return Err(Error::Staging);
                                     }
                                     seen.arm(1)?;
-                                    if TEST
-                                        .try_wait(running, &seen.delayed.deferred, 1)
-                                        .map_err(Error::Drive)?
-                                        != fibers::Wait::Reached
-                                    {
-                                        return Err(Error::Drive(fibers::Run::Deadline));
-                                    }
+                                    TEST.try_wait(running, &seen.delayed.deferred, 1)
+                                        .map_err(Error::Drive)?;
                                     if seen.links[1].output.returned.hits() != 0 {
                                         return Err(Error::Response(1));
                                     }
@@ -1036,25 +1018,15 @@ impl Case {
                                 }
                                 let second = seen.links[1].output.count.ready.hits();
                                 seen.arm(1)?;
-                                if TEST
-                                    .try_wait(running, &seen.links[1].output.started, 1)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.links[1].output.started, 1)
+                                    .map_err(Error::Drive)?;
                                 if seen.links[1].output.count.ready.hits() != second {
                                     return Err(Error::Send);
                                 }
                                 if case == Case::Close {
                                     seen.arm(1)?;
-                                    if TEST
-                                        .try_wait(running, &seen.links[1].output.started, 2)
-                                        .map_err(Error::Drive)?
-                                        != fibers::Wait::Reached
-                                    {
-                                        return Err(Error::Drive(fibers::Run::Deadline));
-                                    }
+                                    TEST.try_wait(running, &seen.links[1].output.started, 2)
+                                        .map_err(Error::Drive)?;
                                     if seen.links[1].output.count.ready.hits() != second {
                                         return Err(Error::Send);
                                     }
@@ -1063,32 +1035,17 @@ impl Case {
                             }
                             Case::Full => {
                                 seen.arm(0)?;
-                                if TEST
-                                    .try_wait(running, &seen.links[0].closed, 1)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.links[0].closed, 1)
+                                    .map_err(Error::Drive)?;
                                 seen.arm(1)?;
-                                if TEST
-                                    .try_wait(running, &seen.links[1].output.started, 1)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
-                                if TEST
-                                    .try_wait(
-                                        running,
-                                        &seen.pressure.drained,
-                                        seen.pressure.admitted.get(),
-                                    )
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.links[1].output.started, 1)
+                                    .map_err(Error::Drive)?;
+                                TEST.try_wait(
+                                    running,
+                                    &seen.pressure.drained,
+                                    seen.pressure.admitted.get(),
+                                )
+                                .map_err(Error::Drive)?;
                             }
                             Case::Scoped => {
                                 let mut first = peers[0].seal(FIRST).map_err(Error::Native)?;
@@ -1100,13 +1057,8 @@ impl Case {
                                         break;
                                     }
                                     let want = seen.links[0].native.ready.hits() + 1;
-                                    if TEST
-                                        .try_wait(running, &seen.links[0].native.ready, want)
-                                        .map_err(Error::Drive)?
-                                        != fibers::Wait::Reached
-                                    {
-                                        return Err(Error::Drive(fibers::Run::Deadline));
-                                    }
+                                    TEST.try_wait(running, &seen.links[0].native.ready, want)
+                                        .map_err(Error::Drive)?;
                                 }
                                 if seen.links[0].native.bytes.get() - prior != first.len() {
                                     return Err(Error::Receive);
@@ -1122,13 +1074,8 @@ impl Case {
                                     return Err(Error::Suffix);
                                 }
                                 peers[0].socket.write_all(&suffix).map_err(Error::Peer)?;
-                                if TEST
-                                    .try_wait(running, &seen.scoped.staged, 1)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.scoped.staged, 1)
+                                    .map_err(Error::Drive)?;
                                 if seen.scoped.replayed.hits() != 0 {
                                     return Err(Error::Staging);
                                 }
@@ -1157,26 +1104,16 @@ impl Case {
                                             .and_then(Option::take)
                                             .ok_or(Error::Staging)?,
                                     );
-                                    if TEST
-                                        .try_wait(running, &seen.links[0].input.ready, before + 1)
-                                        .map_err(Error::Drive)?
-                                        != fibers::Wait::Reached
-                                    {
-                                        return Err(Error::Drive(fibers::Run::Deadline));
-                                    }
+                                    TEST.try_wait(running, &seen.links[0].input.ready, before + 1)
+                                        .map_err(Error::Drive)?;
                                 }
                                 if !seen.scoped.blocked.get() {
                                     return Err(Error::Staging);
                                 }
                                 seen.scoped.blocked.set(false);
                                 seen.links[0].target.get().ok_or(Error::Target(0))?.wake();
-                                if TEST
-                                    .try_wait(running, &seen.scoped.replayed, 1)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.scoped.replayed, 1)
+                                    .map_err(Error::Drive)?;
                                 let native = seen.links[0].native.ready.hits();
                                 let input = seen.links[0].input.ready.hits();
                                 let retained = seen
@@ -1188,13 +1125,8 @@ impl Case {
                                     .and_then(Option::take);
                                 peers[0].try_send(AFTER).map_err(Error::Native)?;
                                 if let Some(retained) = retained {
-                                    if TEST
-                                        .try_wait(running, &seen.links[0].native.ready, native + 1)
-                                        .map_err(Error::Drive)?
-                                        != fibers::Wait::Reached
-                                    {
-                                        return Err(Error::Drive(fibers::Run::Deadline));
-                                    }
+                                    TEST.try_wait(running, &seen.links[0].native.ready, native + 1)
+                                        .map_err(Error::Drive)?;
                                     if seen.links[0].input.bytes.get() != b"second tail".len() {
                                         return Err(Error::Receive);
                                     }
@@ -1203,13 +1135,8 @@ impl Case {
                                     }
                                     drop(retained);
                                 }
-                                if TEST
-                                    .try_wait(running, &seen.links[0].input.ready, input + 1)
-                                    .map_err(Error::Drive)?
-                                    != fibers::Wait::Reached
-                                {
-                                    return Err(Error::Drive(fibers::Run::Deadline));
-                                }
+                                TEST.try_wait(running, &seen.links[0].input.ready, input + 1)
+                                    .map_err(Error::Drive)?;
                                 if seen.links[0].input.bytes.get()
                                     != b"second tail".len() + AFTER.len()
                                 {
@@ -1223,13 +1150,8 @@ impl Case {
                             }
                         }
                         for index in 0..2 {
-                            if TEST
-                                .try_wait(running, &seen.links[index].closed, 1)
-                                .map_err(Error::Drive)?
-                                != fibers::Wait::Reached
-                            {
-                                return Err(Error::Drive(fibers::Run::Deadline));
-                            }
+                            TEST.try_wait(running, &seen.links[index].closed, 1)
+                                .map_err(Error::Drive)?;
                         }
                         Ok(())
                     },
@@ -1310,6 +1232,22 @@ impl Case {
                 Ok(())
             },
             finish,
-        )
+        );
+        assert!(
+            match reports.events() {
+                Ok(events) if case == Case::Partial => events.iter().all(|event| match event {
+                    Reclaimed::Send { result: Ok(_), .. } => true,
+                    Reclaimed::Send { result: Err(error), .. }
+                    | Reclaimed::Recv { result: Err(error), flow: Flow::Last, .. } => {
+                        error.is_canceled()
+                    }
+                    _ => false,
+                }),
+                Ok(events) => events.is_empty(),
+                Err(_) => false,
+            },
+            "unexpected reclaimed operations: {reports:?}"
+        );
+        result
     }
 }

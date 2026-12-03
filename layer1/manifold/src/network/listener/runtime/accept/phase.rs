@@ -1,40 +1,43 @@
-use std::{mem::ManuallyDrop, pin, task::Poll};
+use crate::network::conn::slot::types::Readiness;
+use dope_core::dope_sys::io::reactor::{
+    complete::flags::Flow,
+    event::{Entry, Item, Report, kind},
+};
+use std::{mem::ManuallyDrop, ops::ControlFlow, pin, task::Poll};
 
 use dope_core::{
     driver::{
-        self,
+        life,
         retained::{
             accept::{Retire, Retired},
             arm, flight,
         },
-        route::{self, Identity, kind},
+        route::{self, Identity},
         schedule,
     },
     io::{
-        event::{
-            batch,
-            net::{accept, tuning},
-        },
+        event::{Member, net::accept},
         fd::handles,
-        socket::{option, pending as socket_pending},
+        socket::{option, pending::Cause},
     },
 };
 use o3::{
-    depot::{arena::slab, capacity, raw::Proof},
+    depot::{self, arena::slab, capacity},
     mem::slot,
 };
 
 use crate::{
     app::{env, receive},
     network::{
-        connection::{
+        conn::{
             egress,
-            pool::{self, pending, recv::storage::tail},
+            pool::{self, change, pending, recv::storage::tail},
             setup,
             slot::types,
         },
         listener::{
-            self, conn,
+            self,
+            conn::{self, state::Control},
             handler::{self, failures},
             runtime::accept::{Rejection, mode, peers},
             writer::{self, deadline, memory, phase, state},
@@ -45,9 +48,16 @@ use crate::{
 
 pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>(
     mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    done: slot::Occupied<'event, accept::Completion<'d>>,
+    done: slot::Occupied<
+        'event,
+        Entry<
+            flight::Complete<'d>,
+            kind::Accept,
+            Item<Result<handles::Descriptor<'d>, accept::Failure>>,
+        >,
+    >,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
@@ -55,7 +65,7 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
     E: env::Spec<Wire = A::Wire>,
 {
     let result = {
-        let (token, flow, outcome) = accept::Completion::consume(done);
+        let (token, flow, outcome) = Entry::accepted(done);
         let mut this = root.as_mut().project();
         let (fd, peer) = match this.accept.as_mut().project().mode {
             mode::Mode::Multishot { arm, .. } => {
@@ -71,8 +81,8 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                     arm::Disposition::Deliver | arm::Disposition::Probe => {}
                 }
                 match outcome {
-                    accept::Outcome::Accepted(fd) => (fd, None),
-                    accept::Outcome::Failed(cause) => {
+                    Ok(fd) => (fd, None),
+                    Err(cause) => {
                         let defer = cause.can_defer(driver);
                         failed(
                             this.accept.as_mut(),
@@ -88,7 +98,7 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                 }
             }
             mode::Mode::Oneshot(lanes) => {
-                if matches!(flow, batch::Flow::More) {
+                if matches!(flow, Flow::More) {
                     discard(this.accept.as_mut(), outcome, driver);
                     return;
                 }
@@ -110,21 +120,19 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                 };
                 *cursor = ordinal;
                 match (retired, outcome) {
-                    (Retired::Terminal(terminal), accept::Outcome::Accepted(fd)) => {
-                        match terminal.into_addr() {
-                            Ok(address) => (fd, Some(address.ip())),
-                            Err(cause) => {
-                                this.accept.as_mut().retire();
-                                <A::WireFailure as failures::Policy<'w, 'd, A, ID>>::peer(
-                                    this.app.as_mut(),
-                                    cause,
-                                );
-                                handles::Descriptor::close(fd, driver);
-                                return;
-                            }
+                    (Retired::Terminal(terminal), Ok(fd)) => match terminal.into_addr() {
+                        Ok(address) => (fd, Some(address.ip())),
+                        Err(cause) => {
+                            this.accept.as_mut().retire();
+                            <A::WireFailure as failures::Policy<'w, 'd, A, ID>>::peer(
+                                this.app.as_mut(),
+                                cause,
+                            );
+                            driver.release(fd);
+                            return;
                         }
-                    }
-                    (Retired::Terminal(terminal), accept::Outcome::Failed(cause)) => {
+                    },
+                    (Retired::Terminal(terminal), Err(cause)) => {
                         let defer = terminal.can_defer(&cause, driver);
                         failed(
                             this.accept.as_mut(),
@@ -146,15 +154,15 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
         };
         this.accept.as_mut().retire();
         if !this.schedule.is_open() {
-            handles::Descriptor::close(fd, driver);
+            driver.release(fd);
             return;
         }
         let mut accept = this.accept.as_mut();
         let seed = driver.driver_ref().random_seed();
-        let writer::Owner {
+        let listener::Owner {
             pool,
             writes,
-            deadlines,
+            deadlines: timers,
         } = this.owner;
         let pool::Connections {
             keys,
@@ -173,11 +181,11 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
             let lease = match pending.reserve(nodes, accept.as_ref().get_ref().capacity) {
                 Ok(lease) => lease,
                 Err(slab::Vacancy::Full) => {
-                    handles::Descriptor::close(fd, driver);
+                    driver.release(fd);
                     break 'install Ok(Rejection::Unavailable);
                 }
                 Err(slab::Vacancy::IdentityExhausted) => {
-                    handles::Descriptor::close(fd, driver);
+                    driver.release(fd);
                     break 'install Ok(Rejection::IdentityExhausted);
                 }
             };
@@ -185,12 +193,12 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                 Ok(Some(opened)) => opened,
                 Ok(None) => {
                     drop(lease);
-                    handles::Descriptor::close(fd, driver);
+                    driver.release(fd);
                     break 'install Ok(Rejection::Unavailable);
                 }
                 Err(error) => {
                     drop(lease);
-                    handles::Descriptor::close(fd, driver);
+                    driver.release(fd);
                     break 'install Err(error);
                 }
             };
@@ -199,7 +207,7 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                 Some(ip) => match accept.as_mut().admit(key, ip) {
                     Ok(admit) => admit,
                     Err(error) => {
-                        handles::Descriptor::close(fd, driver);
+                        driver.release(fd);
                         drop(lease);
                         runtime.retry(wire, send);
                         break 'install Ok(Rejection::Peer(error));
@@ -207,13 +215,13 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                 },
                 None => None,
             };
-            let app_state = match this.app.as_ref().connection(seed) {
+            let app_conn = match this.app.as_ref().connection(seed) {
                 Ok(conn) => conn,
                 Err(error) => {
                     if let Some(admit) = admit {
                         accept.as_mut().release(admit);
                     }
-                    handles::Descriptor::close(fd, driver);
+                    driver.release(fd);
                     drop(lease);
                     runtime.retry(wire, send);
                     break 'install Ok(Rejection::Application(error));
@@ -222,11 +230,11 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
             // SAFETY: this vacancy belongs to the fixed extent used to construct writes.
             let home = unsafe { writes.home(key) };
             let state = conn::State {
-                conn: app_state,
+                conn: app_conn,
                 admission: admit,
             };
             let (output, queue) = egress.lanes.bind_mut(key);
-            *output = conn::state::Control {
+            *output = Control {
                 send: state::Send::new(home),
                 failure: None,
             };
@@ -247,10 +255,9 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                 }
             };
             let entry = lease
-                .stage(ManuallyDrop::new(types::Connection {
-                    control: types::Control::new(setup, wire, send, key),
-                    state,
-                }))
+                .stage(ManuallyDrop::new(types::Entry::new(
+                    setup, wire, send, key, state,
+                )))
                 .publish();
             if entry.is_full() {
                 accept.as_mut().pause(driver);
@@ -260,7 +267,7 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                 Poll::Ready(result) => {
                     let mut resident = tail::Slot { entry, tail };
                     // SAFETY: the published slot and receive table have the same admitted domain.
-                    let recv = unsafe { Proof::new((storage, key)) }.into();
+                    let recv = unsafe { depot::raw::Proof::new((storage, key)) }.into();
                     match result {
                         Ok(()) => finish(
                             resident,
@@ -268,7 +275,7 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                             writes,
                             this.app.as_mut(),
                             accept,
-                            deadlines,
+                            timers,
                             flights,
                             egress,
                             runtime,
@@ -277,24 +284,24 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                             driver,
                         ),
                         Err(cause) => {
-                            let connection = &mut **resident.get_mut();
+                            let conn = &mut **resident.get_mut();
                             match cause {
-                                socket_pending::Cause::Submit(error) => {
+                                Cause::Submit(error) => {
                                     output.fail(conn::Failure::Submit(error));
-                                    connection.discard();
+                                    conn.discard();
                                 }
-                                socket_pending::Cause::Option(error) => {
+                                Cause::Option(error) => {
                                     output.fail(conn::Failure::Option(error));
                                 }
                             }
-                            writer::finish::<false, ID, A>(
+                            let _ = writer::finish::<false, ID, A>(
                                 resident,
                                 recv,
-                                std::ops::ControlFlow::Break(true),
+                                ControlFlow::Break(true),
                                 false,
                                 this.app.as_mut(),
                                 accept,
-                                deadlines,
+                                timers,
                                 writes,
                                 flights,
                                 output,
@@ -334,11 +341,11 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
 
 fn discard<'event, 'watch, 'd, ID: Identity>(
     mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
-    outcome: accept::Outcome<slot::Occupied<'event, handles::Descriptor<'d>>>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    outcome: Result<slot::Occupied<'event, handles::Descriptor<'d>>, accept::Failure>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) {
-    if let accept::Outcome::Accepted(fd) = outcome {
-        handles::Descriptor::close(fd, driver);
+    if let Ok(fd) = outcome {
+        driver.release(fd);
     }
     accept.as_mut().retire();
 }
@@ -346,14 +353,13 @@ fn discard<'event, 'watch, 'd, ID: Identity>(
 fn retiring<'event, 'watch, 'd, ID: Identity>(
     accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
     target: route::Erased<'d, kind::Accept>,
-    flow: batch::Flow,
-    outcome: accept::Outcome<slot::Occupied<'event, handles::Descriptor<'d>>>,
+    flow: Flow,
+    outcome: Result<slot::Occupied<'event, handles::Descriptor<'d>>, accept::Failure>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) {
     match outcome {
-        accept::Outcome::Failed(cause) if !matches!(cause, accept::Failure::Syscall(error) if error.is_canceled()) =>
-        {
+        Err(cause) if !matches!(cause, accept::Failure::Syscall(error) if error.is_canceled()) => {
             let defer = cause.can_defer(driver);
             failed(accept, target, cause, flow, defer, turn, driver);
         }
@@ -365,10 +371,10 @@ fn failed<'watch, 'd, ID: Identity>(
     mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
     target: route::Erased<'d, kind::Accept>,
     cause: accept::Failure,
-    flow: batch::Flow,
+    flow: Flow,
     defer: bool,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) {
     accept.as_mut().retire();
     let retry = if cause.is_retryable() || defer {
@@ -401,10 +407,18 @@ pub(in crate::network::listener) fn tune<
     K: route::Selection,
 >(
     root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    member: dope_core::io::event::Member<'event, 'd, tuning::Completion<'d>, K>,
+    member: Member<
+        'event,
+        'd,
+        Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>,
+        K,
+    >,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-) -> Result<(), dope_core::io::event::Member<'event, 'd, tuning::Completion<'d>, K>>
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+) -> Result<
+    (),
+    Member<'event, 'd, Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>, K>,
+>
 where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
@@ -413,10 +427,10 @@ where
 {
     let done = member.get();
     let mut this = root.project();
-    let writer::Owner {
+    let listener::Owner {
         pool,
         writes,
-        deadlines,
+        deadlines: timers,
     } = this.owner;
     let pool::Connections {
         keys,
@@ -441,22 +455,21 @@ where
     };
     let key = parsed.connection();
     let engine = &mut entry.get_mut().control.engine;
-    let closing = engine.operations.lifecycle.is_closing();
-    let completion =
-        crate::network::connection::pool::change::raw::tuned(&mut engine.establish, done, closing);
-    match completion {
+    let closing = engine.lifecycle.is_closing();
+    let done = change::raw::tuned(&mut engine.establish, done, closing);
+    match done {
         setup::Completion::Stale => return Err(member),
         setup::Completion::Ready => {
             let resident = tail::Slot { entry, tail };
             // SAFETY: the admitted slot and receive storage belong to this same table.
-            let recv = unsafe { Proof::new((storage, key)) }.into();
+            let recv = unsafe { depot::raw::Proof::new((storage, key)) }.into();
             finish(
                 resident,
                 recv,
                 writes,
                 this.app.as_mut(),
                 this.accept,
-                deadlines,
+                timers,
                 flights,
                 egress,
                 runtime,
@@ -469,20 +482,20 @@ where
         setup::Completion::Failed(_) | setup::Completion::Cancelled => {}
     }
     let (output, queue) = egress.lanes.bind_mut(key);
-    if let setup::Completion::Failed(error) = completion {
+    if let setup::Completion::Failed(error) = done {
         output.fail(conn::Failure::Tuning(error));
     }
     let resident = tail::Slot { entry, tail };
     // SAFETY: the admitted slot and receive storage belong to this same table.
-    let recv = unsafe { Proof::new((storage, key)) }.into();
-    writer::finish::<false, ID, A>(
+    let recv = unsafe { depot::raw::Proof::new((storage, key)) }.into();
+    let _ = writer::finish::<false, ID, A>(
         resident,
         recv,
-        std::ops::ControlFlow::Break(true),
+        ControlFlow::Break(true),
         false,
         this.app.as_mut(),
         this.accept,
-        deadlines,
+        timers,
         writes,
         flights,
         output,
@@ -496,26 +509,26 @@ where
 }
 
 fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
-    mut resident: writer::Resident<'a, 'w, 'd, ID, A>,
-    mut recv: writer::Receive<'a, 'w, 'd, ID, A>,
+    mut resident: listener::Resident<'a, 'w, 'd, ID, A>,
+    mut recv: listener::Receive<'a, 'w, 'd, ID, A>,
     writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
     mut app: pin::Pin<&mut A>,
     accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
-    deadlines: &mut deadline::Schedule<'d, ID>,
-    flights: &flight::Slots<'d, ID>,
+    timers: &mut deadline::Schedule<'d, ID>,
+    flights: &flight::raw::Slots<'d, ID>,
     egress: &mut egress::Storage<
         'd,
         ID,
-        writer::Payload<A::Egress>,
+        listener::Payload<A::Egress>,
         A::EgressTag,
         { listener::IOV_CAP },
-        writer::Reserve<A::EgressMode>,
-        conn::state::Control<'d, A::Egress, A::EgressTag>,
+        listener::Reserve<A::EgressMode>,
+        Control<'d, A::Egress, A::EgressTag>,
     >,
     runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
@@ -523,32 +536,29 @@ fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
     let key = recv.rearm.key();
     let (output, queue) = egress.lanes.bind_mut(key);
     let close = {
-        let connection = &mut **resident.get_mut();
-        connection
-            .control
+        let conn = &mut **resident.get_mut();
+        conn.control
             .engine
             .ready_handle()
             .set_target(key.target().dispatch());
         let now = driver.driver_ref().clock().now();
-        deadlines.open(&mut connection.control, now);
-        let types::Connection {
+        timers.open(&mut conn.control, now);
+        let types::Entry {
             control: source,
             state,
-        } = connection;
-        let conn::State {
-            conn: app_state, ..
-        } = state;
+        } = conn;
+        let conn::State { conn: app_conn, .. } = state;
         let scope = conn::Ctx {
             source: &mut *source,
             state: &mut *output,
-            schedule: Some(&mut *deadlines),
+            schedule: Some(&mut *timers),
             writes: &mut *writes,
             slots: flights,
             pending: pending.bound(key),
             queue,
             work: turn.reborrow().app(),
         };
-        match A::accept(app.as_mut(), app_state, scope) {
+        match A::accept(app.as_mut(), app_conn, scope) {
             receive::Outcome::CloseAfter => {
                 source.close_after();
                 false
@@ -561,14 +571,14 @@ fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
         }
     };
     if close {
-        writer::finish::<false, ID, A>(
+        let _ = writer::finish::<false, ID, A>(
             resident,
             recv,
-            std::ops::ControlFlow::Break(true),
+            ControlFlow::Break(true),
             false,
             app,
             accept,
-            deadlines,
+            timers,
             writes,
             flights,
             output,
@@ -585,14 +595,14 @@ fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
         .submit(&mut **resident.get_mut(), flights, driver.context())
     {
         output.fail(conn::Failure::Submit(failure));
-        writer::finish::<false, ID, A>(
+        let _ = writer::finish::<false, ID, A>(
             resident,
             recv,
-            std::ops::ControlFlow::Break(true),
+            ControlFlow::Break(true),
             false,
             app,
             accept,
-            deadlines,
+            timers,
             writes,
             flights,
             output,
@@ -613,17 +623,17 @@ fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
             queue,
             pending.bound(key),
             None,
-        )
+        ) == Readiness::Due
     };
     if close {
-        writer::finish::<false, ID, A>(
+        let _ = writer::finish::<false, ID, A>(
             resident,
             recv,
-            std::ops::ControlFlow::Break(true),
+            ControlFlow::Break(true),
             false,
             app,
             accept,
-            deadlines,
+            timers,
             writes,
             flights,
             output,

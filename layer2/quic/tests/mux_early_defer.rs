@@ -1,6 +1,7 @@
 pub mod common;
 
 use common::{
+    retry::BIND,
     recovery,
     suite::{
         mux::dispatch::Defer,
@@ -10,7 +11,6 @@ use common::{
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -26,13 +26,13 @@ use dope_quic::{
     conn::{Epoch, life::tls::servers, stream::Event},
     proto::cid::Rotation,
     runtime::{
-        endpoint::{self, config::Config, owner},
+        endpoint::{self, config::Config, owner::pool},
         receive,
     },
-    wire::{frame, packet::cid, stream::Id as StreamId, varint::VarInt},
+    wire::{frame::{self, decode::Cursor}, packet::cid, stream, varint::VarInt},
 };
 use dope_test::harness::{
-    observe::VecCellExt as _, peer as native, peer::udp::Socket, scenario::TIMEOUT,
+    observe::VecCellExt as _, peer::{self, udp::Socket}, scenario::TIMEOUT,
 };
 use std::{num::NonZero, rc::Rc, sync::Arc, time::Duration};
 
@@ -51,7 +51,7 @@ fn parks_until_established() {
     let auth = Authority::try_default().expect("original early authority");
     let params = Authority::params().expect("cached early credit");
     let pool = servers::Pool::<0>::new(auth.server, NonZero::<usize>::MIN);
-    let stream = StreamId::new(0).expect("client bidi stream");
+    let stream = stream::Id::new(0).expect("client bidi stream");
     for resumed in [false, true] {
         let original = cid::Id::try_from(if resumed { [0x52; 8] } else { [0x51; 8] })
             .expect("original destination");
@@ -79,26 +79,23 @@ fn parks_until_established() {
                 Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
             )))
             .expect("native resources");
-        let socket = Socket::bind(common::retry::BIND).expect("client socket");
+        let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source, settings);
+        let runtime = recovery::executor(source, settings);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        runtime
             .run(
-                &mut native,
                 (),
                 (),
                 |(), _, core| {
                     let defer = Defer::default();
                     let events = Rc::clone(&defer.state);
-                    let endpoint = owner::pool::Binding::<0>::new(&pool)
-                        .bind(common::retry::BIND, defer, plan, core.driver())
+                    let endpoint = pool::Binding::<0>::new(&pool)
+                        .bind(BIND, defer, plan, core.driver())
                         .expect("same pooled authority");
                     let remote = endpoint.local_addr();
-                    let mut completion = session::Completion::new();
-                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let mut buffer = [0; 2048];
                         assert_eq!(
@@ -114,7 +111,7 @@ fn parks_until_established() {
                         loop {
                             let turn = app.turn(bound).expect("server handshake turn");
                             match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(peer::Error::Syscall(error)) if error.is_block() => {}
                                 result => {
                                     let (len, from) = result.expect("server handshake wire");
                                     assert_eq!(from, remote);
@@ -186,12 +183,12 @@ fn parks_until_established() {
                                     assert_eq!(reads, [first, first]);
                                     events.attempts.set(attempts);
                                     let mut payload = Vec::new();
-                                    endpoint.with_conn(step.now(), handle, |connection| {
-                                        let mut connection = connection.expect("established peer");
-                                        let stream = connection
+                                    endpoint.with_conn(step.now(), handle, |conn| {
+                                        let mut conn = conn.expect("established peer");
+                                        let stream = conn
                                             .resolve_recv(stream)
                                             .expect("same early stream");
-                                        connection
+                                        conn
                                             .recv(stream, &mut payload)
                                             .expect("retained early bytes");
                                     });
@@ -211,7 +208,7 @@ fn parks_until_established() {
                             loop {
                                 let turn = app.turn(bound).expect("ticket turn");
                                 match socket.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
                                     result => {
                                         let (len, from) = result.expect("server ticket wire");
                                         assert_eq!(from, remote);
@@ -224,7 +221,7 @@ fn parks_until_established() {
                                             let number = opened.number();
                                             let mut rest = opened.body();
                                             while let Some((&tag, tail)) = rest.split_first() {
-                                                let mut cursor = frame::decode::Cursor::new(tail);
+                                                let mut cursor = Cursor::new(tail);
                                                 match tag {
                                                     frame::TYPE_PADDING
                                                     | frame::TYPE_PING

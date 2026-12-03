@@ -1,5 +1,7 @@
 use dope_manifold::client::close::Reason;
 
+use crate::common::manifold::client::finish::close::members;
+
 pub mod close;
 pub mod half;
 pub mod lifetime;
@@ -7,6 +9,7 @@ pub mod shutdown;
 
 #[derive(Debug)]
 pub enum Error {
+    Membership(members::Failure),
     NonemptyOutput,
     Closed {
         conn: usize,

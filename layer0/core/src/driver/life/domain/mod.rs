@@ -1,20 +1,12 @@
+use dope_sys::io::reactor::event;
 use std::{convert::Infallible, os::fd, pin};
 
 use dope_sys::engine::{self, register, shutdown};
 use o3::base::cell::brand;
-#[cfg(target_os = "macos")]
-use o3::{
-    base::cell::region,
-    buffer::storage::provided::{self, fixed},
-};
 
 use crate::{
-    driver,
-    driver::{
-        life::{self, native::create},
-        result, storage,
-    },
-    executor, io,
+    driver::{self, life, result, storage},
+    executor,
 };
 
 /// The unstarted generation: one driver with the single source it retains.
@@ -35,8 +27,7 @@ impl<Q: ?Sized> Source<Q> {
     }
 }
 
-mod raw;
-pub(crate) mod runtime;
+pub(in crate::driver) mod raw;
 
 impl<Q> Generation<Q> {
     pub fn run<'env, S, I, F, R, Report>(
@@ -56,7 +47,7 @@ impl<Q> Generation<Q> {
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Q, Report>,
             ) -> R,
-        Report: io::Report,
+        Report: event::Report<Event = crate::Reported>,
     {
         self.run_native(plan, input, body, report, |_, cause, _, _| match cause {})
     }
@@ -78,7 +69,7 @@ impl<Q> Generation<Q> {
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Q, Report>,
             ) -> R,
-        Report: io::Report,
+        Report: event::Report<Event = crate::Reported>,
     {
         self.run_native(plan, input, body, report, |source, cause, input, body| {
             executor::failed(source);
@@ -107,7 +98,7 @@ impl<Q> Generation<Q> {
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Q, Report>,
             ) -> R,
-        Report: io::Report,
+        Report: event::Report<Event = crate::Reported>,
         Reject: 'env + FnOnce(&Q, S::Error, I, F) -> E,
     {
         use dope_sys::memory::Context as _;
@@ -120,92 +111,17 @@ impl<Q> Generation<Q> {
             source: &source,
             report,
         };
-        #[cfg(target_os = "linux")]
-        let result = {
-            let parts = (root, &mut runtime.shared, &mut runtime.backend);
-            let result = brand::Identity::scope_pinned(
-                pin::pin!(parts),
-                |token, regions, parts| {
-                    let (root, shared, backend) = parts.get_mut();
-                    // SAFETY: this generation exclusively owns the inactive mapping and backend.
-                    let shared = unsafe { shared.enter(accounts) };
-                    let mut core = root.enter(shared, token, regions, &mut **backend);
-                    core.run_storage(plan, input, body, rejected).0
-                },
-            );
-            // SAFETY: retirement, pinned storage Drop and every generative loan have ended.
-            unsafe { runtime.shared.refund_ended() };
-            result
-        };
-        #[cfg(target_os = "macos")]
-        let result = runtime.shared.run(
-            pin::pin!(root),
-            accounts,
-            &mut runtime.backend,
-            Build {
-                plan,
-                input,
-                body,
-                rejected,
-            },
-        );
+        let parts = (root, &mut runtime.shared, &mut runtime.backend);
+        let (result, closed) =
+            brand::Identity::scope_pinned(pin::pin!(parts), |token, regions, parts| {
+                let (root, shared, backend) = parts.get_mut();
+                // SAFETY: this generation exclusively owns the inactive mapping and backend.
+                let shared = unsafe { shared.enter(accounts) };
+                let mut core = root.enter(shared, token, regions, &mut **backend);
+                core.run_storage(plan, input, body, rejected)
+            });
+        closed.reclaim(&mut runtime.shared);
         Closing::close(result, driver.runtime, source)
-    }
-}
-
-#[cfg(target_os = "macos")]
-struct Build<S, I, F, Reject> {
-    plan: S,
-    input: I,
-    body: F,
-    rejected: Reject,
-}
-
-#[cfg(target_os = "macos")]
-impl<'env, Q, S, I, F, R, E, Report, Reject>
-    fixed::Operation<life::Root<'_, 'env, Q, Report>, crate::Buffer, driver::Shared>
-    for Build<S, I, F, Reject>
-where
-    S: storage::Build + 'env,
-    Q: 'env,
-    I: 'env,
-    F: 'env
-        + for<'life, 'p, 'd> FnOnce(
-            I,
-            storage::Loan<'life, 'p, 'd, S>,
-            &mut life::Core<'env, 'd, Q, Report>,
-        ) -> R,
-    Report: io::Report,
-    Reject: 'env + FnOnce(&Q, S::Error, I, F) -> E,
-{
-    type Output = Result<R, E>;
-    type Terminal = crate::Engine;
-    type Proof = life::epochs::Closed;
-
-    fn run<'d>(
-        self,
-        token: region::Token<brand::Identity<'d>>,
-        regions: (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-        shared: provided::raw::Root<'d, crate::Buffer, driver::Shared, ()>,
-        root: pin::Pin<&'d mut life::Root<'_, 'env, Q, Report>>,
-        backend: fixed::Loan<'d, crate::Engine>,
-    ) -> (Self::Output, fixed::End<'d, crate::Engine, Self::Proof>)
-    where
-        Self: 'd,
-    {
-        let Self {
-            plan,
-            input,
-            body,
-            rejected,
-        } = self;
-        let mut core = root.get_mut().enter(shared, token, regions, backend);
-        let (result, proof) = core.run_storage(plan, input, body, rejected);
-        let end = core.lifecycle.local.backend.finish(proof);
-        (result, end)
     }
 }
 
@@ -269,7 +185,7 @@ impl<E, T, Q> Error<E, T, Q> {
 pub struct Closing<E, T, Q> {
     result: Result<T, E>,
     source: Source<Q>,
-    runtime: runtime::Closing,
+    runtime: raw::Closing,
     failure: Unmap,
 }
 
@@ -282,11 +198,11 @@ pub enum Unmap {
 impl Unmap {
     pub(crate) fn native<E>(error: shutdown::Failure<E>) -> Self
     where
-        create::Kernel: From<E>,
+        result::Kernel: From<E>,
     {
         match error {
-            shutdown::Failure::Backend(error) => Self::Backend(create::Mapping::from(error)),
-            shutdown::Failure::Context(error) => Self::Context(create::Mapping::from(error)),
+            shutdown::Failure::Backend(error) => Self::Backend(storage::Mapping::from(error)),
+            shutdown::Failure::Context(error) => Self::Context(storage::Mapping::from(error)),
         }
     }
 }
@@ -378,7 +294,7 @@ impl<E, T, Q> Closing<E, T, Q> {
 
     fn close(
         result: Result<T, E>,
-        runtime: runtime::Runtime,
+        runtime: raw::Runtime,
         source: Source<Q>,
     ) -> Result<T, Error<E, T, Q>> {
         let runtime = runtime.close();

@@ -72,7 +72,7 @@ impl wire::Spec for Wire {
     where
         Self: 'w,
     {
-        if I::VECTORED
+        if !input.is_empty()
             && let Some((entered, release)) = &wire.waiting
             && release.hits() == 0
         {

@@ -8,17 +8,17 @@ use dope_sys::{
     },
 };
 
-use crate::{Kqueue, sockets::Handle};
+use crate::{Backend, sockets::Handle};
 
 impl socket::raw::Open for Handle {
     /// The fresh socket has no mutable status flags to preserve.
     fn open(domain: Domain, kind: Kind) -> Result<Self, Create> {
         let file =
-            Kqueue::try_open::<Errno>(domain.raw(), kind.raw(), 0).map_err(Create::socket)?;
-        Kqueue::cloexec(file.as_fd())
+            Backend::try_open::<Errno>(domain.raw(), kind.raw(), 0).map_err(Create::socket)?;
+        Backend::cloexec(file.as_fd())
             .map_err(Setup::cloexec)
             .map_err(Create::setup)?;
-        Kqueue::set_retry::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_NONBLOCK)
+        Backend::set_retry::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_NONBLOCK)
             .map_err(Nonblock::Set)
             .map_err(Setup::nonblock)
             .map_err(Create::setup)?;
@@ -26,16 +26,16 @@ impl socket::raw::Open for Handle {
     }
 
     fn adopt(file: OwnedFd) -> Result<Self, Setup> {
-        Kqueue::update::<Cloexec>(file.as_fd()).map_err(Setup::cloexec)?;
-        Kqueue::update::<Nonblock>(file.as_fd()).map_err(Setup::nonblock)?;
+        Backend::update::<Cloexec>(file.as_fd()).map_err(Setup::cloexec)?;
+        Backend::update::<Nonblock>(file.as_fd()).map_err(Setup::nonblock)?;
         Handle::prepare(file)
     }
 
     fn accept(&self, addr: Option<&mut addr::Storage>) -> Result<Self, accept::Error> {
-        let file = <Kqueue as socket::raw::Source>::accept::<Errno>(self.as_fd(), addr)
+        let file = <Backend as socket::raw::Source>::accept::<Errno>(self.as_fd(), addr)
             .map_err(accept::Error::Syscall)?;
-        Kqueue::cloexec(file.as_fd()).map_err(accept::Error::Cloexec)?;
-        Kqueue::set_retry::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_NONBLOCK)
+        Backend::cloexec(file.as_fd()).map_err(accept::Error::Cloexec)?;
+        Backend::set_retry::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_NONBLOCK)
             .map_err(Nonblock::Set)
             .map_err(Setup::nonblock)
             .map_err(accept::Error::Setup)?;

@@ -34,7 +34,6 @@ fn connection_selects_lane() {
         |server| {
             let ready = Gate::new();
             let checked = Cell::new(false);
-            let errors = Trace::new();
             let setup = Config::for_profile::<Balanced>();
             let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
             ().run(
@@ -43,6 +42,7 @@ fn connection_selects_lane() {
                 (),
                 &mut reports,
                 |(), _, session| {
+                    let errors = Trace::new();
                     let source = Domain::<Tcp, (), (), KeyTag<0>>::try_new(
                         capacity::Count::new(2),
                         &mut session.driver().storage(),
@@ -73,24 +73,22 @@ fn connection_selects_lane() {
                         )
                         .expect("client machine");
                     Session::run_for(session, client, scenario::TIMEOUT, |app| {
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(app, &ready, 2)
-                                .expect("connection progress"),
-                            fibers::Wait::Reached,
-                        );
+                        fibers::TEST
+                            .try_wait(app, &ready, 2)
+                            .expect("connection progress");
                         assert!(checked.get(), "second connection checked");
                     })
                     .expect("client teardown");
                     for attempt in attempts {
                         let _ = attempt.cancel();
                     }
+                    let faults = errors.values().expect("client observations");
+                    assert!(faults.is_empty(), "{faults:?}");
                 },
                 |result| {
                     result.expect("driver lifecycle");
                 },
             );
-            assert!(errors.values().expect("client observations").is_empty());
             assert!(
                 reports.events().expect("native reclamation").is_empty(),
                 "unexpected reclaimed operations: {reports:?}"

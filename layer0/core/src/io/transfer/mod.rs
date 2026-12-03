@@ -31,7 +31,7 @@ impl<T: AsRef<[u8]>> Length for bounded::Value<T> {
     }
 }
 
-pub(crate) enum Extent {}
+pub enum Extent {}
 
 // SAFETY: both transfer proof types preserve one immutable ABI-bounded count.
 unsafe impl memory::raw::Extent for Extent {

@@ -1,11 +1,10 @@
 use dope_core::driver::{
-    self,
-    life::finish,
+    life::{self, finish},
     retained::{
         accept::{Entry, Lane, Slots},
         arm,
     },
-    route::{self, Identity, indices, kind::Accept},
+    route::{self, Identity, indices},
 };
 use o3::{
     alloc,
@@ -13,19 +12,23 @@ use o3::{
     base::num::{Step, bounded},
     depot::capacity,
 };
+use {
+    dope_core::dope_sys::io::reactor::event::{Report, kind::Accept},
+    o3::base::num::Epoch,
+};
 
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub(in crate::network::listener) struct LaneId(route::Epoch);
+pub(in crate::network::listener) struct LaneId(Epoch);
 
 impl LaneId {
-    const FIRST: Self = Self(route::Epoch::INITIAL);
+    const FIRST: Self = Self(Epoch::INITIAL);
 
     fn next(self) -> Option<Self> {
         self.0.next().and_then(Self::from_epoch)
     }
 
-    const fn from_epoch(epoch: route::Epoch) -> Option<Self> {
+    const fn from_epoch(epoch: Epoch) -> Option<Self> {
         if epoch.get().get() - 1 > route::SLOT_MASK {
             None
         } else {
@@ -58,7 +61,7 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
             .saturating_sub(self.entries.active())
     }
 
-    pub(super) fn resolve(&mut self, epoch: route::Epoch) -> Option<Turn<'_, 'd, ID>> {
+    pub(super) fn resolve(&mut self, epoch: Epoch) -> Option<Turn<'_, 'd, ID>> {
         let index = usize::try_from(epoch.get().get() - 1).ok()?;
         let lane = self.entries.get_mut(index)?;
         Some(Turn {
@@ -90,7 +93,7 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
 
 pub(in crate::network::listener) enum Mode<'d, ID: Identity> {
     Multishot {
-        arm: arm::raw::State<'d, <ID as route::Materialize<Accept>>::With>,
+        arm: arm::State<'d, <ID as route::Materialize<Accept>>::With>,
         accepting: bool,
     },
     Oneshot(Lanes<'d, ID>),
@@ -102,7 +105,7 @@ impl<'d, ID: Identity> Mode<'d, ID> {
         edge: indices::Edge,
     ) -> Self {
         Self::Multishot {
-            arm: arm::raw::State::new(routes.bind(edge.slot(), route::Epoch::INITIAL)),
+            arm: arm::State::new(routes.bind(edge.slot(), Epoch::INITIAL)),
             accepting: true,
         }
     }
@@ -130,7 +133,9 @@ impl<'d, ID: Identity> Mode<'d, ID> {
 
     pub(in crate::network::listener) fn is_stopped(&self) -> bool {
         match self {
-            Self::Multishot { accepting, .. } => !*accepting,
+            Self::Multishot {
+                accepting: accept, ..
+            } => !*accept,
             Self::Oneshot(lanes) => !lanes.accepting,
         }
     }
@@ -142,10 +147,16 @@ impl<'d, ID: Identity> Mode<'d, ID> {
         }
     }
 
-    pub(super) fn stop(&mut self, driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>) {
+    pub(super) fn stop(
+        &mut self,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) {
         match self {
-            Self::Multishot { arm, accepting } => {
-                *accepting = false;
+            Self::Multishot {
+                arm,
+                accepting: accept,
+            } => {
+                *accept = false;
                 arm.stop(driver);
             }
             Self::Oneshot(lanes) => {
@@ -155,11 +166,17 @@ impl<'d, ID: Identity> Mode<'d, ID> {
         }
     }
 
-    pub(super) fn finish(&mut self, proof: &mut finish::Finish<'_, 'd, impl dope_core::io::Report>) {
+    pub(super) fn finish(
+        &mut self,
+        proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
+    ) {
         match self {
-            Self::Multishot { arm, accepting } => {
+            Self::Multishot {
+                arm,
+                accepting: accept,
+            } => {
                 arm.finish(proof);
-                *accepting = false;
+                *accept = false;
             }
             Self::Oneshot(lanes) => {
                 lanes.entries.finish(proof);
@@ -171,6 +188,6 @@ impl<'d, ID: Identity> Mode<'d, ID> {
 
 const _: () = {
     assert!(route::SLOT_MASK >= u16::MAX as u64);
-    assert!(std::mem::size_of::<LaneId>() == std::mem::size_of::<route::Epoch>());
-    assert!(std::mem::size_of::<Option<LaneId>>() == std::mem::size_of::<route::Epoch>());
+    assert!(std::mem::size_of::<LaneId>() == std::mem::size_of::<Epoch>());
+    assert!(std::mem::size_of::<Option<LaneId>>() == std::mem::size_of::<Epoch>());
 };

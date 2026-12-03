@@ -1,25 +1,28 @@
 use dope::core::driver::schedule::clock::Sample;
 use dope::core::executor::Build as _;
-use o3::{base::cell::region, depot::capacity::Count};
+use o3::{
+    base::{cell::region, num::Epoch},
+    depot::capacity::Count,
+};
 use std::{num::NonZero, ops::ControlFlow, pin, task::Poll, time::Instant};
 
 use dope::core::driver::{
-    settings::Config,
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::{
         self,
         ready::task::owner::{Capacity, Generation, Lane, Owner, Scope::Exact},
     },
+    settings::Config,
 };
 use dope::core::executor::task::{
     Ready,
     context::wake::RootWaker,
     storage::{
+        Scope,
         fixed::{
             local::Removal,
-            schedule::{Storage, queue::RetireError, result::Selection},
+            schedule::{Pool, queue::RetireError, result::Selection},
         },
-        scope::Scope,
     },
 };
 use dope_test::{alloc::Tracker, reclaim::Events};
@@ -29,7 +32,7 @@ use common::{
     runtime::profile,
     storage::{
         policies::{Domain, owner},
-        streams::{Failure, Mixed, MixedProjection, Producer, State},
+        streams::{Done, Failure, Mixed, MixedProjection, Producer, State},
     },
 };
 
@@ -47,9 +50,7 @@ fn resumes_held_items() {
             &mut reports,
             |(), _, core| {
                 let (_, context, schedule) = core.split();
-                let turn = schedule.begin_at(Sample::new(
-                    Instant::now(),
-                ));
+                let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
                 let core = driver.driver_ref();
                 let root = core
@@ -63,7 +64,7 @@ fn resumes_held_items() {
                 let parent = RootWaker::from(root.target());
                 let state = State::default();
                 let fresh = State::default();
-                let pool = Storage::<'_, Mixed<'_, '_>, Domain, u8, owner::Tasks>::try_owned(
+                let pool = Pool::<'_, Mixed<'_, '_>, Domain, u8, owner::Tasks>::try_owned(
                     Count::new(1),
                     Capacity::new(NonZero::<u32>::MIN),
                 )
@@ -82,10 +83,7 @@ fn resumes_held_items() {
                                 .try_admit(owner, parent)
                                 .ok()
                                 .expect("fixed admission")
-                                .insert((
-                                    Mixed::Fixed(Ready::new(())),
-                                    0,
-                                ));
+                                .insert((Mixed::Fixed(Ready::new(())), 0));
 
                             let mut entry = plane.entry(&fixed).expect("fixed member");
                             assert!(matches!(entry.value().as_ref().get_ref(), Mixed::Fixed(_)));
@@ -111,7 +109,7 @@ fn resumes_held_items() {
                                     plane.as_mut().wake(Exact(owner));
                                     outcome
                                 },
-                                (0, Poll::Ready(ControlFlow::Break(Some(()))))
+                                (0, Poll::Ready(ControlFlow::Break(Done::Fixed)))
                             ));
                         }
                         let id = plane
@@ -200,8 +198,8 @@ fn resumes_held_items() {
                             plane.as_mut().select(Exact(owner), turn.turn().app()),
                             Selection::Idle
                         ));
-                        assert!(Mixed::resume(plane.entry(&id)));
-                        assert!(!Mixed::resume(plane.entry(&id)));
+                        assert!(Mixed::resume(plane.entry(&id)).is_continue());
+                        assert!(Mixed::resume(plane.entry(&id)).is_break());
                         let Selection::Ready(selected) =
                             plane.as_mut().select(Exact(owner), turn.turn().app())
                         else {
@@ -217,7 +215,7 @@ fn resumes_held_items() {
                         ));
                         assert_eq!(state.polls.get(), 3);
                         assert!(plane.try_admit(owner, parent).is_err());
-                        assert!(Mixed::resume(plane.entry(&id)));
+                        assert!(Mixed::resume(plane.entry(&id)).is_continue());
                         let Selection::Ready(selected) =
                             plane.as_mut().select(Exact(owner), turn.turn().app())
                         else {
@@ -229,7 +227,7 @@ fn resumes_held_items() {
                                 plane.as_mut().wake(Exact(owner));
                                 outcome
                             },
-                            (41, Poll::Ready(ControlFlow::Break(None)))
+                            (41, Poll::Ready(ControlFlow::Break(Done::Stream)))
                         ));
                         assert_eq!(state.polls.get(), 4);
                         assert_eq!(state.drops.get(), 1);
@@ -276,9 +274,7 @@ fn retains_stream_owner() {
             &mut reports,
             |(), _, core| {
                 let (_, context, schedule) = core.split();
-                let turn = schedule.begin_at(Sample::new(
-                    Instant::now(),
-                ));
+                let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
                 let core = driver.driver_ref();
                 let root = core
@@ -291,7 +287,7 @@ fn retains_stream_owner() {
                     .expect("ready slot");
                 let parent = RootWaker::from(root.target());
                 let states = [State::default(), State::default()];
-                let plane = Storage::<'_, Mixed<'_, '_>, Domain, u8, owner::Tasks>::try_owned(
+                let plane = Pool::<'_, Mixed<'_, '_>, Domain, u8, owner::Tasks>::try_owned(
                     Count::new(2),
                     Capacity::new(NonZero::new(2).expect("owner capacity")),
                 )
@@ -339,7 +335,7 @@ fn retains_stream_owner() {
                             1,
                             "other owner made progress while held"
                         );
-                        assert!(Mixed::resume(plane.entry(&first)));
+                        assert!(Mixed::resume(plane.entry(&first)).is_continue());
                         assert!(matches!(
                             plane.as_mut().select(Exact(owners[1]), turn.turn().app()),
                             Selection::Idle
@@ -352,7 +348,7 @@ fn retains_stream_owner() {
                         let outcome = Mixed::step(selected, &mut *driver);
                         assert!(matches!(
                             outcome,
-                            (0, Poll::Ready(ControlFlow::Break(None)))
+                            (0, Poll::Ready(ControlFlow::Break(Done::Stream)))
                         ));
                         assert_eq!(states[0].drops.get(), 1);
                         assert!(plane.as_ref().owners().try_retire(owners[0]).is_ok());

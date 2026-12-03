@@ -1,10 +1,6 @@
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
-use common::manifold::listener::reached;
-
-use dope_test::fibers::Wait;
-
 use std::{
     cell::Cell,
     net::Shutdown,
@@ -30,7 +26,7 @@ use dope_core::driver::{
 use dope_manifold::network::wire::domain;
 use dope_manifold::{
     app::{env::Bundle, receive},
-    network::listener::{self, topology::Layout},
+    network::listener::{self, handler::Timing, topology::Layout},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
@@ -107,8 +103,8 @@ fn shutdown_keeps_close() {
                         .with(
                             |stream| Half::try_run(stream, b"x"),
                             |peer| {
-                                reached(fibers::TEST.try_wait(app, &close, 1), close.hits(), 1);
-                                reached(fibers::TEST.try_wait(app, &done, 1), done.hits(), 1);
+                                fibers::TEST.try_wait(app, &close, 1).expect("drive progress");
+                                fibers::TEST.try_wait(app, &done, 1).expect("drive progress");
                                 assert_eq!(
                                     peer.finish().expect("peer finish").expect("peer I/O"),
                                     b"!"
@@ -163,7 +159,8 @@ fn half_close_before_gate() {
         Rc::clone(&events),
         Mode::CleanOnEof { control: true },
     ));
-    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let mut setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    setup.timing = Timing::Timeout(Duration::from_millis(100));
     let (logic, wiring) = (
         Probe::<_> {
             close: close.clone(),
@@ -213,8 +210,8 @@ fn half_close_before_gate() {
                     assert_eq!(close.hits(), 0, "EOF must precede gate release and close");
                     assert_eq!(done.hits(), 0, "EOF must precede retirement");
                     peer_eof.hit();
-                    reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
-                    reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                    fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
+                    fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
                 },
                 |native| {
                     native
@@ -255,7 +252,8 @@ fn eof_waits_for_release() {
         Rc::clone(&events),
         Mode::CleanOnEof { control: false },
     ));
-    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let mut setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    setup.timing = Timing::Timeout(Duration::from_millis(100));
     let (logic, wiring) = (
         Probe::<_> {
             close: close.clone(),
@@ -278,8 +276,8 @@ fn eof_waits_for_release() {
                         .with(
                             |stream| Half::try_run(stream, b"x"),
                             |peer| {
-                                reached(fibers::TEST.try_wait(case, &close, 1), close.hits(), 1);
-                                reached(fibers::TEST.try_wait(case, &done, 1), done.hits(), 1);
+                                fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
+                                fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
                                 assert!(
                                     peer.finish()
                                         .expect("peer finish")
@@ -322,7 +320,8 @@ fn publishes_eof() {
     let done = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
-    let setup = Listener::<receive::Coupled<true>>::new::<4>(Default::default());
+    let mut setup = Listener::<receive::Coupled<true>>::new::<4>(Default::default());
+    setup.timing = Timing::Timeout(Duration::from_millis(100));
     let (logic, wiring) = (
         Probe::<_, true> {
             close: close.clone(),
@@ -346,27 +345,12 @@ fn publishes_eof() {
                         .expect("connect peer");
                     peer.write_all(b"close before eof observation")
                         .expect("write request");
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(case, &wire.chunk, 1)
-                            .expect("chunk wait"),
-                        Wait::Reached,
-                        "chunk event count: {}",
-                        events.len()
-                    );
+                    fibers::TEST
+                        .try_wait(case, &wire.chunk, 1)
+                        .expect("chunk wait");
                     peer.shutdown(Shutdown::Write).expect("peer half-close");
-                    assert_eq!(
-                        fibers::TEST.try_wait(case, &close, 1).expect("close wait"),
-                        Wait::Reached,
-                        "close event count: {}",
-                        events.len()
-                    );
-                    assert_eq!(
-                        fibers::TEST.try_wait(case, &done, 1).expect("retired wait"),
-                        Wait::Reached,
-                        "retired event count: {}",
-                        events.len()
-                    );
+                    fibers::TEST.try_wait(case, &close, 1).expect("close wait");
+                    fibers::TEST.try_wait(case, &done, 1).expect("retired wait");
                     assert!(Peer::try_read_all(&peer).expect("peer response").is_empty());
                 },
                 |native| {

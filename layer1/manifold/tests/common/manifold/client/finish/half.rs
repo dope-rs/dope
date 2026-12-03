@@ -4,7 +4,7 @@ use dope_core::{
     driver::{
         self,
         route::KeyTag,
-        schedule::{self, ready},
+        schedule::{app::Work, ready},
     },
     io::transfer,
 };
@@ -15,13 +15,14 @@ use dope_manifold::{
         app::{self, connect::Full, failure::Observed, request, resume},
         attempt,
         close::{self, Directive, LocalOrigin, Policy, Reason},
-        conn, deadline, open as opening,
+        conn, deadline,
+        open::Exhaustion,
         session::{
             self,
             response::{flow::Pending, work},
         },
     },
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
 };
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{
@@ -32,11 +33,7 @@ use o3::{
 
 use crate::common::{
     contract::codec,
-    manifold::client::{
-        Report,
-        error::{self, Error::Finish},
-        finish::Error,
-    },
+    manifold::client::{self, Error::Finish, Report, finish::Error},
 };
 
 pub const RESPONSE: &[u8] = b"REMOTE-BEFORE-EOF";
@@ -120,7 +117,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Half {
                 Err(error) => {
                     self.audit
                         .faults
-                        .record(error::Error::Enqueue(*error.error()));
+                        .record(client::Error::Enqueue(*error.error()));
                 }
             },
             None => close.request(Directive::reconnect(Reason::Local(LocalOrigin::ApiRequest))),
@@ -163,7 +160,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Half {
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(client::Error::Receive(error));
     }
 
     fn quarantine(
@@ -256,7 +253,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Half {
 
     fn park(
         &mut self,
-        _: schedule::app::Work<'_, 'd>,
+        _: Work<'_, 'd>,
         _: &mut (
             region::Token<region::Identity<'d>>,
             region::Token<region::Identity<'d, 1>>,
@@ -343,13 +340,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Half {
 impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Half {
     fn connect(
         &mut self,
-        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        opened: conn::Activation<'_, 'd, KeyTag<0>>,
         state: &mut Self::ConnState,
         _: &conn::Closing,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
-        let (_, _, _, ready) = activation.into_parts();
+        let (_, _, _, ready) = opened.into_parts();
         *state = Some(ready);
         self.conn.hit();
     }
@@ -362,7 +359,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Half {
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -370,9 +367,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Half {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: opening::Exhaustion,
+        cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }

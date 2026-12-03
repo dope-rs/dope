@@ -1,108 +1,101 @@
-use dope::{ core::executor::session::Completion};
-use dope_test::harness::{peer::TcpScript, scenario};
-
-use crate::common::runtime;
-pub mod common;
-
 use std::net::Shutdown;
 
 use dope::{
-    core::driver::route::{Id, table::conn::Capacity},
-    manifold::{app::Host, timing::Balanced},
-    net::tcp::Tcp,
-    core::executor::drive,
-};
-use dope_fiber::{
-    BlockOn as _,
-    net::{
-        client::Plan,
-        error::read::{Buffer, Chunks, Local, Read},
+    core::{
+        driver::{
+            route::{Id, table::conn::Capacity},
+            settings::claim::Needs,
+            storage::Value,
+        },
+        executor::{Build as _, drive, session::Session},
     },
+    manifold::timing::Balanced,
+    net::tcp::Tcp,
 };
-use dope_test::reclaim::Reports;
+use dope_fiber::net::{
+    client::Plan,
+    error::read::{Buffer, Chunks, Local, Read},
+};
+use dope_test::{
+    harness::{peer::TcpScript, scenario},
+    reclaim::Reports,
+};
 
-use crate::common::network::rounds::client::{
-    fault::{Error, read::*},
-    try_into_vec,
+pub mod common;
+use common::network::rounds::{
+    CopyTo as _,
+    client::fault::{Error, read::*},
 };
 
 #[test]
 fn emits_plain_first() {
-    let mut finish = Completion::new();
     TcpScript::with(
         |peer| peer.write_all(b"x").expect("plain input"),
         |server| {
             let addr = server.addr();
 
             let plan = Plan::<Tcp, Wire>::new(Capacity::fixed::<1>(), ());
-            let runtime = dope::core::driver::settings::claim::Needs::from_tree(&plan)
+            let runtime = Needs::from_tree(&plan)
                 .and_then(|needs| needs.resolve::<Balanced>())
                 .expect("runtime configuration");
             let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-            dope_test::scope::Driver::new(runtime).run(
-                dope::core::driver::storage::Value::new(plan),
-                dope_test::scope::Run::new(|loan, mut sess| {
-                    let plan = loan.pinned().get_ref();
-                    let store = plan
-                        .try_build(sess.driver().storage)
+            ().run(
+                runtime,
+                Value::new(plan),
+                (),
+                &mut reports,
+                |(), loan, core| {
+                    let store = loan
+                        .pinned()
+                        .get_ref()
+                        .try_build(core.driver().storage())
                         .expect("client port storage");
                     {
                         let port = store
-                            .machine(&mut sess.driver())
+                            .machine(core.driver())
                             .expect("the plain-first connector must build from its storage");
                         let conn = store.handle();
-                        let app = Host::new(port);
-                        let driven = sess
-                            .with_quiesce(
-                                &mut finish,
-                                app,
-                                scenario::TIMEOUT,
-                                |mut app| -> Result<(), drive::Error> {
-                                    let opened = app.block_on(conn.connect(addr))?;
-                                    let mut io = (opened)
-                                        .ok()
-                                        .expect("the plain-first connection must open");
-                                    {
-                                        let read = app.block_on(io.read())?;
-                                        let lease = (read)
-                                            .ok()
-                                            .expect(
-                                                "the wire must emit its plain bytes before failure",
-                                            )
-                                            .expect(
-                                                "the wire must emit its plain bytes before failure",
-                                            );
-                                        assert_eq!(
-                                            try_into_vec(lease).expect("consume received bytes"),
-                                            b"x"
-                                        );
-                                    }
-                                    {
-                                        let read = app.block_on(io.read())?;
-                                        assert!(matches!(read,
-                                            Err(Read::Wire(error))
-                                                if matches!(error.causes(), (Error::Protocol(
-                                                    "domain-borrowed terminal failure"
-                                                ), None))
-                                        ));
-                                    }
-                                    let closed = app.block_on(io.read())?;
-                                    assert!(
-                                        matches!(closed, Ok(None)),
-                                        "the plain-first failure must be emitted only once"
-                                    );
-                                    Ok(())
-                                },
-                            )
-                            .expect("the plain-first application must tear down cleanly");
-                        ((driven).expect("plain-first fiber stalled"));
+                        let driven = Session::run_for(core, port, scenario::TIMEOUT, |app| {
+                            let opened = app.drive(conn.connect(addr))?;
+                            let mut io =
+                                (opened).ok().expect("the plain-first connection must open");
+                            {
+                                let read = app.drive(io.read())?;
+                                let mut lease = (read)
+                                    .ok()
+                                    .expect("the wire must emit its plain bytes before failure")
+                                    .expect("the wire must emit its plain bytes before failure");
+                                let mut bytes = Vec::new();
+                                lease
+                                    .try_copy_to(&mut bytes, usize::MAX)
+                                    .expect("consume received bytes");
+                                drop(lease);
+                                assert_eq!(bytes, b"x");
+                            }
+                            {
+                                let read = app.drive(io.read())?;
+                                assert!(matches!(read,
+                                    Err(Read::Wire(error))
+                                        if matches!(error.causes(), (Error::Protocol(
+                                            "domain-borrowed terminal failure"
+                                        ), None))
+                                ));
+                            }
+                            let closed = app.drive(io.read())?;
+                            assert!(
+                                matches!(closed, Ok(None)),
+                                "the plain-first failure must be emitted only once"
+                            );
+                            Ok::<(), drive::Error>(())
+                        })
+                        .expect("the plain-first application must tear down cleanly");
+                        driven.expect("plain-first fiber stalled");
                     }
 
                     server.finish().expect("plain-input peer completion");
-                }),
-                |event| reports.push(event),
-                runtime::check_scope,
+                },
+                |native| native.expect("driver lifecycle"),
             );
             assert!(
                 reports
@@ -118,7 +111,6 @@ fn emits_plain_first() {
 
 #[test]
 fn keeps_eof_error() {
-    let mut finish = Completion::new();
     TcpScript::with(
         |stream| {
             assert!(
@@ -130,58 +122,53 @@ fn keeps_eof_error() {
             let addr = server.addr();
 
             let plan = Plan::<Tcp, Wire>::new(Capacity::fixed::<1>(), ());
-            let runtime = dope::core::driver::settings::claim::Needs::from_tree(&plan)
+            let runtime = Needs::from_tree(&plan)
                 .and_then(|needs| needs.resolve::<Balanced>())
                 .expect("runtime configuration");
             let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-            dope_test::scope::Driver::new(runtime).run(
-                dope::core::driver::storage::Value::new(plan),
-                dope_test::scope::Run::new(|loan, mut sess| {
-                    let plan = loan.pinned().get_ref();
-                    let store = plan
-                        .try_build(sess.driver().storage)
+            ().run(
+                runtime,
+                Value::new(plan),
+                (),
+                &mut reports,
+                |(), loan, core| {
+                    let store = loan
+                        .pinned()
+                        .get_ref()
+                        .try_build(core.driver().storage())
                         .expect("client port storage");
                     {
                         let port = store
-                            .machine(&mut sess.driver())
+                            .machine(core.driver())
                             .expect("the EOF connector must build from its storage");
                         let conn = store.handle();
-                        let app = Host::new(port);
-                        let driven = sess
-                            .with_quiesce(
-                                &mut finish,
-                                app,
-                                scenario::TIMEOUT,
-                                |mut app| -> Result<(), drive::Error> {
-                                    let opened = app.block_on(conn.connect(addr))?;
-                                    let mut io =
-                                        (opened).ok().expect("the EOF connection must open");
-                                    {
-                                        let read = app.block_on(io.read())?;
-                                        assert!(matches!(read,
-                                            Err(Read::Wire(error))
-                                                if matches!(error.causes(), (Error::Truncated(
-                                                    "domain-borrowed terminal failure"
-                                                ), None))
-                                        ));
-                                    }
-                                    let closed = app.block_on(io.read())?;
-                                    assert!(
-                                        matches!(closed, Ok(None)),
-                                        "the EOF failure must be emitted only once"
-                                    );
-                                    Ok(())
-                                },
-                            )
-                            .expect("the EOF application must tear down cleanly");
-                        ((driven).expect("EOF fiber stalled"));
+                        let driven = Session::run_for(core, port, scenario::TIMEOUT, |app| {
+                            let opened = app.drive(conn.connect(addr))?;
+                            let mut io = (opened).ok().expect("the EOF connection must open");
+                            {
+                                let read = app.drive(io.read())?;
+                                assert!(matches!(read,
+                                    Err(Read::Wire(error))
+                                        if matches!(error.causes(), (Error::Truncated(
+                                            "domain-borrowed terminal failure"
+                                        ), None))
+                                ));
+                            }
+                            let closed = app.drive(io.read())?;
+                            assert!(
+                                matches!(closed, Ok(None)),
+                                "the EOF failure must be emitted only once"
+                            );
+                            Ok::<(), drive::Error>(())
+                        })
+                        .expect("the EOF application must tear down cleanly");
+                        driven.expect("EOF fiber stalled");
                     }
 
                     assert!(server.finish().is_ok(), "the EOF peer thread must join");
-                }),
-                |event| reports.push(event),
-                runtime::check_scope,
+                },
+                |native| native.expect("driver lifecycle"),
             );
             assert!(
                 reports

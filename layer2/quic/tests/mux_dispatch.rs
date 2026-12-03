@@ -1,6 +1,8 @@
 pub mod common;
 
 use common::{
+    retry::BIND,
+    peer::raw,
     recovery,
     suite::{
         mux::dispatch::{Capture, Defer},
@@ -34,12 +36,12 @@ use dope_quic::{
     },
     wire::{
         frame::{self, decode::Cursor},
-        stream::Id as StreamId,
+        stream,
         varint::VarInt,
     },
 };
 use dope_test::harness::{
-    observe::VecCellExt as _, peer as native, peer::udp::Socket, scenario::TIMEOUT,
+    observe::VecCellExt as _, peer::{self, udp::Socket}, scenario::TIMEOUT,
 };
 use std::{rc::Rc, time::Duration};
 
@@ -67,7 +69,7 @@ struct Dispatch<'d> {
 
 #[test]
 fn handshake() {
-    let (signing, key) = common::peer::raw(0x39).expect("raw identity");
+    let (signing, key) = raw(0x39).expect("raw identity");
     let auth = tls::client(key).expect("client authority");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -81,13 +83,13 @@ fn handshake() {
         .try_build()
         .expect("fixture transport parameters");
     let server = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         signing.server().expect("server TLS"),
         Options::try_from(params.clone()).expect("server options"),
         ENDPOINT,
     )
     .expect("server plan");
-    let client = client::Plan::<1, receive::Copied>::new(common::retry::BIND, ENDPOINT)
+    let client = client::Plan::<1, receive::Copied>::new(BIND, ENDPOINT)
         .expect("client plan");
     let settings = Needs::from_tree(&(server.as_ref(), client.as_ref()))
         .expect("endpoint claims")
@@ -96,37 +98,37 @@ fn handshake() {
             Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
         )))
         .expect("native resources");
-    let socket = Socket::bind(common::retry::BIND).expect("wire relay");
+    let socket = Socket::bind(BIND).expect("wire relay");
     socket.nonblock(true);
     let proxy = socket.local_addr().expect("relay address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    generation
+    runtime
         .run(
             (),
             (),
             |(), _, core| {
-                let server_events = Capture::default();
-                let srv_log = Rc::clone(&server_events.events);
-                let client_events = Capture::default();
-                let cli_log = Rc::clone(&client_events.events);
+                let srv_obs = Capture::default();
+                let srv_log = Rc::clone(&srv_obs.events);
+                let cli_obs = Capture::default();
+                let cli_log = Rc::clone(&cli_obs.events);
                 let (server, client) = {
                     let driver = core.driver();
                     (
-                        server.bind(server_events, driver).expect("server endpoint"),
-                        client.bind(client_events, driver).expect("client endpoint"),
+                        server.bind(srv_obs, driver).expect("server endpoint"),
+                        client.bind(cli_obs, driver).expect("client endpoint"),
                     )
                 };
-                let server_addr = server.local_addr();
-                let client_addr = client.local_addr();
+                let srv_addr = server.local_addr();
+                let cli_addr = client.local_addr();
                 session::Session::run_for(core, Dispatch { server, client }, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let mut buffer = [0; 2048];
                     let cli_h = loop {
                         let mut turn = app.turn(bound).expect("connect turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            let handle = endpoints
+                        if let Some((mut ends, step)) = turn.step() {
+                            let handle = ends
                                 .client
                                 .connect(step.now(), proxy, &auth, params.clone(), vec![0x42; 8])
                                 .expect("native client connection");
@@ -140,14 +142,14 @@ fn handshake() {
                     let srv_h = loop {
                         let turn = app.turn(bound).expect("handshake turn");
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("handshake wire");
-                                let target = if from == client_addr {
-                                    server_addr
+                                let target = if from == cli_addr {
+                                    srv_addr
                                 } else {
-                                    assert_eq!(from, server_addr);
-                                    client_addr
+                                    assert_eq!(from, srv_addr);
+                                    cli_addr
                                 };
                                 assert_eq!(
                                     socket
@@ -170,15 +172,15 @@ fn handshake() {
                     };
                     let baseline = loop {
                         let mut turn = app.turn(bound).expect("DATAGRAM turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
+                        if let Some((mut ends, step)) = turn.step() {
                             let baseline =
-                                endpoints.server.with_conn(step.now(), srv_h, |connection| {
+                                ends.server.with_conn(step.now(), srv_h, |conn| {
                                     usize::try_from(
-                                        connection.expect("server row").view().received(),
+                                        conn.expect("server row").view().received(),
                                     )
                                     .expect("server received extent")
                                 });
-                            endpoints
+                            ends
                                 .client
                                 .try_datagram(step.now(), cli_h, b"hello server".to_vec())
                                 .expect("client DATAGRAM");
@@ -189,39 +191,39 @@ fn handshake() {
                         turn.wait(bound, Duration::from_millis(10))
                             .expect("DATAGRAM admission");
                     };
-                    let mut delivered = baseline;
+                    let mut recv = baseline;
                     loop {
                         let mut turn = app.turn(bound).expect("duplicate input turn");
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("protected DATAGRAM wire");
-                                if from == client_addr {
+                                if from == cli_addr {
                                     for _ in 0..2 {
                                         assert_eq!(
                                             socket
-                                                .send_to(&buffer[..len], server_addr)
+                                                .send_to(&buffer[..len], srv_addr)
                                                 .expect("duplicate relay"),
                                             len
                                         );
-                                        delivered += len;
+                                        recv += len;
                                     }
                                 } else {
-                                    assert_eq!(from, server_addr);
+                                    assert_eq!(from, srv_addr);
                                     assert_eq!(
                                         socket
-                                            .send_to(&buffer[..len], client_addr)
+                                            .send_to(&buffer[..len], cli_addr)
                                             .expect("ACK relay"),
                                         len
                                     );
                                 }
                             }
                         }
-                        let consumed = turn.step().is_some_and(|(mut endpoints, step)| {
-                            endpoints.server.with_conn(step.now(), srv_h, |connection| {
-                                usize::try_from(connection.expect("server row").view().received())
+                        let consumed = turn.step().is_some_and(|(mut ends, step)| {
+                            ends.server.with_conn(step.now(), srv_h, |conn| {
+                                usize::try_from(conn.expect("server row").view().received())
                                     .expect("duplicate input extent")
-                                    >= delivered
+                                    >= recv
                             }) && srv_log.borrow().datagrams.len() == 1
                         });
                         if consumed {
@@ -237,8 +239,8 @@ fn handshake() {
                     }
                     loop {
                         let mut turn = app.turn(bound).expect("reply turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            endpoints
+                        if let Some((mut ends, step)) = turn.step() {
+                            ends
                                 .server
                                 .try_datagram(step.now(), srv_h, b"hello client".to_vec())
                                 .expect("server DATAGRAM");
@@ -252,14 +254,14 @@ fn handshake() {
                     loop {
                         let turn = app.turn(bound).expect("reply receive turn");
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("reply wire");
-                                let target = if from == client_addr {
-                                    server_addr
+                                let target = if from == cli_addr {
+                                    srv_addr
                                 } else {
-                                    assert_eq!(from, server_addr);
-                                    client_addr
+                                    assert_eq!(from, srv_addr);
+                                    cli_addr
                                 };
                                 assert_eq!(
                                     socket.send_to(&buffer[..len], target).expect("reply relay"),
@@ -280,15 +282,15 @@ fn handshake() {
                     }
                     let stream = loop {
                         let mut turn = app.turn(bound).expect("STREAM turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
+                        if let Some((mut ends, step)) = turn.step() {
                             let stream =
-                                endpoints.client.with_conn(step.now(), cli_h, |connection| {
-                                    let mut connection = connection.expect("client row");
-                                    let stream = connection.open_bidi().expect("bidi slot");
-                                    connection
+                                ends.client.with_conn(step.now(), cli_h, |conn| {
+                                    let mut conn = conn.expect("client row");
+                                    let stream = conn.open_bidi().expect("bidi slot");
+                                    conn
                                         .send(stream.send(), b"hello stream")
                                         .expect("STREAM bytes");
-                                    connection.finish(stream.send()).expect("STREAM FIN");
+                                    conn.finish(stream.send()).expect("STREAM FIN");
                                     stream.id()
                                 });
                             turn.wait(bound, Duration::from_millis(10))
@@ -301,14 +303,14 @@ fn handshake() {
                     loop {
                         let mut turn = app.turn(bound).expect("STREAM receive turn");
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("STREAM wire");
-                                let target = if from == client_addr {
-                                    server_addr
+                                let target = if from == cli_addr {
+                                    srv_addr
                                 } else {
-                                    assert_eq!(from, server_addr);
-                                    client_addr
+                                    assert_eq!(from, srv_addr);
+                                    cli_addr
                                 };
                                 assert_eq!(
                                     socket
@@ -318,7 +320,7 @@ fn handshake() {
                                 );
                             }
                         }
-                        let readable = turn.step().is_some_and(|(mut endpoints, step)| {
+                        let readable = turn.step().is_some_and(|(mut ends, step)| {
                             if !srv_log
                                 .borrow()
                                 .streams
@@ -326,9 +328,9 @@ fn handshake() {
                             {
                                 return false;
                             }
-                            endpoints.server.with_conn(step.now(), srv_h, |connection| {
+                            ends.server.with_conn(step.now(), srv_h, |conn| {
                                 assert!(
-                                    connection.expect("server row").resolve_recv(stream).is_ok()
+                                    conn.expect("server row").resolve_recv(stream).is_ok()
                                 );
                             });
                             true
@@ -353,8 +355,8 @@ fn handshake() {
                     }
                     loop {
                         let mut turn = app.turn(bound).expect("close turn");
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            endpoints
+                        if let Some((mut ends, step)) = turn.step() {
+                            ends
                                 .client
                                 .try_close(step.now(), cli_h)
                                 .expect("client close");
@@ -418,7 +420,7 @@ fn deferred_reset() {
     let mut client = Session::try_new(client, &params).expect("wire client");
     let initial = client.initial().expect("client Initial");
     let plan = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         server,
         Options::try_from(params).expect("server options"),
         ENDPOINT,
@@ -431,12 +433,12 @@ fn deferred_reset() {
             Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
         )))
         .expect("native resources");
-    let socket = Socket::bind(common::retry::BIND).expect("peer socket");
+    let socket = Socket::bind(BIND).expect("peer socket");
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    generation
+    runtime
         .run(
             (),
             (),
@@ -455,7 +457,7 @@ fn deferred_reset() {
                     loop {
                         let turn = app.turn(bound).expect("handshake turn");
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("server TLS flight");
                                 assert_eq!(from, remote);
@@ -497,7 +499,7 @@ fn deferred_reset() {
                     loop {
                         let turn = app.turn(bound).expect("batched response turn");
                         match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
                             result => {
                                 let (len, from) = result.expect("batched response wire");
                                 assert_eq!(from, remote);
@@ -613,7 +615,7 @@ fn deferred_reset() {
                         turn.wait(bound, Duration::from_millis(10))
                             .expect("batched response wait");
                     }
-                    let stream = StreamId::new(0).expect("client bidi stream");
+                    let stream = stream::Id::new(0).expect("client bidi stream");
                     let mut frame = vec![0x0a, 0, 6];
                     frame.extend_from_slice(b"leased");
                     let wire = client.packet(&frame).expect("original STREAM");

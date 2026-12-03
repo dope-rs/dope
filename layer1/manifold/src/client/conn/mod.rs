@@ -9,7 +9,7 @@ use o3::base::num::bounded;
 
 use crate::{
     client::{attempt, close},
-    network::connection::{event, identity, pool, slot::transmit},
+    network::conn::{event, identity, pool, slot::transmit},
 };
 
 pub(in crate::client) mod claim;

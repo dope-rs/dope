@@ -2,28 +2,22 @@ use std::{mem, num::NonZero, pin};
 
 use o3::{
     alloc::Error,
-    depot,
     depot::queue::{links, round::Join},
+    depot::{self, capacity},
 };
 
 use crate::{
-    driver::schedule::{
-        app,
-        ready::{
-            task,
-            task::{
-                owner,
-                topology::{Edge, Slot},
-            },
+    driver::schedule::ready::{
+        task,
+        task::{
+            owner,
+            topology::{Edge, Slot},
         },
     },
-    executor::task::context::wake,
     executor::task::storage::fixed::schedule::{
-        Storage, queue,
+        self, queue,
         queue::{OwnerError, RetireError},
         ready::Global,
-        result::Selection,
-        selected,
     },
 };
 
@@ -36,7 +30,7 @@ use store::{Hooks, Owner, OwnerHooks, Store};
 pub struct Queue<'d, Source> {
     store: Store<Source>,
     #[pin]
-    slot: Slot<'d, Global>,
+    pub(in crate::executor::task::storage::fixed::schedule) slot: Slot<'d, Global>,
 }
 
 pub(in crate::executor::task::storage) struct Entry<'a, 'd, Source> {
@@ -45,7 +39,7 @@ pub(in crate::executor::task::storage) struct Entry<'a, 'd, Source> {
     pub(in crate::executor::task::storage::fixed::schedule) lane: owner::Lane,
 }
 
-enum Front<'a, 'd, Source> {
+pub(in crate::executor::task::storage::fixed::schedule) enum Front<'a, 'd, Source> {
     Ready(Entry<'a, 'd, Source>),
     Pending,
 }
@@ -80,7 +74,7 @@ impl<'a, 'd, Source> Prepared<'a, 'd, Source> {
         };
         let raw = entry.index.0.raw();
         let cell = entry.queue.store.cell(entry.index);
-        // The exclusive task vacancy excludes prior node and hook loans.
+        // SAFETY: the exclusive task vacancy excludes prior node and hook loans.
         cell.set(mem::MaybeUninit::new(store::Node {
             hook: links::Hook::vacant(raw, raw),
             lane: entry.lane,
@@ -126,18 +120,12 @@ impl<Source> Dequeued<'_, '_, Source> {
         })
         .idle();
     }
-
-    pub(in crate::executor::task::storage) fn detach(self) {
-        let entry = self.0;
-        let store = &entry.queue.store;
-        store
-            .node(entry.index)
-            .detach(store.owner(entry.lane), entry.index);
-    }
 }
 
 impl<'a, 'd, Source> Entry<'a, 'd, Source> {
-    fn dequeue(self) -> Dequeued<'a, 'd, Source> {
+    pub(in crate::executor::task::storage::fixed::schedule) fn dequeue(
+        self,
+    ) -> Dequeued<'a, 'd, Source> {
         let store = &self.queue.store;
         let state = store.owner(self.lane);
         let hooks = Hooks(store);
@@ -154,7 +142,7 @@ impl<'a, 'd, Source> Entry<'a, 'd, Source> {
 
 impl<'d, Source> Queue<'d, Source> {
     pub(in crate::executor::task::storage) fn try_new(
-        tasks: depot::capacity::Count,
+        tasks: capacity::Count,
         owners: owner::Capacity,
     ) -> Result<Self, Error> {
         Ok(Self {
@@ -302,7 +290,7 @@ impl<'d, Source> Queue<'d, Source> {
 
     /// The fair ring's front lane always has a first resident: activation and deactivation
     /// follow the chain becoming nonempty and empty, so the ring cannot name an empty lane.
-    fn front_entry(
+    pub(in crate::executor::task::storage::fixed::schedule) fn front_entry(
         self: pin::Pin<&Self>,
         scope: owner::Scope<Source>,
     ) -> Option<Front<'_, 'd, Source>> {
@@ -338,7 +326,7 @@ impl<'d, Source> Queue<'d, Source> {
         (!self.slot.is_empty()).then_some(Front::Pending)
     }
 
-    pub(in crate::executor::task::storage::fixed::schedule) fn try_prepare<'a>(
+    pub(in crate::executor::task::storage) fn try_prepare<'a>(
         self: pin::Pin<&'a Self>,
         index: Global,
         owner: owner::Owner<Source>,
@@ -351,52 +339,24 @@ impl<'d, Source> Queue<'d, Source> {
     }
 }
 
-impl<'d, F, D, T: Copy, Source: Copy> Storage<'d, F, D, T, Source> {
-    pub fn select<'plane, 'turn>(
-        self: pin::Pin<&'plane mut Self>,
-        scope: owner::Scope<Source>,
-        work: app::Work<'turn, 'd>,
-    ) -> Selection<'plane, 'turn, 'd, F, T, Source> {
-        let storage = self.project();
-        let mut slots = storage.slots;
-        let queue = storage.queue.into_ref();
-        loop {
-            let Some(front) = queue.front_entry(scope) else {
-                return Selection::Idle;
-            };
-            let Some(permit) = work.permit() else {
-                let index = match front {
-                    Front::Ready(entry) => entry.index,
-                    Front::Pending => {
-                        let Some(index) = queue.slot.peek() else {
-                            return Selection::Idle;
-                        };
-                        index
-                    }
-                };
-                // SAFETY: the queue retains this storage's occupied front.
-                let entry = unsafe { super::raw::entry(slots, index) }.into_value();
-                wake::RootWaker::from(entry.as_ref().project_ref().binding.parent()).wake();
-                return Selection::Yielded;
-            };
-            let moved = queue.sync().map(|entry| entry.index);
-            let dequeued = match front {
-                Front::Ready(entry) => Some(entry.dequeue()),
-                Front::Pending => queue.dequeue(scope),
-            };
-            if let Some(index) =
-                moved.filter(|index| dequeued.as_ref().is_none_or(|next| next.index() != *index))
-            {
-                // SAFETY: ingress moved a live index within this storage's queue.
-                let entry = unsafe { super::raw::entry(slots.as_mut(), index) }.into_value();
-                wake::RootWaker::from(entry.as_ref().project_ref().binding.parent()).wake();
-            }
-            if let Some(dequeued) = dequeued {
-                // SAFETY: selection retains this storage's exact occupied queue index.
-                let occupied = unsafe { super::raw::entry(slots, dequeued.index()) };
-                let state = unsafe { selected::State::new(occupied, dequeued) };
-                return Selection::Ready(selected::Item::new(state, work, permit));
-            }
-        }
+impl<'a, 'd, Source: 'a> schedule::raw::Placement<'a, 'd> for Dequeued<'a, 'd, Source> {
+    type Source = Source;
+    fn queue(&self) -> pin::Pin<&'a Queue<'d, Source>> {
+        self.0.queue
+    }
+    fn detach(self) {
+        let entry = self.0;
+        let store = &entry.queue.store;
+        store
+            .node(entry.index)
+            .detach(store.owner(entry.lane), entry.index);
+    }
+    fn park(self) -> schedule::raw::Attached<'a, 'd, Source> {
+        let at = schedule::raw::Attached {
+            queue: self.0.queue,
+            index: self.0.index,
+        };
+        self.idle();
+        at
     }
 }

@@ -23,7 +23,6 @@ pub(crate) const MAX_CONNECTIONS: usize = 65_536;
 pub(crate) const MAX_OUTGOING_CAPACITY: usize = 65_536;
 pub(crate) const MAX_OUTGOING_BYTES: usize = 1 << 30;
 pub(crate) const FLUSH_PACKET_QUANTUM: usize = 8;
-pub(in crate::runtime::mux) const FLUSH_BYTE_QUANTUM: usize = 64 << 10;
 pub(crate) const NOTIFY_QUEUE: usize = 0;
 pub(crate) const FLUSH_QUEUE: usize = 1;
 pub(crate) const REAP_QUEUE: usize = 2;

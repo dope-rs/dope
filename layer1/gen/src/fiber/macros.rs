@@ -316,8 +316,7 @@ impl Entry {
             quote::quote!(#business)
         };
         Ok(quote::quote!({
-            let #node = #provider;
-            let mut #report = ();
+            let (#node, #report) = #provider;
             let #result = match #core::client::provider::Setup::config(&#node) {
                 Err(cause) => Err(#core::client::provider::Error::build(
                     #core::BranchError::First(cause),
@@ -345,7 +344,7 @@ impl Entry {
                             #core::executor::session::Session::run(#context, #native, #execute)
                                 .map_err(#core::topology::lending::Error::Run)
                         },
-                        &mut #report,
+                        #report,
                     )),
                 },
             };

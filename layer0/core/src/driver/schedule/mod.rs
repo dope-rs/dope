@@ -1,4 +1,4 @@
-use std::{cell, mem, time};
+use std::{cell, marker, mem, time};
 
 use o3::{alloc, base::cell::region, mem::quota};
 
@@ -23,6 +23,8 @@ pub mod sequence;
 pub mod state;
 
 pub const LIMIT: usize = 256;
+
+pub struct Domain<'d, Lane = ()>(marker::PhantomData<fn(&'d (), Lane) -> (&'d (), Lane)>);
 
 /// Exact result of acquiring scheduler capacity from a non-empty source.
 #[must_use = "capacity reports whether the scheduler granted the operation"]

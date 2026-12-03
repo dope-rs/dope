@@ -9,7 +9,7 @@ use common::{
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -26,7 +26,7 @@ use dope_quic::{
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
-fn retains_retry_deadline_failure() {
+fn retains_retry_failure() {
     let (_, public) = peer::raw(0x6d).expect("raw identity");
     let peer = UdpSocket::bind(BIND).expect("quiet peer");
     let address = peer.local_addr().expect("peer address");
@@ -34,19 +34,17 @@ fn retains_retry_deadline_failure() {
         let started = Cell::new(None);
         let retries = Cell::new(0);
         let mut events = timing::Events::default();
-        let mut closed_at = None;
+        let mut closed = None;
         let mut failure = None;
         let plan = Plan::<1>::new(BIND, ENDPOINT).expect("client endpoint");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(
+        let runtime = recovery::executor(
             source,
             Events::settings(8, plan.as_ref()).expect("driver claims"),
         );
         let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        runtime
             .run(
-                &mut native,
                 (),
                 (),
                 |(), _, core| {
@@ -79,8 +77,7 @@ fn retains_retry_deadline_failure() {
                         .expect("bound client");
                         (client, timeout, bound)
                     };
-                    let mut report = session::Completion::new();
-                    let outcome = core.with_quiesce(&mut report, client, TIMEOUT, |app| {
+                    let outcome = session::Session::run_for(core, client, TIMEOUT, |app| {
                         loop {
                             let mut turn = app.turn(bound)?;
                             let observed = if let Some((mut client, step)) = turn.step() {
@@ -102,10 +99,10 @@ fn retains_retry_deadline_failure() {
                                     Some(fault)
                                 } else {
                                     if let Some((attempt, _)) = started.get()
-                                        && closed_at.is_none()
+                                        && closed.is_none()
                                     {
                                         let now = step.now();
-                                        closed_at = Some(now.into_raw());
+                                        closed = Some(now.into_raw());
                                         let (life, state) = client.connections();
                                         let handle = life
                                             .resolve(state.domain().identity(), attempt)
@@ -114,9 +111,9 @@ fn retains_retry_deadline_failure() {
                                             .with_conn(
                                                 handle,
                                                 now.into_raw(),
-                                                |connection| -> Result<(), errors::Access> {
+                                                |conn| -> Result<(), errors::Access> {
                                                     let mut conn: Access<'_, '_, 1, Vec<u8>> =
-                                                        connection?;
+                                                        conn?;
                                                     conn.close(errors::Code::ZERO, Vec::new());
                                                     Ok(())
                                                 },
@@ -159,8 +156,8 @@ fn retains_retry_deadline_failure() {
             cause:
                 Timing::Deadline {
                     at,
-                    duration_secs,
-                    duration_nanos,
+                    duration_secs: secs,
+                    duration_nanos: nanos,
                 },
         }) = failure
         else {
@@ -171,10 +168,10 @@ fn retains_retry_deadline_failure() {
         if defer {
             assert_eq!(at, began);
         } else {
-            assert!(at >= closed_at.expect("close time"));
+            assert!(at >= closed.expect("close time"));
         }
-        assert_eq!(duration_secs, Duration::MAX.as_secs());
-        assert_eq!(duration_nanos.get(), Duration::MAX.subsec_nanos());
+        assert_eq!(secs, Duration::MAX.as_secs());
+        assert_eq!(nanos.get(), Duration::MAX.subsec_nanos());
         assert_eq!(retries.get(), 1);
         assert_eq!(events.closes, usize::from(!defer));
         teardown.verify().expect("exact receive retirement");

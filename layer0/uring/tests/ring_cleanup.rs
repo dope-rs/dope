@@ -13,7 +13,7 @@ use dope_sys::{
     },
     table::token,
 };
-use dope_uring::Uring;
+use dope_uring::Backend;
 
 use crate::common::{
     cleanup::{
@@ -24,15 +24,15 @@ use crate::common::{
     ring::{Ring as _, seccomp},
 };
 
-type Token = <Uring as token::Source>::Token<Host>;
-type Ring = <Uring as ring::Source>::Ring<Token>;
-type Waiting = <Uring as probe::Source>::Waiting<Token, Ring>;
-type Primary = <Uring as create::Source>::Primary;
-type Recover = <Uring as probe::Source>::Cleanup<Token, Layout, u64>;
-type Cleanup = <Uring as probe::Source>::Cleanup<Token, Layout, Primary>;
-type Resources = <Uring as create::Source>::Resources<Token, Layout, Primary>;
-type Target = <Uring as submit::Control>::Target;
-type Released = <Uring as probe::Source>::Release<Token, Layout, u64>;
+type Token = <Backend as token::Source>::Token<Host>;
+type Ring = <Backend as ring::Source>::Ring<Token>;
+type Waiting = <Backend as probe::Source>::Waiting<Token, Ring>;
+type Primary = <Backend as create::Source>::Primary;
+type Recover = <Backend as probe::Source>::Cleanup<Token, Layout, u64>;
+type Cleanup = <Backend as probe::Source>::Cleanup<Token, Layout, Primary>;
+type Resources = <Backend as create::Source>::Resources<Token, Layout, Primary>;
+type Target = <Backend as submit::Control>::Target;
+type Released = <Backend as probe::Source>::Release<Token, Layout, u64>;
 
 #[test]
 fn retains_setup_primary() {
@@ -42,7 +42,7 @@ fn retains_setup_primary() {
 
     let mut observed = Vec::new();
     let faults = schedule::try_run(|| {
-        let error = Uring::try_ring::<8, 4>(false)
+        let error = Backend::try_ring::<8, 4>(false)
             .expect_err("completion capacity below submission capacity");
         let state = match error {
             create::Error::Cleanup(state) => Some(state),
@@ -209,7 +209,7 @@ fn reject_keeps() {
     };
 
     let ring = cleanup::try_ring().expect("cleanup ring setup");
-    let entry = Uring::nop(Token::probe(8));
+    let entry = Backend::nop(Token::probe(8));
     let waiting = Waiting::submit(ring, |ring| ring, &entry, 7).expect("probe submission");
     let stopped = waiting
         .finish(|ring| ring)
@@ -223,7 +223,7 @@ fn reject_keeps() {
         .expect("rejected completion remains owned by the queue");
     let parts = head.parts();
     let observed =
-        <Uring as Observe<Token>>::Observation::new(parts.token, parts.outcome, parts.flags);
+        <Backend as Observe<Token>>::Observation::new(parts.token, parts.outcome, parts.flags);
     assert!(
         matches!(stopped.cause, probe::Cause::Unexpected { probe: 7, observed: rejected } if rejected == observed)
     );
@@ -249,9 +249,9 @@ fn resume_probe() {
     ring.sq()
         .try_acquire()
         .expect("foreign probe vacancy")
-        .prepare(&Uring::nop(Token::probe(8)))
+        .prepare(&Backend::nop(Token::probe(8)))
         .push();
-    let waiting = Waiting::submit(ring, |ring| ring, &Uring::nop(Token::probe(7)), 7)
+    let waiting = Waiting::submit(ring, |ring| ring, &Backend::nop(Token::probe(7)), 7)
         .expect("expected probe submission");
     let stopped = waiting
         .next(|ring| ring)
@@ -291,7 +291,7 @@ fn keeps_next() {
     };
 
     let ring = cleanup::try_ring().expect("cleanup ring setup");
-    let entry = Uring::nop(Token::probe(7));
+    let entry = Backend::nop(Token::probe(7));
     let first = Waiting::submit(ring, |ring| ring, &entry, 7).expect("first probe submission");
     let (ring, done) = first
         .finish(|ring| ring)
@@ -326,7 +326,7 @@ fn keeps_next() {
 #[test]
 fn close_frees_registration() {
     for attempt in 0..128 {
-        let ring = Uring::try_ring::<8, 16>(false).expect("ring fixture");
+        let ring = Backend::try_ring::<8, 16>(false).expect("ring fixture");
         let mut ring = ring.try_register().expect("ring registration");
         assert!(ring.enter().try_submit().is_ok());
         assert!(
@@ -339,7 +339,7 @@ fn close_frees_registration() {
 #[test]
 fn release_keeps_mappings() {
     dope::core::platform::thread::raw::scope(|| {
-        let ring = Uring::try_ring::<2, 4>(false).expect("ring fixture");
+        let ring = Backend::try_ring::<2, 4>(false).expect("ring fixture");
         let ring = ring.try_register().expect("ring registration");
         seccomp::deny_unregister().expect("thread-local unregister filter");
         let unmaps = schedule::try_run(|| {
@@ -365,7 +365,7 @@ fn release_keeps_mappings() {
 fn mapping_retry_stays_free() {
     dope::core::platform::thread::raw::scope(
         || {
-            let ring = Uring::try_ring::<2, 4>(false).expect("ring fixture");
+            let ring = Backend::try_ring::<2, 4>(false).expect("ring fixture");
             let ring = ring.try_register().expect("ring registration");
             let mut observed = Vec::new();
             let unmaps = schedule::try_run(|| {

@@ -4,17 +4,18 @@ use aws_lc_rs::hmac;
 use common::{
     peer::{self, Initial, sealer},
     recovery,
+    retry::{BIND, ENDPOINT, Events},
     runtime::relay,
     suite::peers::packet::params,
 };
 use dope::{
     core::{
         driver::{
-            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
         executor::{
+            Build as _,
             drive::clock::{Bound, Span},
             session,
         },
@@ -30,7 +31,7 @@ use dope_quic::{
     errors,
     proto::param,
     runtime::{
-        endpoint::{self, client, server},
+        endpoint::{self, config::Config, client, server},
         receive,
     },
     security::{
@@ -38,17 +39,23 @@ use dope_quic::{
         qkdf::origin,
     },
     wire::{
-        frame,
+        frame::{self, decode::Cursor},
         packet::{
             QUIC_V1, cid, kind,
             long::{self, retry},
         },
     },
 };
-use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{
+    peer::{Error, udp::Socket},
+    scenario::TIMEOUT,
+};
 use o3::buffer::write::Sink as _;
 use rustls::{Side, pki_types::ServerName, quic};
-use std::{net::Ipv4Addr, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 
 #[test]
 fn rfc9001_a4_round_trip() {
@@ -69,7 +76,7 @@ fn rfc9001_a4_round_trip() {
 }
 
 #[test]
-fn native_retry_policy_and_binding() {
+fn validates_retry() {
     for required in [false, true] {
         let secret = [0xa1; 32];
         let options = if required {
@@ -82,20 +89,20 @@ fn native_retry_policy_and_binding() {
         };
         let (identity, _) = peer::raw(0x39).expect("server identity");
         let plan = server::Plan::<0, receive::Adaptive>::new(
-            common::retry::BIND,
+            BIND,
             identity.server().expect("server TLS"),
             options,
-            common::retry::ENDPOINT,
+            ENDPOINT,
         )
         .expect("native server");
         let settings = Needs::from_tree(plan.as_ref())
             .expect("endpoint claim")
-            .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+            .apply_to(Config::driver(settings::Datagram::new(
                 settings::Buffers::try_from(32u32).expect("receive entries"),
                 Len::try_from(2048u32).expect("receive extent"),
             )))
             .expect("native receive capacity");
-        let socket = Socket::bind(common::retry::BIND).expect("client socket");
+        let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
         let address = socket.local_addr().expect("client address");
         let original = [0x11; 8];
@@ -103,27 +110,27 @@ fn native_retry_policy_and_binding() {
         let initial = Initial::new(&original, &source, 0)
             .seal(&[1])
             .expect("first Initial");
-        let (source_stop, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source_stop, settings);
+        let (stopsrc, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation.run(
-            &mut native, (), (),
+        stopsrc.run(
+            settings,
+            (),
+            (),
+            &mut teardown,
             |(), _, core| {
-                let mut relay_events = relay::Events::default();
+                let mut relaylog = relay::Events::default();
                 let (endpoint, timeout) = {
                     let driver = core.driver();
                     let timeout: Bound<Span> = Duration::from_secs(2).into();
-                    (plan.bind(&mut relay_events, driver).expect("server endpoint"), timeout)
+                    (plan.bind(&mut relaylog, driver).expect("server endpoint"), timeout)
                 };
                 let remote = endpoint.local_addr();
-                let mut completion = session::Completion::new();
-                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     assert_eq!(socket.send_to(&initial, remote).expect("Initial send"), initial.len());
                     let mut buffer = [0; 2048];
                     let len = loop {
                         let received = match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => None,
+                            Err(Error::Syscall(error)) if error.is_block() => None,
                             result => {
                                 let (len, from) = result.expect("server response");
                                 assert_eq!(from, remote);
@@ -150,7 +157,7 @@ fn native_retry_policy_and_binding() {
                         turn.wait(timeout, Duration::from_millis(10)).expect("Initial wait");
                     };
                     if required {
-                        let (destination, token) = {
+                        let (dest, token) = {
                             let packet = retry::Ref::decode(&buffer[..len]).expect("Retry packet");
                             let mut scratch = Vec::new();
                             let verified = packet.verify_into(
@@ -158,61 +165,61 @@ fn native_retry_policy_and_binding() {
                                 cid::Ref::new(&source).expect("client CID"),
                                 &mut scratch,
                             ).expect("Retry verification").expect("bound Retry integrity");
-                            let destination = verified.scid().into_owned();
+                            let dest = verified.scid().into_owned();
                             let token = verified.token().to_vec();
                             assert!(!token.is_empty());
-                            let std::net::SocketAddr::V4(address) = address else {
+                            let SocketAddr::V4(address) = address else {
                                 panic!("the native fixture must bind IPv4");
                             };
-                            let mut encoded_address = [0; 27];
-                            encoded_address[0] = 4;
-                            encoded_address[1..5].copy_from_slice(&address.ip().octets());
-                            encoded_address[17..19].copy_from_slice(&address.port().to_be_bytes());
-                            let mut authenticated = b"qretrytok".to_vec();
-                            authenticated.extend_from_slice(&encoded_address);
-                            authenticated.extend_from_slice(&token[..token.len() - 16]);
-                            authenticated.push(verified.scid().length().get());
-                            authenticated.extend_from_slice(verified.scid().into_slice());
+                            let mut addrwire = [0; 27];
+                            addrwire[0] = 4;
+                            addrwire[1..5].copy_from_slice(&address.ip().octets());
+                            addrwire[17..19].copy_from_slice(&address.port().to_be_bytes());
+                            let mut hmacval = b"qretrytok".to_vec();
+                            hmacval.extend_from_slice(&addrwire);
+                            hmacval.extend_from_slice(&token[..token.len() - 16]);
+                            hmacval.push(verified.scid().length().get());
+                            hmacval.extend_from_slice(verified.scid().into_slice());
                             let expected = hmac::sign(
-                                &hmac::Key::new(hmac::HMAC_SHA256, &secret), &authenticated,
+                                &hmac::Key::new(hmac::HMAC_SHA256, &secret), &hmacval,
                             );
                             assert_eq!(&token[token.len() - 16..], &expected.as_ref()[..16]);
-                            (destination, token)
+                            (dest, token)
                         };
 
-                        let mut wrong = destination.as_ref_id().into_slice().to_vec();
+                        let mut wrong = dest.as_ref_id().into_slice().to_vec();
                         wrong[0] ^= 0x80;
-                        let wrong_cid = Initial::new(&wrong, &source, 0).token(&token)
+                        let badcid = Initial::new(&wrong, &source, 0).token(&token)
                             .seal(&[1]).expect("wrong-CID Initial");
                         assert_eq!(
-                            socket.send_to(&wrong_cid, remote).expect("wrong-CID send"),
-                            wrong_cid.len(),
+                            socket.send_to(&badcid, remote).expect("wrong-CID send"),
+                            badcid.len(),
                         );
-                        let other = Socket::bind(common::retry::BIND).expect("other client socket");
+                        let other = Socket::bind(BIND).expect("other client socket");
                         other.nonblock(true);
-                        let wrong_address = Initial::new(
-                            destination.as_ref_id().into_slice(), &source, 0,
+                        let badaddr = Initial::new(
+                            dest.as_ref_id().into_slice(), &source, 0,
                         ).token(&token).seal(&[1]).expect("wrong-address Initial");
                         assert_eq!(
-                            other.send_to(&wrong_address, remote).expect("wrong-address send"),
-                            wrong_address.len(),
+                            other.send_to(&badaddr, remote).expect("wrong-address send"),
+                            badaddr.len(),
                         );
-                        let other_original = [0x77; 8];
-                        let other_source = [0x44; 8];
-                        let fresh = Initial::new(&other_original, &other_source, 0)
+                        let othercid = [0x77; 8];
+                        let othersrc = [0x44; 8];
+                        let fresh = Initial::new(&othercid, &othersrc, 0)
                             .seal(&[1]).expect("other Initial");
                         assert_eq!(other.send_to(&fresh, remote).expect("other Initial send"), fresh.len());
                         loop {
                             let received = match other.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                Err(Error::Syscall(error)) if error.is_block() => false,
                                 result => {
                                     let (len, from) = result.expect("other Retry");
                                     assert_eq!(from, remote);
                                     let packet = retry::Ref::decode(&buffer[..len]).expect("other Retry");
                                     let mut scratch = Vec::new();
                                     let _ = packet.verify_into(
-                                        cid::Ref::new(&other_original).expect("other original CID"),
-                                        cid::Ref::new(&other_source).expect("other client CID"),
+                                        cid::Ref::new(&othercid).expect("other original CID"),
+                                        cid::Ref::new(&othersrc).expect("other client CID"),
                                         &mut scratch,
                                     ).expect("other Retry verification").expect("other Retry binding");
                                     true
@@ -239,17 +246,17 @@ fn native_retry_policy_and_binding() {
                         }
 
                         let retried = Initial::new(
-                            destination.as_ref_id().into_slice(), &source, 0,
+                            dest.as_ref_id().into_slice(), &source, 0,
                         ).token(&token).seal(&[1]).expect("token Initial");
                         assert_eq!(socket.send_to(&retried, remote).expect("token send"), retried.len());
                         let key: Key<kind::Initial, origin::Peer, op::Open> = Key::try_new(
                             sealer::INITIAL.expect("native Initial suite").keys(
-                                destination.as_ref_id().into_slice(), Side::Client, quic::Version::V1,
+                                dest.as_ref_id().into_slice(), Side::Client, quic::Version::V1,
                             ).remote,
                         ).expect("server Initial key");
                         loop {
                             let received = match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                Err(Error::Syscall(error)) if error.is_block() => false,
                                 result => {
                                     let (len, from) = result.expect("token response");
                                     assert_eq!(from, remote);
@@ -299,22 +306,22 @@ fn native_retry_policy_and_binding() {
                     stop.fire().expect("shutdown");
                     app.run(TIMEOUT).map(|_| ())
                 }).expect("native retirement").expect("application");
-                assert!(relay_events.socket_failures.is_none(), "{:?}", relay_events.socket_failures);
-                assert!(relay_events.received.is_empty(), "{:?}", relay_events.received);
+                assert!(relaylog.socket_failures.is_none(), "{:?}", relaylog.socket_failures);
+                assert!(relaylog.received.is_empty(), "{:?}", relaylog.received);
             },
-            &mut teardown,
-        ).as_ref().map_err(|error| error.cause()).expect("driver retirement");
+            |result| result.expect("driver retirement"),
+        );
         teardown.verify().expect("endpoint retirement");
     }
 }
 
 #[test]
-fn native_client_retry_identity_number_and_ceiling() {
-    for token_len in [b"server-issued-retry-token".len(), 1109, 1110, 1151, 1200] {
-        let token = if token_len == b"server-issued-retry-token".len() {
+fn retry_identity_and_limit() {
+    for tokenlen in [b"server-issued-retry-token".len(), 1109, 1110, 1151, 1200] {
+        let token = if tokenlen == b"server-issued-retry-token".len() {
             b"server-issued-retry-token".to_vec()
         } else {
-            vec![0x91; token_len]
+            vec![0x91; tokenlen]
         };
         let (config, _, _) = params::configs::<0x65, 8>().expect("client TLS configuration");
         let auth =
@@ -336,51 +343,49 @@ fn native_client_retry_identity_number_and_ceiling() {
             .expect("client options")
         };
         let plan = client::Plan::<0, receive::Adaptive>::new(
-            common::retry::BIND,
-            endpoint::config::Config {
+            BIND,
+            Config {
                 packet_buffer_bytes: 2048,
-                ..common::retry::ENDPOINT
+                ..ENDPOINT
             },
         )
         .expect("native client");
         let settings = Needs::from_tree(plan.as_ref())
             .expect("endpoint claim")
-            .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+            .apply_to(Config::driver(settings::Datagram::new(
                 settings::Buffers::try_from(32u32).expect("receive entries"),
                 Len::try_from(2048u32).expect("Retry receive extent"),
             )))
             .expect("native receive capacity");
-        let socket = Socket::bind(common::retry::BIND).expect("server socket");
+        let socket = Socket::bind(BIND).expect("server socket");
         socket.nonblock(true);
         let peer = socket.local_addr().expect("server address");
-        let (source_stop, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let generation = recovery::executor(source_stop, settings);
+        let (stopsrc, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        let mut native = domain::Teardown::default();
-        generation
+        stopsrc
             .run(
-                &mut native,
+                settings,
                 (),
                 (),
+                &mut teardown,
                 |(), _, core| {
-                    let mut relay_events = relay::Events::default();
+                    let mut relaylog = relay::Events::default();
                     let (endpoint, timeout) = {
                         let driver = core.driver();
                         let timeout: Bound<Span> = Duration::from_secs(2).into();
                         (
-                            plan.bind(&mut relay_events, driver)
+                            plan.bind(&mut relaylog, driver)
                                 .expect("client endpoint"),
                             timeout,
                         )
                     };
                     let remote = endpoint.local_addr();
-                    let mut completion = session::Completion::new();
-                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                         let handle = loop {
                             let mut turn = app.turn(timeout).expect("connect turn");
                             if let Some((mut endpoint, step)) = turn.step() {
                                 let handle = endpoint
-                                    .connect_with(
+                                    .connect(
                                         step.now(),
                                         peer,
                                         &auth,
@@ -397,7 +402,7 @@ fn native_client_retry_identity_number_and_ceiling() {
                         let mut buffer = [0; 2048];
                         let (original, source, read) = loop {
                             let received = match socket.recv_from(&mut buffer) {
-                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                Err(Error::Syscall(error)) if error.is_block() => None,
                                 result => {
                                     let (len, from) = result.expect("first client Initial");
                                     assert_eq!(from, remote);
@@ -463,35 +468,35 @@ fn native_client_retry_identity_number_and_ceiling() {
                             turn.wait(timeout, Duration::from_millis(10))
                                 .expect("first Initial wait");
                         };
-                        let destination = [0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5];
-                        let original_id = original.as_ref_id().into_slice();
-                        let source_id = source.as_ref_id().into_slice();
-                        let wrong_destination = if floor {
+                        let dest = [0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5];
+                        let origcid = original.as_ref_id().into_slice();
+                        let srccid = source.as_ref_id().into_slice();
+                        let baddest = if floor {
                             Vec::new()
                         } else {
-                            let mut destination = source_id.to_vec();
-                            destination[0] ^= 0x80;
-                            destination
+                            let mut dest = srccid.to_vec();
+                            dest[0] ^= 0x80;
+                            dest
                         };
                         let requests = [
-                            (&destination[..], &[][..], source_id, false),
-                            (original_id, token.as_slice(), source_id, false),
-                            (&[0x55; 8][..], &b"tok"[..], source_id, true),
+                            (&dest[..], &[][..], srccid, false),
+                            (origcid, token.as_slice(), srccid, false),
+                            (&[0x55; 8][..], &b"tok"[..], srccid, true),
                             (
                                 &[0x5a; 8][..],
                                 &b"valid-tag-wrong-destination"[..],
-                                wrong_destination.as_slice(),
+                                baddest.as_slice(),
                                 false,
                             ),
-                            (&destination[..], token.as_slice(), source_id, false),
-                            (&[0x20; 8][..], &b"second-token"[..], source_id, false),
+                            (&dest[..], token.as_slice(), srccid, false),
+                            (&[0x20; 8][..], &b"second-token"[..], srccid, false),
                         ];
                         let requests = if floor {
                             &requests[4..5]
                         } else {
                             &requests[..]
                         };
-                        let retry_key = retry::Key::try_new().expect("Retry integrity key");
+                        let retrykey = retry::Key::try_new().expect("Retry integrity key");
                         for &(scid, token, echo, corrupt) in requests {
                             let mut wire = retry::Suffix::encode_into(
                                 Vec::new(),
@@ -502,10 +507,10 @@ fn native_client_retry_identity_number_and_ceiling() {
                             )
                             .expect("Retry header");
                             let mut aad = vec![original.as_ref_id().length().get()];
-                            aad.extend_from_slice(original_id);
+                            aad.extend_from_slice(origcid);
                             aad.extend_from_slice(wire.as_ref());
                             let mut tag =
-                                retry_key.tag_from_aad(&aad).expect("Retry integrity tag");
+                                retrykey.tag_from_aad(&aad).expect("Retry integrity tag");
                             if corrupt {
                                 tag[15] ^= 0xff;
                             }
@@ -549,36 +554,36 @@ fn native_client_retry_identity_number_and_ceiling() {
                                     .expect("oversized token wait");
                             }
                         } else {
-                            let after_read: Key<kind::Initial, origin::Peer, op::Open> =
+                            let after: Key<kind::Initial, origin::Peer, op::Open> =
                                 Key::try_new(
                                     sealer::INITIAL
                                         .expect("native Initial suite")
-                                        .keys(&destination, Side::Server, quic::Version::V1)
+                                        .keys(&dest, Side::Server, quic::Version::V1)
                                         .remote,
                                 )
                                 .expect("retried client key");
                             let mut next = 1;
                             loop {
                                 let retried = match socket.recv_from(&mut buffer) {
-                                    Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                    Err(Error::Syscall(error)) if error.is_block() => false,
                                     result => {
                                         let (len, from) = result.expect("next client Initial");
                                         assert_eq!(from, remote);
                                         let packet = long::Admission::try_new(&mut buffer[..len])
                                             .expect("client Initial admission");
-                                        assert_eq!(packet.scid().into_slice(), source_id);
-                                        let retried = packet.dcid().into_slice() == destination;
+                                        assert_eq!(packet.scid().into_slice(), srccid);
+                                        let retried = packet.dcid().into_slice() == dest;
                                         if retried {
                                             assert_eq!(packet.token(), token);
                                             if floor {
                                                 assert_eq!(len, 1200);
                                             }
                                         } else {
-                                            assert_eq!(packet.dcid().into_slice(), original_id);
+                                            assert_eq!(packet.dcid().into_slice(), origcid);
                                             assert!(packet.token().is_empty());
                                         }
                                         let (packet, failure) = packet
-                                            .decrypt(if retried { &after_read } else { &read })
+                                            .decrypt(if retried { &after } else { &read })
                                             .expect("client Initial protection");
                                         assert!(failure.is_none(), "{failure:?}");
                                         let mut packet = packet.into_inner();
@@ -618,9 +623,9 @@ fn native_client_retry_identity_number_and_ceiling() {
                                     .expect("Retry wait");
                             }
                             if !floor || token.len() == 1151 {
-                                let mut seal = sealer::Raw::initial(&destination, Side::Server, 0)
+                                let mut seal = sealer::Raw::initial(&dest, Side::Server, 0)
                                     .expect("server Initial sealer");
-                                let ping = Initial::new(source_id, &destination, 0)
+                                let ping = Initial::new(srccid, &dest, 0)
                                     .seal_with(&[frame::TYPE_PING], &mut seal)
                                     .expect("server Initial PING");
                                 assert_eq!(
@@ -628,8 +633,8 @@ fn native_client_retry_identity_number_and_ceiling() {
                                     ping.len()
                                 );
                                 loop {
-                                    let acknowledged = match socket.recv_from(&mut buffer) {
-                                        Err(native::Error::Syscall(error)) if error.is_block() => {
+                                    let acked = match socket.recv_from(&mut buffer) {
+                                        Err(Error::Syscall(error)) if error.is_block() => {
                                             false
                                         }
                                         result => {
@@ -639,15 +644,15 @@ fn native_client_retry_identity_number_and_ceiling() {
                                             let packet =
                                                 long::Admission::try_new(&mut buffer[..len])
                                                     .expect("client Initial admission");
-                                            assert_eq!(packet.dcid().into_slice(), destination);
-                                            assert_eq!(packet.scid().into_slice(), source_id);
+                                            assert_eq!(packet.dcid().into_slice(), dest);
+                                            assert_eq!(packet.scid().into_slice(), srccid);
                                             assert_eq!(packet.token(), token);
                                             let (packet, failure) = packet
-                                                .decrypt(&after_read)
+                                                .decrypt(&after)
                                                 .expect("retained Retry key");
                                             assert!(failure.is_none(), "{failure:?}");
                                             let mut packet = packet.into_inner();
-                                            let acknowledged = {
+                                            let acked = {
                                                 let packet = packet
                                                     .initial()
                                                     .expect("client Initial")
@@ -661,7 +666,7 @@ fn native_client_retry_identity_number_and_ceiling() {
                                                         tail,
                                                     )) => {
                                                         let mut cursor =
-                                                            frame::decode::Cursor::new(tail);
+                                                            Cursor::new(tail);
                                                         assert_eq!(
                                                             cursor
                                                                 .varint()
@@ -671,7 +676,7 @@ fn native_client_retry_identity_number_and_ceiling() {
                                                         );
                                                         if token.len() == 1151 {
                                                             assert_eq!(len, 1200);
-                                                            assert_eq!(source_id.len(), 8);
+                                                            assert_eq!(srccid.len(), 8);
                                                             assert_eq!(body.len(), 5);
                                                             assert_eq!(body[0], frame::TYPE_ACK);
                                                             cursor.skip().expect("ACK delay");
@@ -697,14 +702,14 @@ fn native_client_retry_identity_number_and_ceiling() {
                                                 }
                                             };
                                             assert!(packet.into_inner().is_empty());
-                                            if acknowledged && token.len() == 1151 {
+                                            if acked && token.len() == 1151 {
                                                 assert_eq!(
                                                     buffer[0] & 3,
                                                     0,
                                                     "one-byte packet number"
                                                 );
                                             }
-                                            acknowledged
+                                            acked
                                         }
                                     };
                                     {
@@ -721,7 +726,7 @@ fn native_client_retry_identity_number_and_ceiling() {
                                     }
                                     let mut turn = app.turn(timeout).expect("repeated Retry turn");
                                     let _ = turn.step();
-                                    if acknowledged {
+                                    if acked {
                                         let _ = turn.finish().expect("finish repeated Retry turn");
                                         break;
                                     }
@@ -736,32 +741,29 @@ fn native_client_retry_identity_number_and_ceiling() {
                     .expect("native retirement")
                     .expect("application");
                     assert!(
-                        relay_events.socket_failures.is_none(),
+                        relaylog.socket_failures.is_none(),
                         "{:?}",
-                        relay_events.socket_failures
+                        relaylog.socket_failures
                     );
                     if token.len() == 1200 {
                         assert!(
                             matches!(
-                                relay_events.received.as_slice(),
+                                relaylog.received.as_slice(),
                                 [errors::Receive::Packet(conn::Error::PacketCeiling)]
                             ),
                             "{:?}",
-                            relay_events.received
+                            relaylog.received
                         );
                     } else {
                         assert!(
-                            relay_events.received.is_empty(),
+                            relaylog.received.is_empty(),
                             "{:?}",
-                            relay_events.received
+                            relaylog.received
                         );
                     }
                 },
-                &mut teardown,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("driver retirement");
+                |result| result.expect("driver retirement"),
+            );
         teardown.verify().expect("endpoint retirement");
     }
 }

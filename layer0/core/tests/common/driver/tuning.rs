@@ -1,42 +1,61 @@
+use dope_core::dope_sys::io::reactor::event::{Connect, Entry, Reclaimed, Report, kind};
 use dope_core::io::event::Dispatch;
 use std::{
     cell::Cell,
-    convert, marker::PhantomData, net::SocketAddr, ops::ControlFlow,
-    os::{fd::{AsFd, BorrowedFd}, unix::net::UnixStream},
-    pin::Pin, task::Poll,
+    convert,
+    marker::PhantomData,
+    net::SocketAddr,
+    ops::ControlFlow,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
+    pin::Pin,
+    task::Poll,
 };
 
+use crate::common;
 use dope_core::{
     driver::{
-        life::{Lifecycle, domain}, retained::flight, route::{self, KeyTag, kind},
-        schedule::Turn, settings,
+        life::{Lifecycle, domain},
+        retained::flight,
+        route::{self, KeyTag},
+        schedule::Turn,
+        settings,
     },
     executor::{self, Build, root},
     io::{
-        self, event::{self, net::{connect, tuning}},
+        event,
         fd::handles::{Datagram, Descriptor},
-        socket::{install::{self, Install}, pending, peer},
+        socket::{
+            install::{self, Install},
+            peer, pending,
+        },
     },
 };
 use o3::mem::slot;
-use crate::common;
 
-pub struct Tuned<'a, 'place, 'd, ID: route::Identity, V, const N: usize> {
-    pub pending: &'a mut [Option<slot::Occupied<'place, pending::Tuning<'d, V>>>; N],
+pub struct Tuned<'a, 'place, 'd, ID: route::Identity, const N: usize> {
+    pub pending: &'a mut [Option<slot::Occupied<'place, pending::raw::Owner<'d, kind::Tuning>>>; N],
     pub targets: [route::Operation<'d, ID, kind::Tuning>; N],
-    pub done: &'a mut Result<[Option<tuning::Completion<'d>>; N], tuning::Completion<'d>>,
+    pub done: &'a mut Result<
+        [Option<Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>>; N],
+        Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>,
+    >,
     pub count: &'a Cell<usize>,
 }
 
-impl<'d, ID: route::Identity, V, const N: usize> executor::raw::Layout<'d> for Tuned<'_, '_, 'd, ID, V, N> {
+impl<'d, ID: route::Identity, const N: usize> executor::raw::Layout<'d>
+    for Tuned<'_, '_, 'd, ID, N>
+{
     type Scope = PhantomData<ID>;
     type ParkPlan = ();
 }
 
 // SAFETY: each original pending descriptor remains exclusively borrowed by
 // this installed owner, with its exact route retained until native completion.
-unsafe impl<'d, ID: route::Identity, V, const N: usize> executor::raw::App<'d>
-    for Tuned<'_, '_, 'd, ID, V, N>
+unsafe impl<'d, ID: route::Identity, const N: usize> executor::raw::App<'d>
+    for Tuned<'_, '_, 'd, ID, N>
 {
     const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
 
@@ -44,7 +63,7 @@ unsafe impl<'d, ID: route::Identity, V, const N: usize> executor::raw::App<'d>
         this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: Turn<'_, 'd>,
-        _: &mut Lifecycle<'d, impl io::Report>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             event::Selected::Tuning(member) => member,
@@ -53,7 +72,10 @@ unsafe impl<'d, ID: route::Identity, V, const N: usize> executor::raw::App<'d>
         let this = this.get_mut();
         let (done, _) = member.take();
         if let Ok(slots) = this.done.as_mut() {
-            let index = this.targets.iter().position(|target| target.matches(done.token()));
+            let index = this
+                .targets
+                .iter()
+                .position(|target| target.matches(done.token()));
             if let Some(index) = index
                 && this.pending[index].is_some()
                 && slots[index].is_none()
@@ -69,8 +91,12 @@ unsafe impl<'d, ID: route::Identity, V, const N: usize> executor::raw::App<'d>
 }
 
 pub struct Connected<'a, 'place, 'd, const N: usize> {
-    pub pending: &'a mut [Option<slot::Occupied<'place, pending::Connection<'d>>>; N],
-    pub done: &'a mut Result<[Option<connect::Completion<'d>>; N], connect::Completion<'d>>,
+    pub pending:
+        &'a mut [Option<slot::Occupied<'place, pending::raw::Owner<'d, kind::Connect, ()>>>; N],
+    pub done: &'a mut Result<
+        [Option<Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>>; N],
+        Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>,
+    >,
     pub count: &'a Cell<usize>,
 }
 
@@ -88,7 +114,7 @@ unsafe impl<'d, const N: usize> executor::raw::App<'d> for Connected<'_, '_, 'd,
         this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: Turn<'_, 'd>,
-        _: &mut Lifecycle<'d, impl io::Report>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             event::Selected::Connect(member) => member,
@@ -114,7 +140,8 @@ pub struct Notified<'a> {
 }
 
 pub struct Dropped<'a, 'd> {
-    pub done: &'a Cell<Option<tuning::Completion<'d>>>,
+    pub done:
+        &'a Cell<Option<Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>>>,
     pub count: &'a Cell<usize>,
 }
 
@@ -132,7 +159,7 @@ unsafe impl<'d> executor::raw::App<'d> for Dropped<'_, 'd> {
         this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: Turn<'_, 'd>,
-        _: &mut Lifecycle<'d, impl io::Report>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             event::Selected::Tuning(member) => member,
@@ -166,7 +193,10 @@ impl executor::Startup for Notified<'_> {
 
 impl Build for Notified<'_> {
     type Shutdown = Self;
-    fn try_build(self, config: settings::Config) -> Result<domain::Generation<Self>, executor::Error> {
+    fn try_build(
+        self,
+        config: settings::Config,
+    ) -> Result<domain::Generation<Self>, executor::Error> {
         Ok(().try_build(config)?.fd(self)?)
     }
 }
@@ -176,9 +206,7 @@ pub struct Bind<'a>(pub &'a Cell<usize>);
 impl<'d> root::Root<'d> for Bind<'_> {
     type Output = Result<(Datagram<'d>, SocketAddr), install::Error>;
 
-    fn poll(
-        context: root::Context<'_, 'd, Self>,
-    ) -> Poll<Self::Output> {
+    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
         let (this, wake, _, driver) = context.into_parts();
         if this.0.get() == 0 {
             wake.wake();
@@ -194,7 +222,7 @@ impl<'d> root::Root<'d> for Bind<'_> {
 }
 
 pub struct Query<'a, 'd> {
-    pub flights: &'a flight::Slots<'d, KeyTag<0>>,
+    pub flights: &'a flight::raw::Slots<'d, KeyTag<0>>,
     pub target: route::Target<'d, KeyTag<0>>,
     pub fd: Option<Descriptor<'d>>,
     pub probe: Option<&'a mut Option<Descriptor<'d>>>,
@@ -206,9 +234,7 @@ impl<'d> root::Root<'d> for Query<'_, 'd> {
         Option<Result<peer::Query<'d>, pending::Rejection<'d>>>,
         Option<Result<peer::Query<'d>, pending::Rejection<'d>>>,
     );
-    fn poll(
-        context: root::Context<'_, 'd, Self>,
-    ) -> Poll<Self::Output> {
+    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
         let (this, _, _, mut driver) = context.into_parts();
         let this = this.get_mut();
         let result = match this.fd.take() {
@@ -223,7 +249,10 @@ impl<'d> root::Root<'d> for Query<'_, 'd> {
         let probe = if matches!(&result, Some(Ok(peer::Query::Pending(_)))) {
             match this.probe.as_deref_mut().and_then(Option::take) {
                 Some(listener) => Some(peer::Query::try_new(
-                    &mut driver, this.flights, this.target, listener,
+                    &mut driver,
+                    this.flights,
+                    this.target,
+                    listener,
                 )),
                 None => None,
             }
@@ -241,11 +270,13 @@ impl<'d> root::Root<'d> for Query<'_, 'd> {
     }
 }
 
-pub struct Shutdown(pub Cell<usize>, pub Cell<Option<io::Reclaimed>>);
+pub struct Shutdown(pub Cell<usize>, pub Cell<Option<crate::common::Reported>>);
 
-impl io::Report for &Shutdown {
-    fn report(&mut self, event: io::Reclaimed) {
-        if matches!(event, io::Reclaimed::Shutdown) {
+impl Report for &Shutdown {
+    type Event = crate::common::Reported;
+
+    fn report(&mut self, event: crate::common::Reported) {
+        if matches!(event, Reclaimed::Shutdown) {
             self.0.set(self.0.get() + 1);
         } else {
             self.1.set(self.1.take().or(Some(event)));

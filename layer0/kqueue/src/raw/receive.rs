@@ -10,11 +10,11 @@ use dope_sys::{
 use libc::socklen_t;
 use o3::buffer;
 
-use crate::{Kqueue, sockets::Handle};
+use crate::{Backend, sockets::Handle};
 
 impl socket::raw::Receive for Handle {
     fn recv(&self, mut output: buffer::raw::Output<'_>) -> Result<Option<()>, Errno> {
-        let bytes = Kqueue::recv::<0, Errno>(self.as_fd(), output.as_mut_slice())?;
+        let bytes = Backend::recv::<0, Errno>(self.as_fd(), output.as_mut_slice())?;
         let Some(actual) = num::NonZero::new(bytes.len()) else {
             return Ok(None);
         };
@@ -53,7 +53,7 @@ impl socket::raw::Receive for Handle {
         // SAFETY: the originating memory::raw::Layout bounds this output by
         // i32::MAX. recvmsg completes at most its exact payload.len(), or returns
         // -1 with unchanged errno.
-        let received = unsafe { Status::from_count(raw).try_count::<Kqueue, Errno>() }?.get();
+        let received = unsafe { Status::from_count(raw).try_count::<Backend, Errno>() }?.get();
         let total = num::NonZero::<usize>::MIN.saturating_add(MIN - 1 + received);
         prefix[0..4].copy_from_slice(&(header.msg_namelen as u32).to_ne_bytes());
         prefix[4..8].copy_from_slice(&0u32.to_ne_bytes());

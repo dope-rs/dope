@@ -21,7 +21,7 @@ pub mod control;
 mod dialer;
 mod life;
 pub mod protocol;
-mod raw;
+pub mod raw;
 
 /// Stable identity of one configured remote endpoint.
 ///
@@ -254,7 +254,7 @@ impl AttemptState {
         }
     }
 
-    pub(in crate::client) fn try_successor(self, restart: bool) -> Result<Successor, Exhausted> {
+    pub(in crate::client) fn try_next(self, restart: bool) -> Result<Successor, Exhausted> {
         let prior =
             bounded::raw::NonZeroU32::new(self.generation().get()).ok_or(Exhausted::Generation)?;
         let epoch = num::NonZero::<u32>::MIN.saturating_add(prior.get());

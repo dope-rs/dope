@@ -1,10 +1,16 @@
-use dope::{ core::executor::session::Completion};
-use dope_fiber::task::time::{
+use dope::core::driver::settings::{Config, Schedule, demands::slots::Slots};
+use dope::core::executor::task::time::{
     budget::{Budget, Elapsed},
     sleep::{Error, Sleep},
 };
+use dope::core::executor::{
+    Build as _,
+    session::Session,
+    task::{PollFn, Ready, Task},
+};
+use dope::manifold::timing::Throughput;
 use dope_test::harness::scenario;
-use slots::Slots;
+use dope_test::reclaim::Events;
 
 use crate::common::runtime::Empty;
 pub mod common;
@@ -16,36 +22,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dope::core::driver::settings::demands::slots;
-use dope_fiber::{
-    BlockOn,
-    abi::{Pending, PollFn, Ready},
-    task::time::{budget, clock::Clock},
-};
-
-use crate::common::runtime;
+use dope::core::executor::task::time::{budget, clock::Clock};
 
 #[test]
 fn rejects_long_sleep() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    dope_test::scope::Driver::new({
-        let config = dope::core::driver::settings::Config::for_profile::<
-            dope::manifold::timing::Throughput,
-        >();
-        config.set_schedule(
-            dope::core::driver::settings::Schedule::fixed::<0, 0>().resolve(
-                dope::core::driver::settings::demands::Schedule::new(
-                    config.schedule().ready(),
-                    Slots::fixed::<1>(),
-                ),
-            ),
-        )
-    })
-    .run(
+    ().run(
+        {
+            let config = Config::for_profile::<Throughput>();
+            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+                config.schedule().ready(),
+                Slots::fixed::<1>(),
+            )))
+        },
         (),
-        dope_test::scope::Run::new(|_, mut sess| {
-            let timer = sess.driver().driver_ref().timer();
+        (),
+        &mut reports,
+        |(), _, session| {
+            let timer = session.driver_ref().timer();
             assert!(
                 matches!(
                     Sleep::new(timer, Duration::MAX),
@@ -55,37 +50,31 @@ fn rejects_long_sleep() {
                 ),
                 "an unrepresentable deadline must be rejected"
             );
-        }),
-        |event| reports.push(event),
-        runtime::check_scope,
+        },
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports);
+    reports.assert_empty();
 }
 
 #[test]
 fn reuses_timer_slot() {
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    dope_test::scope::Driver::new({
-        let config = dope::core::driver::settings::Config::for_profile::<
-            dope::manifold::timing::Throughput,
-        >();
-        config.set_schedule(
-            dope::core::driver::settings::Schedule::fixed::<0, 0>().resolve(
-                dope::core::driver::settings::demands::Schedule::new(
-                    config.schedule().ready(),
-                    Slots::fixed::<1>(),
-                ),
-            ),
-        )
-    })
-    .run(
+    ().run(
+        {
+            let config = Config::for_profile::<Throughput>();
+            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+                config.schedule().ready(),
+                Slots::fixed::<1>(),
+            )))
+        },
         (),
-        dope_test::scope::Run::new(|_, mut sess| {
-            let timer = sess.driver().driver_ref().timer();
-            let done = sess.with_quiesce(&mut finish, Empty, scenario::TIMEOUT, |mut app| {
-                app.block_on(dope_fiber::fiber!('_ => async move {
+        (),
+        &mut reports,
+        |(), _, session| {
+            let timer = session.driver_ref().timer();
+            let done = Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
+                app.drive(dope_fiber::fiber!('_ => async move {
                     let started = Clock::now().await;
                     {
                         let first = Budget::try_new(
@@ -113,8 +102,8 @@ fn reuses_timer_slot() {
                     let first = budget.timeout(Ready::new(1_u8)).await;
                     assert!(matches!(first, Ok(1)));
                     PollFn::new(|context| {
-                        let pending = budget.timeout(Pending::<Infallible>::new());
-                        let mut task = pin!(dope_fiber::abi::Task::new(pending));
+                        let pending = budget.timeout(PollFn::new(|_| Poll::<Infallible>::Pending));
+                        let mut task = pin!(Task::new(pending));
                         assert!(context.poll(task.as_mut()).is_pending());
                         assert!(timer.earliest().is_some());
                         Poll::Ready(())
@@ -126,29 +115,29 @@ fn reuses_timer_slot() {
                 }))
             });
             assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-        }),
-        |event| reports.push(event),
-        runtime::check_scope,
+        },
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports);
+    reports.assert_empty();
 }
 
 #[test]
 fn checks_bound_first() {
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    dope_test::scope::Driver::new({
-    let config = dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>();
-    config.set_schedule(dope::core::driver::settings::Schedule::fixed::<0, 0>().resolve(
-        dope::core::driver::settings::demands::Schedule::new(config.schedule().ready(), Slots::fixed::<1>())
+    ().run({
+    let config = Config::for_profile::<Throughput>();
+    config.set_schedule(Schedule::fixed::<0, 0>().resolve(
+        Schedule::new(config.schedule().ready(), Slots::fixed::<1>())
     ))
-}).run(
+    },
         (),
-        dope_test::scope::Run::new(|_, mut sess| {
-            let timer = sess.driver().driver_ref().timer();
-            let done = sess.with_quiesce(&mut finish, Empty, scenario::TIMEOUT, |mut app| {
-                app.block_on(dope_fiber::fiber!('_ => async move {
+        (),
+        &mut reports,
+        |(), _, session| {
+            let timer = session.driver_ref().timer();
+            let done = Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
+                app.drive(dope_fiber::fiber!('_ => async move {
                     let started = Clock::now().await;
                     {
                         let mut budget = (Budget::try_new(timer, started, Duration::ZERO)).expect("reserve timer slot");
@@ -176,7 +165,7 @@ fn checks_bound_first() {
                     {
                         let mut limited = budget.limit(Clock::now().await, Duration::ZERO);
                         let limited_timeout =
-                            limited.timeout(Pending::<Infallible>::new()).await;
+                            limited.timeout(PollFn::new(|_| Poll::<Infallible>::Pending)).await;
                         assert!(matches!(limited_timeout, Err(Elapsed::Limit)));
                         for duration in [Duration::ZERO, Duration::MAX] {
                             let limited_sleep = limited.sleep(duration).await;
@@ -192,43 +181,37 @@ fn checks_bound_first() {
                     let active_sleep = budget.sleep(Duration::ZERO).await;
                     assert!(matches!(active_sleep, Ok(())));
                     let limited_timeout = budget
-                        .timeout_for(Duration::ZERO, Pending::<Infallible>::new())
+                        .timeout_for(Duration::ZERO, PollFn::new(|_| Poll::<Infallible>::Pending))
                         .await;
                     assert!(matches!(limited_timeout, Err(Elapsed::Limit)));
                 }))
             });
             assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-        }),
-        |event| reports.push(event),
-        runtime::check_scope,
+        },
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports);
+    reports.assert_empty();
 }
 
 #[test]
 fn checks_ready_child_time() {
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
-    dope_test::scope::Driver::new({
-        let config = dope::core::driver::settings::Config::for_profile::<
-            dope::manifold::timing::Throughput,
-        >();
-        config.set_schedule(
-            dope::core::driver::settings::Schedule::fixed::<0, 0>().resolve(
-                dope::core::driver::settings::demands::Schedule::new(
-                    config.schedule().ready(),
-                    Slots::fixed::<1>(),
-                ),
-            ),
-        )
-    })
-    .run(
+    ().run(
+        {
+            let config = Config::for_profile::<Throughput>();
+            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+                config.schedule().ready(),
+                Slots::fixed::<1>(),
+            )))
+        },
         (),
-        dope_test::scope::Run::new(|_, mut sess| {
-            let done = sess.with_quiesce(&mut finish, Empty, scenario::TIMEOUT, |mut app| {
-                app.block_on(PollFn::new(|mut context| {
-                    let driver = context.as_mut().driver();
+        (),
+        &mut reports,
+        |(), _, session| {
+            let done = Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
+                app.drive(PollFn::new(|context| {
+                    let driver = context.driver();
                     let now = driver.driver_ref().clock().now();
                     let timer = driver.driver_ref().timer();
                     let mut budget = Budget::try_new(timer, now, Duration::from_secs(60))
@@ -247,7 +230,7 @@ fn checks_ready_child_time() {
                             );
                         }
                     });
-                    let mut timeout = pin!(dope_fiber::abi::Task::new(scope.timeout(child)));
+                    let mut timeout = pin!(Task::new(scope.timeout(child)));
                     assert!(matches!(
                         context.poll(timeout.as_mut()),
                         Poll::Ready(Ok(Err(Elapsed::Limit)))
@@ -256,9 +239,8 @@ fn checks_ready_child_time() {
                 }))
             });
             assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-        }),
-        |event| reports.push(event),
-        runtime::check_scope,
+        },
+        |native| native.expect("native lifecycle"),
     );
-    runtime::check_reports(&reports);
+    reports.assert_empty();
 }

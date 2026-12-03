@@ -8,11 +8,11 @@ use dope_sys::{
 
 use crate::{
     Admission, Built, Cause, Created, Engine, Host, Primary, Range, Ready, Recovery, Rejection,
-    Removal, Removed, Retained, Ring, Session, Update, Uring, Validate, config, engine, host,
+    Removal, Removed, Retained, Ring, Session, Update, Backend, Validate, config, engine, host,
     memory, num, permit, probe, ready, receive, session,
 };
 
-impl<C, G> engine::raw::Create<C, G> for Uring
+impl<C, G> engine::raw::Create<C, G> for Backend
 where
     C: config::Config<G>,
     C::Layout: memory::raw::Canary,

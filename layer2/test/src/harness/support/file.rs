@@ -1,6 +1,5 @@
 use std::{
-    ffi::{CStr, OsStr},
-    os::{fd::BorrowedFd, unix::ffi::OsStrExt as _},
+    os::{fd::BorrowedFd, unix},
     path::Path,
     process, time,
 };
@@ -10,7 +9,7 @@ use dope_core::{
     dope_sys::io::file::{self, Dir, File as _, Mode, Open},
     io::fs::path::{self, CStrExt as _},
 };
-use o3::base::marker::ThreadBound;
+use o3::{alloc, base::marker::ThreadBound};
 
 const CREATE_ATTEMPTS: u8 = 64;
 
@@ -18,14 +17,14 @@ const CREATE_ATTEMPTS: u8 = 64;
 pub enum Error {
     Syscall(Errno),
     Path(path::CopyError),
-    Allocation(o3::alloc::Exhausted),
+    Allocation(alloc::Exhausted),
     Time(time::SystemTimeError),
     Exhausted,
 }
 
 #[must_use = "keep the fixture directory alive until its files are no longer used"]
 pub struct Directory<F: FnOnce(Result<(), Error>)> {
-    path: Box<CStr>,
+    path: Box<std::ffi::CStr>,
     report: Option<F>,
     _thread: ThreadBound,
 }
@@ -56,7 +55,9 @@ impl<F: FnOnce(Result<(), Error>)> Directory<F> {
     }
 
     pub fn path(&self) -> &Path {
-        Path::new(OsStr::from_bytes(self.path.to_bytes()))
+        Path::new(<std::ffi::OsStr as unix::ffi::OsStrExt>::from_bytes(
+            self.path.to_bytes(),
+        ))
     }
 
     /// Removes the directory now, returning its result instead of calling the observer.
@@ -78,6 +79,12 @@ impl<F: FnOnce(Result<(), Error>)> Directory<F> {
     }
 }
 
+impl<F: FnOnce(Result<(), Error>)> AsRef<std::ffi::CStr> for Directory<F> {
+    fn as_ref(&self) -> &std::ffi::CStr {
+        &self.path
+    }
+}
+
 impl<F: FnOnce(Result<(), Error>)> Drop for Directory<F> {
     fn drop(&mut self) {
         if let Some(report) = self.report.take() {
@@ -86,7 +93,7 @@ impl<F: FnOnce(Result<(), Error>)> Drop for Directory<F> {
     }
 }
 
-fn remove(parent: Option<BorrowedFd<'_>>, name: &CStr) -> Result<(), Error> {
+fn remove(parent: Option<BorrowedFd<'_>>, name: &std::ffi::CStr) -> Result<(), Error> {
     let flags = Open::DIRECTORY | Open::CLOSE_ON_EXEC | Open::NO_FOLLOW;
     let file = loop {
         let result = match parent {
@@ -101,16 +108,16 @@ fn remove(parent: Option<BorrowedFd<'_>>, name: &CStr) -> Result<(), Error> {
             (result, _) => break result?,
         }
     };
-    let mut directory = Dir::<Backend>::from_fd::<Errno>(file)?;
-    let (parent_fd, mut entries) = directory.entries();
+    let mut dir = Dir::<Backend>::from_fd::<Errno>(file)?;
+    let (fd, mut entries) = dir.entries();
     while let Some(entry) = entries.try_next()? {
         if entry.name == c"." || entry.name == c".." {
             continue;
         }
         let result = if entry.kind.is_some_and(|kind| !kind.is_dir()) {
-            Backend::unlink_at(parent_fd, entry.name)
+            Backend::unlink_at(fd, entry.name)
         } else {
-            remove(Some(parent_fd), entry.name)
+            remove(Some(fd), entry.name)
         };
         match result {
             Ok(()) | Err(Error::Syscall(Errno::NOT_FOUND)) => {}

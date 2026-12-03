@@ -36,8 +36,8 @@ impl<'d, const DOMAIN: u8> handler::Handler<'d, DOMAIN, Vec<u8>, id::Driver<'d>>
         self: Pin<&'scope mut Self>,
         _: scope::Access<'scope, 'd, DOMAIN, Vec<u8>>,
         handle: Self::Connection,
-    ) -> Option<Self::Connection> {
-        Some(handle)
+    ) -> Result<Self::Connection, handler::Rejected> {
+        Ok(handle)
     }
 
     fn established<'scope>(

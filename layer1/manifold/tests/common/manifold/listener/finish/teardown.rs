@@ -14,8 +14,7 @@ use dope_core::{
             errors,
         },
     },
-    io::recv,
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::receive::{Chunk, eof, mode, reserve};
@@ -42,7 +41,7 @@ impl receive::Policy<Teardown> for Recv {
     where
         Teardown: 'a;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         Teardown: 'w,
         'd: 'w;
@@ -75,7 +74,7 @@ impl receive::Policy<Teardown> for Recv {
 
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
         txn: reserve::Guard<ID, Teardown>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -83,7 +82,7 @@ impl receive::Policy<Teardown> for Recv {
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(Chunk::from_raw(bytes.into_shared()));
+        let output = Some(Chunk::from_raw(bytes.into()));
         txn.complete();
         drop(end);
         output
@@ -142,7 +141,7 @@ impl<
     type WireFailure = failures::Close;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
-    type EgressMode = dope_manifold::network::connection::egress::exec::Fallible;
+    type EgressMode = dope_manifold::network::conn::egress::exec::Fallible;
     type Input = Owned;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {

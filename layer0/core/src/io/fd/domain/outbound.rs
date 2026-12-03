@@ -113,7 +113,7 @@ impl<'a> Outbound<'a> {
     pub(crate) fn begin_create(&self, slot: handles::OutboundSlot) {
         self.0
             .resident
-            .lifecycle(slot.physical())
+            .lifecycle(slot.into())
             .set(states::SlotState::route(
                 states::Phase::CREATING_ONE,
                 slot.owner(),
@@ -123,7 +123,7 @@ impl<'a> Outbound<'a> {
     pub(crate) fn created(&self, creation: Creation) -> Create {
         let slot = creation.0;
         let owner = slot.owner();
-        let physical = slot.physical();
+        let physical = slot.into();
         let state = self.0.resident.lifecycle(physical);
         if state.get().phase() == states::Phase::CREATING_ONE {
             state.set(states::SlotState::route(states::Phase::OPEN, owner));
@@ -134,24 +134,13 @@ impl<'a> Outbound<'a> {
             Create::Retired
         }
     }
-
-    pub(crate) fn failed(&self, creation: Creation) {
-        let slot = creation.0;
-        let owner = slot.owner();
-        let state = self.0.resident.lifecycle(slot.physical());
-        if state.get().phase() == states::Phase::CREATING_ONE {
-            state.set(states::SlotState::route(states::Phase::FAILED_ONE, owner));
-        } else {
-            self.0.release_slot(slot);
-        }
-    }
 }
 
 impl Closures<'_> {
     pub(crate) fn direct(self, slot: handles::OutboundSlot) {
         self.0
             .resident
-            .lifecycle(slot.physical())
+            .lifecycle(slot.into())
             .set(states::SlotState::route(
                 states::Phase::CLOSING_ZERO,
                 slot.owner(),
@@ -161,7 +150,7 @@ impl Closures<'_> {
     pub(crate) fn creating(self, id: identity::Identity<'_, handles::OutboundSlot>) -> Close {
         let slot = id.slot();
         let owner = slot.owner();
-        let state = self.0.resident.lifecycle(slot.physical());
+        let state = self.0.resident.lifecycle(slot.into());
         let phase = state.get().phase();
         if phase == states::Phase::CREATING_ONE {
             state.set(states::SlotState::route(
@@ -175,7 +164,7 @@ impl Closures<'_> {
 
     pub(crate) fn created(self, slot: handles::OutboundSlot) -> Close {
         let owner = slot.owner();
-        let state = self.0.resident.lifecycle(slot.physical());
+        let state = self.0.resident.lifecycle(slot.into());
         let phase = state.get().phase();
         Self::close(state, phase, owner)
     }
@@ -347,7 +336,7 @@ impl<'a> Outbound<'a> {
             return;
         };
         let slots = lease.range();
-        let remaining = table
+        let left = table
             .mapping
             .iter()
             .skip(slots.start)
@@ -357,8 +346,8 @@ impl<'a> Outbound<'a> {
                 !state.get().is_state(states::Phase::MAPPED, owner)
             })
             .count();
-        if let Some(remaining) = NonZero::new(remaining as u32) {
-            lease.state = State::Retired(remaining);
+        if let Some(left) = NonZero::new(left as u32) {
+            lease.state = State::Retired(left);
             cell.set(Some(lease));
         } else {
             self.reclaim(owner, lease);

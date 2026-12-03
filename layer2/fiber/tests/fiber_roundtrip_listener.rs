@@ -35,14 +35,14 @@ use dope_test::{
     reclaim::Reports,
 };
 
-use crate::common::network::rounds::listener::*;
+use crate::common::network::rounds::CopyTo as _;
 
 #[test]
 fn fiber_listener_roundtrip() {
     let held = socket::Listener::bind(([127, 0, 0, 1], 0).into())
         .expect("listener address must be reserved");
     let addr = held.local_addr();
-    let plan = Plan::<Identity>::new(Capacity::fixed::<MAX_CONN>(), Identity);
+    let plan = Plan::<Identity>::new(Capacity::fixed::<8>(), Identity);
     let config = (Needs::from_tree(&plan).and_then(|needs| needs.resolve::<Balanced>()))
         .expect("listener driver requirements must resolve");
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
@@ -99,7 +99,7 @@ fn fiber_listener_roundtrip() {
                                     let lease = retained
                                         .as_mut()
                                         .expect("prefix read must retain a lease");
-                                    try_append(lease, &mut prefix, 5).expect("consume received prefix");
+                                    lease.try_copy_to(&mut prefix, 5).expect("consume received prefix");
                                 }
                                 let mut tail = Vec::with_capacity(2);
                                 while tail.len() < 2 {
@@ -111,7 +111,7 @@ fn fiber_listener_roundtrip() {
                                     let lease = retained
                                         .as_mut()
                                         .expect("tail read must retain a lease");
-                                    try_append(lease, &mut tail, 2).expect("consume received prefix");
+                                    lease.try_copy_to(&mut tail, 2).expect("consume received prefix");
                                 }
                                 {
                                     let exhausted = retained
@@ -138,7 +138,7 @@ fn fiber_listener_roundtrip() {
                                     let lease = retained
                                         .as_mut()
                                         .expect("reused stream read must retain a lease");
-                                    try_append(lease, &mut reused, 3).expect("consume received prefix");
+                                    lease.try_copy_to(&mut reused, 3).expect("consume received prefix");
                                 }
                                 {
                                     let exhausted = retained
@@ -181,7 +181,7 @@ fn fiber_listener_roundtrip() {
 fn cancellation_reuses_slot() {
     use std::{net::Shutdown, pin::pin};
 
-    use dope::manifold::network::connection::event::SendFailure;
+    use dope::manifold::network::conn::event::SendFailure;
     use dope::net::tcp::StreamConfig;
     use dope_fiber::net::error::read::Transmit;
 

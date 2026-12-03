@@ -1,10 +1,10 @@
 use o3::buffer::storage;
-use dope::manifold::network::connection::{egress, event};
+use dope::manifold::network::conn::{egress, event};
 use o3::{base::cell::region, buffer::resident};
 
 use crate::{
     core::{driver::schedule::ready::wake, io::transfer},
-    manifold::{app::receive, network::connection::identity},
+    manifold::{app::receive, network::conn::identity},
     net::{
         error::{self, read},
         port::{

@@ -20,7 +20,7 @@ use crate::{
 };
 
 use mux::app::{Driver, drive, has_work};
-use mux::output::quantum::Quantum;
+use mux::output::quantum::{Quantum, Reservation};
 use reactor::Work;
 
 /// Application scheduler and its endpoint-owned fair-work cursor.
@@ -94,7 +94,8 @@ where
         has_work(&this.app.app, mux.handler, mux.state)
     }
 
-    fn accepted(self: pin::Pin<&mut Self>) {
+    fn commit<'q>(self: pin::Pin<&mut Self>, grant: Reservation<'q>) -> &'q Quantum {
         <A as Driver<'d, H, ID, B>>::accepted(&mut self.project().app.app);
+        grant.commit()
     }
 }

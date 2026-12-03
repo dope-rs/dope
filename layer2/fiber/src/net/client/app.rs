@@ -18,7 +18,7 @@ use dope::{
             close, conn, open as opening, session,
         },
         network::{
-            connection::egress,
+            conn::egress,
             wire::{self, failure, open, receive, terminal},
         },
         service::bindings::failures,

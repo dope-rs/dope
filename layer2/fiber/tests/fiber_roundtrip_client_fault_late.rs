@@ -1,4 +1,5 @@
-use dope::core::executor::session;
+use dope::core::driver::{settings::claim::Needs, storage::Value};
+use dope::core::executor::{Build as _, session::Session, task::PollFn};
 use dope::manifold::network::wire::domain::Local;
 use dope_test::harness::{
     GUARD,
@@ -6,7 +7,6 @@ use dope_test::harness::{
     scenario,
 };
 
-use crate::common::runtime;
 pub mod common;
 
 use std::{net::Ipv4Addr, rc::Rc, task::Poll};
@@ -17,41 +17,45 @@ use dope::{
     manifold::timing::Balanced,
     net::tcp::Tcp,
 };
-use dope_fiber::{BlockOn as _, abi::PollFn, net::client::Plan};
+use dope_fiber::net::client::Plan;
 use dope_test::{fibers, reclaim::Reports};
 
 use crate::common::network::rounds::client::fault::late::*;
 
 #[test]
 fn reuses_after_late_error() {
-    let mut finish = session::Completion::new();
     let state = Rc::new(State::new());
     let listener = TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("bind");
     let addr = listener.local_addr().expect("address");
     let plan = Plan::<Tcp, Wire>::new(Capacity::fixed::<1>(), ());
-    let runtime = dope::core::driver::settings::claim::Needs::from_tree(&plan)
+    let runtime = Needs::from_tree(&plan)
         .and_then(|needs| needs.resolve::<Balanced>())
         .expect("runtime configuration");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-    dope_test::scope::Driver::new(runtime).run(
-        dope::core::driver::storage::Value::new(plan),
-        dope_test::scope::Run::new(|loan, mut sess| {
+    ().run(
+        runtime,
+        Value::new(plan),
+        (),
+        &mut reports,
+        |(), loan, core| {
             let plan = loan.pinned().get_ref();
-            let store = (plan.try_build(sess.driver().storage())).expect("client port storage");
+            let store = plan
+                .try_build(core.driver().storage())
+                .expect("client port storage");
             {
                 let port = store
-                    .machine_in(Local::new(Rc::clone(&state)), sess.driver())
+                    .machine_in(Local::new(Rc::clone(&state)), core.driver())
                     .expect("late-error connector must be constructed");
                 let conn = store.handle();
 
-                let driven = (sess.with_quiesce(
-                    &mut finish,
+                let driven = Session::run_for(
+                    core,
                     port,
                     scenario::TIMEOUT,
                     |app| -> Result<(), drive::Error> {
                         let io = app
-                            .block_on(conn.connect(addr))?
+                            .drive(conn.connect(addr))?
                             .ok()
                             .expect("first connection must succeed");
                         let first = listener
@@ -59,12 +63,9 @@ fn reuses_after_late_error() {
                             .expect("first accept")
                             .expect("first connection");
                         drop(io);
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(app, &state.retired, 1)
-                                .expect("bounded progress"),
-                            fibers::Wait::Reached
-                        );
+                        fibers::TEST
+                            .try_wait(app, &state.retired, 1)
+                            .expect("bounded progress");
                         first.nonblock(true);
                         assert_eq!(
                             fibers::TEST
@@ -85,7 +86,7 @@ fn reuses_after_late_error() {
                             0
                         );
 
-                        let opened = app.block_on(conn.connect(addr))?;
+                        let opened = app.drive(conn.connect(addr))?;
                         assert!(opened.is_ok(), "reused connection must succeed");
                         let _next = listener
                             .accept_for(GUARD)
@@ -97,13 +98,12 @@ fn reuses_after_late_error() {
                         );
                         Ok(())
                     },
-                ))
+                )
                 .expect("late-error test application must finish");
-                ((driven).expect("late-error fiber stalled"));
+                driven.expect("late-error fiber stalled");
             }
-        }),
-        &mut reports,
-        runtime::check_scope,
+        },
+        |result| result.expect("driver lifecycle"),
     );
     assert!(
         reports

@@ -1,8 +1,9 @@
+use o3::base::num::Epoch;
 use dope::core::driver::schedule::ready::wake::store::Slot;
 use dope::core::executor::Build as _;
 use dope::core::executor::task::{
     context::wake::{RootWaker, Waker},
-    storage::{fixed::schedule, scope::Scope},
+    storage::{Scope, fixed::schedule},
 };
 use dope::core::{driver::schedule::clock::Sample, executor::session::Session};
 use dope_test::{harness::scenario, reclaim::Events};
@@ -15,7 +16,7 @@ pub mod common;
 use std::{cell::Cell, num, pin, rc::Rc, time::Instant};
 
 use dope::core::driver::{
-    route::{Epoch, FrameworkTag, KeyTag, indices::SlotIndex, kind},
+    route::{FrameworkTag, KeyTag, indices::SlotIndex, kind},
     schedule::{
         LIMIT,
         ready::task::{
@@ -137,7 +138,7 @@ fn admits_one_task() {
                 .expect("ready slot");
                 let parent = RootWaker::from(ready.target());
                 for count in [0, 3, 16385] {
-                    let pool = schedule::Storage::<'_, Ready<()>, (), usize, owner::Tasks>::try_owned(
+                    let pool = schedule::Pool::<'_, Ready<()>, (), usize, owner::Tasks>::try_owned(
                         Count::new(count),
                         Capacity::new(num::NonZero::<u32>::MIN),
                     )
@@ -220,7 +221,7 @@ fn revokes_plane_bindings() {
                 let parent = RootWaker::from(ready.target());
 
                 let mut plane = pin::pin!(
-                    schedule::Storage::<'_, Ready<()>, (), usize, owner::Tasks>::try_owned(
+                    schedule::Pool::<'_, Ready<()>, (), usize, owner::Tasks>::try_owned(
                         Count::new(3),
                         Capacity::new(num::NonZero::<u32>::MIN),
                     )

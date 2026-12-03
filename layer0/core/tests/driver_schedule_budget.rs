@@ -1,3 +1,4 @@
+use o3::base::num::Epoch;
 use dope_core::io::{fd::handles::Descriptor, socket::install::Install};
 
 use crate::common::driver::support::Drain as _;
@@ -13,7 +14,7 @@ use std::{
 };
 
 use dope_core::driver::{
-    route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
+    route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
     schedule,
     schedule::app::batch::Reserved,
     settings,
@@ -72,10 +73,10 @@ fn resume_refunds_delivery() {
             }
             let mut seen = [false; COUNT];
             let total = Cell::new(0);
-            let mut completion = session::Completion::new();
+            let mut place = session::Completion::new();
             session
                 .with_app(
-                    &mut completion,
+                    &mut place,
                     Shutdown {
                         socket: Descriptor::from(socket),
                         targets,

@@ -363,7 +363,7 @@ fn initial_close_floor() {
                         let mut turn = app.turn(bound).expect("Initial close connect turn");
                         if let Some((mut endpoint, step)) = turn.step() {
                             endpoint
-                                .connect_with(step.now(), remote, &tls, config, vec![0x44; 8])
+                                .connect(step.now(), remote, &tls, config, vec![0x44; 8])
                                 .expect("original Initial connection options");
                             turn.wait(bound, Duration::from_millis(10))
                                 .expect("Initial close progress");

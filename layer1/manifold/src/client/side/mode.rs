@@ -1,4 +1,4 @@
-use crate::network::connection::oneshot;
+use crate::network::conn::oneshot;
 use dope_core::{
     driver::{route::Identity, schedule::clock},
     io::socket,

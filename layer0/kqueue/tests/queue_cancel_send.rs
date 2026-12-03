@@ -10,7 +10,7 @@ use std::{
     ptr,
 };
 
-use dope_kqueue::Kqueue;
+use dope_kqueue::Backend;
 use dope_sys::{
     Errno,
     engine::admit,
@@ -38,10 +38,10 @@ use crate::common::{
     slots::{Slots, inputs::Physical},
 };
 
-type Poll = <Kqueue as ready::Source>::Poll<Slots, Failure>;
-type Pending = <Kqueue as retry::Source>::Pending<Context>;
+type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
+type Pending = <Backend as retry::Source>::Pending<Context>;
 type File = <Pending as retry::Entry>::File;
-type Retry<'a> = <Kqueue as retry::Source>::Retry<'a, Context, Write, Poll>;
+type Retry<'a> = <Backend as retry::Source>::Retry<'a, Context, Write, Poll>;
 
 #[test]
 fn adopted_send_error() {
@@ -63,11 +63,11 @@ fn adopted_send_error() {
         libc::SIG_ERR
     );
     let listener = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("listener");
-    Kqueue::set_option::<Errno>(listener.as_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, &0)
+    Backend::set_option::<Errno>(listener.as_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, &0)
         .expect("unprepared listener");
     let _peer =
         net::TcpStream::connect(listener.local_addr().expect("address")).expect("prequeued peer");
-    let listener = Kqueue::adopt(listener.into()).expect("adopt listener");
+    let listener = Backend::adopt(listener.into()).expect("adopt listener");
     let accepted = listener.accept(None).expect("accept prequeued peer");
     let mut enabled: libc::c_int = 1;
     let mut len = mem::size_of_val(&enabled) as libc::socklen_t;
@@ -85,11 +85,11 @@ fn adopted_send_error() {
         0,
     );
     assert_eq!(enabled, 0);
-    Kqueue::shutdown::<Errno>(accepted.as_fd(), socket::How::WRITE).expect("close send half");
+    Backend::shutdown::<Errno>(accepted.as_fd(), socket::How::WRITE).expect("close send half");
     let input = [msg::Iovec::from_slice(b"x")];
     let mut message = msg::Header::new();
     message.bind(&input);
-    type Data = <Kqueue as retry::Source>::Send<Context>;
+    type Data = <Backend as retry::Source>::Send<Context>;
     for data in [
         Data::bytes(bytes::Prefix::new(b"x")),
         Data::message(&message),

@@ -3,11 +3,12 @@ pub mod common;
 use std::{cell, convert::Infallible, iter, rc::Rc, time};
 
 use dope_core::{
+    Backend,
+    dope_sys::io::fd::Fd,
     driver::{
         life::{creation, domain},
         result::CreateError,
     },
-    io::fd::try_limit,
     platform::affinity::Cpu,
 };
 use dope_runtime::process::{self, control};
@@ -131,12 +132,19 @@ fn reports_startup_failure() {
                     borrowed: &borrowed,
                     local: Rc::new(()),
                 };
-                let result =
-                    source.try_run(topology::PROFILE_CONFIG, plan, (), &mut (), |_, _, _| ());
+                let mut reported = Report(None);
+                let result = source.try_run(
+                    topology::PROFILE_CONFIG,
+                    plan,
+                    (),
+                    &mut reported,
+                    |_, _, _| (),
+                );
                 assert!(matches!(
                     result,
                     Err(creation::Error::Domain(domain::Error::Storage(_)))
                 ));
+                assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
             }
             assert!(matches!(
                 main.wait_ready(time::Duration::ZERO),
@@ -156,9 +164,9 @@ fn reports_startup_failure() {
 
 fn preserves_nofile_limit() {
     let [cpu] = <[Cpu; 1]>::try_current().expect("required available CPU");
-    let before = try_limit().expect("query open-file limit");
+    let before = Backend::try_limit().expect("query open-file limit");
     assert!(process::Runtime::pinned([cpu]).is_ok());
-    assert_eq!(try_limit().expect("query open-file limit"), before);
+    assert_eq!(Backend::try_limit().expect("query open-file limit"), before);
 }
 
 fn rejects_invalid_iterator() {
@@ -454,11 +462,12 @@ fn cancel_gated_startup() {
                     if matches!(mode, Cancellation::BeforeInstall) {
                         Watch::try_term().expect("pre-install termination");
                     }
+                    let mut reported = Report(None);
                     let request = context.run(
                         topology::PROFILE_CONFIG,
                         (),
                         (),
-                        &mut (),
+                        &mut reported,
                         |_, _, core| {
                             let result = Session::run(core, Empty {}, |app| {
                                 if matches!(mode, Cancellation::AfterInstall) {
@@ -475,6 +484,7 @@ fn cancel_gated_startup() {
                         },
                         |result| result.expect("worker teardown"),
                     );
+                    assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
                     Ok::<_, Infallible>(request)
                 },
                 ClosedWatch,

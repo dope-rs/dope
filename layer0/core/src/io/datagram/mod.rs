@@ -18,7 +18,7 @@ use o3::{
 use crate::{
     Backend,
     driver::result,
-    io::{recv, socket, socket::msg, transfer},
+    io::{socket, socket::msg, transfer},
 };
 
 mod decoded;
@@ -75,7 +75,13 @@ pub enum ReceiveError {
 }
 
 /// Rejected receive storage together with its exact decode cause.
-pub type Failure<'d> = Rejected<recv::Lease<'d>, Cause>;
+type Received<'d> = Value<
+    o3::buffer::storage::provided::raw::Slice<
+        &'d mut [u8],
+        o3::buffer::storage::provided::raw::Owner<'d, ()>,
+    >,
+>;
+type Failure<'d> = Rejected<Received<'d>, Cause>;
 
 const _: () = assert!(mem::size_of::<Cause>() == 3 * mem::size_of::<usize>());
 const _: () = assert!(mem::size_of::<Failure<'static>>() == 6 * mem::size_of::<usize>());

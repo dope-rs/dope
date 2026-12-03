@@ -1,8 +1,6 @@
 use std::{cell::Cell, convert::Infallible, rc::Rc};
 
-use dope_core::{
-    driver::{self, route::KeyTag, schedule::ready},
-};
+use dope_core::driver::{self, route::KeyTag, schedule::ready};
 use dope_manifold::client::close::Request as _;
 use dope_manifold::{
     app::receive,
@@ -10,25 +8,23 @@ use dope_manifold::{
         app::{self, connect::Full, failure::Observed, request, resume},
         attempt,
         close::{self, Reason},
-        conn, deadline, open as opening,
+        conn, deadline,
+        open::Exhaustion,
         session::{self, response::work},
     },
-    network::{connection::egress, wire},
+    network::{conn::egress, wire},
 };
 use o3::{
     base::cell::region,
     buffer::{resident, storage::Shared},
+    mem::slot,
 };
 
 use dope_test::harness::signals::{LocalGateRef, Progress as _};
 
 use crate::common::{
     contract::codec,
-    manifold::client::{
-        Report,
-        error::{self, Error::Send},
-        send::Error,
-    },
+    manifold::client::{self, Error::Send, Report, send::Error},
 };
 
 pub struct Flight<'a> {
@@ -68,10 +64,10 @@ impl<'a> Flight<'a> {
     pub fn closing(
         mut self,
         ready: LocalGateRef<'a>,
-        quarantined: LocalGateRef<'a>,
+        retired: LocalGateRef<'a>,
         shutdown: bool,
     ) -> Self {
-        self.closing = Some((ready, quarantined, shutdown));
+        self.closing = Some((ready, retired, shutdown));
         self
     }
 }
@@ -125,7 +121,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> 
 
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Shared>,
+        payload: slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         if payload.is_empty() || self.closed.hits() != 0 {
@@ -147,9 +143,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> 
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
-        if let Some((_, quarantined, _)) = self.closing {
-            assert_eq!(quarantined.hits(), 1, "receive failure follows retirement");
+        self.audit.faults.record(client::Error::Receive(error));
+        if let Some((_, retired, _)) = self.closing {
+            assert_eq!(retired.hits(), 1, "receive failure follows retirement");
             assert!(matches!(
                 close.status(),
                 conn::CloseStatus::Closing(conn::ClosePhase::Claimed, _)
@@ -170,8 +166,8 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> 
             region::Token<region::Identity<'d, 1>>,
         ),
     ) {
-        let expected = self.closing.map(|(_, quarantined, shutdown)| {
-            quarantined.hit();
+        let expected = self.closing.map(|(_, retired, shutdown)| {
+            retired.hit();
             Reason::Local(if shutdown {
                 close::LocalOrigin::RuntimeShutdown
             } else {
@@ -216,7 +212,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Flight<'_> {
             Err(error) => self
                 .audit
                 .faults
-                .record(error::Error::Enqueue(*error.error())),
+                .record(client::Error::Enqueue(*error.error())),
         }
         if let Some((ready, _, shutdown)) = self.closing {
             ready.hit();
@@ -289,7 +285,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Flight<'_> {
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+        self.audit.faults.record(client::Error::Connect(cause));
     }
 }
 
@@ -297,9 +293,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Flight<'_> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: opening::Exhaustion,
+        cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
+        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }

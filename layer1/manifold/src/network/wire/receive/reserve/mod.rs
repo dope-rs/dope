@@ -1,8 +1,8 @@
 use std::marker;
 
-use crate::network::connection::pool::recv::storage;
-use crate::network::connection::pool::recv::storage::queue::Write as _;
-use crate::network::connection::{event, pool::recv, slot};
+use crate::network::conn::pool::recv::storage;
+use crate::network::conn::pool::recv::storage::queue::Write as _;
+use crate::network::conn::{Duplex, event, pool::recv};
 use crate::network::wire::send::Availability;
 use dope_core::driver::{
     receive::credit,
@@ -92,7 +92,7 @@ pub trait Kind<W: wire::Spec> {
         block: Self::Block<'a, 'w, 'd, ID>,
         storage: &mut <Self::Store<M> as storage::raw::Mode>::Bound<'storage, 'd, C>,
         rearm: &mut recv::Rearm<'_, 'd, ID>,
-        engine: &mut slot::Engine<'d, W>,
+        engine: &mut Duplex<'d, <W::Receive as receive::Policy<W>>::Discard>,
         event: event::Data<'d, C>,
     ) -> event::ParkRecv
     where
@@ -237,7 +237,7 @@ where
         block: Self::Block<'a, 'w, 'd, ID>,
         storage: &mut storage::Loan<'storage, 'd, C>,
         rearm: &mut recv::Rearm<'_, 'd, ID>,
-        engine: &mut slot::Engine<'d, W>,
+        engine: &mut Duplex<'d, <W::Receive as receive::Policy<W>>::Discard>,
         event: event::Data<'d, C>,
     ) -> event::ParkRecv
     where
@@ -251,8 +251,8 @@ where
             Ok(pending) => pending,
             Err(cause) => return event::ParkRecv::Failed(event::ParkError::Credit(cause)),
         };
-        engine.operations.recv.pause();
-        let cancel = engine.operations.recv.has_cancel();
+        engine.recv.pause();
+        let cancel = engine.recv.has_cancel();
         let registration = match Wait::register(block, pending) {
             Ok(registration) => registration,
             Err(cause) => return event::ParkRecv::Failed(event::ParkError::Register(cause)),

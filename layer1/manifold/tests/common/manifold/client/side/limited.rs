@@ -1,12 +1,19 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
 use std::{ops::ControlFlow, pin::Pin};
 
 use dope_core::{
-    driver::{life, route, schedule, settings},
-    executor::raw,
-    io,
+    driver::{
+        life::{self, finish::Finish},
+        route::{self, kind::Any},
+        schedule,
+        settings::{self, claim::Needs, errors::Claim},
+    },
+    executor,
     topology::lending,
 };
+
+use crate::common::Reported;
 
 #[pin_project::pin_project]
 pub struct Limited<M> {
@@ -14,24 +21,21 @@ pub struct Limited<M> {
     pub(crate) inner: M,
 }
 
-impl<'d, M: raw::Layout<'d>> raw::Layout<'d> for Limited<M> {
+impl<'d, M: executor::raw::Layout<'d>> executor::raw::Layout<'d> for Limited<M> {
     type Scope = M::Scope;
     type ParkPlan = ();
 }
 
 // SAFETY: every lifecycle operation retains the same installed, pinned owner.
 // The shared quota changes only its available maintenance work for this call.
-unsafe impl<'d, M: raw::App<'d, ParkPlan = ()>> raw::App<'d> for Limited<M> {
+unsafe impl<'d, M: executor::raw::App<'d, ParkPlan = ()>> executor::raw::App<'d> for Limited<M> {
     const ROUTES: settings::Routes = M::ROUTES;
     const DISPATCH_ROUTES: settings::Routes = M::DISPATCH_ROUTES;
     const WAKE_ROUTES: settings::Routes = M::WAKE_ROUTES;
     const COORDS: usize = M::COORDS;
     const PARK: bool = M::PARK;
 
-    fn admit(
-        app: Pin<&Self>,
-        needs: &mut settings::claim::Needs,
-    ) -> Result<(), settings::errors::Claim> {
+    fn admit(app: Pin<&Self>, needs: &mut Needs) -> Result<(), Claim> {
         M::admit(app.project_ref().inner, needs)
     }
 
@@ -44,14 +48,14 @@ unsafe impl<'d, M: raw::App<'d, ParkPlan = ()>> raw::App<'d> for Limited<M> {
         M::install(app.project().inner, install);
     }
 
-    fn has_dispatch_owner(app: Pin<&Self>, route: route::Route) -> bool {
-        M::has_dispatch_owner(app.project_ref().inner, route)
+    fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
+        M::has_receiver(app.project_ref().inner, route)
     }
 
     fn finish(
         app: Pin<&mut Self>,
         install: life::Install<'_, 'd>,
-        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        finish: &mut Finish<'_, 'd, impl Report<Event = Reported>>,
     ) {
         M::finish(app.project().inner, install, finish);
     }
@@ -59,7 +63,7 @@ unsafe impl<'d, M: raw::App<'d, ParkPlan = ()>> raw::App<'d> for Limited<M> {
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -70,10 +74,10 @@ unsafe impl<'d, M: raw::App<'d, ParkPlan = ()>> raw::App<'d> for Limited<M> {
 
     unsafe fn activate<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        target: route::Erased<'d, route::kind::Any>,
+        target: route::Erased<'d, Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
@@ -85,7 +89,7 @@ unsafe impl<'d, M: raw::App<'d, ParkPlan = ()>> raw::App<'d> for Limited<M> {
         app: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         M::dispatch(app.project().inner, event, turn, &mut *driver)
     }
@@ -93,7 +97,7 @@ unsafe impl<'d, M: raw::App<'d, ParkPlan = ()>> raw::App<'d> for Limited<M> {
     fn shutdown(
         app: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) {
         let _share = turn.maint().share::<{ schedule::LIMIT }>();
         M::shutdown(app.project().inner, turn, &mut *driver);
@@ -101,7 +105,7 @@ unsafe impl<'d, M: raw::App<'d, ParkPlan = ()>> raw::App<'d> for Limited<M> {
 
     fn progress<const STOP: bool>(
         app: Pin<&Self>,
-        view: raw::Progress<'_, '_, 'd>,
+        view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         M::progress::<STOP>(app.project_ref().inner, view, state)

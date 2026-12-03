@@ -1,6 +1,6 @@
 use std::{cell, marker, num::NonZero};
 
-use dope_core::io::{datagram, recv};
+use dope_core::io::datagram;
 use o3::{
     base::marker::ThreadBound,
     buffer::{self, bytes::bounded, resident, storage::provided, write::consume},
@@ -11,7 +11,7 @@ mod backlog;
 pub use backlog::Backlog;
 
 #[repr(transparent)]
-pub struct Packet<'turn, 'd, T = recv::Lease<'d>> {
+pub struct Packet<'turn, 'd, T = crate::Received<'d>> {
     view: T,
     turn: marker::PhantomData<(cell::Cell<&'turn ()>, &'d (), ThreadBound)>,
 }
@@ -24,7 +24,7 @@ pub struct Head<'a, 'turn, 'd, T = bounded::Value<provided::raw::Slice<&'a mut [
 }
 
 #[repr(transparent)]
-pub struct Frozen<'turn, 'd, T = recv::Shared<'d>> {
+pub struct Frozen<'turn, 'd, T = crate::Shared<'d>> {
     view: T,
     turn: marker::PhantomData<(cell::Cell<&'turn ()>, &'d (), ThreadBound)>,
 }
@@ -48,14 +48,14 @@ pub struct Retainer<'d> {
 }
 
 impl<'turn, 'd> Packet<'turn, 'd> {
-    pub(super) fn new(view: recv::Lease<'d>) -> Self {
+    pub(super) fn new(view: crate::Received<'d>) -> Self {
         Self {
             view,
             turn: marker::PhantomData,
         }
     }
 
-    pub(super) fn into_lease(self) -> recv::Lease<'d> {
+    pub(super) fn into_lease(self) -> crate::Received<'d> {
         self.view
     }
 }
@@ -114,7 +114,7 @@ impl<'d> Retainer<'d> {
         Self { budget }
     }
 
-    pub(super) fn residency(&self) -> Option<datagram::Residency> {
+    pub fn residency(&self) -> Option<datagram::Residency> {
         self.budget.as_ref().map(datagram::Residency::from)
     }
 

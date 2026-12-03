@@ -1,4 +1,4 @@
-use std::net;
+use std::{borrow::Borrow, net};
 
 use dope_sys::io::socket::{
     gso,
@@ -52,6 +52,12 @@ impl Source {
 
     pub const fn control(&self) -> Control {
         self.control
+    }
+}
+
+impl Borrow<net::SocketAddr> for Source {
+    fn borrow(&self) -> &net::SocketAddr {
+        &self.peer
     }
 }
 

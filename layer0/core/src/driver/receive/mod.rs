@@ -3,19 +3,17 @@
 use std::{marker, task::Poll};
 
 pub use attempt::Attempt;
-#[cfg(target_os = "macos")]
-use dope_sys::memory::buffer;
-use dope_sys::table::{permit, permit::Queue};
+use dope_sys::{
+    engine::admit,
+    table::{permit, permit::Queue},
+};
 use o3::base::num::bounded;
 
-#[cfg(target_os = "macos")]
-use crate::{Backend, driver::settings};
-use crate::{driver, driver::schedule::ready};
+use crate::{Backend, driver, driver::schedule::ready};
 
 mod attempt;
 pub mod credit;
 mod raw;
-pub(crate) mod tokens;
 
 /// Receive-message frame capacity retained by a failed driver probe.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,16 +40,12 @@ impl From<bounded::U64<0, { u64::MAX }>> for Length {
 /// Exact out-of-range provided-buffer selection observed from a backend.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct Selection(SelectionError);
+pub struct Selection<E = SelectionError>(E);
 
-#[cfg(target_os = "linux")]
-type SelectionError = o3::buffer::storage::provided::native::raw::Index;
-#[cfg(target_os = "macos")]
-type SelectionError = <Backend as buffer::Selection<settings::Buffers>>::Error;
+type SelectionError = <Backend as admit::Native>::Selection;
 
-#[cfg(target_os = "linux")]
-impl Selection {
-    pub(crate) fn from_native(value: SelectionError) -> Self {
+impl<E> From<E> for Selection<E> {
+    fn from(value: E) -> Self {
         Self(value)
     }
 }
@@ -79,8 +73,6 @@ impl Proof {
                 Ok(()) => continue,
                 Err(stale) => stale.key(),
             };
-            // grant_one parked this exact key; try_receive invokes no callback
-            // and cannot mutate the permit store before its matching removal.
             let _ = store.take(permit, index, stale);
         }
     }

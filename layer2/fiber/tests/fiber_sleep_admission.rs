@@ -1,7 +1,8 @@
+use o3::base::num::Epoch;
 use std::{pin::pin, task::Poll, time::Duration};
 
 use dope::core::driver::{
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::{self, clock::Sample},
     settings::demands::slots::Slots,
 };

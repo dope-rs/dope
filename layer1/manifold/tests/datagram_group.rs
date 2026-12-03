@@ -1,4 +1,8 @@
 use dope_core::executor::{Build as _, session::Session};
+use {
+    dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
+    o3::base::num::Epoch,
+};
 pub mod common;
 
 use std::{cell::Cell, net, num::NonZero, time::Duration};
@@ -10,11 +14,8 @@ use common::{
     },
     scenario::Runtime,
 };
+use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts};
 use dope_core::executor::{drive, session};
-use dope_core::{
-    driver::route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
-    io,
-};
 use dope_manifold::network::datagram::{group::Plan, plan::Config, send::Outcome};
 use dope_test::{
     fibers,
@@ -39,6 +40,7 @@ fn routes_work_budget() {
         client.nonblock(true);
         upstream.nonblock(true);
         let received = Gate::new();
+        let errors = Cell::new(Vec::new());
         let sent = Gate::new();
         let dropped = Gate::new();
         let runtime = Runtime::quic::<64, 2048>();
@@ -64,6 +66,7 @@ fn routes_work_budget() {
                         client: client.local_addr().expect("client address"),
                         upstream: upstream.local_addr().expect("upstream address"),
                         received: received.clone(),
+                        errors: &errors,
                     },
                     group::Case::Forward,
                     sent.clone(),
@@ -82,15 +85,16 @@ fn routes_work_budget() {
                 let result = Session::run_for(scope, endpoint, Duration::from_secs(2), |app| {
                     let mut bytes = [0; 8];
                     for _ in 0..4 {
-                        let (length, source, left) = app
-                            .drive_on(
-                                Duration::from_secs(2),
-                                group::Read {
-                                    socket: &upstream,
-                                    bytes: &mut bytes,
-                                    credits,
-                                },
-                            )
+                        let result = app.drive_on(
+                            Duration::from_secs(2),
+                            group::Read {
+                                socket: &upstream,
+                                bytes: &mut bytes,
+                                credits,
+                            },
+                        );
+                        assert_eq!(errors.take(), []);
+                        let (length, source, left) = result
                             .expect("forward under bounded credits")
                             .expect("upstream receives");
                         assert_eq!(
@@ -102,15 +106,16 @@ fn routes_work_budget() {
                         upstream.send_to(&[3, 4], member).expect("reply burst");
                     }
                     for _ in 0..4 {
-                        let (length, source, left) = app
-                            .drive_on(
-                                Duration::from_secs(2),
-                                group::Read {
-                                    socket: &client,
-                                    bytes: &mut bytes,
-                                    credits,
-                                },
-                            )
+                        let result = app.drive_on(
+                            Duration::from_secs(2),
+                            group::Read {
+                                socket: &client,
+                                bytes: &mut bytes,
+                                credits,
+                            },
+                        );
+                        assert_eq!(errors.take(), []);
+                        let (length, source, left) = result
                             .expect("reply under bounded credits")
                             .expect("client receives");
                         assert_eq!(
@@ -118,13 +123,11 @@ fn routes_work_budget() {
                             (&[3, 4][..], front, credits.get())
                         );
                     }
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &sent, 8)
-                            .expect("send completions"),
-                        fibers::Wait::Reached,
-                    );
+                    let progress = fibers::TEST.try_wait(app, &sent, 8);
+                    assert_eq!(errors.take(), []);
+                    progress.expect("send completions");
                 });
+                assert_eq!(errors.take(), []);
                 assert!(result.is_ok(), "group quiescence");
             },
             |native| native.expect("native lifecycle"),
@@ -153,6 +156,7 @@ fn admission_keeps_owner() {
         client.nonblock(true);
         let pool = pool::Pool::try_new(2, 16).expect("two send owners");
         let received = Gate::new();
+        let errors = Cell::new(Vec::new());
         let sent = Gate::new();
         let dropped = Gate::new();
         let runtime = Runtime::quic::<64, 2048>();
@@ -174,6 +178,7 @@ fn admission_keeps_owner() {
                         client: client.local_addr().expect("client address"),
                         upstream: client.local_addr().expect("reply address"),
                         received: received.clone(),
+                        errors: &errors,
                     },
                     group::Case::Pooled {
                         pool: &pool,
@@ -190,25 +195,23 @@ fn admission_keeps_owner() {
                 client.send_to(&[1, 2], front).expect("request");
                 let result = Session::run_for(scope, endpoint, Duration::from_secs(2), |app| {
                     let mut bytes = [0; 8];
-                    let (length, source, _) = app
-                        .drive_on(
-                            Duration::from_secs(2),
-                            group::Read {
-                                socket: &client,
-                                bytes: &mut bytes,
-                                credits: NonZero::<usize>::MIN,
-                            },
-                        )
-                        .expect("pooled forwarding")
-                        .expect("client receives");
-                    assert_eq!((&bytes[..length], source), (&[9, 1, 2][..], outgoing));
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &sent, 1)
-                            .expect("pooled completion"),
-                        fibers::Wait::Reached,
+                    let result = app.drive_on(
+                        Duration::from_secs(2),
+                        group::Read {
+                            socket: &client,
+                            bytes: &mut bytes,
+                            credits: NonZero::<usize>::MIN,
+                        },
                     );
+                    assert_eq!(errors.take(), []);
+                    let (length, source, _) =
+                        result.expect("pooled forwarding").expect("client receives");
+                    assert_eq!((&bytes[..length], source), (&[9, 1, 2][..], outgoing));
+                    let progress = fibers::TEST.try_wait(app, &sent, 1);
+                    assert_eq!(errors.take(), []);
+                    progress.expect("pooled completion");
                 });
+                assert_eq!(errors.take(), []);
                 assert!(result.is_ok(), "group quiescence");
             },
             |native| native.expect("native lifecycle"),
@@ -223,6 +226,7 @@ fn reports_native_failure() {
     let client = udp::Socket::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("client socket");
     let pool = pool::Pool::try_new(1, 16).expect("send owner");
     let received = Gate::new();
+    let errors = Cell::new(Vec::new());
     let sent = Gate::new();
     let dropped = Gate::new();
     let outcomes = Cell::new(Vec::new());
@@ -249,6 +253,7 @@ fn reports_native_failure() {
                     client: client.local_addr().expect("client address"),
                     upstream,
                     received: received.clone(),
+                    errors: &errors,
                 },
                 group::Case::Failure {
                     pool: &pool,
@@ -262,13 +267,11 @@ fn reports_native_failure() {
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
             client.send_to(&[1], front).expect("request");
             let result = Session::run_for(scope, endpoint, Duration::from_secs(2), |app| {
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &sent, 2)
-                        .expect("native send failure"),
-                    fibers::Wait::Reached,
-                );
+                let progress = fibers::TEST.try_wait(app, &sent, 2);
+                assert_eq!(errors.take(), []);
+                progress.expect("native send failure");
             });
+            assert_eq!(errors.take(), []);
             assert!(result.is_ok(), "group quiescence");
         },
         |native| native.expect("native lifecycle"),
@@ -287,6 +290,7 @@ fn forced_finish_retains() {
         udp::Socket::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("upstream socket");
     let pool = pool::Pool::try_new(1, 16).expect("send owner");
     let received = Gate::new();
+    let errors = Cell::new(Vec::new());
     let sent = Gate::new();
     let dropped = Gate::new();
     let runtime = Runtime::quic::<64, 2048>();
@@ -312,6 +316,7 @@ fn forced_finish_retains() {
                     client: client.local_addr().expect("client address"),
                     upstream: upstream.local_addr().expect("upstream address"),
                     received: received.clone(),
+                    errors: &errors,
                 },
                 group::Case::Forced { pool: &pool },
                 sent.clone(),
@@ -322,13 +327,11 @@ fn forced_finish_retains() {
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
             client.send_to(&[1, 2], front).expect("request owner");
             let result = Session::run_for(scope, endpoint, Duration::ZERO, |app| {
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(app, &received, 1)
-                        .expect("forward admission"),
-                    fibers::Wait::Reached,
-                );
+                let progress = fibers::TEST.try_wait(app, &received, 1);
+                assert_eq!(errors.take(), []);
+                progress.expect("forward admission");
             });
+            assert_eq!(errors.take(), []);
             let error = result.err().expect("forced quiescence timeout");
             assert!(matches!(error,
                 session::Error::Quiesce { output: (), drive, disarm: None }
@@ -343,20 +346,17 @@ fn forced_finish_retains() {
     let mut sends = 0;
     for event in reports.events().expect("native reclamation") {
         match event {
-            io::Reclaimed::Recv { echo, result, flow } => {
+            Reclaimed::Recv { echo, result, flow } => {
                 assert_eq!(*result, Err(dope_core::Errno::CANCELED));
-                assert!(matches!(flow, io::event::batch::Flow::Last));
+                assert!(matches!(flow, Flow::Last));
                 receives.push(echo);
             }
-            io::Reclaimed::Send { result, .. } => {
+            Reclaimed::Send { result, .. } => {
                 assert_eq!(result.expect("retained packet send").into_raw(), 2);
                 sends += 1;
             }
             other => assert!(
-                matches!(
-                    other,
-                    io::Reclaimed::Recv { .. } | io::Reclaimed::Send { .. }
-                ),
+                matches!(other, Reclaimed::Recv { .. } | Reclaimed::Send { .. }),
                 "unexpected native reclamation: {other:?}"
             ),
         }

@@ -17,7 +17,6 @@ use dope_core::{
         socket::{
             install::Install,
             option::{self, Tuning},
-            pending,
         },
     },
 };
@@ -69,7 +68,7 @@ fn tracks_fixed_slots() {
                 match tuning {
                     Tuning::Applied(socket) => {
                         assert_eq!(socket.index(), index);
-                        Descriptor::close(socket, core.split().1);
+                        core.split().1.release(socket);
                         None
                     }
                     Tuning::Pending(pending) => Some(slot::raw::Vacant::new(place).insert(pending)),
@@ -111,12 +110,12 @@ fn tracks_fixed_slots() {
                 if let Some(pending) = pending {
                     assert_eq!(pending.fd().index(), index);
                     let done = done.take().expect("typed tuning completion");
-                    let (socket, outcome) = pending::Tuning::complete(pending, &done)
+                    let (socket, outcome) = option::Tuning::complete(pending, &done)
                         .ok()
                         .expect("matching batch authority");
                     assert_eq!(outcome, Ok(()));
                     assert_eq!(socket.index(), index);
-                    Descriptor::close(socket, core.split().1);
+                    core.split().1.release(socket);
                 }
             }
         },

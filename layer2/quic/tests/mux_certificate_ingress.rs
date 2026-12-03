@@ -1,11 +1,12 @@
 pub mod common;
 
 use common::{
-    peer, recovery,
+    retry::{BIND, ENDPOINT, Events},
+    peer::raw, recovery,
     suite::{
         openssl::{COMMANDS, Identity},
         peers::{
-            packet::{Error as PeerError, Session},
+            packet::{self, Session},
             tls::{Authentication, Kind},
         },
     },
@@ -21,7 +22,7 @@ use dope_quic::{
     runtime::{endpoint::server, receive},
 };
 use dope_test::harness::{
-    peer as native, peer::udp::Socket, scenario::TIMEOUT, support::file::Directory,
+    peer::{self, udp::Socket}, scenario::TIMEOUT, support::file::Directory,
 };
 use dope_tls::config::{self, Ext as _, ProviderExt as _};
 use rustls::{
@@ -35,8 +36,8 @@ use std::{env, fs, process::Command, sync::Arc, time::Duration};
 fn authenticate(kind: Kind, corrupt: bool) {
     let (client, server) = match kind {
         Kind::Raw => {
-            let (server, remote) = peer::raw(0x60).expect("server identity");
-            let (client, local) = peer::raw(0x61).expect("client identity");
+            let (server, remote) = raw(0x60).expect("server identity");
+            let (client, local) = raw(0x61).expect("client identity");
             (
                 client.mutual(remote).expect("mutual client configuration"),
                 server
@@ -104,20 +105,20 @@ fn authenticate(kind: Kind, corrupt: bool) {
     let initial = peer.initial().expect("client Initial");
     let options = Options::try_from(params).expect("fixture options");
     let plan = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         server,
         options,
-        common::retry::ENDPOINT,
+        ENDPOINT,
     )
     .expect("native certificate server");
     let settings =
-        common::retry::Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
-    let socket = Socket::bind(common::retry::BIND).expect("certificate peer socket");
+        Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
+    let socket = Socket::bind(BIND).expect("certificate peer socket");
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    generation
+    runtime
         .run(
             (),
             (),
@@ -144,14 +145,14 @@ fn authenticate(kind: Kind, corrupt: bool) {
                 let finish = loop {
                     let mut buffer = [0; 2048];
                     let finished = match socket.recv_from(&mut buffer) {
-                        Err(native::Error::Syscall(error)) if error.is_block() => None,
+                        Err(peer::Error::Syscall(error)) if error.is_block() => None,
                         result => {
                             let (len, from) = result.expect("native server handshake output");
                             assert_eq!(from, remote);
                             let _ = peer.receive(&mut buffer[..len], &socket, remote, None)
                                 .expect("independent peer receives server flight");
                             match peer.finish(corrupt.then_some(kind.oid())) {
-                                Err(PeerError::NotDone) => None,
+                                Err(packet::Error::NotDone) => None,
                                 result => Some(result.expect("client certificate flight")),
                             }
                         }
@@ -239,7 +240,7 @@ fn raw_certificate_rejected() {
 }
 
 #[test]
-fn x509_certificate_rejected() {
+fn rejects_x509_certificate() {
     authenticate(Kind::X509, true);
 }
 
@@ -250,7 +251,7 @@ fn x509_client_accepted() {
 
 #[test]
 fn schedules_initial_close() {
-    let (signing, key) = peer::raw(0x60).expect("server identity");
+    let (signing, key) = raw(0x60).expect("server identity");
     let mut server = signing.server().expect("server TLS configuration");
     server.alpn_protocols = vec![b"h3".to_vec()];
     let mut client = config::raw::Identity::client(key).expect("pinned server configuration");
@@ -259,20 +260,20 @@ fn schedules_initial_close() {
     let mut peer = Session::try_new(client, options.params()).expect("ALPN client");
     let initial = peer.initial().expect("ALPN Initial");
     let plan = server::Plan::<0, receive::Copied>::new(
-        common::retry::BIND,
+        BIND,
         server,
         options,
-        common::retry::ENDPOINT,
+        ENDPOINT,
     )
     .expect("native ALPN server");
     let settings =
-        common::retry::Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
-    let socket = Socket::bind(common::retry::BIND).expect("ALPN peer socket");
+        Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
+    let socket = Socket::bind(BIND).expect("ALPN peer socket");
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(source, settings);
+    let runtime = recovery::executor(source, settings);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    generation
+    runtime
         .run(
             (),
             (),
@@ -299,7 +300,7 @@ fn schedules_initial_close() {
                     loop {
                         let mut buffer = [0; 2048];
                         let received = match socket.recv_from(&mut buffer) {
-                            Err(native::Error::Syscall(error)) if error.is_block() => None,
+                            Err(peer::Error::Syscall(error)) if error.is_block() => None,
                             result => {
                                 let (len, from) = result.expect("native Initial close output");
                                 assert_eq!(from, remote);
@@ -314,7 +315,7 @@ fn schedules_initial_close() {
                             }
                         };
                         let mut turn = app.turn(()).expect("native ALPN turn");
-                        if let Some((_endpoint, step)) = turn.step() {
+                        if let Some((_ep, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "ALPN close deadline");
                         }
                         if received.is_some() {

@@ -1,6 +1,7 @@
+use o3::base::num::Epoch;
 use dope::core::driver::schedule::clock::Sample;
-use dope_test::reclaim::Events;
 use dope::core::executor::Build as _;
+use dope_test::reclaim::Events;
 use o3::{base::cell::region, depot::capacity::Count};
 pub mod common;
 
@@ -8,19 +9,22 @@ use std::{num::NonZero, pin, time::Instant};
 
 use common::{
     runtime::profile,
-    storage::policies::{self, owner::{Stamp, Tasks}},
+    storage::policies::{
+        self,
+        owner::{Stamp, Tasks},
+    },
 };
 use dope::core::driver::{
-    settings::Config,
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::ready::task::owner::{Capacity, Owner, Scope},
+    settings::Config,
 };
 use dope::core::executor::task::{
     Ready,
     context::wake::RootWaker,
     storage::{
-        fixed::schedule::{Storage, result::Selection},
-        scope,
+        self,
+        fixed::schedule::{Pool, result::Selection},
     },
 };
 
@@ -35,9 +39,7 @@ fn exact_moves_to_back() {
             &mut reports,
             |(), _, core| {
                 let (_, context, schedule) = core.split();
-                let turn = schedule.begin_at(Sample::new(
-                    Instant::now(),
-                ));
+                let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
                 let view = driver.driver_ref();
                 let root = view
@@ -48,7 +50,7 @@ fn exact_moves_to_back() {
                             .dispatch(),
                     )
                     .expect("ready slot");
-                let plane = Storage::<'_, Ready<()>, (), u8, Tasks>::try_owned(
+                let plane = Pool::<'_, Ready<()>, (), u8, Tasks>::try_owned(
                     Count::new(4),
                     Capacity::new(NonZero::new(3).expect("owner count")),
                 )
@@ -57,7 +59,7 @@ fn exact_moves_to_back() {
                 let owners = [0, 1, 2]
                     .map(|lane| Owner::from(Stamp::try_new(lane, 0).expect("owner identity")));
                 region::Token::scope_pinned(plane.as_mut(), |token, source| {
-                    let mut plane = scope::Scope::new(source, token);
+                    let mut plane = storage::Scope::new(source, token);
                     for owner in owners {
                         plane
                             .as_ref()

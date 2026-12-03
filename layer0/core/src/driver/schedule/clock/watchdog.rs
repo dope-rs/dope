@@ -1,11 +1,16 @@
+use dope_sys::io::reactor::event::Report;
 use std::mem;
 
-use dope_sys::thread::{Thread, timer};
+use dope_sys::{
+    engine::shutdown::Cause,
+    kernel::Fatal,
+    thread::{Thread, timer},
+};
 use o3::base::time::Positive;
 
 use crate::{
-    Backend, driver,
-    driver::life::{finish, recovery},
+    Backend, Fault, Reported, driver,
+    driver::{life::finish, result::poll},
 };
 
 /// Worker-local kernel deadline branded by its owning driver generation.
@@ -29,7 +34,7 @@ where
 
     pub fn refresh(&self) {
         if let Err(cause) = self.inner.try_refresh() {
-            recovery::terminate(recovery::Cause::TimerRefresh(cause));
+            Fatal::Retirement(&Cause::<Fault, poll::Cause>::TimerRefresh(cause)).terminate();
         }
     }
 
@@ -37,7 +42,7 @@ where
     /// Failure retains this timer; it may remain armed until dropped.
     pub fn try_disarm(
         &mut self,
-        proof: &mut finish::Finish<'_, 'd, impl crate::io::Report>,
+        proof: &mut finish::Finish<'_, 'd, impl Report<Event = Reported>>,
     ) -> Result<(), crate::Errno> {
         self.driver = proof.brand();
         self.inner.try_disarm()

@@ -23,27 +23,18 @@ impl hash::Hash for Token {
 }
 
 impl Token {
-    pub(in crate::driver) const fn from_flight(
+    pub(crate) const fn from_flight(
         epoch: route::Epoch,
         slot: indices::SlotIndex,
         kind: kind::Code,
         route: route::Route,
-    ) -> Self {
-        Self::pack(route, kind.raw(), slot, epoch)
-    }
-
-    const fn pack(
-        route: route::Route,
-        kind: u8,
-        slot: indices::SlotIndex,
-        epoch: route::Epoch,
     ) -> Self {
         let (epoch, thread) = epoch.into_parts();
         Self {
             epoch,
             thread,
             meta: ((route.raw() as u64) << route::SHIFT)
-                | ((kind as u64) << route::KIND_SHIFT)
+                | ((kind.raw() as u64) << route::KIND_SHIFT)
                 | slot.raw() as u64,
         }
     }
@@ -90,16 +81,16 @@ impl Token {
         Tag: route::Select<C>,
         C: kind::Class,
     {
-        Self::pack(Tag::ROUTE, C::CODE.raw(), parts.slot(), parts.epoch())
+        Self::from_flight(parts.epoch(), parts.slot(), C::CODE, Tag::ROUTE)
     }
 
     #[doc(hidden)]
     pub const fn from_parts<Tag: route::Tag>(parts: table::Parts<Tag>) -> Self {
-        Self::pack(
-            Tag::ROUTE,
-            <Tag::Class as kind::Class>::CODE.raw(),
-            parts.slot(),
+        Self::from_flight(
             parts.epoch(),
+            parts.slot(),
+            <Tag::Class as kind::Class>::CODE,
+            Tag::ROUTE,
         )
     }
 }

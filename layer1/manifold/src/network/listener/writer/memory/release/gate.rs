@@ -1,7 +1,7 @@
 use std::marker;
 
 use super::{Claim, Lease};
-use crate::network::connection::pool as connections;
+use crate::network::conn::pool as connections;
 use dope_core::driver::{
     self,
     route::{Identity, table},
@@ -26,7 +26,7 @@ pub(in crate::network::listener) struct Gate<'d, T, ID: Identity> {
     store: recycle::Store<T>,
     owner: driver::Reference<'d>,
     index: marker::PhantomData<
-        fn(connections::raw::Physical<'d, ID>) -> connections::raw::Physical<'d, ID>,
+        fn(connections::Physical<'d, ID>) -> connections::Physical<'d, ID>,
     >,
 }
 
@@ -51,9 +51,9 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
 
     pub(in crate::network::listener) fn member(
         &self,
-        lane: connections::raw::Physical<'d, ID>,
+        lane: connections::Physical<'d, ID>,
     ) -> Option<(
-        connections::raw::Physical<'d, ID>,
+        connections::Physical<'d, ID>,
         &StagedNode<ready::Retained<'d>, (), Lease<T>>,
     )> {
         Some((lane, self.permits.get(lane.lane().index().get() as usize)?))
@@ -64,7 +64,7 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
     pub(in crate::network::listener) unsafe fn claim(
         &self,
         (lane, node): (
-            connections::raw::Physical<'d, ID>,
+            connections::Physical<'d, ID>,
             &StagedNode<ready::Retained<'d>, (), Lease<T>>,
         ),
         target: ready::Target<'d>,
@@ -111,7 +111,7 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
     pub(in crate::network::listener) unsafe fn cancel(
         &self,
         (lane, node): (
-            connections::raw::Physical<'d, ID>,
+            connections::Physical<'d, ID>,
             &StagedNode<ready::Retained<'d>, (), Lease<T>>,
         ),
         target: ready::Target<'d>,

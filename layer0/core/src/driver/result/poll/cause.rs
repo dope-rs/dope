@@ -1,11 +1,16 @@
-use std::time;
+use std::{mem, time};
 
-use dope_sys::ring::enter;
+use dope_sys::{
+    io::reactor::ready,
+    ring::enter,
+    table::{change, change::Filter},
+};
 
 use crate::driver::{
-    life::native::create::Kernel,
-    result,
-    result::poll::{Filter, Missing, Operation},
+    result::{
+        self, Kernel,
+        poll::{Missing, Operation},
+    },
     route::indices,
 };
 
@@ -63,3 +68,61 @@ where
         }
     }
 }
+
+impl From<ready::Cause> for Cause {
+    fn from(cause: ready::Cause) -> Self {
+        match cause {
+            ready::Cause::Timeout(span) => Self::Timeout { requested: span },
+            ready::Cause::Wait(errno) => Self::System {
+                operation: Operation::Wait,
+                fault: errno,
+            },
+            ready::Cause::Changes(errno) => Self::System {
+                operation: Operation::Changes,
+                fault: errno,
+            },
+        }
+    }
+}
+
+impl ready::Failure for Cause {
+    type Index = indices::SlotIndex;
+    type Missing = Missing;
+    type Operation = Operation;
+
+    fn revoke(fd: usize, filter: Filter, errno: dope_sys::Errno) -> Self {
+        Self::Revoke {
+            descriptor: fd,
+            filter,
+            errno,
+        }
+    }
+
+    fn backing(error: change::Index<Self::Index>) -> Self {
+        let (index, filter) = error.into_parts();
+        Self::Backing {
+            operation: Operation::Changes,
+            index,
+            filter,
+        }
+    }
+
+    fn missing(op: Operation, cause: Missing) -> Self {
+        Self::Missing {
+            operation: op,
+            cause,
+        }
+    }
+
+    fn system(op: Operation, errno: dope_sys::Errno) -> Self {
+        Self::System {
+            operation: op,
+            fault: errno,
+        }
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<Cause>() == 3 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Result<(), Cause>>() == mem::size_of::<Cause>());
+};

@@ -1,46 +1,49 @@
+use crate::network::conn::slot::types::Readiness;
 use crate::network::wire::receive::reserve::Kind as _;
-use std::pin;
+use dope_core::dope_sys::io::reactor::event::{Report, kind};
+use std::{ops::ControlFlow, pin};
 
 use dope_core::{
     Errno,
     driver::{
-        self,
-        route::{self, Identity, kind},
+        life,
+        route::{self, Identity},
         schedule,
     },
-    io::{event::Entry, transfer::Len},
+    io::transfer::Len,
 };
 
 use crate::{
     app::env,
     network::{
-        connection::{
+        conn::{
             egress::credit,
             event::SendOutcome,
-            pool::{self, send::raw},
+            pool::{self, send},
             slot::types,
         },
         listener::{
             self, conn, handler,
             writer::{self, phase},
         },
-        wire::send,
+        wire::{receive, send::Availability},
     },
 };
 
 pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, E>(
     listener: pin::Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
-    done: Entry<'d, kind::Send, Result<Len, Errno>, impl route::Selection>,
+    token: route::Erased<'d, kind::Send, impl route::Selection>,
+    result: Result<Len, Errno>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     let mut this = listener.project();
-    let writer::Owner {
+    let listener::Owner {
         pool,
-        deadlines,
+        deadlines: timers,
         writes,
     } = this.owner;
     let mut app = this.app;
@@ -52,7 +55,6 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
         runtime,
         pending,
     } = &mut **pool;
-    let (token, result) = done.into_parts();
     let key = match keys.parse(token) {
         Ok(parsed) => parsed.connection(),
         Err(_) => return,
@@ -64,9 +66,9 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
     let (output, queue) = egress.lanes.bind_mut(key);
     let close = {
         let (outcome, space) = {
-            let connection = &mut **resident.get_mut();
-            let control = &mut connection.control;
-            let Some(active) = control.engine.operations.sending.active.occupied() else {
+            let conn = &mut **resident.get_mut();
+            let control = &mut conn.control;
+            let Some(active) = control.engine.active.occupied() else {
                 return;
             };
             if !active.get().matches(token) {
@@ -77,7 +79,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
             // SAFETY: this resident still owns the exact slot just taken, with
             // no intervening action that can install another native flight.
             unsafe {
-                raw::complete_send(
+                send::raw::complete(
                     control,
                     flights,
                     &mut output.send.descriptor,
@@ -95,9 +97,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
             let mut cursor = Some(head);
             let (native, _) = driver.context().regions_mut();
             let account = credit::Lane::new(queue).account();
-            while let Some(body) =
-                queue.acknowledged_front(account, &mut cursor, &mut bytes, native)
-            {
+            while let Some(body) = queue.acknowledge(account, &mut cursor, &mut bytes, native) {
                 writer::release_payload(
                     app.as_mut(),
                     key,
@@ -110,23 +110,23 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
         pending
             .bound(key)
             .wait_send(resident.get().send_status().is_waiting());
-        crate::network::wire::receive::Reserve::<A::Wire>::release::<ID>(space, runtime);
-        if space == send::Availability::Released {
+        receive::Reserve::<A::Wire>::release::<ID>(space, runtime);
+        if space == Availability::Released {
             pending.release_send();
         }
         'complete: {
             let unheld = 'observe: {
                 'advance: {
-                    let types::Connection {
+                    let types::Entry {
                         control: source,
                         state,
                     } = &mut **resident.get_mut();
                     let conn::State {
-                        conn: app_state,
+                        conn: app_conn,
                         admission: _,
                     } = state;
                     let mut scope = conn::Ctx {
-                        schedule: source.has_owner().then_some(&mut *deadlines),
+                        schedule: source.io().has_owner().then_some(&mut *timers),
                         source,
                         state: &mut *output,
                         writes: &mut *writes,
@@ -135,7 +135,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                         queue,
                         work: turn.reborrow().app(),
                     };
-                    let (disposition, body) = 'retire: {
+                    let (kind, body) = 'retire: {
                         let failure = match outcome {
                             SendOutcome::Pending => return,
                             SendOutcome::Direct { consumed } => {
@@ -148,20 +148,26 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                                     }
                                     Some(handler::Disposition::Closed) => None,
                                     None => {
-                                        scope.cancel_send();
+                                        if let Some(timer) = scope.schedule.as_deref_mut() {
+                                            timer.cancel_send(scope.source);
+                                        };
                                         break 'advance;
                                     }
                                 }
                             }
                             SendOutcome::Queued | SendOutcome::WriteShutdown => {
-                                scope.cancel_send();
+                                if let Some(timer) = scope.schedule.as_deref_mut() {
+                                    timer.cancel_send(scope.source);
+                                };
                                 if A::NOTIFY {
-                                    A::send(app.as_mut(), app_state, scope, driver.context());
+                                    A::send(app.as_mut(), app_conn, scope, driver.context());
                                 }
                                 break 'advance;
                             }
                             SendOutcome::Terminal => {
-                                scope.cancel_send();
+                                if let Some(timer) = scope.schedule.as_deref_mut() {
+                                    timer.cancel_send(scope.source);
+                                };
                                 phase::commit_end(app.as_mut(), scope, driver.context());
                                 break 'observe None;
                             }
@@ -183,25 +189,25 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                     if let Some(schedule) = scope.schedule.as_deref_mut() {
                         schedule.cancel_send(scope.source);
                     }
-                    writer::release(app.as_mut(), key, body, disposition);
-                    if disposition == handler::Disposition::Closed {
+                    writer::release(app.as_mut(), key, body, kind);
+                    if kind == handler::Disposition::Closed {
                         break 'complete true;
                     }
                     if A::NOTIFY {
-                        A::send(app.as_mut(), app_state, scope, driver.context());
+                        A::send(app.as_mut(), app_conn, scope, driver.context());
                     }
                     break 'observe None;
                 }
-                let types::Connection {
+                let types::Entry {
                     control: source,
                     state,
                 } = &mut **resident.get_mut();
                 let conn::State {
-                    conn: app_state,
+                    conn: app_conn,
                     admission: _,
                 } = state;
                 let scope = conn::Ctx {
-                    schedule: source.has_owner().then_some(&mut *deadlines),
+                    schedule: source.io().has_owner().then_some(&mut *timers),
                     source,
                     state: &mut *output,
                     writes: &mut *writes,
@@ -212,7 +218,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                 };
                 phase::advance(
                     app.as_mut(),
-                    app_state,
+                    app_conn,
                     scope,
                     &egress.flights,
                     phase::Wake::Io,
@@ -227,18 +233,18 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                 queue,
                 pending.bound(key),
                 unheld,
-            )
+            ) == Readiness::Due
         }
     };
     if close {
-        writer::finish::<false, ID, A>(
+        let _ = writer::finish::<false, ID, A>(
             resident,
             recv,
-            std::ops::ControlFlow::Break(true),
+            ControlFlow::Break(true),
             false,
             app,
             this.accept.as_mut(),
-            deadlines,
+            timers,
             writes,
             flights,
             output,

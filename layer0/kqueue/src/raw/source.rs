@@ -2,14 +2,14 @@ use std::{convert::Infallible, mem, net, slice};
 
 use dope_sys::io::socket::msg::source;
 
-use crate::Kqueue;
+use crate::Backend;
 
 /// One initialized Darwin packet-info control message, prepared once per source.
 #[derive(Clone, Copy, Debug)]
 #[repr(align(4))]
 pub struct Control([u8; 32]);
 
-impl source::Source for Kqueue {
+impl source::Source for Backend {
     type Control = Control;
     type Combined = Control;
 

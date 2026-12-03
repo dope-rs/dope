@@ -1,8 +1,9 @@
-use std::{marker, mem};
+use std::{marker, mem::size_of};
 
+use o3::mem::{self, Lease, Return, lease};
 use state::lanes;
 
-use crate::driver::schedule::state;
+use crate::driver::schedule::{Domain, state};
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -16,9 +17,7 @@ pub struct Permit<'turn, 'd> {
 }
 
 impl<'turn, 'd> Work<'turn, 'd> {
-    pub fn lease(
-        self,
-    ) -> Option<o3::mem::Lease<impl o3::mem::Return<Item = ()> + 'turn, o3::mem::lease::Open>> {
+    pub fn lease(self) -> Option<Lease<impl Return<Item = ()> + 'turn, lease::Open>> {
         self.state.lanes.maint.open()
     }
 
@@ -34,10 +33,7 @@ impl<'turn, 'd> Work<'turn, 'd> {
     #[must_use]
     pub fn share<const N: usize>(self) -> impl Sized + 'turn {
         let ledger = &self.state.lanes.maint;
-        o3::mem::raw::Shared::<lanes::Domain<'d>>::reserve_up(
-            ledger,
-            lanes::share::<N>(ledger.remaining(), 0),
-        )
+        mem::raw::Shared::<Domain<'d>>::reserve_up(ledger, lanes::share::<N>(ledger.remaining(), 0))
     }
 }
 
@@ -50,7 +46,7 @@ impl<'turn, 'd> Permit<'turn, 'd> {
 }
 
 const _: () = {
-    let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<Work<'static, 'static>>() == word);
-    assert!(mem::size_of::<Permit<'static, 'static>>() == 0);
+    let word = size_of::<usize>();
+    assert!(size_of::<Work<'static, 'static>>() == word);
+    assert!(size_of::<Permit<'static, 'static>>() == 0);
 };

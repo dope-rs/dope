@@ -31,7 +31,7 @@ use dope_sys::{
     memory::buffer,
     table,
     table::permit,
-    thread::{self, Thread, affinity},
+    thread::{Thread, affinity},
 };
 use o3::{base::num::bounded, buffer::bytes::bounded::MAX, depot};
 
@@ -39,7 +39,7 @@ use crate::{
     file::Options,
     output::{Data, Pending, Retry, State},
     reactor::{
-        Engine, Poll, Trace, input,
+        Poll, Trace, input,
         input::{Arm, Slot},
     },
     sockets::Handle,
@@ -60,9 +60,16 @@ mod system;
 mod store;
 
 #[derive(Debug)]
-pub struct Kqueue;
+pub struct Backend;
 
-impl Kqueue {
+/// Failure to query one socket's listening state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listening {
+    Native(Errno),
+    Length { actual: libc::socklen_t },
+}
+
+impl Backend {
     pub fn peer_uid(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
         let mut uid = 0;
         let mut gid = 0;
@@ -74,7 +81,7 @@ impl Kqueue {
     }
 
     pub fn try_crc32() -> Result<bool, Errno> {
-        if let Some(enabled) = thread::raw::crc32() {
+        if let Some(enabled) = Self::crc32() {
             return Ok(enabled);
         }
         let mut failure = None;
@@ -93,7 +100,7 @@ impl Kqueue {
             };
             if result == -1 {
                 // SAFETY: the failed query's positive errno is unchanged on this thread.
-                let error = unsafe { kernel::raw::Code::last::<Kqueue>() }.into();
+                let error = unsafe { kernel::raw::Code::last::<Backend>() }.into();
                 failure.get_or_insert(error);
             } else if len == mem::size_of_val(&enabled) && enabled != 0 {
                 return Ok(true);
@@ -125,7 +132,7 @@ impl Kqueue {
     }
 }
 
-impl accept::Source for Kqueue {
+impl accept::Source for Backend {
     type Failure<F: From<Errno>> = F;
 
     const MAX_IN_FLIGHT: num::NonZero<usize> = num::NonZero::<usize>::MIN;
@@ -139,25 +146,21 @@ impl accept::Source for Kqueue {
     }
 }
 
-impl<L: Copy + Eq> buffer::Selection<L> for Kqueue {
-    type Error = convert::Infallible;
-}
-
-impl<C: ready::Driver> engine::Source<C> for Kqueue {
+impl<C: ready::Driver> engine::Source<C> for Backend {
     type Backend = reactor::Engine<C>;
     type Closing = convert::Infallible;
 }
 
-impl<C, P: Copy, R: Copy> engine::Storage<C, P, R> for Kqueue {
+impl<C, L, P: Copy, R: Copy> engine::Storage<C, L, P, R> for Backend {
     type Cleanup = convert::Infallible;
     type Release = convert::Infallible;
 }
 
-impl engine::Removal for Kqueue {
+impl engine::Removal for Backend {
     type Slot = convert::Infallible;
 }
 
-impl route::Source for Kqueue {
+impl route::Source for Backend {
     type Storage = [u8; 0];
     type Install<'a> = convert::Infallible;
     type Ready = convert::Infallible;
@@ -177,7 +180,7 @@ impl route::Source for Kqueue {
     }
 }
 
-impl gso::Source for Kqueue {
+impl gso::Source for Backend {
     type Mode = convert::Infallible;
 
     const LIMITS: Option<(
@@ -186,21 +189,21 @@ impl gso::Source for Kqueue {
     )> = None;
 }
 
-impl<T: Copy + Eq, S: Copy + Eq, F: Copy + Eq> Observe<T, S, F> for Kqueue {
+impl<T: Copy + Eq, S: Copy + Eq, F: Copy + Eq> Observe<T, S, F> for Backend {
     type Observation = Trace<T, S, F>;
 }
 
-impl complete::Source for Kqueue {
+impl complete::Source for Backend {
     type Queue<E: complete::Event, C: depot::raw::Count> = done::Queue<E, C>;
 }
 
-impl kernel::Source for Kqueue {
+impl kernel::Source for Backend {
     type Code = convert::Infallible;
     type Failure<S: Copy + Eq> = kernel::Diagnostic<S>;
     type Returned = convert::Infallible;
 }
 
-impl Thread for Kqueue {
+impl Thread for Backend {
     type Timer = convert::Infallible;
     type Receiver = signal::raw::Receiver;
     type Cpus = iter::Empty<affinity::raw::Cpu>;
@@ -219,14 +222,14 @@ impl Thread for Kqueue {
     }
 }
 
-impl errno::Source for Kqueue {
+impl errno::Source for Backend {
     fn clear() {
         // SAFETY: this native TLS cell is written synchronously on its owning thread.
         unsafe { libc::__error().write(0) };
     }
 }
 
-impl pipe::Pipe for Kqueue {
+impl pipe::Pipe for Backend {
     fn open() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
         let mut fds = [0; 2];
         // SAFETY: `fds` is writable storage for exactly two descriptors.
@@ -253,33 +256,31 @@ impl pipe::Pipe for Kqueue {
     }
 }
 
-pub mod watch;
-
-impl File for Kqueue {
+impl File for Backend {
     type Options = Options;
     type Metadata = raw::Metadata;
     type Request<'a> = file::Request<'a>;
 }
 
-impl permit::Source for Kqueue {
+impl permit::Source for Backend {
     type Queue<K: permit::raw::Key, I: depot::raw::Compact> = Queue<K, I>;
 }
 
-impl buffer::Source for Kqueue {
+impl buffer::Source for Backend {
     type Pool<L: memory::raw::Layout> = Pool<L>;
 }
 
-impl table::Source for Kqueue {
+impl table::Source for Backend {
     type Files<S: table::raw::Slots> = Files<S>;
 }
 
-impl socket::Socket for Kqueue {
+impl socket::Socket for Backend {
     const MAX_IOVECS: usize = libc::IOV_MAX as usize;
     type Error = socket::Failure;
 
     fn socket(domain: libc::c_int, kind: libc::c_int) -> Result<OwnedFd, Self::Error> {
         let file = Self::try_open::<Self::Error>(domain, kind, 0)?;
-        Kqueue::cloexec(file.as_fd()).map_err(Self::Error::from)?;
+        Backend::cloexec(file.as_fd()).map_err(Self::Error::from)?;
         Ok(file)
     }
 
@@ -290,18 +291,20 @@ impl socket::Socket for Kqueue {
             (left.as_fd(), record::End::Left),
             (right.as_fd(), record::End::Right),
         ] {
-            Kqueue::cloexec(file).map_err(|error| record::Error::Cloexec { end, error })?;
-            Kqueue::nosigpipe(file).map_err(|error| record::Error::Sigpipe { end, error })?;
+            Backend::cloexec(file).map_err(|error| record::Error::Cloexec { end, error })?;
+            Backend::nosigpipe(file).map_err(|error| record::Error::Sigpipe { end, error })?;
         }
         Ok((left, right))
     }
 }
 
-impl option::Source for Kqueue {
+impl option::Source for Backend {
+    type Listening = Listening;
+
     const KEEP_IDLE: libc::c_int = libc::TCP_KEEPALIVE;
 
     /// Darwin's listening-state query requires a TCP socket.
-    fn is_listening(file: BorrowedFd<'_>) -> Result<bool, socket::ListeningError> {
+    fn is_listening(file: BorrowedFd<'_>) -> Result<bool, Self::Listening> {
         const LISTEN: u8 = 1;
         // SAFETY: the native record contains only integers and padding.
         let mut info: libc::tcp_connection_info = unsafe { mem::zeroed() };
@@ -319,15 +322,15 @@ impl option::Source for Kqueue {
         };
         // SAFETY: getsockopt returns zero or -1; errno is captured immediately.
         unsafe { kernel::raw::Status::new(raw).try_zero::<Self, Errno>() }
-            .map_err(socket::ListeningError::Native)?;
+            .map_err(Listening::Native)?;
         if len == 0 || len > capacity {
-            return Err(socket::ListeningError::Length { actual: len });
+            return Err(Listening::Length { actual: len });
         }
         Ok(info.tcpi_state == LISTEN)
     }
 }
 
-impl addr::Source for Kqueue {
+impl addr::Source for Backend {
     const UNIX_TERMINATED: bool = true;
     const UNIX_ABSTRACT: bool = false;
 
@@ -336,7 +339,7 @@ impl addr::Source for Kqueue {
     }
 }
 
-impl socket::Prepare for Kqueue {
+impl socket::Prepare for Backend {
     type Handle = Handle;
     type Fast = convert::Infallible;
 
@@ -368,7 +371,7 @@ impl socket::Prepare for Kqueue {
     }
 }
 
-impl ready::Source for Kqueue {
+impl ready::Source for Backend {
     const LANES: num::NonZero<u8> = num::NonZero::<u8>::MIN.saturating_add(3);
 
     type State<C: Context> = reactor::State<C>;
@@ -376,7 +379,7 @@ impl ready::Source for Kqueue {
         Poll<S, F, { Self::LANES.get() }>;
 }
 
-impl retry::Source for Kqueue {
+impl retry::Source for Backend {
     type State<E: retry::Entry> = State<E>;
     type Send<C: retry::Context> = Data<C>;
     type Pending<C: retry::Context> = Pending<C>;
@@ -395,7 +398,7 @@ impl retry::Source for Kqueue {
         Self::State<Self::Pending<C>>: 'a;
 }
 
-impl read::Source for Kqueue {
+impl read::Source for Backend {
     type Registry<C: read::Context> = Registry<C>;
     type Entry<C: read::Context> = Slot<C>;
     type Arm<'a, C, E, P>
@@ -433,7 +436,7 @@ impl read::Source for Kqueue {
         Self::Pool<L>: 'a;
 }
 
-impl<C: request::Context> request::Source<C> for Kqueue {
+impl<C: request::Context> request::Source<C> for Backend {
     type Target = C::Target;
 
     fn target(slot: C::Target) -> C::Target {
@@ -441,11 +444,13 @@ impl<C: request::Context> request::Source<C> for Kqueue {
     }
 }
 
-impl entry::Source for Kqueue {
+impl entry::Source for Backend {
     type Event<C: entry::Context, B: dope_sys::Buffer> = reactor::Event<C, B>;
 }
 
-impl admit::Native for Kqueue {
+impl admit::Native for Backend {
+    type Selection = convert::Infallible;
+    type Permit = convert::Infallible;
     type Error<F> = F;
 }
 

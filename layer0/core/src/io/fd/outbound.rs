@@ -6,7 +6,7 @@ use o3::depot::arena::slab::Vacancy;
 use crate::{
     driver,
     driver::route::{self, table},
-    io::fd::handles,
+    io::fd::{domain, handles},
 };
 
 /// Exact reason a driver-local outbound descriptor range was not reserved.
@@ -26,9 +26,8 @@ pub struct Reserved<'d, B: route::Tag> {
 
 impl<B: route::Tag> Drop for Reserved<'_, B> {
     fn drop(&mut self) {
-        self.driver
-            .descriptors()
-            .retire_route(route::Id::for_tag::<B>());
+        domain::Outbound::from(self.driver.descriptors().domain())
+            .retire(route::Id::for_tag::<B>());
     }
 }
 

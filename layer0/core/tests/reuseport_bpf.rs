@@ -1,3 +1,4 @@
+use o3::base::num::Epoch;
 use std::{
     cell::Cell,
     env::consts,
@@ -9,7 +10,7 @@ use std::{
 use dope_core::{
     driver::{
         retained::flight,
-        route::{Epoch, KeyTag, indices::SlotIndex, kind},
+        route::{KeyTag, Tag, indices::SlotIndex, kind},
         settings::FileSlots,
     },
     executor::{Build as _, session::Session},
@@ -19,12 +20,18 @@ use dope_sys::io::socket::route::{
     Plan, count,
     selector::{Bootstrap, PrefixPlan},
 };
-use dope_test::alloc::Tracker;
+use dope_test::{
+    alloc::Tracker,
+    reclaim::{Matches as _, Reports},
+};
 
 pub mod common;
-use common::rt::{
-    self,
-    route::{Packet, Received, SELECTOR, Window},
+use common::{
+    contract::reclaim::Canceled,
+    rt::{
+        self,
+        route::{Packet, Received, SELECTOR, Window},
+    },
 };
 
 #[global_allocator]
@@ -40,11 +47,12 @@ fn routes_packets() {
             retire,
         );
         let config = rt::quic::<4, 512>().with_files(FileSlots::fixed::<0, 4>());
+        let mut reports = Reports::new(config, [<KeyTag<7> as Tag>::ROUTE]);
         ().run(
             config,
             (),
             input,
-            &mut (),
+            &mut reports,
             |(addr, entries, packets, retire), _, core| {
                 let (_, context, _) = core.split();
                 let slots = context
@@ -61,7 +69,7 @@ fn routes_packets() {
                         Install::adopt_routed(context.context(), lease).expect("routed adoption");
                     assert_eq!(local, addr);
                     if retire && index == count::Index::ZERO {
-                        Descriptor::close(Descriptor::from(socket), context);
+                        context.release(Descriptor::from(socket));
                         continue;
                     }
                     let target = context
@@ -146,6 +154,9 @@ fn routes_packets() {
             },
             |native| native.expect("routed retirement"),
         );
+        for event in reports.events().expect("valid reclamation") {
+            assert!(Canceled.matches(event), "{event:?}");
+        }
     };
     let count = count::Count::try_from(2).expect("route count");
     let prefix = PrefixPlan::fixed::<31, 0xc0, 0x14, 0x16>();

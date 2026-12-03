@@ -1,6 +1,8 @@
+use dope_sys::{engine::Pending as _, io::reactor::event};
+use o3::base::num::Epoch;
 use std::{ops::ControlFlow, time};
 
-use crate::driver::{self, result::poll, route, route::indices, schedule::ready};
+use crate::driver::{self, result::poll, route::indices, schedule::ready};
 use drive::{clock, clock::Time as _, turn};
 use turn::{routes, scope};
 
@@ -11,7 +13,7 @@ enum Attempt<R, O> {
     Cancel(R, drive::Error),
 }
 
-pub(crate) fn run_boot<'run, 'd, R, Q, Report: crate::io::Report>(
+pub(crate) fn run_boot<'run, 'd, R, Q, Report: event::Report<Event = crate::Reported>>(
     state: Result<scope::Boot<'run, 'd, Report>, drive::Error>,
     mut root: R,
     observer: &Q,
@@ -68,7 +70,7 @@ where
                                                 Err(error) => break 'finish Err(error.into()),
                                             }
                                         };
-                                        if core.quiet() {
+                                        if core.is_quiet() {
                                             Some(source.timeout(deadline))
                                         } else {
                                             Some(time::Duration::ZERO)
@@ -101,7 +103,7 @@ where
             if !idle {
                 continue;
             }
-            let span = if core.quiet() && !driver.has_deferred() {
+            let span = if core.is_quiet() && !driver.has_deferred() {
                 driver.timer().earliest().map(|due| source.timeout(due))
             } else {
                 Some(time::Duration::ZERO)
@@ -125,6 +127,6 @@ pub(in crate::executor) fn make_slot<'d>(
 ) -> Result<ready::Slot<'d, routes::Wake>, drive::Error> {
     let target = driver
         .targets::<routes::Wake>()
-        .bind(indices::SlotIndex::ZERO, route::Epoch::INITIAL);
+        .bind(indices::SlotIndex::ZERO, Epoch::INITIAL);
     Ok(driver.ready().make_slot(target.dispatch())?)
 }

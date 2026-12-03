@@ -1,10 +1,10 @@
+use dope_sys::{engine, io::reactor::event::fault};
 use std::{convert::Infallible, mem};
 
 use crate::{
     Errno,
     driver::{life, result::poll, schedule::ready},
 };
-use poll::fault;
 
 use crate::executor::drive::{clock, regress::Regression};
 
@@ -15,7 +15,7 @@ pub enum Error {
     Boot(life::Busy),
     Capacity(ready::Capacity),
     Poll(poll::Error),
-    Completion(fault::Dispatch),
+    Completion(fault::Dispatch<crate::Fault>),
     Deadline(clock::Range),
     ClockMovedBackwards(Regression),
     TimerDisarm(Errno),
@@ -64,17 +64,20 @@ impl From<poll::Error> for Error {
     }
 }
 
-impl From<fault::Dispatch> for Error {
-    fn from(failure: fault::Dispatch) -> Self {
+impl From<fault::Dispatch<crate::Fault>> for Error {
+    fn from(failure: fault::Dispatch<crate::Fault>) -> Self {
         Self::Completion(failure)
     }
 }
 
-impl From<poll::Failure> for Error {
-    fn from(failure: poll::Failure) -> Self {
+impl<P> From<engine::Failure<P, crate::Fault>> for Error
+where
+    crate::Engine: engine::raw::Poll<Error = P>,
+{
+    fn from(failure: engine::Failure<P, crate::Fault>) -> Self {
         match failure {
-            poll::Failure::Native(error) => Self::Poll(error),
-            poll::Failure::Completion(fault) => Self::Completion(fault),
+            engine::Failure::Native(error) => Self::Poll(poll::Error::from_backend(error)),
+            engine::Failure::Completion(fault) => Self::Completion(fault),
         }
     }
 }
@@ -88,6 +91,7 @@ impl From<clock::Range> for Error {
 const _: () = {
     assert!(!mem::needs_drop::<Error>());
     assert!(
-        mem::size_of::<Error>() <= mem::size_of::<fault::Dispatch>() + mem::align_of::<Error>()
+        mem::size_of::<Error>()
+            <= mem::size_of::<fault::Dispatch<crate::Fault>>() + mem::align_of::<Error>()
     );
 };

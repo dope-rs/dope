@@ -1,4 +1,6 @@
 pub mod change;
+mod slots;
+pub use slots::Slots;
 pub mod closed;
 pub mod permit;
 pub mod registry;
@@ -8,7 +10,10 @@ use std::{os::fd, task};
 use o3::alloc;
 use reclaim::{Kind, View};
 
-use crate::{io::socket, table::change::Index};
+use crate::{
+    io::{reactor::event, socket},
+    table::change::Index,
+};
 
 pub mod raw;
 pub mod reclaim;
@@ -28,7 +33,7 @@ pub trait Files<S: raw::Slots>: Sized {
     type Changes: change::Changes<Slots = S>;
 
     fn try_new(layout: S::Layout) -> Result<Self, alloc::Error>;
-    fn has_accept_capacity(&self) -> bool;
+    fn can_accept(&self) -> bool;
     fn establish(&mut self, handle: Self::Handle) -> Result<S::Accepted, Self::Handle>;
     fn close(&mut self, slot: S::Physical) -> closed::File<S::Missing>;
     fn install(&mut self, slot: S::Owned, handle: Self::Handle) -> Result<(), Install<S::Index>>;
@@ -83,7 +88,7 @@ const _: () = assert!(std::mem::size_of::<Install<u32>>() == 2 * std::mem::size_
 
 /// Retires one affine descriptor transaction before advancing its host domain.
 pub trait Retire<'d, V: View> {
-    type Output;
+    type Output: IntoIterator;
 
     fn retire<'a>(
         &'a mut self,
@@ -92,6 +97,43 @@ pub trait Retire<'d, V: View> {
     ) -> task::Poll<Self::Output>
     where
         'd: 'a;
+
+    fn submit<'a, P, R>(&'a mut self, pending: P, view: V, report: &mut R) -> task::Poll<()>
+    where
+        'd: 'a,
+        P: Into<Kind<V::Close, V::Retire>>,
+        R: event::Report,
+        R::Event: From<<Self::Output as IntoIterator>::Item>,
+    {
+        match self.retire(pending.into(), view) {
+            task::Poll::Ready(done) => {
+                for event in done.into_iter().map(R::Event::from) {
+                    report.report(event);
+                }
+                task::Poll::Ready(())
+            }
+            task::Poll::Pending => task::Poll::Pending,
+        }
+    }
+
+    fn drain<'a, R>(
+        &'a mut self,
+        view: V,
+        mut pending: Option<<V as reclaim::Queue>::Pending>,
+        report: &mut R,
+    ) where
+        'd: 'a,
+        V: reclaim::Queue,
+        R: event::Report,
+        R::Event: From<<Self::Output as IntoIterator>::Item>,
+    {
+        while let Some(entry) = pending {
+            if self.submit(entry, view, report).is_pending() {
+                break;
+            }
+            pending = view.pending();
+        }
+    }
 }
 
 pub trait Source {

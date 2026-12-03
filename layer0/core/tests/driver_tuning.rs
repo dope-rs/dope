@@ -99,14 +99,14 @@ fn empty_preserves_flight() {
                         .expect("matching tuning completion");
                     let done = done[0].take().expect("typed tuning completion");
                     let pending = pending[0].take().expect("original tuning owner");
-                    let (socket, outcome) = pending::Tuning::complete(pending, &done)
+                    let (socket, outcome) = option::Tuning::complete(pending, &done)
                         .ok()
                         .expect("matching tuning authority");
                     assert_eq!(outcome, Ok(()));
                     socket.into_inner()
                 }
             };
-            Descriptor::close(socket, core.split().1);
+            core.split().1.release(socket);
         },
         |native| native.expect("native retirement"),
     );
@@ -201,14 +201,14 @@ fn settled_reuses_flight() {
                                     common::DATAGRAM,
                                 )
                                 .expect("idle socket");
-                                Descriptor::close(Descriptor::from(idle), driver);
+                                driver.release(Descriptor::from(idle));
                             }
                             pending
                                 .get_mut()
                                 .try_cancel(driver.context())
                                 .expect("settled tuning needs no SQ capacity");
                         }
-                        let (socket, outcome) = pending::Tuning::complete(pending, &done)
+                        let (socket, outcome) = option::Tuning::complete(pending, &done)
                             .ok()
                             .expect("matching tuning authority");
                         if round == 0 {
@@ -221,7 +221,7 @@ fn settled_reuses_flight() {
                 };
                 assert_eq!(socket.index(), index);
             }
-            Descriptor::close(socket, core.split().1);
+            core.split().1.release(socket);
         },
         |native| native.expect("native retirement"),
     );
@@ -317,7 +317,7 @@ fn failure_reuses_slot() {
                         .expect("matching tuning completion");
                     let done = done[0].take().expect("typed tuning completion");
                     let pending = pending[0].take().expect("original tuning owner");
-                    let (socket, outcome) = pending::Tuning::complete(pending, &done)
+                    let (socket, outcome) = option::Tuning::complete(pending, &done)
                         .ok()
                         .expect("matching failed tuning authority");
                     Some((
@@ -375,7 +375,7 @@ fn failure_reuses_slot() {
                         .expect("matching tuning completion");
                     let done = done[0].take().expect("typed tuning completion");
                     let pending = pending[0].take().expect("original tuning owner");
-                    let (socket, outcome) = pending::Tuning::complete(pending, &done)
+                    let (socket, outcome) = option::Tuning::complete(pending, &done)
                         .ok()
                         .expect("matching next-route authority");
                     assert_eq!(outcome, Ok(()));
@@ -383,7 +383,7 @@ fn failure_reuses_slot() {
                 }
             };
             assert_eq!(socket.index(), index);
-            Descriptor::close(socket, core.split().1);
+            core.split().1.release(socket);
         },
         |native| native.expect("native retirement"),
     );

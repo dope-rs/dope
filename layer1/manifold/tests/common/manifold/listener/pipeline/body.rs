@@ -4,7 +4,7 @@ use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
 use dope_core::{
     driver::{self, route},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
@@ -13,7 +13,7 @@ use dope_manifold::{
         handler::{Application, failures},
     },
 };
-use dope_manifold::network::connection::egress;
+use dope_manifold::network::conn::egress;
 use dope_manifold::network::wire::Identity;
 use dope_test::harness::observe::VecCellExt as _;
 use dope_test::harness::signals::Gate;
@@ -69,7 +69,7 @@ impl Body {
         if *state == State::First {
             let before = conn.work().remaining();
             let mut output_slot = std::mem::MaybeUninit::uninit();
-            let cause = match conn.try_output(driver, &mut output_slot) {
+            let cause = match write::raw::Output::try_new(&mut conn, driver, &mut output_slot) {
                 Ok(mut output) => {
                     output.get_mut().header().write_byte(b'X').unwrap();
                     drop(output);
@@ -86,12 +86,12 @@ impl Body {
         }
         let mut capacity = None;
         let mut output_slot = std::mem::MaybeUninit::uninit();
-        let result = match conn.try_output(driver, &mut output_slot) {
+        let result = match write::raw::Output::try_new(&mut conn, driver, &mut output_slot) {
             Ok(mut output) => {
                 let prefix = output.get_mut().header();
                 capacity = Some(prefix.remaining());
                 *state = next;
-                write::Output::try_publish(write::Output::stage(output, body), (), write::End::Open)
+                write::raw::Output::try_publish(write::raw::Output::stage(output, body), (), write::End::Open)
                     .ok().expect("body publication");
                 Ok(())
             }

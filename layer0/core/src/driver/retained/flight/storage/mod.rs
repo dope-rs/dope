@@ -1,23 +1,26 @@
 //! Reusable slots for externally echoed flight completions.
 
-use std::{cell, marker, mem::size_of, ptr};
+use std::{
+    cell, marker,
+    mem::{MaybeUninit, size_of},
+    ops, ptr,
+};
 
 pub use builder::Builder;
 pub use echo::Echo;
 use o3::{
-    depot::arena::slab,
+    alloc::{self, array::Plan},
+    depot::array::init,
     mem::{self, Return, lease},
 };
 pub use prepared::Prepared;
 
-use crate::io::event::batch::Flow;
+use dope_sys::io::reactor::complete::flags::Flow;
 
 mod builder;
 mod echo;
 mod prepared;
-pub(in crate::driver::retained::flight) mod raw;
-pub(super) mod state;
-pub(in crate::driver::retained::flight) use state::Front;
+pub mod state;
 
 const fn is_layout_valid<const INDEX_BITS: u32, const GENERATION_BITS: u32>() -> bool {
     INDEX_BITS != 0
@@ -87,7 +90,7 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Return
 impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Return
     for Release<
         state::Vacant<'owner, T, INDEX_BITS, GENERATION_BITS>,
-        marker::PhantomData<&Slots<'owner, T, INDEX_BITS, GENERATION_BITS>>,
+        marker::PhantomData<&state::Slots<'owner, T, INDEX_BITS, GENERATION_BITS>>,
     >
 {
     type Item = ();
@@ -160,12 +163,12 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
         }
     }
 
-    pub(crate) fn mark_terminal(&self) {
-        self.bound.sink().0.mark_terminal();
+    pub(crate) fn terminal(&self) {
+        self.bound.sink().0.terminal();
     }
 
-    pub(in crate::driver::retained::flight) fn header_matches(&self, header: *const ()) -> bool {
-        self.bound.sink().0.header_matches(header)
+    pub(in crate::driver::retained::flight) fn is_group(&self, header: *const ()) -> bool {
+        self.bound.sink().0.is_group(header)
     }
 
     pub(in crate::driver::retained::flight) fn is_attached(&self) -> bool {
@@ -174,7 +177,7 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
 
     pub(in crate::driver::retained::flight) fn into_pointer(
         self,
-    ) -> ptr::NonNull<state::State<T, INDEX_BITS, GENERATION_BITS>> {
+    ) -> ptr::NonNull<state::Entry<T, INDEX_BITS, GENERATION_BITS>> {
         let (Retain(bound), ()) = self.bound.into_parts();
         bound.into_pointer()
     }
@@ -217,35 +220,6 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     }
 }
 
-/// A leased group of reusable flight slots.
-#[repr(transparent)]
-pub struct Slots<'owner, T: Copy, const INDEX_BITS: u32 = 32, const GENERATION_BITS: u32 = 32> {
-    group: ptr::NonNull<state::Group<T, INDEX_BITS, GENERATION_BITS>>,
-    owner: marker::PhantomData<&'owner Flights<T, INDEX_BITS, GENERATION_BITS>>,
-}
-
-impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
-    Slots<'owner, T, INDEX_BITS, GENERATION_BITS>
-{
-    /// Retains one issued slot, distinguishing temporary occupancy from the
-    /// permanent retirement of every issued identity in this group.
-    pub fn try_vacancy(
-        &self,
-    ) -> Result<Vacant<'_, 'owner, T, INDEX_BITS, GENERATION_BITS>, slab::Vacancy> {
-        // SAFETY: nothing accesses the group between selecting and taking its head.
-        let take = unsafe { self.front()? };
-        Ok(take.take())
-    }
-}
-
-impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Drop
-    for Slots<'_, T, INDEX_BITS, GENERATION_BITS>
-{
-    fn drop(&mut self) {
-        self.header().release();
-    }
-}
-
 /// Exclusive vacant entry returned to its group when dropped.
 ///
 /// The group remains borrowed even when the vacancy is only implicitly dropped.
@@ -261,7 +235,7 @@ pub struct Vacant<
     vacant: mem::Lease<
         Release<
             state::Vacant<'owner, T, INDEX_BITS, GENERATION_BITS>,
-            marker::PhantomData<&'slot Slots<'owner, T, INDEX_BITS, GENERATION_BITS>>,
+            marker::PhantomData<&'slot state::Slots<'owner, T, INDEX_BITS, GENERATION_BITS>>,
         >,
         lease::Open,
     >,
@@ -282,7 +256,7 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
 pub struct Flights<T: Copy, const INDEX_BITS: u32 = 32, const GENERATION_BITS: u32 = 32> {
     groups: cell::UnsafeCell<Option<state::Allocation<T, INDEX_BITS, GENERATION_BITS>>>,
     /// Topology changes only under the sole preparation capability.
-    directory: cell::UnsafeCell<Vec<ptr::NonNull<state::State<T, INDEX_BITS, GENERATION_BITS>>>>,
+    directory: cell::UnsafeCell<Vec<ptr::NonNull<state::Entry<T, INDEX_BITS, GENERATION_BITS>>>>,
 }
 
 impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
@@ -314,7 +288,7 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     pub(in crate::driver::retained::flight) fn finish(&self) {
         for &entry in self.directory() {
             // SAFETY: finalization retains the arena and every stable entry.
-            unsafe { state::State::finish(entry) };
+            unsafe { state::Entry::finish(entry) };
         }
     }
 }
@@ -335,13 +309,13 @@ impl<'arena, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
         let entry = self.entry(echo.index())?;
         // SAFETY: the directory retains the original allocation for 'arena.
         Some(Complete::new(unsafe {
-            state::State::bind(entry, echo.generation())
+            state::Entry::bind(entry, echo.generation())
         }?))
     }
 }
 
 enum Preparation<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> {
-    Reuse(Slots<'owner, T, INDEX_BITS, GENERATION_BITS>),
+    Reuse(state::Slots<'owner, T, INDEX_BITS, GENERATION_BITS>),
     New {
         allocation: state::Allocation<T, INDEX_BITS, GENERATION_BITS>,
         capacity: usize,
@@ -354,7 +328,7 @@ impl<'arena, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     fn entry(
         &self,
         index: u32,
-    ) -> Option<ptr::NonNull<state::State<T, INDEX_BITS, GENERATION_BITS>>> {
+    ) -> Option<ptr::NonNull<state::Entry<T, INDEX_BITS, GENERATION_BITS>>> {
         self.arena.directory().get(index as usize).copied()
     }
 }
@@ -372,5 +346,130 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Drop
 {
     fn drop(&mut self) {
         state::drop_groups(self.groups.get_mut());
+    }
+}
+
+impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
+    Flights<T, INDEX_BITS, GENERATION_BITS>
+{
+    pub(super) fn directory(
+        &self,
+    ) -> &Vec<ptr::NonNull<state::Entry<T, INDEX_BITS, GENERATION_BITS>>> {
+        // SAFETY: each private read ends before the callback-free commit leaf;
+        // external completions borrow stable entries, never the directory itself.
+        unsafe { &*self.directory.get() }
+    }
+
+    /// # Safety
+    /// The exact arena stays alive and immovable for `'owner`; the caller
+    /// exclusively owns preparation for `'a` until it is committed or dropped.
+    pub(in crate::driver::retained::flight) unsafe fn try_batch<
+        'a,
+        'owner,
+        const GROUPS: usize,
+        B,
+    >(
+        &'owner self,
+        caps: [usize; GROUPS],
+    ) -> Result<Prepared<'a, 'owner, T, INDEX_BITS, GENERATION_BITS, GROUPS, B>, alloc::Error> {
+        const { assert!(GROUPS > 0) };
+        if !is_layout_valid::<INDEX_BITS, GENERATION_BITS>() {
+            return Err(alloc::Error::Overflow);
+        }
+        let base = self.directory().len();
+        let mut end = base;
+        let mut rest = caps
+            .iter()
+            .try_fold(0usize, |total, capacity| total.checked_add(*capacity));
+        let mut entries = MaybeUninit::uninit();
+        let mut guard = init::Guard::<_, GROUPS, false>::new(&mut entries);
+        let states = loop {
+            let vacant = match guard.next() {
+                ops::ControlFlow::Break(states) => break states.into_array(),
+                ops::ControlFlow::Continue(vacant) => vacant,
+            };
+            let capacity = *vacant.get(&caps);
+            let last = vacant.as_slice().len() + 1 == GROUPS;
+            rest = rest.map(|rest| rest - capacity);
+            let selected = if last {
+                state::Group::select::<B>(&self.groups, capacity)
+            } else {
+                state::Group::select::<()>(&self.groups, capacity)
+            };
+            let state = match selected {
+                Some(slots) => Preparation::Reuse(slots),
+                None => {
+                    let room = if last && size_of::<B>() != 0 {
+                        None
+                    } else {
+                        rest
+                    };
+                    let (seed, extent, next) = Self::seed(end, capacity, room)?;
+                    let owned = if last {
+                        state::Group::try_new::<B>(seed as usize, extent)?
+                    } else {
+                        state::Group::try_new::<()>(seed as usize, extent)?
+                    };
+                    end = next;
+                    Preparation::New {
+                        allocation: owned,
+                        capacity,
+                    }
+                }
+            };
+            guard = vacant.insert(state);
+        };
+        let added = end - base;
+        let dir = self.directory();
+        let spare = dir.capacity() - dir.len();
+        let next = if added > spare {
+            Some(self.try_plan(end)?)
+        } else {
+            None
+        };
+        Ok(Prepared {
+            arena: self,
+            preparation: marker::PhantomData,
+            states,
+            directory: next,
+        })
+    }
+
+    fn try_plan(
+        &self,
+        required: usize,
+    ) -> Result<Vec<ptr::NonNull<state::Entry<T, INDEX_BITS, GENERATION_BITS>>>, alloc::Error> {
+        let dir = self.directory();
+        let source = dir.as_slice();
+        let mut next: Vec<ptr::NonNull<state::Entry<T, INDEX_BITS, GENERATION_BITS>>> =
+            Plan::try_reserve(dir.capacity(), required)?.try_vec()?;
+        // SAFETY: the plan retains at least the old capacity. The new allocation
+        // is disjoint from this live directory, and copying initializes its prefix.
+        unsafe {
+            ptr::copy_nonoverlapping(source.as_ptr(), next.as_mut_ptr(), source.len());
+            next.set_len(source.len());
+        }
+        Ok(next)
+    }
+
+    /// Admits exact capacity and rounds only within room left for the batch.
+    fn seed(
+        len: usize,
+        capacity: usize,
+        rest: Option<usize>,
+    ) -> Result<(u32, usize, usize), alloc::Overflow> {
+        let required = len.checked_add(capacity).ok_or(alloc::Overflow)?;
+        let limit = index_limit::<INDEX_BITS>();
+        if required > limit {
+            return Err(alloc::Overflow);
+        }
+        let extent = match rest {
+            Some(rest) if capacity != 0 => capacity
+                .checked_next_power_of_two()
+                .filter(|extent| *extent <= (limit - len).saturating_sub(rest))
+                .unwrap_or(capacity),
+            Some(_) | None => capacity,
+        };
+        Ok((len as u32, extent, len + extent))
     }
 }

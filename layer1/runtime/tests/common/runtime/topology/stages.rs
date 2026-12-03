@@ -1,13 +1,19 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use std::{
     cell::Cell,
+    convert::Infallible,
+    ops::ControlFlow,
     pin::Pin,
     ptr::{self, NonNull},
 };
 
-use dope_core::driver::{life, schedule, settings};
+use dope_core::driver::{
+    life::{self, finish},
+    schedule, settings,
+};
 use dope_core::{
     client::{Bound, Context, Provider},
-    executor, io,
+    executor,
     topology::lending,
 };
 
@@ -74,7 +80,7 @@ impl<'d, 'a> Provider<'d> for Owner<'a> {
 }
 
 impl<'d> executor::raw::Layout<'d> for Owner<'_> {
-    type Scope = std::convert::Infallible;
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 
@@ -83,7 +89,7 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
     const COORDS: usize = 1;
     const PARK: bool = true;
 
-    fn install(app: Pin<&mut Self>, _: dope_core::driver::life::Install<'_, 'd>) {
+    fn install(app: Pin<&mut Self>, _: life::Install<'_, 'd>) {
         app.at_residence();
         assert_eq!(app.events.get(), 1);
         app.events.set(0x12);
@@ -99,17 +105,17 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
         app: Pin<&Self>,
         _: executor::raw::Progress<'_, '_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
-    ) -> std::ops::ControlFlow<()> {
+    ) -> ControlFlow<()> {
         if STOP && app.events.get() == 0x123456 {
-            std::ops::ControlFlow::Break(())
+            ControlFlow::Break(())
         } else {
-            std::ops::ControlFlow::Continue(())
+            ControlFlow::Continue(())
         }
     }
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -121,7 +127,7 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
     fn shutdown(
         app: Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         assert_eq!(app.events.get(), 0x123);
         app.events.set(0x1234);
@@ -129,8 +135,8 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
 
     fn finish(
         app: Pin<&mut Self>,
-        _: dope_core::driver::life::Install<'_, 'd>,
-        _: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+        _: life::Install<'_, 'd>,
+        _: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         app.at_residence();
         assert_eq!(app.events.get(), 0x1234567);
@@ -159,7 +165,7 @@ pub struct Clients<'app, 'd: 'app, 'a, 'b> {
 pub struct Borrowed<'state, 'app, 'd: 'app, 'a>(pub Pin<&'state Client<'app, 'd, 'a>>);
 
 impl<'d> executor::raw::Layout<'d> for Borrowed<'_, '_, 'd, '_> {
-    type Scope = std::convert::Infallible;
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 
@@ -169,7 +175,7 @@ unsafe impl<'d> executor::raw::App<'d> for Borrowed<'_, '_, 'd, '_> {
     const COORDS: usize = 0;
     const PARK: bool = false;
 
-    fn install(app: Pin<&mut Self>, _: dope_core::driver::life::Install<'_, 'd>) {
+    fn install(app: Pin<&mut Self>, _: life::Install<'_, 'd>) {
         // SAFETY: this retained client keeps the exact provider cell alive.
         let state = unsafe { app.0.get_ref().0.as_ref() };
         assert_eq!(state.get(), 0x12);

@@ -1,7 +1,9 @@
-use std::task;
+use dope_core::dope_sys::io::reactor::event::Report;
+use dope_net::link::egress::data;
+use std::{convert::Infallible, task};
 
 use crate::network::{
-    connection::{oneshot, slot::types},
+    conn::{oneshot, slot::types},
     wire,
 };
 use dope_core::{
@@ -14,7 +16,7 @@ use dope_core::{
             ready::{self, wake},
         },
     },
-    io::{self, socket},
+    io::socket,
 };
 pub(crate) use links::Links;
 use o3::base::time::Positive;
@@ -45,16 +47,24 @@ pub(crate) trait Schedule<'d, ID: Identity, P>: Mode<'d, ID> + Sized
 where
     P: socket::Prepared,
 {
+    type Side: Copy;
+    const SIDE: Option<Self::Side>;
+
     fn expire(
         &self,
-        _: &mut State<'d, ID, P, Self>,
-        _: clock::Moment<'d>,
-        _: maint::Work<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
-    ) {
-    }
+        side: Self::Side,
+        state: &mut State<'d, ID, P, Self>,
+        now: clock::Moment<'d>,
+        work: maint::Work<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    );
 
-    fn finish(&self, _: &mut State<'d, ID, P, Self>, _: &mut Finish<'_, 'd, impl io::Report>) {}
+    fn finish(
+        &self,
+        side: Self::Side,
+        state: &mut State<'d, ID, P, Self>,
+        proof: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
+    );
 
     fn earliest(state: &State<'d, ID, P, Self>) -> Option<clock::Deadline<'d>>;
 
@@ -221,6 +231,29 @@ impl<'d, ID: Identity, P> Schedule<'d, ID, P> for side::Disabled
 where
     P: socket::Prepared,
 {
+    type Side = Infallible;
+    const SIDE: Option<Self::Side> = None;
+
+    fn expire(
+        &self,
+        side: Infallible,
+        _: &mut State<'d, ID, P, Self>,
+        _: clock::Moment<'d>,
+        _: maint::Work<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) {
+        match side {}
+    }
+
+    fn finish(
+        &self,
+        side: Infallible,
+        _: &mut State<'d, ID, P, Self>,
+        _: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
+    ) {
+        match side {}
+    }
+
     fn earliest(state: &State<'d, ID, P, side::Disabled>) -> Option<clock::Deadline<'d>> {
         state.book.earliest()
     }
@@ -238,12 +271,16 @@ impl<'r, 'd, ID: Identity + 'd, P, I> Schedule<'d, ID, P>
     for side::Enabled<&'r registry::Registry<'d, I, ID>>
 where
     P: socket::Prepared,
-    I: dope_net::link::egress::data::raw::StableOwner<'d> + 'd,
+    I: data::raw::StableOwner<'d> + 'd,
 {
+    type Side = ();
+    const SIDE: Option<Self::Side> = Some(());
+
     fn finish(
         &self,
+        _: (),
         state: &mut State<'d, ID, P, Self>,
-        proof: &mut Finish<'_, 'd, impl io::Report>,
+        proof: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         if proof.is_forced() {
             self.registry.close_intake();
@@ -254,10 +291,11 @@ where
 
     fn expire(
         &self,
+        _: (),
         state: &mut State<'d, ID, P, Self>,
         now: clock::Moment<'d>,
         work: maint::Work<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         while let Some(lease) = work.lease() {
             let Some(progress) = state.io.io.expire_one(now, driver) else {
@@ -265,9 +303,12 @@ where
             };
             let () = lease.into_parts().1;
             match progress {
-                oneshot::Progress::Complete { authority, result } => {
+                oneshot::Progress::Complete {
+                    authority: ticket,
+                    result,
+                } => {
                     self.registry
-                        .complete(authority, result.map_err(side::Error::Delivery));
+                        .complete(ticket, result.map_err(side::Error::Delivery));
                 }
                 oneshot::Progress::Pending => {}
                 oneshot::Progress::Idle => return,
@@ -302,12 +343,8 @@ where
 impl<'d, ID: Identity + 'd, P, I> State<'d, ID, P, side::Enabled<&registry::Registry<'d, I, ID>>>
 where
     P: socket::Prepared,
-    I: dope_net::link::egress::data::raw::StableOwner<'d> + 'd,
+    I: data::raw::StableOwner<'d> + 'd,
 {
-    pub(in crate::client) fn has_retries(&self) -> bool {
-        self.io.io.has_retries()
-    }
-
     pub(in crate::client) fn retry_ready(
         &mut self,
         now: clock::Moment<'d>,
@@ -355,17 +392,9 @@ where
         self.sync(before, target);
     }
 
-    pub(in crate::client) fn cancel_next(
-        &mut self,
-        cursor: &mut u32,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Option<oneshot::Progress<side::Ticket<'d, ID>>> {
-        self.io.io.cancel_next(cursor, driver)
-    }
-
     pub(in crate::client) fn finish(
         &mut self,
-        proof: &mut Finish<'_, 'd, impl io::Report>,
+        proof: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
         registry: &registry::Registry<'d, I, ID>,
     ) {
         let mut cursor = 0;

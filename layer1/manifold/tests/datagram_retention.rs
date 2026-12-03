@@ -1,14 +1,15 @@
+use o3::base::num::Epoch;
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
-use std::{net, num::NonZero, time::Duration};
+use std::{cell::Cell, net, num::NonZero, time::Duration};
 
 use common::{
     manifold::datagram::{Receive, budget, handler},
     scenario::Runtime,
 };
 use dope_core::driver::route::{
-    Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts,
+    FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts,
 };
 use dope_manifold::{
     ConfigError,
@@ -24,6 +25,7 @@ use o3::{buffer::pool, depot::capacity};
 
 #[test]
 fn backlog_recycles() {
+    let errors = Cell::new(Vec::new());
     let received = LocalGate::new();
     let received = received.handle();
     let cleared = LocalGate::new();
@@ -50,24 +52,23 @@ fn backlog_recycles() {
                         received,
                         cleared,
                     }),
+                    &errors,
                     &mut driver,
                 )
                 .expect("endpoint bind")
             };
             let address = endpoint.local_addr();
             let sender = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind");
-            Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+            let result = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
                 for byte in 0_u8..3 {
                     assert_eq!(sender.send_to(&[byte], address).expect("datagram"), 1);
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &received, u32::from(byte) + 1)
-                            .expect("receive progress"),
-                        fibers::Wait::Reached
-                    );
+                    let progress = fibers::TEST.try_wait(app, &received, u32::from(byte) + 1);
+                    assert_eq!(errors.take(), []);
+                    progress.expect("receive progress");
                 }
-            })
-            .expect("endpoint retirement");
+            });
+            assert_eq!(errors.take(), []);
+            result.expect("endpoint retirement");
             assert_eq!(cleared.hits(), 1, "shutdown clears an admitted packet");
         },
         |native| native.expect("native lifecycle"),
@@ -86,6 +87,7 @@ fn backlog_recycles() {
 fn retained_is_bounded() {
     for slots in [false, true] {
         let done = Gate::new();
+        let errors = Cell::new(Vec::new());
         let runtime = Runtime::quic::<4096, 2048>();
         let bytes = runtime.config().receive().buffer_len();
         let mut reports =
@@ -117,6 +119,7 @@ fn retained_is_bounded() {
                             capacity: bytes.into_nonzero().get() as usize,
                             done: done.clone(),
                         }),
+                        &errors,
                         &mut driver,
                     )
                     .expect("endpoint bind failed")
@@ -128,11 +131,11 @@ fn retained_is_bounded() {
                 assert!(matches!(sender.send_to(&[2], addr), Ok(1)));
 
                 let outcome = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
-                    assert_eq!(
-                        fibers::TEST.try_wait(app, &done, 1).expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
+                    let progress = fibers::TEST.try_wait(app, &done, 1);
+                    assert_eq!(errors.take(), []);
+                    progress.expect("progress wait");
                 });
+                assert_eq!(errors.take(), []);
                 assert!(outcome.is_ok(), "application teardown");
             },
             |native| native.expect("native lifecycle"),

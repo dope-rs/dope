@@ -1,4 +1,4 @@
-use dope_manifold::network::connection::egress::{self, exec::Fallible};
+use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::storage;
 use o3::buffer::write::{Sink as _, consume};
 use std::{
@@ -7,12 +7,12 @@ use std::{
     mem::MaybeUninit,
     pin::Pin,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use dope_core::{
     driver::{self, route},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::network::wire::Identity;
 use dope_manifold::network::wire::receive::mode::Disabled;
@@ -82,13 +82,6 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(Vec::new())
-    }
-
-    fn timing(&self) -> handler::Timing {
-        match self.finish {
-            Finish::Timeout(_) => handler::Timing::Timeout(Duration::from_millis(100)),
-            Finish::Prefix(_) | Finish::Eof(_) => handler::Timing::default(),
-        }
     }
 
     fn timeout(
@@ -162,13 +155,13 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
         observe(Event::Request(chunk));
         state.extend_from_slice(chunk);
         let mut slot = MaybeUninit::uninit();
-        let result = match conn.try_prefix(driver, &mut slot) {
+        let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
             Ok(mut output) => {
                 if let Err(cause) = output.get_mut().header().write_slice(ACK) {
                     observe(Event::Prefix(cause));
                     return Outcome::Failed(receive::Failure::Contract);
                 }
-                write::Output::finish(output, write::End::Open);
+                write::raw::Output::finish(output, write::End::Open);
                 Ok(())
             }
             Err(cause) => Err(cause),
@@ -176,7 +169,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
         observe(Event::Write(result));
         if matches!(finish, Finish::Timeout(_)) {
             observe(Event::Deadline(
-                conn.try_ensure_deadline(driver.driver_ref().clock().now()),
+                conn.try_ensure(driver.driver_ref().clock().now()),
             ));
         }
         conn.close_after();
@@ -219,7 +212,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
             Fallible,
         >,
     ) -> Outcome {
-        (self.observe)(Event::Discard(conn.discard(PREFIX_LENGTH)));
+        (self.observe)(Event::Discard(conn.try_discard(PREFIX_LENGTH)));
         Outcome::Continue
     }
 
@@ -290,7 +283,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
             Fallible,
         >,
     ) -> Outcome {
-        (self.observe)(Event::Discard(conn.discard(PREFIX_LENGTH)));
+        (self.observe)(Event::Discard(conn.try_discard(PREFIX_LENGTH)));
         Outcome::Continue
     }
 
@@ -348,7 +341,7 @@ fn reply<'w, 'd: 'w, ID: route::Identity>(
         return Outcome::Continue;
     }
     let mut slot = MaybeUninit::uninit();
-    let result = match conn.try_prefix(driver, &mut slot) {
+    let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
         Ok(mut output) => {
             let mut prefix = output.get_mut().header();
             observe(Event::Length(state.len()));
@@ -356,7 +349,7 @@ fn reply<'w, 'd: 'w, ID: route::Identity>(
                 observe(Event::Prefix(cause));
                 return Outcome::Failed(receive::Failure::Contract);
             }
-            write::Output::finish(output, write::End::Open);
+            write::raw::Output::finish(output, write::End::Open);
             Ok(())
         }
         Err(cause) => Err(cause),

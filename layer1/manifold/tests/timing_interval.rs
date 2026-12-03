@@ -44,12 +44,7 @@ fn reuses_route_after_ticks() {
                 session,
                 Host::new(fired, gate.clone()),
                 Duration::from_secs(2),
-                |app| {
-                    assert_eq!(
-                        fibers::TEST.try_wait(app, &gate, 1).expect("progress wait"),
-                        fibers::Wait::Reached
-                    )
-                },
+                |app| fibers::TEST.try_wait(app, &gate, 1).expect("progress wait"),
             );
             assert!(result.is_ok(), "ticked application teardown");
 
@@ -65,10 +60,7 @@ fn reuses_route_after_ticks() {
                         .try_pause(app, time::Duration::from_millis(20))
                         .expect("observation pause");
                     assert_eq!(gate.hits(), 0, "stale tick crossed app scopes");
-                    assert_eq!(
-                        fibers::TEST.try_wait(app, &gate, 1).expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
+                    fibers::TEST.try_wait(app, &gate, 1).expect("progress wait");
                 },
             );
             assert!(result.is_ok(), "reused application teardown");

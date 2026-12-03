@@ -21,10 +21,7 @@ use dope::core::driver::{
     settings::{self, claim, demands, errors::Claim},
     storage,
 };
-use dope::core::{
-    executor::{self, work::Cycle},
-    io,
-};
+use dope::core::executor::{self, work::Cycle};
 use dope::manifold::network::datagram::packet::{Packet, Retainer};
 use mux::app::{Driver, drive, has_work};
 use o3::mem::quota;
@@ -38,6 +35,7 @@ use ready::task::owner::Capacity;
 use route::indices::SlotIndex;
 use std::{convert, net, num, ops::ControlFlow, pin};
 use stream::release;
+use {dope::core::dope_sys::io::reactor::event::Report, o3::base::num::Epoch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlanError {
@@ -197,7 +195,7 @@ impl<const ID: u8> Plan<ID> {
         let view = driver.driver_ref();
         let target = view
             .targets::<route::KeyTag<ID>>()
-            .bind(SlotIndex::ZERO, route::Epoch::INITIAL);
+            .bind(SlotIndex::ZERO, Epoch::INITIAL);
         let ready = view
             .ready()
             .make_slot(target.dispatch())
@@ -599,14 +597,16 @@ where
     const PARK: bool = true;
 
     unsafe fn park<'a, 'driver, 'turn>(
-        mut owner: pin::Pin<&'a mut Self>,
+        owner: pin::Pin<&'a mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut Lifecycle<'d, impl io::Report>,
+        driver: &'driver mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
         let now = driver.driver_ref().clock().now();
-        if owner.as_mut().begin(now, turn.app()).is_continue() {
+        if owner.as_ref().get_ref().mux.state.lifecycle.shutting_down {
+            owner.drain(now, turn.app());
+        } else {
             owner.drive_work(now, turn.app(), driver.context(), &mut ());
         }
     }
@@ -619,18 +619,22 @@ where
         _: pin::Pin<&'a mut Self>,
         target: route::Erased<'d, kind::Any>,
         _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut Lifecycle<'d, impl io::Report>,
-    ) -> bool
+        _: &'driver mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
     {
-        <Self as Schedule<'d>>::ROUTES.has_route(target.route())
+        if <Self as Schedule<'d>>::ROUTES.has_route(target.route()) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     }
 
     fn shutdown(
         mut owner: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut Lifecycle<'d, impl io::Report>,
+        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         owner.as_mut().project().mux.shutdown();
         owner.drain(driver.driver_ref().clock().now(), turn.app());
@@ -670,7 +674,7 @@ where
     fn finish(
         mut owner: pin::Pin<&mut Self>,
         _: Install<'_, 'd>,
-        proof: &mut Finish<'_, 'd, impl io::Report>,
+        proof: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         owner.as_mut().project().mux.finish(proof);
         owner.project().mux.finalized(None);

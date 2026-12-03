@@ -43,16 +43,6 @@ impl From<Errno> for Connect {
 
 const _: () = assert!(size_of::<Connect>() == size_of::<Errno>());
 
-/// Failure to query one socket's listening state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ListeningError {
-    Native(Errno),
-    #[cfg(target_os = "macos")]
-    Length {
-        actual: libc::socklen_t,
-    },
-}
-
 /// Exact failure to create and initialize one socket descriptor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]

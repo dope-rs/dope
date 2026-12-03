@@ -1,9 +1,9 @@
 use std::{marker, mem};
 
 use crate::client::{app::connect, conn, open};
-use crate::network::connection::event::ConnectError;
+use crate::network::conn::event::ConnectError;
 use crate::network::{
-    connection::{pool::outbound::AddressTable, slot::types},
+    conn::{pool::outbound::AddressTable, slot::types},
     wire,
 };
 pub(crate) use contract::Contract;

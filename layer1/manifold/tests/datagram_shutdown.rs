@@ -1,13 +1,14 @@
 use dope_core::executor::{Build as _, session::Session};
+use {
+    dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
+    o3::base::num::Epoch,
+};
 pub mod common;
 
-use std::{net, num::NonZero, rc::Rc, time::Duration};
+use std::{cell::Cell, net, num::NonZero, rc::Rc, time::Duration};
 
+use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts};
 use dope_core::executor::drive;
-use dope_core::{
-    driver::route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
-    io,
-};
 use dope_manifold::network::datagram::{plan, plan::Config};
 use dope_test::{fibers, harness::signals::Gate, reclaim::Reports};
 
@@ -26,6 +27,7 @@ fn settles_queue_and_flight() {
         let payloads = State::payloads();
         let bytes = payloads.iter().map(Vec::capacity).sum();
         let queued = Gate::new();
+        let errors = Cell::new(Vec::new());
         let audit = Rc::new(Sequence::new(
             NonZero::new(usize::from(PENDING)).expect("pending settlement capacity"),
         ));
@@ -54,6 +56,7 @@ fn settles_queue_and_flight() {
                             queued: queued.clone(),
                             audit: Rc::clone(&audit),
                         }),
+                        &errors,
                         driver,
                     )
                     .expect("endpoint bind failed")
@@ -63,13 +66,11 @@ fn settles_queue_and_flight() {
                     Mode::Flight => Duration::ZERO,
                 };
                 let result = Session::run_for(session, endpoint, timeout, |app| {
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(app, &queued, 1)
-                            .expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
+                    let progress = fibers::TEST.try_wait(app, &queued, 1);
+                    assert_eq!(errors.take(), []);
+                    progress.expect("progress wait");
                 });
+                assert_eq!(errors.take(), []);
                 match mode {
                     Mode::Queue => assert!(result.is_ok(), "application teardown"),
                     Mode::Flight => assert!(
@@ -97,7 +98,7 @@ fn settles_queue_and_flight() {
                 let mut recv = None;
                 for event in events {
                     match event {
-                        io::Reclaimed::Send { echo, result } => {
+                        Reclaimed::Send { echo, result } => {
                             assert!(
                                 send.replace(echo).is_none(),
                                 "the in-flight send retires once"
@@ -107,13 +108,13 @@ fn settles_queue_and_flight() {
                                 2
                             );
                         }
-                        io::Reclaimed::Recv { echo, result, flow } => {
+                        Reclaimed::Recv { echo, result, flow } => {
                             assert!(
                                 recv.replace(echo).is_none(),
                                 "the multishot receive retires once"
                             );
                             assert_eq!(*result, Err(dope_core::Errno::CANCELED));
-                            assert!(matches!(flow, dope_core::io::event::batch::Flow::Last));
+                            assert!(matches!(flow, Flow::Last));
                         }
                         event => panic!("unexpected reclaimed operation: {event:?}"),
                     }

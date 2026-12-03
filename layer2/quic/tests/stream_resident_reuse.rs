@@ -210,7 +210,7 @@ impl<'case: 'd, 'd> App<'case, 'd> {
         }
         let client = &mut this.client;
         this.server
-            .select_application(now, other)
+            .select(now, other)
             .expect("server connection and retained state")
             .run(|terminal, mut conn| match step {
                 Pending::Start => {
@@ -1239,7 +1239,7 @@ impl<'case: 'd, 'd> App<'case, 'd> {
                         assert!(matches!(conn.set_deadline(Some(due)), Mutation::Unchanged));
                     });
                     assert!(matches!(
-                        client.select_application(now, key),
+                        client.select(now, key),
                         Err(errors::Access::Closed)
                     ));
                 }
@@ -1462,7 +1462,7 @@ fn releases_final_size_hold() {
                                 break 'input;
                             }
                             let held = endpoint
-                                .select_application(step.now(), handle)
+                                .select(step.now(), handle)
                                 .expect("live terminal owner")
                                 .run(|terminal, mut conn| {
                                     let receive =
@@ -1587,7 +1587,7 @@ fn releases_final_size_hold() {
                                 break 'input;
                             }
                             endpoint
-                                .select_application(step.now(), handle)
+                                .select(step.now(), handle)
                                 .expect("same terminal owner")
                                 .run(|terminal, mut conn| {
                                     let receive =

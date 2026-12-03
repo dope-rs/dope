@@ -9,7 +9,7 @@ use common::{
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -31,7 +31,7 @@ use o3::buffer::Residency as _;
 use std::time::Duration;
 
 #[test]
-fn mixed_pull_preserves_fragments_and_independent_readiness() {
+fn retains_mixed_pull() {
     let (signing, public) = peer::raw(0x7e).expect("identity");
     let server = signing.server().expect("server TLS");
     let params = param::Set::builder()
@@ -66,7 +66,7 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
     )
     .expect("client plan");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(16, ((first.as_ref(), second.as_ref()), plan.as_ref()))
             .expect("driver claims"),
@@ -74,34 +74,32 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
     let retry = Immediate::default();
     let mut teardown =
         recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<2>(), Id::fixed::<1>()]);
-    let mut native = domain::Teardown::default();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
-                let mut first_events = Server::default();
-                let mut second_events = Server::default();
+                let mut first_rx = Server::default();
+                let mut secondrx = Server::default();
                 let mut protocol = StreamPull::default();
 
                 let (first, second, client, bound) = {
                     let driver = core.driver();
                     let bound: Bound<Span> = Duration::from_secs(2).into();
-                    let first = first.bind(&mut first_events, driver).expect("first server");
+                    let first = first.bind(&mut first_rx, driver).expect("first server");
                     let second = second
-                        .bind(&mut second_events, driver)
+                        .bind(&mut secondrx, driver)
                         .expect("second server");
-                    let authority = tls::client(public).expect("client TLS");
-                    let endpoints = [first.local_addr(), second.local_addr()]
+                    let auth = tls::client(public).expect("client TLS");
+                    let ends = [first.local_addr(), second.local_addr()]
                         .into_iter()
                         .map(|addr| EndpointSpec {
                             addr,
-                            authority: authority.try_clone().expect("authority reference"),
+                            authority: auth.try_clone().expect("authority reference"),
                         })
                         .collect();
                     let client = build::Builder::owned(
-                        endpoints,
+                        ends,
                         Options::try_from(params).expect("client options"),
                         &mut protocol,
                         retry.clone(),
@@ -114,9 +112,7 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                     .expect("client endpoint");
                     (first, second, client, bound)
                 };
-                let mut completion = session::Completion::new();
-                let outcome = core.with_quiesce(
-                    &mut completion,
+                let outcome = session::Session::run_for(core,
                     StreamApp {
                         first,
                         second,
@@ -126,29 +122,29 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                     |app| {
                         let (readable, datagram) = loop {
                             let mut turn = app.turn(bound)?;
-                            let handles = if let Some((mut endpoints, step)) = turn.step() {
-                                if endpoints.client.protocol().connected == 0 {
+                            let handles = if let Some((mut ends, step)) = turn.step() {
+                                if ends.client.protocol().connected == 0 {
                                     assert!(
-                                        endpoints
+                                        ends
                                             .client
                                             .recv_stream(step.now())
                                             .expect("pending stream")
                                             .is_none()
                                     );
                                     assert!(
-                                        endpoints
+                                        ends
                                             .client
-                                            .recv_datagram(step.now())
+                                            .datagram(step.now())
                                             .expect("pending datagram")
                                             .is_none()
                                     );
                                 }
-                                if endpoints.client.protocol().connected == 3
-                                    && endpoints.first.handler().connected.len() == 1
-                                    && endpoints.second.handler().connected.len() == 1
+                                if ends.client.protocol().connected == 3
+                                    && ends.first.handler().connected.len() == 1
+                                    && ends.second.handler().connected.len() == 1
                                 {
                                     for _ in 0..4 {
-                                        match endpoints
+                                        match ends
                                             .client
                                             .recv_stream(step.now())
                                             .expect("initial stream credit")
@@ -159,26 +155,26 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                                         }
                                     }
                                     assert!(
-                                        endpoints
+                                        ends
                                             .client
                                             .recv_stream(step.now())
                                             .expect("drained stream credit")
                                             .is_none()
                                     );
                                     assert!(
-                                        endpoints
+                                        ends
                                             .client
-                                            .recv_datagram(step.now())
+                                            .datagram(step.now())
                                             .expect("initial datagram queue")
                                             .is_none()
                                     );
-                                    let readable = endpoints.first.handler().connected[0];
-                                    let datagram = endpoints.second.handler().connected[0];
-                                    endpoints.second.with_conn(
+                                    let readable = ends.first.handler().connected[0];
+                                    let datagram = ends.second.handler().connected[0];
+                                    ends.second.with_conn(
                                         step.now(),
                                         datagram,
-                                        |connection| {
-                                            let mut conn = connection.expect("datagram connection");
+                                        |conn| {
+                                            let mut conn = conn.expect("datagram connection");
                                             for data in [b"first".as_slice(), b"queued".as_slice()]
                                             {
                                                 conn.try_datagram(data.to_vec())
@@ -201,22 +197,22 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         };
                         let stream = loop {
                             let mut turn = app.turn(bound)?;
-                            let stream = if let Some((mut endpoints, step)) = turn.step() {
-                                let acknowledged = endpoints.second.with_conn(
+                            let stream = if let Some((mut ends, step)) = turn.step() {
+                                let acked = ends.second.with_conn(
                                     step.now(),
                                     datagram,
-                                    |connection| {
-                                        let conn = connection.expect("datagram source");
+                                    |conn| {
+                                        let conn = conn.expect("datagram source");
                                         conn.view().tx_queued() == 0
                                             && conn.view().unacked(Epoch::Application) == 0
                                     },
                                 );
-                                if acknowledged {
-                                    Some(endpoints.first.with_conn(
+                                if acked {
+                                    Some(ends.first.with_conn(
                                         step.now(),
                                         readable,
-                                        |connection| {
-                                            let mut conn = connection.expect("stream source");
+                                        |conn| {
+                                            let mut conn = conn.expect("stream source");
                                             let stream =
                                                 conn.open_bidi().expect("stream admission");
                                             conn.send(stream.send(), PREFIX).expect("prefix send");
@@ -237,11 +233,11 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         };
                         loop {
                             let mut turn = app.turn(bound)?;
-                            let acknowledged = if let Some((mut endpoints, step)) = turn.step() {
-                                endpoints
+                            let acked = if let Some((mut ends, step)) = turn.step() {
+                                ends
                                     .first
-                                    .with_conn(step.now(), readable, |connection| {
-                                        let mut conn = connection.expect("prefix source");
+                                    .with_conn(step.now(), readable, |conn| {
+                                        let mut conn = conn.expect("prefix source");
                                         let view = conn.view();
                                         assert!(
                                             view.is_send_open(stream).expect("open prefix stream")
@@ -259,7 +255,7 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                             } else {
                                 false
                             };
-                            if acknowledged {
+                            if acked {
                                 let _ = turn.finish()?;
                                 break;
                             }
@@ -267,11 +263,11 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         }
                         loop {
                             let mut turn = app.turn(bound)?;
-                            let acknowledged = if let Some((mut endpoints, step)) = turn.step() {
-                                endpoints
+                            let acked = if let Some((mut ends, step)) = turn.step() {
+                                ends
                                     .first
-                                    .with_conn(step.now(), readable, |connection| {
-                                        let conn = connection.expect("stream source");
+                                    .with_conn(step.now(), readable, |conn| {
+                                        let conn = conn.expect("stream source");
                                         conn.view()
                                             .is_send_complete(stream)
                                             .expect("acknowledged stream FIN")
@@ -279,7 +275,7 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                             } else {
                                 false
                             };
-                            if acknowledged {
+                            if acked {
                                 let _ = turn.finish()?;
                                 break;
                             }
@@ -290,10 +286,10 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         let mut owner = None;
                         loop {
                             let mut turn = app.turn(bound)?;
-                            if let Some((mut endpoints, step)) = turn.step() {
+                            if let Some((mut ends, step)) = turn.step() {
                                 for _ in 0..4 {
                                     if held.is_none() {
-                                        match endpoints
+                                        match ends
                                             .client
                                             .recv_stream(step.now())
                                             .expect("stream access")
@@ -320,9 +316,9 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                                         }
                                     }
                                     if attempts[1].is_none()
-                                        && let Some((attempt, data)) = endpoints
+                                        && let Some((attempt, data)) = ends
                                             .client
-                                            .recv_datagram(step.now())
+                                            .datagram(step.now())
                                             .expect("datagram access")
                                     {
                                         assert_eq!(attempt.slot().index(), 1);
@@ -344,10 +340,10 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         }
                         loop {
                             let mut turn = app.turn(bound)?;
-                            if let Some((mut endpoints, step)) = turn.step() {
+                            if let Some((mut ends, step)) = turn.step() {
                                 let mut suffix = false;
                                 for _ in 0..4 {
-                                    match endpoints
+                                    match ends
                                         .client
                                         .recv_stream(step.now())
                                         .expect("stream access")
@@ -382,18 +378,18 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         }
                         loop {
                             let mut turn = app.turn(bound)?;
-                            if let Some((mut endpoints, step)) = turn.step() {
-                                let (attempt, data) = endpoints
+                            if let Some((mut ends, step)) = turn.step() {
+                                let (attempt, data) = ends
                                     .client
-                                    .recv_datagram(step.now())
+                                    .datagram(step.now())
                                     .expect("datagram access")
                                     .expect("retained second datagram");
                                 assert_eq!(Some(attempt), attempts[1]);
                                 assert_eq!(data.as_ref(), b"queued");
                                 assert!(
-                                    endpoints
+                                    ends
                                         .client
-                                        .recv_datagram(step.now())
+                                        .datagram(step.now())
                                         .expect("empty datagram queue")
                                         .is_none()
                                 );
@@ -404,12 +400,12 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         }
                         let terminal = loop {
                             let mut turn = app.turn(bound)?;
-                            if let Some((mut endpoints, step)) = turn.step() {
+                            if let Some((mut ends, step)) = turn.step() {
                                 let id =
-                                    endpoints
+                                    ends
                                         .first
-                                        .with_conn(step.now(), readable, |connection| {
-                                            let mut conn = connection.expect("terminal source");
+                                        .with_conn(step.now(), readable, |conn| {
+                                            let mut conn = conn.expect("terminal source");
                                             let terminal =
                                                 conn.open_bidi().expect("terminal stream");
                                             conn.reset(terminal.send(), RESET[0])
@@ -427,49 +423,49 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         };
                         loop {
                             let mut turn = app.turn(bound)?;
-                            let acknowledged = if let Some((mut endpoints, step)) = turn.step() {
-                                endpoints
+                            let acked = if let Some((mut ends, step)) = turn.step() {
+                                ends
                                     .first
-                                    .with_conn(step.now(), readable, |connection| {
-                                        let conn = connection.expect("terminal source");
+                                    .with_conn(step.now(), readable, |conn| {
+                                        let conn = conn.expect("terminal source");
                                         conn.view().tx_queued() == 0
                                             && conn.view().unacked(Epoch::Application) == 0
                                     })
                             } else {
                                 false
                             };
-                            if acknowledged {
+                            if acked {
                                 let _ = turn.finish()?;
                                 break;
                             }
                             turn.wait(bound, Duration::from_millis(10))?;
                         }
-                        let mut terminals = 0;
-                        while terminals != 3 {
+                        let mut stopped = 0;
+                        while stopped != 3 {
                             let mut turn = app.turn(bound)?;
-                            if let Some((mut endpoints, step)) = turn.step()
-                                && let Some((attempt, input)) = endpoints
+                            if let Some((mut ends, step)) = turn.step()
+                                && let Some((attempt, input)) = ends
                                     .client
                                     .recv_stream(step.now())
                                     .expect("terminal access")
                             {
                                 assert_eq!(Some(attempt), attempts[0]);
                                 let bit = match input {
-                                    Stream::Reset { id, error_code } => {
+                                    Stream::Reset { id, error_code: code } => {
                                         assert_eq!(id, terminal);
-                                        assert_eq!(error_code, RESET[0]);
+                                        assert_eq!(code, RESET[0]);
                                         1
                                     }
-                                    Stream::Stopped { id, error_code } => {
+                                    Stream::Stopped { id, error_code: code } => {
                                         assert_eq!(id, terminal);
-                                        assert_eq!(error_code, STOPPED[0]);
+                                        assert_eq!(code, STOPPED[0]);
                                         2
                                     }
                                     Stream::Writable => 0,
                                     Stream::Readable { .. } => panic!("exact terminal kind"),
                                 };
-                                assert_eq!(terminals & bit, 0, "one event per terminal");
-                                terminals |= bit;
+                                assert_eq!(stopped & bit, 0, "one event per terminal");
+                                stopped |= bit;
                                 let _ = turn.finish()?;
                             } else {
                                 turn.wait(bound, Duration::from_millis(10))?;
@@ -477,9 +473,9 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         }
                         loop {
                             let mut turn = app.turn(bound)?;
-                            if let Some((mut endpoints, step)) = turn.step() {
+                            if let Some((mut ends, step)) = turn.step() {
                                 assert!(
-                                    endpoints
+                                    ends
                                         .client
                                         .recv_stream(step.now())
                                         .expect("empty stream queue")
@@ -492,10 +488,10 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         }
                         loop {
                             let mut turn = app.turn(bound)?;
-                            if let Some((mut endpoints, step)) = turn.step() {
-                                let client = &mut endpoints.client;
+                            if let Some((mut ends, step)) = turn.step() {
+                                let client = &mut ends.client;
                                 let (attempt, data) = client
-                                    .recv_datagram(step.now())
+                                    .datagram(step.now())
                                     .expect("last datagram")
                                     .expect("independent datagram readiness");
                                 assert_eq!(Some(attempt), attempts[0]);
@@ -519,8 +515,8 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                         app.run(TIMEOUT).map(|_| ())
                     },
                 );
-                assert!(first_events.error.is_none(), "{:?}", first_events.error);
-                assert!(second_events.error.is_none(), "{:?}", second_events.error);
+                assert!(first_rx.error.is_none(), "{:?}", first_rx.error);
+                assert!(secondrx.error.is_none(), "{:?}", secondrx.error);
                 assert!(protocol.error.is_none(), "{:?}", protocol.error);
                 assert!(protocol.terminal.is_none(), "unexpected stream event");
                 outcome

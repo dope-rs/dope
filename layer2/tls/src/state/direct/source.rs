@@ -1,24 +1,23 @@
 use crate::state::direct;
-use dope::core::io::recv;
 use o3::buffer::{self, bytes::bounded, write::consume};
 
 /// Retains the authenticated end while the remaining suffix only shrinks.
 pub(crate) struct Cursor<'d> {
-    bytes: recv::Shared<'d>,
+    bytes: crate::Shared<'d>,
     end: usize,
     len: usize,
 }
 
 impl<'d> Cursor<'d> {
-    pub(crate) fn new(plain: direct::Plain<recv::Lease<'d>>) -> Self {
+    pub(crate) fn new(plain: direct::Plain<crate::Received<'d>>) -> Self {
         Self {
-            bytes: plain.bytes.into_shared(),
+            bytes: plain.bytes.into(),
             end: plain.len,
             len: plain.len,
         }
     }
 
-    pub(crate) fn view(&self) -> bounded::Value<buffer::View<'_, recv::Shared<'d>>> {
+    pub(crate) fn view(&self) -> bounded::Value<buffer::View<'_, crate::Shared<'d>>> {
         let start = self.end - self.len;
         let original = buffer::View::new(&self.bytes);
         // SAFETY: Input::owned initializes this prefix in this lease. Consumption only narrows it.
@@ -26,7 +25,7 @@ impl<'d> Cursor<'d> {
         bounded::Value::from_raw(proof)
     }
 
-    pub(crate) fn backing(&self) -> &recv::Shared<'d> {
+    pub(crate) fn backing(&self) -> &crate::Shared<'d> {
         &self.bytes
     }
 }

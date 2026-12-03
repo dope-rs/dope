@@ -1,12 +1,10 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use std::pin;
 
-use dope_core::{
-    driver::{
-        life,
-        route::{Identity, indices},
-        schedule,
-    },
-    io,
+use dope_core::driver::{
+    life,
+    route::{Identity, indices},
+    schedule,
 };
 
 use dope_net::{Transport, link::egress::data};
@@ -26,7 +24,7 @@ use crate::{
         },
         side::{self, mode::Mode, registry},
     },
-    network::connection::oneshot,
+    network::conn::oneshot,
     network::wire,
 };
 
@@ -49,7 +47,7 @@ pub(crate) trait Drain<'d> {
     fn drain(
         self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     );
 }
 
@@ -77,7 +75,7 @@ where
     fn drain(
         mut self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         loop {
             let Some(permit) = turn.reborrow().maint().lease() else {
@@ -118,7 +116,7 @@ where
         let state::Start::Started = self.as_mut().project().state.shutdown.begin() else {
             return;
         };
-        let target = self.as_ref().backoff();
+        let target = self.as_ref().get_ref().drive.target();
         let mut this = self.as_mut().project();
         this.drive.as_mut().stop();
         this.state.liveness.resume_retry(target);
@@ -129,7 +127,7 @@ where
     fn drain(
         mut self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         loop {
             let Some(permit) = turn.reborrow().maint().lease() else {
@@ -160,7 +158,7 @@ where
             retire(self.as_mut(), lane, turn.reborrow(), driver);
             let this = self.as_mut().project();
             let mut cursor = lane.index().get();
-            if let Some(done) = this.state.liveness.cancel_next(&mut cursor, driver) {
+            if let Some(done) = this.state.liveness.io.io.cancel_next(&mut cursor, driver) {
                 settle(this.state.side.registry, done);
             }
         }
@@ -171,7 +169,7 @@ fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
     machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, X, F>>,
     lane: indices::SlotIndex,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut life::Lifecycle<'d, impl io::Report>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     E: env::Spec,

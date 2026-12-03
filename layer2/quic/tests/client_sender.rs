@@ -14,7 +14,7 @@ use common::{
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id, storage},
+        driver::{route::Id, storage},
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -71,21 +71,19 @@ fn reuses_sender_vacancy() {
     let arena = Arena::try_new(1, 1200).expect("one packet owner");
     let retry = Immediate::default();
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(8, (serve.as_ref(), dial.as_ref())).expect("native endpoint claims"),
     );
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    let mut native = domain::Teardown::default();
-    let free = generation.run(
-        &mut native,
+    let free = runtime.run(
         storage::Value::new(arena),
         (),
         |(), loan, core| {
             let arena = loan.pinned().get_ref();
             let capture = Capture::default();
             let observed = Rc::clone(&capture.events);
-            let mut authentication = Authentication::default();
+            let mut verify = Authentication::default();
             let (server, client, bound) = {
                 let driver = core.driver();
                 let server = serve.bind(capture, driver).expect("native peer endpoint");
@@ -103,7 +101,7 @@ fn reuses_sender_vacancy() {
                         },
                     ],
                     options,
-                    &mut authentication,
+                    &mut verify,
                     retry.clone(),
                     client::Config {
                         event_budget: 1,
@@ -114,15 +112,14 @@ fn reuses_sender_vacancy() {
                 .expect("client endpoint");
                 (server, client, bound)
             };
-            let mut completion = session::Completion::new();
             let outcome =
-                core.with_quiesce(&mut completion, App { server, client }, TIMEOUT, |app| {
+                session::Session::run_for(core, App { server, client }, TIMEOUT, |app| {
                     let first = SlotId::from_index(0);
                     let second = SlotId::from_index(1);
                     loop {
                         let mut turn = app.turn(bound)?;
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            let client = &mut endpoints.client;
+                        if let Some((mut ends, step)) = turn.step() {
+                            let client = &mut ends.client;
                             if client.protocol().failed.is_some() {
                                 return Ok(());
                             }
@@ -130,8 +127,8 @@ fn reuses_sender_vacancy() {
                             assert!(client.protocol().errors.is_empty());
                             assert!(client.protocol().certificates.is_empty());
                             let ready = [first, second].into_iter().all(|slot| {
-                                client.with_conn(step.now(), slot, |connection| match connection {
-                                    Ok(connection) => connection.view().is_ready(),
+                                client.with_conn(step.now(), slot, |conn| match conn {
+                                    Ok(conn) => conn.view().is_ready(),
                                     Err(errors::Access::Closed) => false,
                                     Err(error) => panic!("client access: {error:?}"),
                                 })
@@ -149,8 +146,8 @@ fn reuses_sender_vacancy() {
                     packet.payload_mut().copy_from_slice(PAYLOAD);
                     loop {
                         let mut turn = app.turn(bound)?;
-                        if let Some((mut endpoints, step)) = turn.step() {
-                            let client = &mut endpoints.client;
+                        if let Some((mut ends, step)) = turn.step() {
+                            let client = &mut ends.client;
                             if client.protocol().failed.is_some() {
                                 return Ok(());
                             }
@@ -192,13 +189,13 @@ fn reuses_sender_vacancy() {
                     }
                     loop {
                         let mut turn = app.turn(bound)?;
-                        if let Some((endpoints, _)) = turn.step() {
-                            if endpoints.client.protocol().failed.is_some() {
+                        if let Some((ends, _)) = turn.step() {
+                            if ends.client.protocol().failed.is_some() {
                                 return Ok(());
                             }
-                            assert_eq!(endpoints.client.failure(), None);
-                            assert!(endpoints.client.protocol().errors.is_empty());
-                            assert!(endpoints.client.protocol().certificates.is_empty());
+                            assert_eq!(ends.client.failure(), None);
+                            assert!(ends.client.protocol().errors.is_empty());
+                            assert!(ends.client.protocol().certificates.is_empty());
                         }
                         let count = observed
                             .borrow()
@@ -217,19 +214,19 @@ fn reuses_sender_vacancy() {
                     app.run(TIMEOUT).map(|_| ())
                 });
             assert!(
-                authentication.failed.is_none(),
+                verify.failed.is_none(),
                 "{:?}",
-                authentication.failed
+                verify.failed
             );
             assert!(
-                authentication.errors.is_empty(),
+                verify.errors.is_empty(),
                 "{:?}",
-                authentication.errors
+                verify.errors
             );
             assert!(
-                authentication.certificates.is_empty(),
+                verify.certificates.is_empty(),
                 "{:?}",
-                authentication.certificates
+                verify.certificates
             );
             outcome
                 .expect("session finish")

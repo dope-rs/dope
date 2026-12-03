@@ -7,18 +7,33 @@ pub mod network;
 pub mod service;
 pub mod timing;
 
-use std::{mem, num};
+use std::{marker::PhantomData, mem, num};
 
 use app::creation;
 /// The route identity vocabulary every manifold generic is parameterized by.
 pub use dope_core::driver::route;
-use dope_core::driver::{retained::flight, route::table, schedule::clock};
+use dope_core::{
+    dope_sys::table::token::host,
+    driver::{retained::flight, route::table, schedule::clock},
+};
 use dope_net::link::egress::ResidentSize;
-use o3::{base::time::Positive, buffer::hold::limits, depot::capacity};
+use o3::{
+    base::time::Positive,
+    buffer::{
+        bytes::bounded,
+        hold::limits,
+        storage::{self, provided},
+    },
+    depot::capacity,
+};
 
-type Family<T> = std::marker::PhantomData<fn() -> T>;
+type Received<'d> =
+    bounded::Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
+type Shared<'d> = bounded::Value<storage::Shared<provided::raw::Owner<'d, ()>>>;
 
-type Flights<'d, ID> = flight::Slots<'d, ID>;
+type Family<T> = PhantomData<fn() -> T>;
+
+type Flights<'d, ID> = flight::raw::Slots<'d, ID>;
 
 /// Preserves a caller's typed factory failure without erasing the framework's
 /// own construction failure.
@@ -82,3 +97,5 @@ const _: () = {
     assert!(mem::align_of::<ConfigError>() == mem::align_of::<clock::Range>());
     assert!(!mem::needs_drop::<ConfigError>());
 };
+
+type Reported = <flight::Arena as host::raw::Drain>::Reported;

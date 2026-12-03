@@ -1,6 +1,7 @@
-use o3::base::cell::region;
+use o3::base::num::Epoch;
 use dope::core::executor::Build as _;
-use dope::core::executor::task::storage::{fixed::local::Removal, scope::Scope};
+use dope::core::executor::task::storage::{Scope, fixed::local::Removal};
+use o3::base::cell::region;
 
 use crate::common::runtime::profile;
 pub mod common;
@@ -8,9 +9,9 @@ pub mod common;
 use std::{cell::Cell, pin::pin, ptr::NonNull, rc::Rc, task, time::Instant};
 
 use dope::core::driver::{
-    settings::Config,
-    route::{Epoch, KeyTag, indices::SlotIndex},
+    route::{KeyTag, indices::SlotIndex},
     schedule::clock::Sample,
+    settings::Config,
 };
 use dope::core::executor::task::{
     context::{Context, Continue, raw},
@@ -76,100 +77,86 @@ fn deferred_completion() {
                     let drops = Rc::new(Cell::new(0));
                     let mut slab = pin!(fixed::Slab::<'_, Deferred, 1, Domain>::new());
                     let activity = Tracker::during(|| {
-                        region::Token::scope_pinned(
-                            slab.as_mut(),
-                            |token, source| {
-                                let mut slab = Scope::new(source, token);
-                                for (complete, take) in
-                                    [(false, false), (true, false), (true, true)]
-                                {
-                                    observed.set((0, true));
-                                    drops.set(0);
-                                    let id = {
-                                        let (id, mut member) = slab
-                                            .admit()
-                                            .expect("task slot")
-                                            .insert(Deferred::Live(Complete {
-                                                pinned: Pinned {
-                                                    address: Cell::new(None),
-                                                    observed: observed.clone(),
-                                                },
-                                                output: Some(DropOutput {
-                                                    drops: drops.clone(),
-                                                }),
-                                                pending: true,
-                                            }));
-                                        let left = turn.turn().app().remaining();
-                                        for step in 0..=usize::from(complete) {
-                                            let result = {
-                                                let mut context = Context::new(
-                                                    root.target(),
-                                                    turn.turn().app(),
-                                                    &mut *driver,
-                                                );
-                                                match context.try_continue() {
-                                                    Continue::Exhausted => task::Poll::Pending,
-                                                    Continue::Permit(permit) => {
-                                                        let admit = context.admitted(permit);
-                                                        // SAFETY: this anchored Deferred retains its child;
-                                                        // completion replaces and drops that child before yielding.
-                                                        unsafe {
-                                                            raw::poll_next(member.value(), admit)
-                                                        }
-                                                    }
-                                                }
-                                            };
-                                            assert_eq!(
-                                                result,
-                                                if step == 0 {
-                                                    task::Poll::Pending
-                                                } else {
-                                                    task::Poll::Ready(Some(Ok(())))
-                                                }
-                                            );
-                                            assert_eq!(
-                                                turn.turn().app().remaining(),
-                                                left - 1 - step
-                                            );
-                                            if step != 0 {
-                                                assert_eq!(observed.get(), (1, true));
-                                            }
-                                        }
-                                        drop(member);
-                                        id
-                                    };
-                                    assert!(slab.capacity() == fixed::Capacity::Full);
-                                    assert_eq!(drops.get(), 0);
-                                    let left = turn.turn().app().remaining();
-                                    let mut member = slab.entry(&id).expect("retained task");
-                                    assert_eq!(
-                                        matches!(
-                                            member.value().as_ref().get_ref(),
-                                            Deferred::Head(_)
-                                        ),
-                                        complete
+                        region::Token::scope_pinned(slab.as_mut(), |token, source| {
+                            let mut slab = Scope::new(source, token);
+                            for (complete, take) in [(false, false), (true, false), (true, true)] {
+                                observed.set((0, true));
+                                drops.set(0);
+                                let id = {
+                                    let (id, mut member) = slab.admit().expect("task slot").insert(
+                                        Deferred::Live(Complete {
+                                            pinned: Pinned {
+                                                address: Cell::new(None),
+                                                observed: observed.clone(),
+                                            },
+                                            output: Some(DropOutput {
+                                                drops: drops.clone(),
+                                            }),
+                                            pending: true,
+                                        }),
                                     );
-                                    let output = if take {
-                                        let output = match member.value().project() {
-                                            DeferredProjection::Head(output) => output.take(),
-                                            DeferredProjection::Live(_) => None,
+                                    let left = turn.turn().app().remaining();
+                                    for step in 0..=usize::from(complete) {
+                                        let result = {
+                                            let mut context = Context::new(
+                                                root.target(),
+                                                turn.turn().app(),
+                                                &mut *driver,
+                                            );
+                                            match context.try_continue() {
+                                                Continue::Exhausted => task::Poll::Pending,
+                                                Continue::Permit(permit) => {
+                                                    let admit = context.admitted(permit);
+                                                    // SAFETY: this anchored Deferred retains its child;
+                                                    // completion replaces and drops that child before yielding.
+                                                    unsafe { raw::poll_next(member.value(), admit) }
+                                                }
+                                            }
                                         };
-                                        assert!(output.is_some(), "retained output");
-                                        member.discard();
-                                        output
-                                    } else {
-                                        member.discard();
-                                        None
+                                        assert_eq!(
+                                            result,
+                                            if step == 0 {
+                                                task::Poll::Pending
+                                            } else {
+                                                task::Poll::Ready(Some(Ok(())))
+                                            }
+                                        );
+                                        assert_eq!(turn.turn().app().remaining(), left - 1 - step);
+                                        if step != 0 {
+                                            assert_eq!(observed.get(), (1, true));
+                                        }
+                                    }
+                                    drop(member);
+                                    id
+                                };
+                                assert!(slab.capacity() == fixed::Capacity::Full);
+                                assert_eq!(drops.get(), 0);
+                                let left = turn.turn().app().remaining();
+                                let mut member = slab.entry(&id).expect("retained task");
+                                assert_eq!(
+                                    matches!(member.value().as_ref().get_ref(), Deferred::Head(_)),
+                                    complete
+                                );
+                                let output = if take {
+                                    let output = match member.value().project() {
+                                        DeferredProjection::Head(output) => output.take(),
+                                        DeferredProjection::Live(_) => None,
                                     };
-                                    assert_eq!(turn.turn().app().remaining(), left);
-                                    assert_eq!(observed.get(), (1, true));
-                                    assert!(slab.capacity() == fixed::Capacity::Available);
-                                    assert_eq!(drops.get(), usize::from(!take));
-                                    drop(output);
-                                    assert_eq!(drops.get(), 1);
-                                }
-                            },
-                        );
+                                    assert!(output.is_some(), "retained output");
+                                    member.discard();
+                                    output
+                                } else {
+                                    member.discard();
+                                    None
+                                };
+                                assert_eq!(turn.turn().app().remaining(), left);
+                                assert_eq!(observed.get(), (1, true));
+                                assert!(slab.capacity() == fixed::Capacity::Available);
+                                assert_eq!(drops.get(), usize::from(!take));
+                                drop(output);
+                                assert_eq!(drops.get(), 1);
+                            }
+                        });
                     });
                     assert_eq!(activity, (0, 0));
                 },

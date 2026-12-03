@@ -1,5 +1,6 @@
 //! Runtime client integration coverage.
 
+use dope_core::dope_sys::io::reactor::event::Report;
 use std::{cell::RefCell, convert::Infallible, pin::Pin, task::Poll, time::Duration};
 
 use dope_core::driver::{
@@ -11,7 +12,6 @@ use dope_core::driver::{
 use dope_core::{
     client::{Bound, Context, Provider},
     executor::{self, root},
-    io,
     topology::lending,
 };
 
@@ -50,14 +50,9 @@ unsafe impl<'d, const PARK: bool> executor::raw::App<'d> for Rejected<'_, PARK> 
     const COORDS: usize = schedule::LIMIT + 1;
     const PARK: bool = PARK;
 
-    fn admit(
-        _: Pin<&Self>,
-        needs: &mut claim::Needs,
-    ) -> Result<(), errors::Claim> {
+    fn admit(_: Pin<&Self>, needs: &mut claim::Needs) -> Result<(), errors::Claim> {
         if !PARK {
-            let claim = claim::Claim::new(settings::Routes::singleton::<
-                KeyTag<3>,
-            >());
+            let claim = claim::Claim::new(settings::Routes::singleton::<KeyTag<3>>());
             *needs = needs.include(claim)?.include(claim)?;
         }
         Ok(())
@@ -73,7 +68,7 @@ unsafe impl<'d, const PARK: bool> executor::raw::App<'d> for Rejected<'_, PARK> 
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -83,7 +78,7 @@ unsafe impl<'d, const PARK: bool> executor::raw::App<'d> for Rejected<'_, PARK> 
     fn shutdown(
         app: Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl io::Report>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
         let result = match app.1 {
             Some(main) => Some(main.wait_done(Duration::ZERO)),
@@ -95,7 +90,7 @@ unsafe impl<'d, const PARK: bool> executor::raw::App<'d> for Rejected<'_, PARK> 
     fn finish(
         app: Pin<&mut Self>,
         _: life::Install<'_, 'd>,
-        _: &mut finish::Finish<'_, 'd, impl io::Report>,
+        _: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         app.0.borrow_mut().push(Lifecycle::Finished);
     }

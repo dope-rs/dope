@@ -1,19 +1,31 @@
 use std::{
+    convert::Infallible,
+    iter,
     os::fd::{AsRawFd as _, IntoRawFd as _, OwnedFd},
     ptr, slice,
 };
 
-use dope_sys::{Errno, io::file, kernel};
+use dope_sys::{
+    Errno,
+    io::file::{self, watch::Event},
+    kernel,
+};
 
-use crate::Kqueue;
+use crate::Backend;
 
 #[derive(Debug)]
 pub struct Dir(ptr::NonNull<libc::DIR>);
 
 // SAFETY: fdopendir owns one stable directory descriptor on success; the native
 // stream retains each returned name until the next read or its exclusive drop.
-unsafe impl file::raw::Directory for Kqueue {
+unsafe impl file::raw::Directory for Backend {
     type Stream = Dir;
+    type Watch = Infallible;
+    type Events<'a> = iter::Empty<Event<'a>>;
+
+    unsafe fn watch_events<'a>(watch: &Self::Watch, _: &'a [u8]) -> Self::Events<'a> {
+        match *watch {}
+    }
 
     fn open_dir<E: From<Errno>>(path: &std::ffi::CStr) -> Result<Dir, file::OpenError<E>>
     where

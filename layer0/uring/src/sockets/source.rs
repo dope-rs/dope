@@ -2,7 +2,7 @@ use std::{mem, net, ptr, slice};
 
 use dope_sys::io::socket::msg::source;
 
-use crate::{Uring, sockets::controls};
+use crate::{Backend, sockets::controls};
 
 // SAFETY: CMSG_SPACE only aligns these fixed native packet-info payload sizes.
 const V4: usize = unsafe { libc::CMSG_SPACE(mem::size_of::<libc::in_pktinfo>() as u32) as usize };
@@ -31,7 +31,7 @@ struct Segmented {
     source: Control,
 }
 
-impl source::Source for Uring {
+impl source::Source for Backend {
     type Control = Control;
     type Combined = Combined;
 

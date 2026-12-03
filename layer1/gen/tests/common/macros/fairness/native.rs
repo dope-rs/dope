@@ -1,8 +1,9 @@
+use engine::core::dope_sys::io::reactor::event::Report;
 use std::{cell::Cell, convert::Infallible, marker::PhantomPinned, pin::Pin, rc::Rc};
 
 use engine::core::{
-    driver::{self, route::KeyTag, schedule, settings},
-    executor, io,
+    driver::{life, route::KeyTag, schedule, settings},
+    executor,
 };
 
 use crate::common::macros::fairness::Child;
@@ -38,7 +39,7 @@ unsafe impl<'d> executor::raw::App<'d> for Count {
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        _: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {

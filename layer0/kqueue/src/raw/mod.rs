@@ -9,7 +9,7 @@ use std::mem::MaybeUninit;
 
 use dope_sys::{io::file, kernel};
 
-use crate::Kqueue;
+use crate::Backend;
 
 #[repr(transparent)]
 pub struct Metadata(MaybeUninit<file::Metadata>);
@@ -33,7 +33,7 @@ impl Metadata {
 }
 
 // SAFETY: reads expose this thread's unchanged native errno slot directly.
-unsafe impl kernel::raw::Source for Kqueue {
+unsafe impl kernel::raw::Source for Backend {
     fn read() -> i32 {
         // SAFETY: this native TLS cell is read synchronously on its owning thread.
         unsafe { libc::__error().read() }

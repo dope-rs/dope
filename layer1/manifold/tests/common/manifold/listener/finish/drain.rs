@@ -1,11 +1,11 @@
 use o3::buffer::storage;
-use dope_manifold::network::connection::egress::exec::Fallible;
+use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert, pin::Pin};
 
 use dope_core::{
     driver::{self, route},
-    random::Seed,
+    driver::Seed,
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
@@ -57,9 +57,9 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
         assert!(!chunk.as_ref().is_empty());
         let payload = &self.as_ref().get_ref().payload;
         let mut output_slot = std::mem::MaybeUninit::uninit();
-        let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
+        let mut output = write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot).expect("prefix admission");
         output.get_mut().header().write_slice(payload).unwrap();
-        write::Output::finish(output, write::End::Close);
+        write::raw::Output::finish(output, write::End::Close);
         Outcome::Continue
     }
 }

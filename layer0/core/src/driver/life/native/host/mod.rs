@@ -1,7 +1,15 @@
-use dope_sys::{io::file::File, memory};
+use dope_sys::{
+    engine::register::Interest,
+    io::{
+        file::File,
+        reactor::{
+            complete::flags::Flow,
+            event::{fault, kind},
+        },
+    },
+};
 
 use self::poll::file;
-pub(crate) mod context;
 pub(crate) mod poll;
 use std::{marker, mem, num};
 
@@ -36,29 +44,33 @@ use o3::depot::map::Plan;
 use crate::{
     driver::{
         life::{
-            domain::runtime,
+            domain,
             native::{
+                self, Receive,
                 host::poll::{events, files},
                 request,
             },
         },
         receive,
-        result::poll::{Cause, fault},
+        result::poll::Cause,
         retained::flight,
-        route::{indices::SlotIndex, table::Capacity},
+        route::{self, indices::SlotIndex, kind::Class, table::Capacity},
         schedule::ready::Stored,
         settings,
     },
-    io::{event::batch::Flow, fd::handles, socket::option, transfer},
+    io::{
+        fd::handles,
+        socket::{option, pending},
+    },
 };
 
 type Done<N> = <N as entry::Source>::Event<events::Context<N>, Received<N>>;
-type ReadyPoll<N> = <N as ready::Source>::Poll<files::Slots, poll::Failure>;
-type PollState<N> = <N as ready::Source>::State<poll::raw::Context<N>>;
+type ReadyPoll<N> = <N as ready::Source>::Poll<files::Slots, Cause>;
+type PollState<N> = <N as ready::Source>::State<poll::Context<N>>;
 type DoneQueue<N> = <N as complete::Source>::Queue<Done<N>, settings::Completion>;
 type Vacancy<'a, N> = <DoneQueue<N> as complete::Queue>::Vacancy<'a>;
-pub(crate) type Trace<N> =
-    <N as complete::Observe<fault::Echo, handles::PhysicalSlot, Flow>>::Observation;
+type Trace<N> =
+    <N as complete::Observe<fault::Echo<flight::Echo>, handles::PhysicalSlot, Flow>>::Observation;
 type Files<N> = <N as table::Source>::Files<files::Slots>;
 type Reader<'a, N> = <N as read::Source>::Arm<'a, files::Slots, Done<N>, ReadyPoll<N>>;
 type ReadSlot<N> = <N as read::Source>::Entry<files::Slots>;
@@ -81,21 +93,21 @@ where
 {
     type Native = N;
     type Inputs = request::Context;
-    type Key = flight::raw::Echo;
+    type Key = flight::Echo;
     type Failure = Cause;
 }
 
 impl<N> submit::Context for Host<N>
 where
     N: buffer::Source + entry::Source + Prepare,
-    Self: ready::Driver<Context: Exec<Key = flight::raw::Echo, Event = Done<N>>>,
+    Self: ready::Driver<Context: Exec<Key = flight::Echo, Event = Done<N>>>,
 {
     type Outbound = handles::OutboundSlot;
     type Handle = N::Handle;
     type Created = Done<N>;
     type File = file::File<N>;
 
-    fn file(key: flight::raw::Echo) -> Self::File {
+    fn file(key: flight::Echo) -> Self::File {
         file::File::<N>::new(key)
     }
 }
@@ -110,14 +122,14 @@ where
         + permit::Source
         + Source<request::Context>
         + Prepare
-        + complete::Observe<fault::Echo, handles::PhysicalSlot, Flow>,
+        + complete::Observe<fault::Echo<flight::Echo>, handles::PhysicalSlot, Flow>,
 {
     type Observation = Trace<N>;
-    type Context = poll::raw::Context<N>;
+    type Context = poll::Context<N>;
     type State = PollState<N>;
     type Queue = DoneQueue<N>;
 
-    fn shutdown(interest: dope_sys::engine::register::Interest) -> events::Udata {
+    fn shutdown(interest: Interest) -> events::Udata {
         let () = Self::LAYOUT;
         events::Udata::Shutdown(interest)
     }
@@ -150,12 +162,12 @@ where
 impl<N> Context for Host<N>
 where
     N: tuning::Source + provided::Source + ring::Source + token::Source,
-    N: complete::Observe<<N as token::Source>::Token<context::Context>>,
+    N: complete::Observe<<N as token::Source>::Token<native::Context>>,
 {
     type Observation = <N as complete::Observe<Self::Token>>::Observation;
-    type Token = <N as token::Source>::Token<context::Context>;
+    type Token = <N as token::Source>::Token<native::Context>;
     type Layout = Receive;
-    type Tuning = N::Table<flight::raw::Echo, { option::MAX_STREAM_OPTIONS }>;
+    type Tuning = N::Table<flight::Echo, { option::MAX_STREAM_OPTIONS }>;
 }
 
 impl<N> Config<settings::Config> for Host<N>
@@ -200,7 +212,7 @@ where
         /// Registered close retains one fd, authority, and two mappings through unregister.
         /// Its exclusive phases preserve the exact unregister or unmap failure.
         /// Producer storage, tuning, and receive context remain owned until release.
-        type Closing<N> = runtime::Closing<<N as engine::Source<Host<N>>>::Backend>;
+        type Closing<N> = domain::raw::Closing<<N as engine::Source<Host<N>>>::Backend>;
         let word = mem::size_of::<usize>();
         assert!(usize::BITS >= u32::BITS);
         assert!(mem::size_of::<Received<N>>() == 2 * word + mem::size_of::<Receive>());
@@ -232,7 +244,7 @@ where
         + permit::Source
         + Source<request::Context>
         + Prepare
-        + complete::Observe<fault::Echo, handles::PhysicalSlot, Flow>,
+        + complete::Observe<fault::Echo<flight::Echo>, handles::PhysicalSlot, Flow>,
 {
     const LAYOUT: () = {
         type Changes<N> = <Files<N> as table::Files<files::Slots>>::Changes;
@@ -273,45 +285,27 @@ const _: () = {
     assert!(mem::size_of::<usize>() == mem::size_of::<u64>());
 };
 
-/// Immutable validated receive geometry bound to the native backend.
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(crate) struct Receive(pub(crate) settings::Receive);
+impl<'slot, 'd, N, Tag, C>
+    admit::raw::Flight<(
+        &'slot flight::raw::Slots<'d, Tag>,
+        route::Operation<'d, Tag, C>,
+    )> for Host<N>
+where
+    Tag: route::Tag + route::Select<C>,
+    C: Class + kind::Flight,
+{
+    type Front = flight::raw::Front<'slot, 'd, Tag, C>;
+    type Reserved = flight::Reserved<'d, C>;
+    type Output = flight::Flight<'d, C>;
+    type Error = pending::Cause;
 
-// SAFETY: Receive construction validates a positive bounded slot length and a
-// count in 2..=32768 whose product fits isize. Copies retain both values.
-unsafe impl memory::raw::Layout for Receive {
-    fn entries(self) -> num::NonZero<u16> {
-        self.0.count()
+    unsafe fn front(
+        (slots, target): (
+            &'slot flight::raw::Slots<'d, Tag>,
+            route::Operation<'d, Tag, C>,
+        ),
+    ) -> Result<Self::Front, Self::Error> {
+        // SAFETY: native submission keeps this group's free-list loan exclusive.
+        unsafe { slots.front(target) }.map_err(|cause| pending::Cause::Submit(cause.into()))
     }
-
-    fn capacity(self) -> num::NonZero<u32> {
-        self.0.buffer_len().into_nonzero()
-    }
-}
-
-// SAFETY: the typed slot limit and raw capacity come from the same Receive value.
-unsafe impl memory::raw::Receive for Receive {
-    type Extent = transfer::Extent;
-
-    fn limit(self) -> transfer::NonZero {
-        self.0.buffer_len()
-    }
-}
-
-// SAFETY: the fixed two-slot canary has the original datagram capacity;
-// its first slot has room for the scalar used before any receive is submitted.
-unsafe impl memory::raw::Canary for Receive {
-    const LAYOUT: Self = {
-        const {
-            assert!(
-                std::mem::size_of::<i32>()
-                    <= settings::Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() as usize
-            )
-        };
-        Self(settings::Receive::fixed::<
-            2,
-            { settings::Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() },
-        >())
-    };
 }

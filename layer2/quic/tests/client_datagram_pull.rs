@@ -9,7 +9,7 @@ use common::{
 };
 use dope::{
     core::{
-        driver::{life::domain, route::Id},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -31,7 +31,7 @@ use dope_test::harness::scenario::TIMEOUT;
 use std::time::Duration;
 
 #[test]
-fn retains_datagrams_until_pull_and_rotates_ready_sources() {
+fn retains_datagram_sources() {
     let (signing, public) = peer::raw(0x75).expect("identity");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -55,37 +55,35 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
     .expect("server plan");
     let dial = Plan::<1>::new(BIND, limits).expect("client plan");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let generation = recovery::executor(
+    let runtime = recovery::executor(
         source,
         Events::settings(16, (serve.as_ref(), dial.as_ref())).expect("driver claims"),
     );
     let retry = Immediate::default();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    let mut native = domain::Teardown::default();
     let mut received = Vec::<(client::AttemptId, Vec<u8>)>::new();
-    generation
+    runtime
         .run(
-            &mut native,
             (),
             (),
             |(), _, core| {
-                let mut server_events = Server::default();
+                let mut srv_obs = Server::default();
                 let mut protocol = DatagramPull::default();
 
                 let (server, client, bound) = {
                     let driver = core.driver();
                     let bound: Bound<Span> = Duration::from_secs(2).into();
-                    let server = serve.bind(&mut server_events, driver).expect("server");
+                    let server = serve.bind(&mut srv_obs, driver).expect("server");
                     let address = server.local_addr();
-                    let authority = tls::client(public).expect("client TLS");
-                    let endpoints = (0..3)
+                    let auth = tls::client(public).expect("client TLS");
+                    let ends = (0..3)
                         .map(|_| EndpointSpec {
                             addr: address,
-                            authority: authority.try_clone().expect("authority reference"),
+                            authority: auth.try_clone().expect("authority reference"),
                         })
                         .collect();
                     let client = build::Builder::owned(
-                        endpoints,
+                        ends,
                         Options::try_from(params).expect("client options"),
                         &mut protocol,
                         retry.clone(),
@@ -98,33 +96,31 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                     .expect("client");
                     (server, client, bound)
                 };
-                let mut completion = session::Completion::new();
-                let outcome = core.with_quiesce(
-                    &mut completion,
+                let outcome = session::Session::run_for(core,
                     DatagramApp { server, client },
                     TIMEOUT,
                     |app| {
                         let handles = loop {
                             let mut turn = app.turn(bound)?;
-                            let handles = if let Some((mut endpoints, step)) = turn.step() {
-                                if endpoints.client.protocol().connected == 3
-                                    && endpoints.server.handler().connected.len() == 3
+                            let handles = if let Some((mut ends, step)) = turn.step() {
+                                if ends.client.protocol().connected == 3
+                                    && ends.server.handler().connected.len() == 3
                                 {
                                     assert!(
-                                        endpoints
+                                        ends
                                             .client
-                                            .recv_datagram(step.now())
+                                            .datagram(step.now())
                                             .expect("empty pull")
                                             .is_none()
                                     );
-                                    let handles = endpoints.server.handler().connected.clone();
+                                    let handles = ends.server.handler().connected.clone();
                                     for (source, handle) in handles.iter().copied().enumerate() {
-                                        endpoints.server.with_conn(
+                                        ends.server.with_conn(
                                             step.now(),
                                             handle,
-                                            |connection| {
+                                            |conn| {
                                                 let mut conn =
-                                                    connection.expect("server connection");
+                                                    conn.expect("server connection");
                                                 for sequence in 0..2 {
                                                     conn.try_datagram(vec![source as u8, sequence])
                                                         .expect("datagram admission");
@@ -151,15 +147,15 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                         };
                         loop {
                             let mut turn = app.turn(bound)?;
-                            let delivered = if let Some((mut endpoints, step)) = turn.step() {
-                                endpoints.client.protocol().streams == 3
+                            let recv = if let Some((mut ends, step)) = turn.step() {
+                                ends.client.protocol().streams == 3
                                     && handles.iter().all(|handle| {
-                                        endpoints.server.with_conn(
+                                        ends.server.with_conn(
                                             step.now(),
                                             *handle,
-                                            |connection| {
+                                            |conn| {
                                                 let conn =
-                                                    connection.expect("retained server connection");
+                                                    conn.expect("retained server connection");
                                                 conn.view().tx_queued() == 0
                                                     && conn.view().unacked(Epoch::Application) == 0
                                             },
@@ -168,7 +164,7 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                             } else {
                                 false
                             };
-                            if delivered {
+                            if recv {
                                 assert!(received.is_empty(), "no pull before consumer admission");
                                 let _ = turn.finish()?;
                                 break;
@@ -178,10 +174,10 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                         let mut closed = None;
                         loop {
                             let mut turn = app.turn(bound)?;
-                            let finished = if let Some((mut endpoints, step)) = turn.step() {
-                                let client = &mut endpoints.client;
+                            let finished = if let Some((mut ends, step)) = turn.step() {
+                                let client = &mut ends.client;
                                 let (attempt, data) = client
-                                    .recv_datagram(step.now())
+                                    .datagram(step.now())
                                     .expect("live pull")
                                     .expect("retained native head");
                                 assert_eq!(data.len(), 2);
@@ -211,8 +207,8 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                                     let handle = life
                                         .resolve(state.domain().identity(), attempt)
                                         .expect("live source");
-                                    state.with_conn(handle, now.into_raw(), |connection| {
-                                        connection
+                                    state.with_conn(handle, now.into_raw(), |conn| {
+                                        conn
                                             .expect("selected source")
                                             .close(errors::Code::ZERO, Vec::new());
                                     });
@@ -220,8 +216,8 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                                         .resolve(state.domain().identity(), attempt)
                                     {
                                         Ok(handle) => {
-                                            state.with_conn(handle, now.into_raw(), |connection| {
-                                                let _ = connection?;
+                                            state.with_conn(handle, now.into_raw(), |conn| {
+                                                let _ = conn?;
                                                 Ok(())
                                             })
                                         }
@@ -233,14 +229,14 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                                 if received.len() == 5 {
                                     assert!(
                                         client
-                                            .recv_datagram(step.now())
+                                            .datagram(step.now())
                                             .expect("drained ready queue")
                                             .is_none()
                                     );
                                     client.close_all(step.now());
                                     assert!(
                                         client
-                                            .recv_datagram(step.now())
+                                            .datagram(step.now())
                                             .expect("closed ready queue")
                                             .is_none()
                                     );
@@ -261,7 +257,7 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                         app.run(TIMEOUT).map(|_| ())
                     },
                 );
-                assert!(server_events.error.is_none(), "{:?}", server_events.error);
+                assert!(srv_obs.error.is_none(), "{:?}", srv_obs.error);
                 assert!(protocol.error.is_none(), "{:?}", protocol.error);
                 assert!(protocol.terminal.is_none(), "unexpected stream event");
                 outcome

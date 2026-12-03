@@ -3,13 +3,13 @@ use std::cell;
 
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::ready::wake::store;
-use dope::manifold::network::connection::egress;
-use dope::manifold::network::connection::egress::reserve::exact;
+use dope::manifold::network::conn::egress;
+use dope::manifold::network::conn::egress::reserve::exact;
 use o3::buffer::resident;
 
 use crate::{
     context::wake,
-    manifold::{client::app::request, network::connection::identity},
+    manifold::{client::app::request, network::conn::identity},
     net::{
         error,
         port::{result, state, table::queues},

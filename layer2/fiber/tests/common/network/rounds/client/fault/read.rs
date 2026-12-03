@@ -1,6 +1,5 @@
 use std::{marker, ops::ControlFlow};
 
-use dope::core::io::recv;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, reserve};
 use dope::manifold::network::wire::terminal::Terminal;
@@ -60,7 +59,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
     where
         Wire<S>: 'a;
     type Cursor<'w, 'd>
-        = recv::Shared<'d>
+        = crate::common::Shared<'d>
     where
         Wire<S>: 'w,
         'd: 'w;
@@ -92,7 +91,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Wire<S>>,
-        bytes: recv::Lease<'d>,
+        bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -101,8 +100,8 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
         'w: 'a,
     {
         let wire = txn.into_wire();
-        let len = bytes.as_slice().len();
-        let output = Some(bytes.into_shared());
+        let len = bytes.as_ref().len();
+        let output = Some(bytes.into());
         wire.process(len, output, end).map(receive::Chunk::from_raw)
     }
 }

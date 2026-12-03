@@ -1,19 +1,25 @@
 use std::{cell::Cell, mem::MaybeUninit, os::unix::net::UnixStream, path::Path, time::Duration};
+use {
+    dope_core::dope_sys::io::reactor::{
+        complete::flags::Flow,
+        event::{Kind, Reclaimed, kind},
+    },
+    o3::base::num::Epoch,
+};
 
 use dope_core::{
     driver::{
         retained::flight,
-        route::{Epoch, KeyTag, indices::SlotIndex, kind},
+        route::{KeyTag, Tag, indices::SlotIndex},
         settings::FileSlots,
     },
     executor::{Build as _, session::Session},
     io::{
-        event::{Kind, net::accept::Outcome},
-        fd::handles::Descriptor,
+        event::net::accept::Failure,
         socket::{Backlog, Unix, install::Install, peer::Query, pending},
     },
 };
-use dope_test::harness::support::file::Directory;
+use dope_test::{harness::support::file::Directory, reclaim::Reports};
 use o3::mem::slot;
 
 use common::{
@@ -21,7 +27,6 @@ use common::{
         accept::{Capture, Eof, Next},
         tuning,
     },
-    file::cleanup,
     rt,
 };
 
@@ -29,18 +34,22 @@ pub mod common;
 
 #[test]
 fn uid_and_retirement() {
-    let root =
-        Directory::try_with(Path::new("/tmp"), "unix_peer", cleanup).expect("socket directory");
+    let root = Directory::try_with(Path::new("/tmp"), "unix_peer", |result| {
+        result.expect("fixture directory cleanup")
+    })
+    .expect("socket directory");
     let path = root.path().join("admin");
     let address = Unix::from_path(&path).expect("Unix address");
     // SAFETY: geteuid has no preconditions and observes this process's identity.
     let expected = unsafe { libc::geteuid() };
 
+    let config = rt::quic::<2, 8>().with_files(FileSlots::fixed::<1, 1>());
+    let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
     ().run(
-        rt::quic::<2, 8>().with_files(FileSlots::fixed::<1, 1>()),
+        config,
         (),
         (),
-        &mut (),
+        &mut reports,
         |_, _, core| {
             let driver = core.driver();
             let listener =
@@ -85,13 +94,9 @@ fn uid_and_retirement() {
                                 _ => None,
                             }
                             .expect("accept completion");
-                            let (token, _, outcome) = done.into_parts();
+                            let (token, _, outcome) = done.into_batch();
                             assert!(accept.matches(token));
-                            let fd = match outcome {
-                                Outcome::Accepted(fd) => Ok(fd),
-                                Outcome::Failed(error) => Err(error),
-                            }
-                            .expect("same accepted fd");
+                            let fd = outcome.expect("same accepted fd");
                             let index = fd.index();
                             let (query, probe) = app
                                 .drive_on(
@@ -147,13 +152,12 @@ fn uid_and_retirement() {
                                             _ => None,
                                         }
                                         .expect("query completion");
-                                        let (fd, uid) =
-                                            pending::Tuning::<u32>::complete(pending, &done)
-                                                .map_err(|_pending| {
-                                                    let token = done.token();
-                                                    (token.route(), token.slot(), token.epoch())
-                                                })
-                                                .expect("exact query flight");
+                                        let (fd, uid) = Query::complete(pending, &done)
+                                            .map_err(|_pending| {
+                                                let token = done.token();
+                                                (token.route(), token.slot(), token.epoch())
+                                            })
+                                            .expect("exact query flight");
                                         assert_eq!(uid, Ok(Some(expected)));
                                         assert_eq!(fd.index(), index);
                                         drop(fd);
@@ -173,9 +177,17 @@ fn uid_and_retirement() {
             );
             drop(accept);
             if let Some(listener) = listener {
-                Descriptor::close(listener, core.split().1);
+                core.split().1.release(listener);
             }
         },
         |native| native.expect("native retirement"),
     );
+    for event in reports.events().expect("valid reclamation") {
+        assert!(
+            matches!(event, Reclaimed::Accept {
+                result: Err(Failure::Syscall(error)), flow: Flow::Last, ..
+            } if *error == dope_core::Errno::CANCELED),
+            "{event:?}"
+        );
+    }
 }

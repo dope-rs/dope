@@ -3,27 +3,28 @@ use dope_core::{driver::life::creation, executor::session};
 use o3::alloc;
 pub mod common;
 
-use crate::common::manifold::client::assert_reclaimed;
-
-use std::{net::SocketAddr, rc::Rc, time::Duration};
+use std::{env::consts, net::SocketAddr, rc::Rc, time::Duration};
 
 use dope_core::driver::{
     route::{Id, KeyTag, table::conn::Capacity},
-    settings,
+    settings::{self, claim},
 };
 use dope_manifold::network::wire;
 use dope_manifold::{
     app::{self, env},
     client::{
+        close, deadline,
         session::ingress,
         side::{Enabled, Error},
     },
     network::client::topology::plan,
-    service::{self, health, sync},
+    service::{self, bindings::failures, health, sync},
     timing::Balanced,
 };
 use dope_net::tcp;
+use dope_runtime::random;
 use dope_test::{
+    fibers,
     harness::{
         GUARD,
         observe::Trace,
@@ -34,21 +35,18 @@ use dope_test::{
 };
 use o3::buffer::storage::Shared;
 
-use crate::common::{
-    contract::Report,
-    manifold::client::{
-        finish::lifetime::{self, Lifetime},
-        side::{Session, Storage, limited::Limited},
-    },
+use crate::common::manifold::client::{
+    Report,
+    finish::lifetime::{self, Lifetime},
+    side::{Limited, Session, Storage},
 };
 
 #[test]
 fn fresh_uses_peer() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
     let events = Trace::new();
-    run(
+    run::<false>(
         server.local_addr().expect("peer address"),
-        false,
         &events,
         |native| native.expect("native creation and retirement"),
     );
@@ -73,9 +71,8 @@ fn fresh_uses_peer() {
 fn abandon_drains_lane() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
     let events = Trace::new();
-    run(
+    run::<true>(
         server.local_addr().expect("peer address"),
-        true,
         &events,
         |native| native.expect("native creation and retirement"),
     );
@@ -99,11 +96,10 @@ fn startup_hides_target() {
     )
     .expect("valid side connector plan");
     let audit = Rc::new(Report::default());
-    let storage_plan = Storage(Capacity::fixed::<1>());
-    let config = dope_core::driver::settings::Resource::include_in(
+    let layout = Storage(Capacity::fixed::<1>());
+    let config = settings::Resource::include_in(
         &plan,
-        dope_core::driver::settings::claim::Needs::from_tree(&storage_plan)
-            .expect("storage claims"),
+        claim::Needs::from_tree(&layout).expect("storage claims"),
     )
     .expect("connector claims")
     .apply_to(settings::Config::for_profile::<Balanced>())
@@ -111,11 +107,11 @@ fn startup_hides_target() {
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     ().try_run(
         config,
-        storage_plan,
+        layout,
         (),
         &mut reports,
         |(), storage, stage| {
-            let driver_storage = storage.pinned().get_ref();
+            let registry = storage.pinned().get_ref();
 
             {
                 let timer = stage.driver().driver_ref().timer();
@@ -125,29 +121,28 @@ fn startup_hides_target() {
                 }
                 assert!(alarms.pop().is_some());
                 assert!(alarms.pop().is_some());
-                let setup = Session {
+                let setup = Session::<false> {
                     audit: Rc::clone(&audit),
-                    registry: driver_storage,
+                    registry,
                     conn: joining.handle(),
                     pending: None,
-                    eager: false,
                     armed: false,
                     done: sending.handle(),
                     closed: closing.handle(),
                     events: &events,
                 };
-                let mode = Enabled::new(driver_storage);
+                let mode = Enabled::new(registry);
                 let hash =
-                    dope_runtime::random::HashState::new(stage.driver(), health::Domain::for_id(0));
+                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let plan = plan.bind(wire::Identity, hash);
                 let addr = SocketAddr::from(([127, 0, 0, 1], 1));
                 let snapshot = service::Snapshot::from_one(
                     service::Revision::new(1),
                     service::Endpoint::new(addr, addr),
                 );
-                let result = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), dope_manifold::service::bindings::failures::Root, setup, mode, snapshot, stage.driver());
+                let result = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver());
                 assert!(matches!(result, Err(app::creation::Error::Timer(_))));
-                assert!(driver_storage.ready_target().is_none());
+                assert!(registry.ready_target().is_none());
                 assert_eq!(joining.handle().hits(), 0);
                 drop(alarms);
             };
@@ -156,13 +151,15 @@ fn startup_hides_target() {
     .as_ref()
     .map_err(|error| error.cause())
     .expect("native creation and retirement");
-    audit.checked((0, 0));
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
     assert!(events.values().expect("startup observations").is_empty());
-    assert_reclaimed(&reports);
+    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
 }
 
 #[test]
-fn empty_side_preserves_primary_timeout_quota() {
+fn empty_keeps_quota() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peers");
     let ready = LocalGate::new();
     let events = Trace::new();
@@ -179,11 +176,10 @@ fn empty_side_preserves_primary_timeout_quota() {
             .with_ttl(lifetime::LIMIT),
     )
     .expect("side connector plan");
-    let storage_plan = Storage(Capacity::fixed::<1>());
-    let config = dope_core::driver::settings::Resource::include_in(
+    let layout = Storage(Capacity::fixed::<1>());
+    let config = settings::Resource::include_in(
         &plan,
-        dope_core::driver::settings::claim::Needs::from_tree(&storage_plan)
-            .expect("storage claims"),
+        claim::Needs::from_tree(&layout).expect("storage claims"),
     )
     .expect("connector claims")
     .apply_to(settings::Config::for_profile::<Balanced>())
@@ -191,11 +187,11 @@ fn empty_side_preserves_primary_timeout_quota() {
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     ().try_run(
         config,
-        storage_plan,
+        layout,
         (),
         &mut reports,
         |(), storage, stage| {
-            let driver_storage = storage.pinned().get_ref();
+            let registry = storage.pinned().get_ref();
 
             let result = {
                 let setup = Lifetime {
@@ -203,14 +199,14 @@ fn empty_side_preserves_primary_timeout_quota() {
                     ready: ready.handle(),
                     events: &events,
                 };
-                let mode = Enabled::new(driver_storage);
+                let mode = Enabled::new(registry);
                 let hash =
-                    dope_runtime::random::HashState::new(stage.driver(), health::Domain::for_id(0));
+                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let plan = plan.bind(wire::Identity, hash);
                 {
-                    let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), dope_manifold::service::bindings::failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
+                    let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
                     session::Session::run_for(stage, Limited { inner: pool }, Duration::from_secs(2), |app| {
-                        let progress = dope_test::fibers::TEST.try_wait(app, &ready.handle(), 2);
+                        let progress = fibers::TEST.try_wait(app, &ready.handle(), 2);
                         for _ in 0..2 {
                             server
                                 .accept_for(GUARD)
@@ -221,10 +217,7 @@ fn empty_side_preserves_primary_timeout_quota() {
                     })
                 }
             };
-            assert_eq!(
-                result.expect("client teardown").expect("client progress"),
-                dope_test::fibers::Wait::Reached,
-            );
+            result.expect("client teardown").expect("client progress");
         },
     )
     .as_ref()
@@ -237,20 +230,20 @@ fn empty_side_preserves_primary_timeout_quota() {
             .iter()
             .any(|event| matches!(
                 event,
-                lifetime::Event::Closed(dope_manifold::client::close::Reason::Timeout(
-                    dope_manifold::client::deadline::Kind::Lifetime,
-                )),
+                lifetime::Event::Closed(close::Reason::Timeout(deadline::Kind::Lifetime,)),
             ))
     );
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
-    audit.checked((0, 0));
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
 }
 
 #[test]
-fn forced_finish_settles_queued_side_requests() {
+fn finish_settles_queue() {
     use std::{cell::Cell, task::Poll};
 
-    use dope_core::executor::{drive, session::Error as SessionError};
+    use dope_core::executor::drive;
     use dope_test::harness::signals::Gate;
 
     use crate::common::{
@@ -260,38 +253,37 @@ fn forced_finish_settles_queued_side_requests() {
 
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peers");
     let audit = Rc::new(Report::default());
-    let connected = Gate::new();
+    let joined = Gate::new();
     let plan = plan::Plan::<KeyTag<0>, 2, plan::Side>::try_new(
         2,
         plan::Spec::new(Duration::from_millis(10), Duration::from_secs(1)).expect("retry bounds"),
     )
     .expect("two side slots");
-    let storage_plan = Storage(Capacity::fixed::<2>());
-    let config = dope_core::driver::settings::Resource::include_in(
+    let layout = Storage(Capacity::fixed::<2>());
+    let config = settings::Resource::include_in(
         &plan,
-        dope_core::driver::settings::claim::Needs::from_tree(&storage_plan)
-            .expect("storage claims"),
+        claim::Needs::from_tree(&layout).expect("storage claims"),
     )
     .expect("connector claims")
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("side shutdown layout");
+    let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     ().try_run(
         config,
-        storage_plan,
+        layout,
         (),
-        &mut (),
+        &mut reports,
         |(), storage, stage| {
-            let driver_storage = storage.pinned().get_ref();
+            let registry = storage.pinned().get_ref();
 
             {
-                let registry = driver_storage;
                 let events = Rc::new(Cell::new(Events::default()));
                 let setup = Session {
                     audit: Rc::clone(&audit),
                     codec: codec::Pending::<1>,
                     errors: Rc::new(Trace::new()),
                     events: Rc::clone(&events),
-                    gate: connected.clone(),
+                    gate: joined.clone(),
                     wait_reply: None,
                 };
                 let addr = server.local_addr().expect("peer address");
@@ -300,16 +292,13 @@ fn forced_finish_settles_queued_side_requests() {
                     service::Endpoint::new(addr, addr),
                 );
                 let hash =
-                    dope_runtime::random::HashState::new(stage.driver(), health::Domain::for_id(0));
+                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
-                    let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), dope_manifold::service::bindings::failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side client");
+                    let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side client");
                     session::Session::run_for(stage, Limited { inner: pool }, Duration::ZERO, |app| {
-                        assert_eq!(
-                            dope_test::fibers::TEST
-                                .try_wait(app, &connected, 2)
-                                .expect("primary connections"),
-                            dope_test::fibers::Wait::Reached,
-                        );
+                        fibers::TEST
+                                .try_wait(app, &joined, 2)
+                                .expect("primary connections");
                         let observed = Events::snapshot(&events);
                         let [first, second] = observed.conn.as_slice() else {
                             panic!("two primary targets");
@@ -331,7 +320,7 @@ fn forced_finish_settles_queued_side_requests() {
                     })
                 };
                 let (targets, ready) = match result {
-                    Err(SessionError::Quiesce {
+                    Err(session::Error::Quiesce {
                         output,
                         drive,
                         disarm: None,
@@ -356,7 +345,10 @@ fn forced_finish_settles_queued_side_requests() {
     .as_ref()
     .map_err(|error| error.cause())
     .expect("native creation and retirement");
-    audit.checked((0, 0));
+    reports.events().expect("valid reclaim observations");
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
     for _ in 0..2 {
         server
             .accept_for(GUARD)
@@ -366,7 +358,7 @@ fn forced_finish_settles_queued_side_requests() {
 }
 
 #[test]
-fn cancelled_native_slots_bound_retry_promotion() {
+fn cancel_bounds_retry() {
     use std::cell::Cell;
 
     use dope_test::harness::signals::Gate;
@@ -375,12 +367,11 @@ fn cancelled_native_slots_bound_retry_promotion() {
         contract::codec,
         manifold::client::{
             finish::close::observe::{Events, Session},
-            side::retry::Retry,
+            side::Retry,
         },
     };
 
-    // Linux creation cancellation retains the slot until its native CQE.
-    if std::env::consts::OS != "linux" {
+    if consts::OS != "linux" {
         return;
     }
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peers");
@@ -391,11 +382,10 @@ fn cancelled_native_slots_bound_retry_promotion() {
         plan::Spec::new(Duration::from_millis(10), Duration::from_secs(1)).expect("retry bounds"),
     )
     .expect("two side slots");
-    let storage_plan = Storage(Capacity::fixed::<2>());
-    let config = dope_core::driver::settings::Resource::include_in(
+    let layout = Storage(Capacity::fixed::<2>());
+    let config = settings::Resource::include_in(
         &plan,
-        dope_core::driver::settings::claim::Needs::from_tree(&storage_plan)
-            .expect("storage claims"),
+        claim::Needs::from_tree(&layout).expect("storage claims"),
     )
     .expect("connector claims")
     .apply_to(
@@ -406,14 +396,13 @@ fn cancelled_native_slots_bound_retry_promotion() {
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     ().try_run(
         config,
-        storage_plan,
+        layout,
         (),
         &mut reports,
         |(), storage, stage| {
-            let driver_storage = storage.pinned().get_ref();
+            let registry = storage.pinned().get_ref();
 
             let result = {
-                let registry = driver_storage;
                 let events = Rc::new(Cell::new(Events::default()));
                 let errors = Rc::new(Trace::new());
                 let setup = Session {
@@ -430,29 +419,30 @@ fn cancelled_native_slots_bound_retry_promotion() {
                     service::Endpoint::new(addr, addr),
                 );
                 let hash =
-                    dope_runtime::random::HashState::new(stage.driver(), health::Domain::for_id(0));
+                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
-                    let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), dope_manifold::service::bindings::failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side connector");
+                    let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side connector");
                     session::Session::run_for(stage,
-                        Retry::new(pool, registry, &events, done.handle()),
+                        Retry::new(pool, registry, &events, done.handle(), &audit),
                         Duration::from_secs(2),
-                        |app| dope_test::fibers::TEST.try_wait(app, &done.handle(), 4),
+                        |app| fibers::TEST.try_wait(app, &done.handle(), 4),
                     )
                 };
                 assert!(errors.values().expect("codec observations").is_empty());
                 result
             };
-            assert_eq!(
-                result.expect("side teardown").expect("side progress"),
-                dope_test::fibers::Wait::Reached
-            );
+            let (faults, _) = audit.values().expect("side observations");
+            assert!(faults.is_empty(), "side failures: {faults:?}");
+            result.expect("side teardown").expect("side progress");
         },
     )
     .as_ref()
     .map_err(|error| error.cause())
     .expect("native creation and retirement");
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
-    audit.checked((0, 0));
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
     for _ in 0..2 {
         server
             .accept_for(GUARD)
@@ -473,9 +463,8 @@ fn cancelled_native_slots_bound_retry_promotion() {
     }
 }
 
-fn run(
+fn run<const EAGER: bool>(
     addr: SocketAddr,
-    eager: bool,
     events: &Trace<Result<(), Error>, 4>,
     finish: impl for<'error> FnOnce(Result<(), creation::Cause<'error, &'error alloc::Error>>),
 ) {
@@ -497,11 +486,10 @@ fn run(
     .expect("valid side connector plan");
     let audit = Rc::new(Report::default());
     let baseline = settings::Config::for_profile::<Balanced>();
-    let storage_plan = Storage(Capacity::fixed::<1>());
-    let config = dope_core::driver::settings::Resource::include_in(
+    let layout = Storage(Capacity::fixed::<1>());
+    let config = settings::Resource::include_in(
         &plan,
-        dope_core::driver::settings::claim::Needs::from_tree(&storage_plan)
-            .expect("storage claims"),
+        claim::Needs::from_tree(&layout).expect("storage claims"),
     )
     .expect("connector claims")
     .apply_to(baseline)
@@ -510,45 +498,38 @@ fn run(
 
     ().run(
         config,
-        storage_plan,
+        layout,
         (),
         &mut reclaim1,
         |(), storage, stage| {
-            let driver_storage = storage.pinned().get_ref();
+            let registry = storage.pinned().get_ref();
 
             let result = {
-                let source = Session {
+                let source = Session::<EAGER> {
                     audit: Rc::clone(&audit),
-                    registry: driver_storage,
+                    registry,
                     conn,
                     pending: None,
-                    eager,
                     armed: false,
                     done,
                     closed,
                     events,
                 };
                 let setup = source;
-                let mode = Enabled::new(driver_storage);
+                let mode = Enabled::new(registry);
                 let wire = wire::Identity;
                 let hash =
-                    dope_runtime::random::HashState::new(stage.driver(), health::Domain::for_id(0));
+                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let plan = plan.bind(wire, hash);
                 {
-                    let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), dope_manifold::service::bindings::failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
+                    let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
                     session::Session::run_for(stage, pool, Duration::from_secs(2), |app| {
-                        assert_eq!(
-                            dope_test::fibers::TEST
+                        fibers::TEST
                                 .try_wait(app, &conn, 1)
-                                .expect("primary connection"),
-                            dope_test::fibers::Wait::Reached,
-                        );
-                        assert_eq!(
-                            dope_test::fibers::TEST
+                                .expect("primary connection");
+                        fibers::TEST
                                 .try_wait(app, &done, 1)
-                                .expect("side request"),
-                            dope_test::fibers::Wait::Reached,
-                        );
+                                .expect("side request");
                     })
                 }
             };
@@ -556,8 +537,10 @@ fn run(
         },
         finish,
     );
-    assert_reclaimed(&reclaim1);
+    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
 
-    audit.checked((0, 0));
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
+    ));
     assert_eq!((conn.hits(), done.hits(), closed.hits()), (1, 1, 1));
 }

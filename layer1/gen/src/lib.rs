@@ -5,7 +5,6 @@ mod failure;
 mod fiber;
 mod manifold;
 mod paths;
-mod receiver;
 mod tokens;
 mod work;
 
@@ -14,9 +13,7 @@ pub(crate) use failure::Failure;
 use crate::{app::Spec, fiber::macros};
 
 /// Lowers an `async fn` into a driver-scoped fiber.
-/// Every argument pattern must bind a name; use `name @ pattern` for an
-/// otherwise unnamed argument. The fiber owns complete arguments before
-/// applying their patterns.
+/// Arguments must bind names (`name @ pattern`); the fiber owns arguments before applying patterns.
 #[proc_macro_attribute]
 pub fn fiber_fn(
     attr: proc_macro::TokenStream,
@@ -48,11 +45,9 @@ pub fn fiber(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     }
 }
 
-/// Implements a statically dispatched runtime application.
-/// Every retained manifold owner must be structurally pinned.
-/// `#[coordinate]` reserves `<snake_case_app>_coord::Fields` for the coordinate view.
-/// The view alias requires explicit generic arguments, including parameters
-/// with defaults on the application type.
+/// Retained manifold owners must be structurally pinned.
+/// `#[coordinate]` reserves `<snake_case_app>_coord::Fields`.
+/// The view requires all generic arguments, including defaults.
 #[proc_macro_derive(Application, attributes(app, coordinate, dispatcher))]
 pub fn application(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);

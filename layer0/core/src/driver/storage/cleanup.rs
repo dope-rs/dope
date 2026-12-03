@@ -1,86 +1,55 @@
-use std::{convert, mem};
+use std::mem;
 
 use dope_sys::memory;
 
-use crate::{
-    Resources,
-    driver::{life::native::create, storage},
-};
-
-/// Construction failure that still owns backend resources requiring cleanup.
-pub struct Cleanup(State<Resources, create::Failure>);
-
-impl Cleanup {
-    pub(in crate::driver) fn new<S: Into<Resources>>(state: S) -> Self {
-        Self(State::new(state))
-    }
-
-    /// Retries in place; the native owner remains resident until cleanup succeeds.
-    pub fn try_close(
-        &mut self,
-        report: impl FnMut(storage::Failure),
-    ) -> Result<storage::Failure, storage::Failure> {
-        self.0
-            .try_close(report, storage::Failure::from, storage::Failure::from)
-    }
-
-    pub fn primary(&self) -> storage::Failure {
-        self.0.primary(storage::Failure::from)
-    }
-
-    /// No pending failure remains after terminal cleanup.
-    pub fn cleanup(&self) -> Option<storage::Failure> {
-        self.0.failure(storage::Failure::from)
-    }
-}
+/// Failure that still owns backend resources requiring cleanup.
+pub struct Cleanup<R, P>(State<R, P>);
 
 /// The native owner and its terminal primary occupy mutually exclusive retry phases.
-pub(super) enum State<R, P> {
+enum State<R, P> {
     Owner(R),
     Primary(P),
 }
 
-impl<R, P> State<R, P> {
-    pub(super) fn new<S: Into<R>>(state: S) -> Self {
-        Self::Owner(state.into())
+impl<R: memory::Cleanup<P>, P: Copy> Cleanup<R, P> {
+    pub(in crate::driver) fn new<S: Into<R>>(state: S) -> Self {
+        Self(State::Owner(state.into()))
     }
-}
 
-impl<R: memory::Cleanup<P>, P: Copy> State<R, P> {
-    pub(super) fn try_close<T, E>(
+    /// Retries in place; the native owner remains resident until cleanup succeeds.
+    pub fn try_close<T: From<P>, E: From<R::Error>>(
         &mut self,
         mut report: impl FnMut(E),
-        primary: impl FnOnce(P) -> T,
-        failure: impl Fn(R::Error) -> E,
     ) -> Result<T, E> {
-        let retained = self.primary(convert::identity);
-        match mem::replace(self, Self::Primary(retained)) {
-            Self::Primary(value) => Ok(primary(value)),
-            Self::Owner(owner) => match owner.try_close(|error| report(failure(error))) {
+        let retained = self.primary();
+        match mem::replace(&mut self.0, State::Primary(retained)) {
+            State::Primary(value) => Ok(T::from(value)),
+            State::Owner(owner) => match owner.try_close(|error| report(E::from(error))) {
                 Ok(value) => {
-                    *self = Self::Primary(value);
-                    Ok(primary(value))
+                    self.0 = State::Primary(value);
+                    Ok(T::from(value))
                 }
                 Err(owner) => {
                     let error = owner.failure();
-                    *self = Self::Owner(owner);
-                    Err(failure(error))
+                    self.0 = State::Owner(owner);
+                    Err(E::from(error))
                 }
             },
         }
     }
 
-    pub(super) fn primary<T>(&self, map: impl FnOnce(P) -> T) -> T {
-        map(match self {
-            Self::Owner(owner) => owner.primary(),
-            Self::Primary(primary) => *primary,
+    pub fn primary<T: From<P>>(&self) -> T {
+        T::from(match &self.0 {
+            State::Owner(owner) => owner.primary(),
+            State::Primary(primary) => *primary,
         })
     }
 
-    pub(super) fn failure<E>(&self, map: impl FnOnce(R::Error) -> E) -> Option<E> {
-        match self {
-            Self::Owner(owner) => Some(map(owner.failure())),
-            Self::Primary(_) => None,
+    /// No pending failure remains after terminal cleanup.
+    pub fn cleanup<E: From<R::Error>>(&self) -> Option<E> {
+        match &self.0 {
+            State::Owner(owner) => Some(E::from(owner.failure())),
+            State::Primary(_) => None,
         }
     }
 }

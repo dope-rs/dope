@@ -1,3 +1,4 @@
+use crate::common::manifold::client::Report;
 use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
@@ -7,7 +8,7 @@ use dope_core::driver::settings;
 use dope_manifold::{
     app::env::Bundle,
     client::close::Reason,
-    network::{connection::egress, wire::Identity},
+    network::{conn::egress::pair::Source, wire::Identity},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
@@ -22,8 +23,7 @@ use o3::{
 };
 
 use crate::common::{
-    contract::Report,
-    manifold::client::connect::ports::{App, PAYLOAD, pair},
+    manifold::client::connect::ports::App,
     scenario::case::attempt::{Attempt, Mailbox},
 };
 
@@ -45,10 +45,12 @@ fn deadline_retires_queue() {
         |(), storage, core| {
             let source = storage.pinned().get_ref();
             let buffers = pool::Pool::try_new(1, 8).expect("payload pool");
-            let body = storage::Shared::try_copy(PAYLOAD).expect("body");
-            let payload = egress::NonEmpty::try_new(pair(&buffers, body))
-                .ok()
-                .expect("nonempty payload");
+            let body = storage::Shared::try_copy(b"payload").expect("body");
+            let mut prefix = buffers.cursor().expect("header slot");
+            prefix.try_append(b"h").expect("header bytes").commit();
+            let payload = Source::try_new(prefix, body)
+                .map_err(|rejected| rejected.into_parts().2)
+                .expect("header and body");
             let (engine, attempt) = Attempt::new(address)
                 .build::<_, _, Bundle<Tcp, Identity, Throughput>, _>(
                     App {
@@ -63,12 +65,9 @@ fn deadline_retires_queue() {
                 )
                 .expect("attempt admission");
             Session::run_for(core, engine, Duration::from_secs(2), |running| {
-                assert_eq!(
-                    fibers::TEST
-                        .try_wait(running, &closed, 1)
-                        .expect("immediate retirement"),
-                    fibers::Wait::Reached,
-                );
+                fibers::TEST
+                    .try_wait(running, &closed, 1)
+                    .expect("immediate retirement");
                 assert_eq!(reason.get(), Some(Reason::EndpointRetired));
                 let stream = peer.accept_for(GUARD).expect("accept").expect("connected");
                 stream.read_wait(Some(GUARD)).expect("peer deadline");
@@ -84,9 +83,7 @@ fn deadline_retires_queue() {
         "unexpected native reclaim: {:?}",
         reports.0
     );
-    assert!(audit.faults.values().expect("faults").is_empty());
-    assert_eq!(
-        (audit.sent.get(), audit.cancelled.get()),
-        (Some(0), Some(1))
-    );
+    assert!(matches!(audit.values(),
+        Ok((faults, [Some(0), Some(1)])) if faults.is_empty()
+    ));
 }

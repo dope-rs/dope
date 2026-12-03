@@ -11,7 +11,7 @@ use dope::core::io::transfer;
 use dope::manifold::client::{close, open};
 use dope::manifold::network::datagram::RejectCause;
 use dope::manifold::service;
-use dope::manifold::network::connection::event;
+use dope::manifold::network::conn::event;
 use dope::runtime::civil;
 use o3::{
     base::time::{Nanos, Positive, Unix},
