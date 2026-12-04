@@ -1,12 +1,19 @@
-use dope::core;
 use dope::core::driver::schedule::ready::task::owner;
+use dope::core::io::datagram;
 use o3::alloc;
 use o3::base::time::Positive;
 use o3::depot::capacity;
 
 use crate::wire::packet::long::retry;
-use crate::{errors, runtime::mux};
-use mux::router;
+use crate::{
+    conn::{id, life::accept},
+    errors,
+    runtime::{mux, routing::Plain},
+    stream::{self, release::Sink},
+};
+use dope::core::driver;
+use mux::{handler, router};
+use std::pin::Pin;
 
 /// Invalid mux capacity relationship.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +44,7 @@ pub struct Plan {
     pub(in crate::runtime) queue: capacity::Limit<{ mux::MAX_OUTGOING_CAPACITY }>,
     bytes: capacity::Limit<{ mux::MAX_OUTGOING_BYTES }>,
     pub(in crate::runtime) opening_lifetime: Option<Positive>,
-    pub(in crate::runtime) gso: Option<core::io::datagram::GsoLimits>,
+    pub(in crate::runtime) gso: Option<datagram::GsoLimits>,
 }
 
 impl Plan {
@@ -82,12 +89,39 @@ impl Plan {
         })
     }
 
-    /// Bounds each opening from its initial admission until authenticated TLS completion.
-    /// Activity, handshake progress and Retry never extend this absolute lifetime.
-    /// Unconfigured muxes retain their existing idle-timeout policy.
-    pub const fn opening_lifetime(mut self, lifetime: Positive) -> Self {
-        self.opening_lifetime = Some(lifetime);
-        self
+    pub fn bind<'d, const ID: u8, H>(
+        self,
+        handler: H,
+        server: Option<accept::Authority<ID>>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<router::Owned<'d, H, ID>, Failure>
+    where
+        H: handler::Handler<'d, ID, Vec<u8>>,
+        for<'h> Pin<&'h mut H>: Sink<id::Handle<id::Driver<'d>, ID>>,
+    {
+        Ok(router::Owned {
+            router: self.router(handler, server, driver)?,
+            clock: driver.driver_ref().clock(),
+        })
+    }
+
+    pub(in crate::runtime) fn router<'d, const ID: u8, H, B>(
+        self,
+        handler: H,
+        server: Option<accept::Authority<ID>>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<router::Router<'d, H, ID, B>, Failure>
+    where
+        B: stream::Recv,
+        H: handler::Handler<'d, ID, B>,
+    {
+        let (state, retry) = router::State::try_new(self, driver, Plain, server.as_ref())?;
+        Ok(router::Router {
+            state,
+            server,
+            retry,
+            handler,
+        })
     }
 
     pub const fn connections(self) -> usize {
@@ -115,10 +149,6 @@ const _: () = {
     assert!(mux::MAX_CONNECTIONS < usize::MAX);
     assert!(
         std::mem::size_of::<Plan>()
-            == std::mem::size_of::<(
-                [u32; 3],
-                Option<Positive>,
-                Option<core::io::datagram::GsoLimits>
-            )>()
+            == std::mem::size_of::<([u32; 3], Option<Positive>, Option<datagram::GsoLimits>)>()
     );
 };

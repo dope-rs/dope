@@ -31,15 +31,15 @@ pub(super) fn emit(
         .extend(members::iter(spec).map(|member| member.bound(core, lifetime, &step)));
     let params = &generics.params;
     let clause = &generics.where_clause;
-    let (head, helper_args, _) = generics.split_for_impl();
+    let (head, typeargs, _) = generics.split_for_impl();
     let fields = members::iter(spec).map(|member| member.declaration(core, lifetime, &step));
 
-    let step_field = spec.coordinate.then(|| {
+    let coord = spec.coordinate.then(|| {
         quote::quote! {
             pub step: #core::control::Step<#step, #lifetime>,
         }
     });
-    let mut declaration = quote::quote! {
+    let mut decl = quote::quote! {
         mod #seal {
             pub struct Seal<T>(::core::marker::PhantomData<fn(T) -> T>);
 
@@ -50,7 +50,7 @@ pub(super) fn emit(
 
         pub struct #helper<#params> #clause {
             #(pub #fields,)*
-            #step_field
+            #coord
             #root: #seal::Seal<#name #args>,
         }
 
@@ -64,40 +64,40 @@ pub(super) fn emit(
                 .make_where_clause()
                 .predicates
                 .push(syn::parse_quote! {
-                    #inner: #core::control::Control<#lifetime>
+                    #inner: #core::control::raw::Project<#lifetime>
                 });
         }
-        let (control_head, _, control_clause) = bound.split_for_impl();
-        let [owner, projection] = ["__app", "__projection"].map(|name| spec.brand.ident(name));
+        let (impls, _, bounds) = bound.split_for_impl();
+        let [owner, view] = ["__app", "__projection"].map(|name| spec.brand.ident(name));
         let fields = members::iter(spec).map(|member| member.initializer(spec));
-        declaration.extend(quote::quote! {
+        decl.extend(quote::quote! {
             // SAFETY: only the unchanged pinned owner projects its exact fields.
-            unsafe impl #control_head #core::control::Control<#lifetime> for #name #args #control_clause {
-                type View<#step> = #helper #helper_args
+            unsafe impl #impls #core::control::raw::Project<#lifetime> for #name #args #bounds {
+                type View<#step> = #helper #typeargs
                 where Self: #step, #lifetime: #step;
 
                 unsafe fn root<#step>(#owner: ::core::pin::Pin<&#step mut Self>) -> Self::View<#step>
                 where #lifetime: #step,
                 {
-                    let #projection = #owner.project();
+                    let #view = #owner.project();
                     #helper { #(#fields,)* #root: #seal::new() }
                 }
             }
         });
-        return Ok((quote::quote! {}, declaration));
+        return Ok((quote::quote! {}, decl));
     }
 
-    declaration.extend(quote::quote! {
+    decl.extend(quote::quote! {
         impl #head #core::control::Fields<#step, #lifetime> for #name #args #clause {
-            type View = #helper #helper_args;
+            type View = #helper #typeargs;
         }
     });
 
-    let core_path = syn::parse2::<syn::Path>(core.clone()).map_err(|source| Failure::Syntax {
+    let path = syn::parse2::<syn::Path>(core.clone()).map_err(|source| Failure::Syntax {
         source,
         kind: App::CoordinateHeader.into(),
     })?;
-    check_path(&core_path)?;
+    check_path(&path)?;
     let mut alias = generics.clone();
     alias.where_clause = None;
     for param in &mut alias.params {
@@ -123,16 +123,16 @@ pub(super) fn emit(
             }
         }
     }
-    let alias_params = &alias.params;
+    let declargs = &alias.params;
     let alias = quote::quote! {
         mod #module {
             use super::*;
 
-            pub(super) type Fields<#alias_params> =
+            pub(super) type Fields<#declargs> =
                 <super::#name #args as #core::control::Fields<#step, #lifetime>>::View;
         }
     };
-    Ok((alias, declaration))
+    Ok((alias, decl))
 }
 
 fn check_path(path: &syn::Path) -> Result<(), Failure> {

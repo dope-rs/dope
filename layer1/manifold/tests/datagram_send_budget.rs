@@ -1,27 +1,30 @@
-use o3::base::num::Epoch;
-use dope_core::executor::{Build as _, session::Session};
-pub mod common;
-
-use std::{cell::Cell, net, num::NonZero, time::Duration};
-
-use common::{
-    manifold::datagram::{
-        Receive,
-        budget::capacity::{Capacity, Stage},
-        group, handler,
+use {
+    common::{
+        manifold::datagram::{
+            Receive,
+            budget::capacity::{Capacity, Stage},
+            group, handler,
+        },
+        scenario,
     },
-    scenario,
+    dope_core::{
+        driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+        executor::{Build as _, session::Session},
+    },
+    dope_manifold::network::datagram::{
+        group::Plan,
+        plan::{self, Config},
+    },
+    dope_test::{
+        fibers,
+        harness::signals::{Gate, Progress as _},
+        reclaim::Reports,
+    },
+    o3::{base::num::Epoch, buffer::storage::NonEmpty},
+    std::{cell::Cell, net, num::NonZero, time::Duration},
 };
-use dope_core::driver::route::{
-    FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts,
-};
-use dope_manifold::network::datagram::{group::Plan, plan, plan::Config};
-use dope_test::{
-    fibers,
-    harness::signals::{Gate, Progress as _},
-    reclaim::Reports,
-};
-use o3::buffer::storage::NonEmpty;
+
+pub mod common;
 
 #[test]
 fn charges_complete_slot() {
@@ -30,7 +33,7 @@ fn charges_complete_slot() {
     let rejected = Gate::new();
     let sent = Gate::new();
     let errors = Cell::new(Vec::new());
-    let config = scenario::quic::<4096, PAYLOAD_BYTES>();
+    let config = scenario::Runtime::quic::<4096, PAYLOAD_BYTES>().config();
     let bytes = config.receive().buffer_len();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
@@ -109,7 +112,7 @@ fn completion_releases() {
 
     let released = Gate::new();
     let received = Gate::new();
-    let config = scenario::quic::<4096, 2048>();
+    let config = scenario::Runtime::quic::<4096, 2048>().config();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     ().run(

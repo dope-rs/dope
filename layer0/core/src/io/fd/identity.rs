@@ -26,10 +26,10 @@ impl<'d> Identity<'d, handles::OutboundSlot> {
 }
 
 impl<S> Identity<'_, S> {
-    pub(super) fn new(slot: S, generation: num::Generation) -> Self {
+    pub(super) fn new(slot: S, epoch: num::Generation) -> Self {
         Self {
             slot,
-            generation,
+            generation: epoch,
             driver: marker::PhantomData,
         }
     }

@@ -1,7 +1,6 @@
 use crate::wire::{frame::decode, packet::cid, varint};
 
-use crate::wire::frame::decode::cursor::Cursor;
-use decode::error;
+use decode::{Cursor, error};
 
 /// A nonempty bounded connection ID and its reset token.
 #[derive(Clone, PartialEq, Eq)]

@@ -1,15 +1,12 @@
 use std::net;
 
-use crate::runtime::routing;
-
-pub(in crate::client) struct Peer<A, R> {
-    pub(in crate::client) addr: net::SocketAddr,
-    pub(in crate::client) auth: A,
-    pub(in crate::client) route: R,
-}
+use crate::{
+    client::{EndpointSpec, build::Error},
+    runtime::routing,
+};
 
 pub(in crate::client) enum Topology<A, R: routing::PeerRoute> {
-    Flat(Box<[Peer<A, R>]>),
+    Flat(Box<[EndpointSpec<A>]>, R),
     Dense {
         paths: Box<[net::SocketAddr]>,
         auth: A,
@@ -23,11 +20,11 @@ impl<A, R: routing::PeerRoute> Topology<A, R> {
         paths: Vec<net::SocketAddr>,
         auth: A,
         shards: routing::Count,
-    ) -> Option<Self> {
-        let capacity = shards.dense_len(paths.len())?;
+    ) -> Result<Self, Error> {
+        let capacity = shards.dense_len(paths.len()).ok_or(Error::EmptyTopology)?;
         let last = routing::Shard::from_index((shards.get() - 1) as u8);
-        R::from_shard(last)?;
-        Some(Self::Dense {
+        R::from_shard(last).ok_or(Error::EmptyTopology)?;
+        Ok(Self::Dense {
             paths: paths.into_boxed_slice(),
             auth,
             shards,
@@ -37,16 +34,16 @@ impl<A, R: routing::PeerRoute> Topology<A, R> {
 
     pub(in crate::client) fn len(&self) -> usize {
         match self {
-            Self::Flat(peers) => peers.len(),
+            Self::Flat(peers, _) => peers.len(),
             Self::Dense { capacity, .. } => *capacity,
         }
     }
 
     pub(in crate::client) fn peer(&self, index: usize) -> Option<(&net::SocketAddr, &A, R)> {
         match self {
-            Self::Flat(peers) => peers
+            Self::Flat(peers, route) => peers
                 .get(index)
-                .map(|peer| (&peer.addr, &peer.auth, peer.route)),
+                .map(|peer| (&peer.addr, &peer.authority, *route)),
             Self::Dense {
                 paths,
                 auth,

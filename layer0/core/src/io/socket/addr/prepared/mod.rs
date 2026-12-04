@@ -20,7 +20,7 @@ pub struct View<'a>(pub(crate) addr::Addr<'a>);
 
 impl<'a> View<'a> {
     pub fn into_std(self) -> Result<net::SocketAddr, socket::Error> {
-        self.0.to_std().map_err(socket::Error::from)
+        self.0.into_std().map_err(socket::Error::from)
     }
 
     pub(crate) fn native(self) -> addr::Addr<'a> {

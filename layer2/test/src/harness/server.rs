@@ -152,7 +152,7 @@ impl Pair {
 
         Deadline::with(deadline, |_| {
             let (main, worker) = control::Main::try_pair().map_err(run::Error::ShutdownCreate)?;
-            let ((outcome, stopped), served) = thread::raw::scope(
+            let ((outcome, stopped), served) = thread::Join::scope(
                 move || worker.run(server),
                 process::STACK,
                 |join| {

@@ -1,7 +1,7 @@
-use dope_core::io::{fs, fs::metadata, transfer};
+use dope_core::io::{fs, transfer};
 use o3::mem::{Rejected, Return};
 
-use crate::file::read::{self, Batch, Error, Metadata, MetadataError, Read, Request, Watch};
+use crate::file::read::{self, Batch, Error, Meta, Metadata, MetadataError, Read, Request, Watch};
 
 pub trait Input<R: Return>: Sized {
     type Result;
@@ -13,7 +13,7 @@ pub trait Input<R: Return>: Sized {
         Self: Request<R>;
 }
 
-impl<R: Return> Input<R> for fs::OpenRequest {
+impl<R: Return> Input<R> for fs::raw::OpenRequest {
     type Result = Result<fs::File, Error>;
     const KIND: read::raw::Kind = read::raw::Kind::Open;
 
@@ -22,7 +22,7 @@ impl<R: Return> Input<R> for fs::OpenRequest {
     }
 }
 
-impl<R: Return> Input<R> for fs::OpenRequest<fs::Dir> {
+impl<R: Return> Input<R> for fs::raw::OpenRequest<fs::Dir> {
     type Result = Result<fs::File, Error>;
     const KIND: read::raw::Kind = read::raw::Kind::Directory;
 
@@ -60,7 +60,7 @@ impl<R: Return> Input<R> for Watch<R> {
 }
 
 impl<R: Return> Input<R> for Metadata {
-    type Result = Result<metadata::Value, MetadataError>;
+    type Result = Result<Meta, MetadataError>;
     const KIND: read::raw::Kind = read::raw::Kind::Metadata;
 
     unsafe fn complete(self, result: Self::Result) -> <Self as Request<R>>::Output {

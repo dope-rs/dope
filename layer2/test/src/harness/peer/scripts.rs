@@ -9,8 +9,8 @@ use dope_core::{
 };
 use dope_runtime::process::{
     STACK,
-    failure::bus,
     control::{Control, Main, Outcome},
+    failure::bus,
 };
 
 use crate::harness::peer::{Error, FINISH_TIMEOUT, Finish, Spawn};
@@ -114,7 +114,7 @@ fn wait<const N: usize>(
 pub(super) struct Script<'scope, T> {
     pub(super) addr: net::SocketAddr,
     main: mem::Lease<mem::raw::Occupied<'scope, Main>, lease::Open>,
-    join: thread::raw::Join<'scope, Outcome<T, Error>>,
+    join: thread::Join<'scope, Outcome<T, Error>>,
 }
 
 impl<T: Send> Script<'_, T> {
@@ -125,7 +125,7 @@ impl<T: Send> Script<'_, T> {
         run: impl for<'scope> FnOnce(Script<'scope, T>) -> R,
     ) -> Result<R, Spawn> {
         let (main, owner) = Main::try_pair().map_err(Spawn::Control)?;
-        thread::raw::scope(
+        thread::Join::scope(
             move || owner.run(|source| worker(source.control())),
             STACK,
             |join| {

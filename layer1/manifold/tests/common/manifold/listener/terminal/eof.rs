@@ -1,20 +1,19 @@
+use std::net::IpAddr;
 use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::write::Sink as _;
 use std::{cell::Cell, convert, mem::MaybeUninit, pin::Pin, rc::Rc, time::Duration};
 
 use dope_core::{
-    driver::{self, route::Identity, schedule::ready::task::owner::Identity as _},
-    io::socket,
-    driver::Seed,
+    driver::{self, Seed, route::Identity, schedule::ready::task::owner::Identity as _},
 };
 use dope_manifold::network::conn::slot::types::CloseGate;
 use dope_manifold::network::wire::receive::scoped;
-use dope_manifold::network::wire::{open, terminal};
+use dope_manifold::network::wire::terminal;
 use dope_manifold::{
     app::receive::{self, Outcome, limits::Budget},
     network::listener::{
         conn::{self, write},
-        handler::{self, Application, failures},
+        handler::{self, Application, events, failures},
     },
 };
 use dope_test::harness::{
@@ -58,18 +57,20 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = Failure;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = Shared;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Scoped<true>;
     const TIMING: handler::Timing = handler::Timing::Timeout(Duration::from_millis(10));
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(State::First)
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
     }
 
     fn timeout(
@@ -98,36 +99,6 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         matches!(*state, State::Pending) || matches!(pending, egress::Pending::Present)
     }
 
-    fn eof(
-        self: Pin<&mut Self>,
-        state: &mut State,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
-        _: receive::End,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let this = self.get_mut();
-        let (lane, epoch) = conn.id().parts();
-        this.events.push(Event::Generation(lane, epoch));
-        this.events.push(Event::Eof);
-        this.eof.hit();
-        *state = State::Eof;
-        if !CONTROL {
-            let mut slot = MaybeUninit::uninit();
-            let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
-                Ok(mut output) => {
-                    if let Err(cause) = output.get_mut().header().write_slice(b"after") {
-                        (this.observe)(Observation::Prefix(cause));
-                        return;
-                    }
-                    write::raw::Output::finish(output, write::End::Open);
-                    Ok(())
-                }
-                Err(cause) => Err(cause),
-            };
-            (this.observe)(Observation::Write(result));
-        }
-    }
-
     fn close_gate(
         self: Pin<&Self>,
         state: &State,
@@ -138,20 +109,6 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         } else {
             CloseGate::Deferred
         }
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut State, id: conn::Id<'d, ID>) {
-        let this = self.get_mut();
-        let (lane, epoch) = id.parts();
-        this.events.push(Event::Generation(lane, epoch));
-        this.events.push(Event::Close);
-        this.close.hit();
-    }
-
-    fn retired(self: Pin<&mut Self>, _: &mut State, _: conn::Retired<'_, 'd, ID>) {
-        let this = self.get_mut();
-        this.events.push(Event::Retired);
-        this.retired.hit();
     }
 
     fn retention(&self) -> Budget {
@@ -220,14 +177,70 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
 }
 
 impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
+    events::Activity<'w, 'd, ID, Self> for Probe<F, CONTROL>
+{
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut State,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        driver: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Eof(_) = reason {
+            let this = self.get_mut();
+            let (lane, epoch) = conn.id().parts();
+            this.events.push(Event::Generation(lane, epoch));
+            this.events.push(Event::Eof);
+            this.eof.hit();
+            *state = State::Eof;
+            if !CONTROL {
+                let mut slot = MaybeUninit::uninit();
+                let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+                    Ok(mut output) => {
+                        if let Err(cause) = output.get_mut().header().write_slice(b"after") {
+                            (this.observe)(Observation::Prefix(cause));
+                            return;
+                        }
+                        write::raw::Output::finish(output, write::End::Open);
+                        Ok(())
+                    }
+                    Err(cause) => Err(cause),
+                };
+                (this.observe)(Observation::Write(result));
+            }
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
+    events::Closing<'w, 'd, ID, Self> for Probe<F, CONTROL>
+{
+    fn closing(self: Pin<&mut Self>, _: &mut State, end: events::End<'_, 'd, ID>) {
+        match end {
+            events::End::Closing(id) => {
+                let this = self.get_mut();
+                let (lane, epoch) = id.parts();
+                this.events.push(Event::Generation(lane, epoch));
+                this.events.push(Event::Close);
+                this.close.hit();
+            }
+            events::End::Retired(_) => {
+                let this = self.get_mut();
+                this.events.push(Event::Retired);
+                this.retired.hit();
+            }
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
     failures::Policy<'w, 'd, Probe<F, CONTROL>, ID> for Failure
 {
-    fn open_failed(_: Pin<&mut Probe<F, CONTROL>>, cause: open::Error<'w, Wire>) {
-        cause.eliminate()
-    }
-
-    fn peer(app: Pin<&mut Probe<F, CONTROL>>, cause: socket::Error) {
-        app.get_mut().events.push(Event::Peer(cause));
+    fn open_failed(app: Pin<&mut Probe<F, CONTROL>>, cause: failures::Open<'w, Wire>) {
+        match cause {
+            failures::Open::Wire(cause) => cause.eliminate(),
+            failures::Open::Peer(cause) => app.get_mut().events.push(Event::Peer(cause)),
+        }
     }
 
     fn wire_failed<'e>(

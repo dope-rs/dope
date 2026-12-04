@@ -7,7 +7,7 @@ use o3::{
     mem::Rejected,
 };
 
-use super::Packet;
+use crate::network::datagram::packet::Packet;
 
 /// Bounded custody of original native datagrams awaiting dispatch.
 pub struct Backlog<'d> {

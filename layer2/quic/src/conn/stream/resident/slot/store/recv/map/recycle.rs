@@ -7,7 +7,7 @@ use o3::depot;
 
 /// Exclusive owners required to detach and recycle one receive entry.
 pub(in crate::conn) struct Recycle<'a, B: stream::Recv> {
-    control: &'a mut control::Pending,
+    control: &'a mut control::State,
     ranges: &'a depot::raw::Arena<map::Node<B>, map::Tag>,
 }
 
@@ -40,7 +40,7 @@ impl<B: stream::Recv> slot::Recycle for Fresh<'_, B> {
 
 impl<'a, B: stream::Recv> Recycle<'a, B> {
     pub(in crate::conn::stream::resident::slot::store::recv::map) fn new(
-        control: &'a mut control::Pending,
+        control: &'a mut control::State,
         ranges: &'a depot::raw::Arena<map::Node<B>, map::Tag>,
     ) -> Self {
         Self { control, ranges }

@@ -9,19 +9,19 @@ use std::{
 };
 
 use dope_kqueue::Backend;
-use dope_test::harness::support::file::Directory;
 use dope_sys::{
     Errno,
     io::reactor::ready::{self, Poll as _, delivery::Event as _},
     kernel::errno::Source as _,
     table::{self, Files as _, change::Interest as _},
 };
+use dope_test::harness::support::file::Directory;
 use o3::mem::quota;
 
 use crate::common::{
     Failure,
     slots::Slots,
-    socket::{try_pair, try_pairs},
+    socket::{Peer, try_pair},
 };
 
 type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
@@ -79,8 +79,8 @@ fn returns_ready_events() {
     let mut queue = Poll::try_new().expect("kqueue creation must succeed");
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
-    let source = quota::Ledger::new(1);
-    let mut budget = quota::Lease::reserve_all(&source);
+    let source = quota::Ledger::<()>::new(1);
+    let mut budget = quota::Lease::<()>::reserve_all(&source);
     assert!(
         queue
             .wait(
@@ -96,7 +96,7 @@ fn returns_ready_events() {
     );
 
     let (handle, mut write) = try_pair().expect("socket pair");
-    assert_eq!(dope_sys::Budget::remaining(&budget), 1);
+    assert_eq!(budget.remaining(), 1);
     let accepted = files
         .establish(handle)
         .expect("accepted prefix must have one free row");
@@ -124,7 +124,7 @@ fn returns_ready_events() {
     assert_eq!(event.error(), None);
     assert_eq!(event.data(), 1);
     assert!(events.next().is_none());
-    assert_eq!(dope_sys::Budget::remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     assert!(
         queue
             .wait(
@@ -145,8 +145,8 @@ fn rejects_large_timeout() {
     let mut queue = Poll::try_new().expect("kqueue creation must succeed");
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
-    let source = quota::Ledger::new(0);
-    let mut budget = quota::Lease::reserve_all(&source);
+    let source = quota::Ledger::<()>::new(0);
+    let mut budget = quota::Lease::<()>::reserve_all(&source);
     assert!(matches!(
         queue.wait(
             &mut files,
@@ -165,9 +165,9 @@ fn retains_pending_events() {
     let mut queue = Poll::try_new().expect("kqueue creation must succeed");
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
-    let source = quota::Ledger::new(0);
-    let mut budget = quota::Lease::reserve_all(&source);
-    let mut pairs = try_pairs(&mut queue, &mut files).expect("registered socket pairs");
+    let source = quota::Ledger::<()>::new(0);
+    let mut budget = quota::Lease::<()>::reserve_all(&source);
+    let mut pairs = Peer::try_pairs(&mut queue, &mut files).expect("registered socket pairs");
     for (_, write) in &mut pairs {
         write
             .write_all(b"x")

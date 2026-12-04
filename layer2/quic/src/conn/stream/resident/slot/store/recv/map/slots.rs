@@ -1,11 +1,11 @@
 use crate::conn::stream::resident::slot::store::recv::{
     self,
-    map::{self, Id, Occupied, Side, Slot, Vacant},
+    map::{self, Occupied, Side, Slot, Vacant},
 };
-use crate::conn::stream::resident::slot::{plane, store};
-use crate::conn::stream::state::resident::Table;
+use crate::conn::stream::resident::slot::{self, plane, store};
+use crate::conn::stream::state::resident::table::Table;
 use crate::conn::stream::{event::queue::readable, resident};
-use crate::stream::Recv;
+use crate::{stream::Recv, wire::stream::Id};
 use o3::depot;
 
 pub(in crate::conn) struct Slots<'map, B: Recv> {
@@ -20,13 +20,8 @@ impl<B: Recv> Slots<'_, B> {
     }
 
     pub(in crate::conn) fn entry(&mut self, id: Id, registry: &Table) -> Slot<'_, B> {
-        if let Some((_, slot)) = registry.find::<false>(id.0.id()) {
-            return self.core.bind_at(slot).map_or(Slot::Unavailable, |entry| {
-                Slot::Occupied(Occupied {
-                    entry,
-                    arena: self.arena,
-                })
-            });
+        if let Some((_, slot)) = registry.find::<false>(id) {
+            return self.at(slot);
         }
         self.raw_entry(id)
     }
@@ -37,14 +32,9 @@ impl<B: Recv> Slots<'_, B> {
         table: &Table,
     ) -> Result<Slot<'_, B>, resident::Stale> {
         let Some(slot) = table.try_slot::<false>(local)? else {
-            return Ok(self.raw_entry(Id::new(local.id())));
+            return Ok(self.raw_entry(local.id()));
         };
-        Ok(self.core.bind_at(slot).map_or(Slot::Unavailable, |entry| {
-            Slot::Occupied(Occupied {
-                entry,
-                arena: self.arena,
-            })
-        }))
+        Ok(self.at(slot))
     }
 
     pub(in crate::conn) fn prepared(
@@ -56,10 +46,14 @@ impl<B: Recv> Slots<'_, B> {
         let Some(key) = key else {
             return self.raw_entry(id);
         };
-        let local = resident::Local::new(id.0.id(), key);
+        let local = resident::Local::new(id, key);
         let Some(slot) = registry.recv_exact(local) else {
             return self.raw_entry(id);
         };
+        self.at(slot)
+    }
+
+    fn at(&mut self, slot: u32) -> Slot<'_, B> {
         self.core.bind_at(slot).map_or(Slot::Unavailable, |entry| {
             Slot::Occupied(Occupied {
                 entry,
@@ -70,7 +64,7 @@ impl<B: Recv> Slots<'_, B> {
 
     fn raw_entry(&mut self, id: Id) -> Slot<'_, B> {
         Slot::Vacant(Vacant {
-            entry: self.core.vacant(id.0),
+            entry: self.core.vacant(slot::Id::new(id)),
             arena: self.arena,
         })
     }

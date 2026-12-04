@@ -3,7 +3,6 @@ use std::mem;
 
 use crate::conn::stream::state::streams::closed;
 use crate::conn::stream::state::streams::closed::storage::index::Index;
-use crate::conn::stream::state::streams::closed::storage::node::Gap;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -11,19 +10,19 @@ pub(super) struct Depth(array::Index<{ closed::MAX_LEVELS }>);
 
 pub(super) struct Step<'owner, L> {
     node: Index<'owner, L>,
-    gap: Gap,
+    gap: array::Index<{ closed::MAX_CHILDREN }>,
 }
 
 pub(super) struct Vacant<'path, 'owner, L> {
     node: &'path mut Index<'owner, L>,
-    gap: &'path mut Gap,
+    gap: &'path mut array::Index<{ closed::MAX_CHILDREN }>,
     len: &'path mut u8,
     depth: Depth,
 }
 
 pub(super) struct Path<'owner, L> {
     nodes: [Index<'owner, L>; closed::MAX_LEVELS],
-    gaps: [Gap; closed::MAX_LEVELS],
+    gaps: [array::Index<{ closed::MAX_CHILDREN }>; closed::MAX_LEVELS],
     len: u8,
 }
 
@@ -38,13 +37,17 @@ impl<'owner, L> Step<'owner, L> {
         self.node
     }
 
-    pub(super) const fn gap(&self) -> Gap {
+    pub(super) const fn gap(&self) -> array::Index<{ closed::MAX_CHILDREN }> {
         self.gap
     }
 }
 
 impl<'owner, L> Vacant<'_, 'owner, L> {
-    pub(super) fn insert(self, node: Index<'owner, L>, gap: Gap) -> Depth {
+    pub(super) fn insert(
+        self,
+        node: Index<'owner, L>,
+        gap: array::Index<{ closed::MAX_CHILDREN }>,
+    ) -> Depth {
         *self.node = node;
         *self.gap = gap;
         *self.len = self.depth.get() as u8 + 1;
@@ -56,7 +59,7 @@ impl<'owner, L> Path<'owner, L> {
     pub(super) const fn new() -> Self {
         Self {
             nodes: [Index::NONE; closed::MAX_LEVELS],
-            gaps: [Gap::at::<0>(); closed::MAX_LEVELS],
+            gaps: [array::Index::<{ closed::MAX_CHILDREN }>::at::<0>(); closed::MAX_LEVELS],
             len: 0,
         }
     }
@@ -84,7 +87,7 @@ impl<'owner, L> Path<'owner, L> {
             })
     }
 
-    pub(super) fn trim(&mut self, depth: Depth, gap: Gap) {
+    pub(super) fn trim(&mut self, depth: Depth, gap: array::Index<{ closed::MAX_CHILDREN }>) {
         *depth.0.get_mut(&mut self.gaps) = gap;
         self.len = depth.get() as u8 + 1;
     }

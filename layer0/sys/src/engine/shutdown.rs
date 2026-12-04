@@ -44,5 +44,4 @@ pub enum Cause<F, P> {
     Reactor { cause: P, completion: Option<F> },
     File(P),
     Tuning,
-    TimerRefresh(crate::Errno),
 }

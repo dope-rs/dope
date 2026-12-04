@@ -11,8 +11,8 @@ use crate::{
     driver::{
         Local,
         receive::Proof,
-        result,
-        retained::{flight, flight::cancel},
+        result::{self, poll},
+        retained::flight,
         route::{indices, kind},
     },
     io::{fd::handles, socket::install::slot},
@@ -22,7 +22,6 @@ mod context;
 pub(in crate::driver) mod drain;
 pub(crate) mod host;
 mod receive;
-pub(crate) mod request;
 pub use context::Context;
 pub use receive::Receive;
 
@@ -54,7 +53,10 @@ impl<'a, 'd> Loan<'a, 'd> {
     pub(crate) fn try_cancel<C: kind::Class>(
         self,
         flight: &mut flight::Flight<'d, C>,
-    ) -> Result<admit::Cancelled, cancel::Error> {
+    ) -> Result<
+        admit::Cancelled,
+        admit::Error<<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>>,
+    > {
         let echo = flight.key();
         let pending = flight.is_pending();
         match C::KIND {
@@ -78,7 +80,10 @@ impl<'a, 'd> Loan<'a, 'd> {
         self,
         flight: &mut flight::Flight<'d, Connect>,
         fd: &handles::Descriptor<'d>,
-    ) -> Result<admit::Cancelled, cancel::Error> {
+    ) -> Result<
+        admit::Cancelled,
+        admit::Error<<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>>,
+    > {
         self.cancel::<2>(flight.key(), flight.is_pending(), Some(fd.slot()))
     }
 
@@ -87,7 +92,10 @@ impl<'a, 'd> Loan<'a, 'd> {
         echo: flight::Echo,
         pending: bool,
         slot: Option<handles::PhysicalSlot>,
-    ) -> Result<admit::Cancelled, cancel::Error> {
+    ) -> Result<
+        admit::Cancelled,
+        admit::Error<<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>>,
+    > {
         let result = admit::Backend::try_cancel::<FAMILY>(
             &mut *self.local.backend,
             echo,

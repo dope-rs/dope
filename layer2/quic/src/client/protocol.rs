@@ -1,12 +1,12 @@
-use crate::runtime::mux::handler::writable;
-use dope::core::{driver::schedule::clock, io::datagram::ReceiveError};
-use dope::manifold::network::datagram::send;
+use crate::runtime::mux::handler::{Delivery, writable};
+use dope::core::{Errno, io::datagram::ReceiveError};
 use std::net;
 use std::pin;
 
 use dope::{core::driver::result::SubmitError, manifold::network::datagram::RejectCause};
 
-use crate::conn::{id, stream::Event};
+use crate::conn::{id, life::status::View, stream::Event};
+use crate::errors::detail::Diagnostic;
 use crate::runtime::receive::Storage;
 use crate::wire::stream::Id;
 use crate::{client, conn, errors};
@@ -28,23 +28,6 @@ pub enum Failure {
     },
 }
 
-/// Selects who consumes the client's native DATAGRAM receive queue.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Datagrams {
-    /// Removes each payload before invoking `Protocol::datagram`.
-    Push,
-    /// Retains each payload until `Control::at(...).datagram()` consumes it.
-    Pull,
-}
-
-/// Selects who consumes the client's native stream event and receive queues.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Streams {
-    Push,
-    /// Retains events and their original payloads until an application turn.
-    Pull,
-}
-
 /// One native stream event, with at most one original receive fragment.
 pub enum Stream<B> {
     Readable { id: Id, data: Option<B>, end: bool },
@@ -53,12 +36,30 @@ pub enum Stream<B> {
     Writable,
 }
 
+pub enum Notice<'scope, 'd, const DOMAIN: u8, R: Storage<'d>> {
+    Diagnostic {
+        peer: net::SocketAddr,
+        detail: &'scope Diagnostic,
+        bytes: usize,
+    },
+    Closing(client::SlotScope<'scope>, View<'scope, 'd, DOMAIN, R>),
+    Receive(ReceiveError),
+    Send {
+        endpoint: id::Domain<id::Driver<'d>, DOMAIN>,
+        peer: net::SocketAddr,
+        error: Errno,
+        bytes: usize,
+    },
+}
+
 pub trait Protocol<'d> {
     type Receive: Storage<'d>;
     type Writable: writable::Interest;
 
-    const DATAGRAMS: Datagrams = Datagrams::Push;
-    const STREAMS: Streams = Streams::Push;
+    const CLOSING: bool = false;
+    const SEND_ERRORS: bool = false;
+    const DATAGRAMS: Delivery = Delivery::Push;
+    const STREAMS: Delivery = Delivery::Push;
 
     fn connect<'scope>(self: pin::Pin<&'scope mut Self>, slot: client::SlotScope<'scope>);
 
@@ -94,32 +95,6 @@ pub trait Protocol<'d> {
 
     fn close<'scope>(self: pin::Pin<&'scope mut Self>, slot: client::SlotScope<'scope>);
 
-    /// Borrows terminal state before native retirement; `close` remains budgeted.
-    fn closing<'scope, const DOMAIN: u8>(
-        self: pin::Pin<&'scope mut Self>,
-        _: client::SlotScope<'scope>,
-        _: conn::life::status::View<'scope, 'd, DOMAIN, Self::Receive>,
-    ) {
-    }
-
-    fn receive_error<const DOMAIN: u8>(
-        self: pin::Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, DOMAIN>,
-        _: ReceiveError,
-    ) {
-    }
-
-    fn settled<const DOMAIN: u8>(
-        self: pin::Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, DOMAIN>,
-        _: <id::Driver<'d> as id::Temporal>::Owner<DOMAIN>,
-        _: net::SocketAddr,
-        _: &send::Outcome,
-        _: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-    }
-
     fn packet_error(
         self: pin::Pin<&mut Self>,
         from: net::SocketAddr,
@@ -127,11 +102,9 @@ pub trait Protocol<'d> {
         len: usize,
     );
 
-    fn diagnostic(
+    fn notice<const DOMAIN: u8>(
         self: pin::Pin<&mut Self>,
-        from: net::SocketAddr,
-        error: &errors::detail::Diagnostic,
-        len: usize,
+        notice: Notice<'_, 'd, DOMAIN, Self::Receive>,
     );
 
     fn certificate<const DOMAIN: u8>(

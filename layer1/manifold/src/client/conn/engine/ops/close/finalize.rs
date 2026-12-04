@@ -1,3 +1,4 @@
+use crate::client::attempt::Contract as _;
 use dope_core::driver::{self, route::Identity, schedule::clock};
 
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
     service::{self, discover, sync},
 };
 
-pub(in crate::client) trait Finalize<'w, 'd: 'w, W, ID: Identity, A, S, T>
+pub(in crate::client) trait Finalize<'w, 'd: 'w, W, ID: Identity + 'd, A, S, T>
 where
     W: wire::Spec + 'd,
     A: app::Application<'w, 'd, W, ID>,
@@ -38,7 +39,7 @@ where
     ) -> Result<(), S::Error>;
 }
 
-impl<'source, 'w, 'd: 'w, W, ID: Identity, A, T, C, O>
+impl<'source, 'w, 'd: 'w, W, ID: Identity + 'd, A, T, C, O>
     Finalize<'w, 'd, W, ID, A, &'source mailbox::Domain<'d, T, C, O, ID>, T> for mode::Local
 where
     W: wire::Spec + 'd,
@@ -74,12 +75,7 @@ where
                 ID,
                 A,
                 &'source mailbox::Domain<'d, T, C, O, ID>,
-            >>::retire(
-                error,
-                attempt::Completion::reported(owner, ctrl),
-                app,
-                driver,
-            ),
+            >>::retire(error, ctrl.reported(owner), app, driver),
         }
     }
 
@@ -93,7 +89,7 @@ where
     }
 }
 
-impl<'w, 'd: 'w, W, ID: Identity, A, T, R, I, const N: usize, F>
+impl<'w, 'd: 'w, W, ID: Identity + 'd, A, T, R, I, const N: usize, F>
     Finalize<'w, 'd, W, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for mode::Service
 where
     W: wire::Spec + 'd,

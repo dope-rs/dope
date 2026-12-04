@@ -1,16 +1,16 @@
-use crate::runtime::endpoint;
 use crate::wire::packet::long::retry;
-use dope::core::{driver::route, io::datagram::Payload};
+use dope::core::{driver::route, io::datagram};
 use dope::manifold::network::datagram::{
-    self,
+    RejectCause,
     send::{self, owners},
     socket,
 };
 use o3::{
     base::marker::ThreadBound,
     buffer::{self, bytes::bounded::Value, storage},
+    mem,
 };
-use std::{net::SocketAddr, num, pin};
+use std::{net::SocketAddr, num, pin, slice};
 
 pub struct Flight {
     address: SocketAddr,
@@ -20,7 +20,7 @@ pub struct Flight {
 
 enum Kind {
     Suffix(Value<retry::Suffix>),
-    Admitted(Payload<Vec<u8>>),
+    Admitted(datagram::raw::Payload<Vec<u8>>),
 }
 
 impl Flight {
@@ -28,10 +28,16 @@ impl Flight {
         address: SocketAddr,
         payload: Value<storage::NonEmpty<Vec<u8>>>,
     ) -> Self {
-        Self::admitted(address, Payload::from(payload.into_storage()))
+        Self::admitted(
+            address,
+            datagram::raw::Payload::from(payload.into_storage()),
+        )
     }
 
-    pub(in crate::runtime) fn admitted(address: SocketAddr, payload: Payload<Vec<u8>>) -> Self {
+    pub(in crate::runtime) fn admitted(
+        address: SocketAddr,
+        payload: datagram::raw::Payload<Vec<u8>>,
+    ) -> Self {
         Self {
             address,
             payload: Kind::Admitted(payload),
@@ -47,14 +53,14 @@ impl Flight {
         }
     }
 
-    pub(in crate::runtime) fn send<'d, const ID: u8, Q>(
+    pub(in crate::runtime) fn send<'d, const ID: u8, B>(
         self,
-        mut socket: pin::Pin<
-            &mut socket::raw::State<'d, route::KeyTag<ID>, endpoint::Payload<Q>, send::Plain>,
-        >,
-    ) -> Result<owners::Queued<'d, route::KeyTag<ID>>, (Self, datagram::RejectCause)>
+        mut socket: pin::Pin<&mut socket::raw::State<'d, route::KeyTag<ID>, B, send::Plain>>,
+    ) -> Result<owners::Queued<'d, route::KeyTag<ID>>, (Self, RejectCause)>
     where
-        Q: buffer::Residency + buffer::raw::Source,
+        B: buffer::raw::Source,
+        retry::Suffix: mem::raw::Convert<B>,
+        Vec<u8>: mem::raw::Convert<B>,
     {
         let Self {
             address, payload, ..
@@ -63,7 +69,7 @@ impl Flight {
             Kind::Suffix(value) => socket
                 .as_mut()
                 .sender_mut()
-                .payload(Payload::from(value), address)
+                .payload(datagram::raw::Payload::from(value), address)
                 .map_err(|rejected| {
                     let (value, cause) = rejected.into_parts();
                     (Self::suffix(address, value.into_payload()), cause)
@@ -91,10 +97,15 @@ impl Flight {
     }
 
     pub fn byte_len(&self) -> usize {
-        match &self.payload {
-            Kind::Suffix(payload) => payload.as_ref().len(),
-            Kind::Admitted(payload) => payload.as_ref().len(),
-        }
+        self.as_ref().len()
+    }
+
+    pub fn segments(&self) -> slice::Chunks<'_, u8> {
+        self.as_ref().chunks(self.segment_len().get())
+    }
+
+    pub(in crate::runtime) fn segment_len(&self) -> num::NonZero<usize> {
+        self.segment_size().map_or(num::NonZero::<usize>::MAX, num::NonZero::<usize>::from)
     }
 
     pub(in crate::runtime) fn resident(&self) -> usize {
@@ -116,6 +127,15 @@ impl Flight {
         match &self.payload {
             Kind::Admitted(payload) => payload.segment_size(),
             Kind::Suffix(_) => None,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Flight {
+    fn as_ref(&self) -> &[u8] {
+        match &self.payload {
+            Kind::Suffix(payload) => payload.as_ref(),
+            Kind::Admitted(payload) => payload.as_ref(),
         }
     }
 }

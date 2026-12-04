@@ -10,13 +10,9 @@ use dope_core::{
     dope_sys::io::{
         fd::Fd as _,
         poll::{self, Poll as _},
-        socket::{How, Socket},
+        socket::{How, Socket, record},
     },
-    driver::{
-        Driver,
-        life::domain,
-        settings,
-    },
+    driver::{Driver, life::domain, settings},
 };
 use o3::base::marker::ThreadBound;
 
@@ -39,7 +35,7 @@ pub struct Control<'a> {
     _thread: ThreadBound,
 }
 
-pub(crate) fn pair() -> Result<(Main, fd::OwnedFd), bus::Create> {
+pub(crate) fn pair() -> Result<(Main, fd::OwnedFd), record::Error> {
     let (left, right) = Backend::pair()?;
     Ok((Main(left, marker::PhantomData), right))
 }
@@ -87,7 +83,7 @@ pub(in crate::process) enum Readiness {
 }
 
 impl Main {
-    pub fn try_pair() -> Result<(Self, Worker), bus::Create> {
+    pub fn try_pair() -> Result<(Self, Worker), record::Error> {
         let (main, right) = pair()?;
         Ok((
             main,
@@ -221,8 +217,7 @@ impl executor::Startup for &Main {
         match *target {}
     }
 
-    const INTEREST: register::Interest =
-        register::Interest::Closed;
+    const INTEREST: register::Interest = register::Interest::Closed;
 }
 
 /// Observes terminal shutdown without consuming lifecycle records.

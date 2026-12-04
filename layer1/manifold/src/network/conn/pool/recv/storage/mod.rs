@@ -20,7 +20,10 @@ pub struct Parking<'d, R = ()> {
 }
 
 impl<'d, R> Parking<'d, R> {
-    pub(crate) fn try_new(conns: conn::Capacity, bufs: settings::Buffers) -> std::result::Result<Self, dope_net::Resource> {
+    pub(crate) fn try_new(
+        conns: conn::Capacity,
+        bufs: settings::Buffers,
+    ) -> Result<Self, dope_net::Resource> {
         let conns = conns.entries().get();
         let events = usize::from(bufs.into_nonzero().get()) + conns;
         let plan = pool::Plan::new(events, conns)
@@ -42,7 +45,7 @@ impl<'d, R> Retained<'d, R> {
         conns: conn::Capacity,
         bufs: settings::Buffers,
         credit: credit::Storage<'d>,
-    ) -> std::result::Result<Self, dope_net::Resource> {
+    ) -> Result<Self, dope_net::Resource> {
         Ok(Self {
             events: Parking::try_new(conns, bufs)?,
             credit,

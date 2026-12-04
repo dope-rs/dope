@@ -2,6 +2,7 @@ use dope_core::{
     driver::schedule::clock::Deadline,
     executor::{Build as _, session},
 };
+use dope_manifold::service::sync::State as _;
 pub mod common;
 
 use std::{
@@ -47,19 +48,22 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 use crate::common::{
     contract::codec,
-    manifold::client::{
-        Configure as _, Report,
-        connect::{open::DeferredWire, resolve::State},
-        finish::close::{
-            members::{
-                Address, Admission, Demand, DemandState, Net, Notice, Quota, Renewal, Source, Watch,
+    manifold::{
+        client::{
+            Configure as _, Report,
+            connect::{open::DeferredWire, resolve::State},
+            finish::close::{
+                members::{
+                    Address, Admission, Demand, DemandState, Net, Notice, Quota, Renewal, Source,
+                    Watch,
+                },
+                observe::{Events, Session},
             },
-            observe::{Events, Session},
+            side::Limited,
+            switch::terminal::{plain::Decode, queued},
         },
-        side::Limited,
-        switch::terminal::{plaintext::Decode, queued},
+        root::Until,
     },
-    manifold::root::Until,
 };
 
 /// Withdrawal preserves the endpoint owned by an already selected epoch.
@@ -261,14 +265,17 @@ fn replacement_retires_all() {
                             app.drive_on(
                                 (Deadline::from(now), Duration::from_secs(2)),
                                 Until(|| {
-                                    checked.hits() == 1 + u32::from(R::AUTHORITATIVE)
-                                        || !audit.faults.values().is_ok_and(|faults| faults.is_empty())
+                                    checked.hits() == 1 + u32::from(<R::State>::AUTHORITATIVE)
+                                        || !audit
+                                            .faults
+                                            .values()
+                                            .is_ok_and(|faults| faults.is_empty())
                                 }),
                             )?;
                             if !audit.faults.values().is_ok_and(|faults| faults.is_empty()) {
                                 return Ok(());
                             }
-                            if !R::AUTHORITATIVE {
+                            if !<R::State>::AUTHORITATIVE {
                                 checked.hit();
                                 return Ok(());
                             }
@@ -312,7 +319,7 @@ fn replacement_retires_all() {
                         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
                     ));
                     outcome.expect("discovery progress");
-                    if !R::AUTHORITATIVE {
+                    if !<R::State>::AUTHORITATIVE {
                         assert_eq!(checked.hits(), 3);
                     }
                 }

@@ -13,8 +13,6 @@ pub struct Sip<const C: usize, const D: usize, P = ()> {
     _proof: (ThreadBound, P),
 }
 
-pub struct Branded<'d>(pub(super) super::Invariant<'d>);
-
 impl<const C: usize, const D: usize, P> Sip<C, D, P> {
     pub(super) fn new(k0: u64, k1: u64, proof: P) -> Self {
         Self {

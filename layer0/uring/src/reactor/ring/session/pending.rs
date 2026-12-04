@@ -1,3 +1,4 @@
+use crate::reactor::register::owned;
 use dope_sys::{
     memory,
     memory::buffer::canary,
@@ -6,7 +7,7 @@ use dope_sys::{
 };
 
 use crate::reactor::{
-    cq, register,
+    cq,
     ring::{
         Session, Waiting,
         session::{Checked, Fault, Stage},
@@ -57,7 +58,7 @@ impl<T: token::Codec, L: memory::raw::Canary, F> Pending<T, L, F> {
     }
 }
 
-impl<T: token::Codec, L: memory::raw::Canary> Pending<T, L, register::raw::Occupied> {
+impl<T: token::Codec, L: memory::raw::Canary> Pending<T, L, owned::Occupied> {
     pub(super) fn inspect<E>(
         self,
         buffer: cq::Buffer,

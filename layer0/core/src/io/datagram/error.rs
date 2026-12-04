@@ -28,8 +28,8 @@ pub enum Error {
 impl Error {
     pub(crate) fn install(error: install::Error) -> Self {
         let op = match error.operation {
-            install::Operation::ProgramAttach => datagram::Operation::ProgramAttach,
-            install::Operation::FilterAttach => datagram::Operation::FilterAttach,
+            install::Operation::Program => datagram::Operation::ProgramAttach,
+            install::Operation::Filter => datagram::Operation::FilterAttach,
         };
         Self::Syscall {
             operation: op,

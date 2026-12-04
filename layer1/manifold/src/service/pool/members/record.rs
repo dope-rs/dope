@@ -101,7 +101,7 @@ pub(super) enum Idle {
     Exhausted,
 }
 
-pub(super) struct Record<I, A> {
+pub(in crate::service::pool) struct Record<I, A> {
     pub(super) id: I,
     pub(super) addr: A,
     pub(super) health: Health,

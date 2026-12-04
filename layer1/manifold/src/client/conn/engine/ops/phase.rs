@@ -1,20 +1,22 @@
 use crate::client::close::Request as _;
+use crate::client::conn::engine::ops::close::gate;
 use dope_core::dope_sys::io::reactor::event::Report;
 
 use dope_core::driver::{
-    self,
+    life,
     retained::flight,
     route::Identity,
-    schedule::{self, clock},
+    schedule::{self, clock, ready},
 };
 
 use crate::{
     app::env,
     client::{
-        self, app, attempt,
+        app::{self, resume},
+        attempt,
         close::{Capacity, Directive, Reason},
         conn::{
-            self, claim, closing,
+            self, claim,
             engine::{
                 self,
                 liveness::{self, refresh},
@@ -27,7 +29,6 @@ use crate::{
     },
     network::{
         conn::{
-            egress::{self, reserve::demand},
             event,
             pool::{outbound::AddressTable, pending, recv::storage::queue::Ops as _},
         },
@@ -37,33 +38,24 @@ use crate::{
 
 pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
-    target: schedule::ready::Target<'d>,
+    target: ready::Target<'d>,
     mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
     recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
-    addresses: &AddressTable<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    addrs: &AddressTable<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     cycle: &engine::Drive<'d, ID>,
     owner: attempt::Id<'d, ID>,
     now: clock::Moment<'d>,
     flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut egress::Storage<
-        'd,
-        ID,
-        N::Send,
-        (),
-        { client::IOV_CAP },
-        demand::Fallible,
-        Option<egress::flight::Lease<'d, { client::IOV_CAP }>>,
-    >,
+    egress: &mut engine::Egress<'d, ID, N::Send>,
     runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Connected<'w, 'd, E::Wire, ID, S::Receipt, S::Target>,
-    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Connected<
@@ -84,7 +76,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
             Err(cause) => {
                 <S::Error as attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>>::report(
                     cause,
-                    attempt::Completion::reported(owner, &state.controller),
+                    state.controller.reported(owner),
                     &mut state.app,
                     driver.context(),
                 );
@@ -96,17 +88,9 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
                 Reason::EndpointRetired
             }
             Ok(attempt::Connection::Exhausted) => {
-                let connection = &mut **resident.get_mut();
+                let conn = &mut **resident.get_mut();
                 let rule = Directive::cut_final(Reason::Capacity(Capacity::IdentityExhausted));
-                let claimed =
-                    closing::Closing::apply(connection.state.closing.state.get_mut(), rule).phase
-                        == conn::ClosePhase::Claimed;
-                if matches!(
-                    connection.state.closing.take_urgency(),
-                    claim::Urgency::Immediate
-                ) {
-                    connection.control.discard();
-                }
+                let (claimed, _) = gate::apply(&mut conn.control, &mut conn.state.closing, rule);
                 if claimed {
                     return;
                 }
@@ -139,11 +123,11 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
         );
         return;
     }
-    let connection = &mut **resident.get_mut();
-    let active = match <N::Continuation as app::resume::Mode<'w, 'd, E::Wire, N, ID>>::initialize(
+    let conn = &mut **resident.get_mut();
+    let active = match <N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::initialize(
         &state.app,
         &state.ingress,
-        &mut connection.state.phase,
+        &mut conn.state.phase,
         now,
     ) {
         Ok(active) => active,
@@ -174,8 +158,8 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     let start = state.controller.activation(
         owner,
         peer,
-        &connection.control,
-        addresses,
+        &conn.control,
+        addrs,
         conn::Lifetime::new(id, expiry),
         ready,
     );
@@ -183,21 +167,15 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
         app::Admission::Attached => {}
         app::Admission::Rejected(rule) => {
             drop(start);
-            let claimed = closing::Closing::apply(connection.state.closing.state.get_mut(), rule)
-                .phase
-                == conn::ClosePhase::Claimed;
-            let urgency = connection.state.closing.take_urgency();
-            if matches!(urgency, claim::Urgency::Immediate) {
-                connection.control.discard();
-            }
+            let (claimed, urgency) = gate::apply(&mut conn.control, &mut conn.state.closing, rule);
             pending.bound(key).wake();
-            drop(connection.state.phase.take());
+            drop(conn.state.phase.take());
             if claimed || !matches!(urgency, claim::Urgency::Immediate) {
                 submitted::<false, _, _, _, _, _, _>(
                     state, target, resident, recv, now, flights, egress, runtime, pending, turn,
                     driver,
                 );
-            } else if let Some(reason) = close::ready(&state.app, connection, driver.context()) {
+            } else if let Some(reason) = gate::ready(&state.app, conn, driver.context()) {
                 drop(close::close_entry::<true, _, _, _, _, _, _>(
                     state, target, resident, recv, reason, flights, egress, runtime, pending, turn,
                     driver,
@@ -208,7 +186,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     }
     {
         if matches!(
-            connection.state.closing.state.get(),
+            conn.state.closing.state.get(),
             Some(packed) if matches!(packed.phase, conn::ClosePhase::Finalized | conn::ClosePhase::Claimed),
         ) {
             drop(start);
@@ -221,7 +199,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
         state.app.connect(
             start,
             &mut active.conn.conn_state,
-            &connection.state.closing,
+            &conn.state.closing,
             queue,
             driver.context(),
         );
@@ -233,30 +211,21 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
 
 fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
-    target: schedule::ready::Target<'d>,
+    target: ready::Target<'d>,
     mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
     recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
     now: clock::Moment<'d>,
     flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut egress::Storage<
-        'd,
-        ID,
-        N::Send,
-        (),
-        { client::IOV_CAP },
-        demand::Fallible,
-        Option<egress::flight::Lease<'d, { client::IOV_CAP }>>,
-    >,
+    egress: &mut engine::Egress<'d, ID, N::Send>,
     runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -265,19 +234,18 @@ fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
     let key = recv.rearm.key();
-    let connection = &mut **resident.get_mut();
+    let conn = &mut **resident.get_mut();
     if matches!(
-        connection.state.closing.take_urgency(),
+        gate::take_urgency(&mut conn.control, &mut conn.state.closing),
         claim::Urgency::Immediate
     ) {
-        connection.control.discard();
-        if let Some(reason) = close::ready(&state.app, connection, driver.context()) {
+        if let Some(reason) = gate::ready(&state.app, conn, driver.context()) {
             drop(close::close_entry::<true, _, _, _, _, _, _>(
                 state, target, resident, recv, reason, flights, egress, runtime, pending, turn,
                 driver,
             ));
         }
-    } else if connection.state.closing.is_closing() {
+    } else if conn.state.closing.is_closing() {
         pending.bound(key).wake();
         submitted::<false, _, _, _, _, _, _>(
             state, target, resident, recv, now, flights, egress, runtime, pending, turn, driver,
@@ -291,30 +259,21 @@ fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
 
 fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
-    target: schedule::ready::Target<'d>,
+    target: ready::Target<'d>,
     mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
     mut recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
     now: clock::Moment<'d>,
     flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut egress::Storage<
-        'd,
-        ID,
-        N::Send,
-        (),
-        { client::IOV_CAP },
-        demand::Fallible,
-        Option<egress::flight::Lease<'d, { client::IOV_CAP }>>,
-    >,
+    egress: &mut engine::Egress<'d, ID, N::Send>,
     runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -325,22 +284,31 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     let key = recv.rearm.key();
     let queued = recv.storage.has_queued();
     let (lane, queue) = egress.lanes.bind_mut(key);
-    <N::Requests as send::Policy<'w, 'd, E::Wire, ID, N>>::submit::<false, DRAIN, S, E, X>(
-        &mut state.app,
-        &mut state.controller,
-        &mut **resident.get_mut(),
-        pending.bound(key),
-        queue,
+    let handle = pending.bound(key);
+    if DRAIN {
+        state.drain(
+            resident.get_mut(),
+            handle,
+            queue,
+            target,
+            turn.reborrow(),
+            driver.context(),
+        );
+    }
+    send::submit(
+        state,
+        resident.get_mut(),
+        handle,
         lane,
+        queue,
         &egress.flights,
         flights,
-        &mut state.liveness,
         target,
         queued,
         turn.reborrow(),
         driver.context(),
     );
-    if let Some(reason) = close::ready(&state.app, &**resident.get(), driver.context()) {
+    if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
         let Some(pair) = close::close_entry::<true, _, _, _, _, _, _>(
             state, target, resident, recv, reason, flights, egress, runtime, pending, turn, driver,
         ) else {
@@ -357,7 +325,7 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
             now,
             driver.context(),
         );
-        if let Some(reason) = close::ready(&state.app, &**resident.get(), driver.context()) {
+        if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
             drop(close::close_entry::<true, _, _, _, _, _, _>(
                 state, target, resident, recv, reason, flights, egress, runtime, pending, turn,
                 driver,

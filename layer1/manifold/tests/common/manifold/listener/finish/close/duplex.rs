@@ -1,25 +1,24 @@
-use o3::buffer::storage;
-use dope_manifold::network::conn::egress::exec::Fallible;
-use o3::buffer::write::Sink as _;
-use std::{convert, pin::Pin};
-
-use dope_core::{
-    driver::{self, route::Identity, schedule::clock},
-    driver::Seed,
-};
-use dope_manifold::{
-    app::{receive, receive::Outcome},
-    network::listener::{
-        conn,
-        conn::write,
-        handler::{Application, failures},
+use std::net::IpAddr;
+use {
+    crate::common::manifold::listener::finish::close::wire::Wire,
+    dope_core::driver::{self, Seed, route::Identity, schedule::clock},
+    dope_manifold::{
+        app::receive::{self, Outcome},
+        network::{
+            conn::{egress::exec::Fallible, slot::types::CloseGate},
+            listener::{
+                conn::{
+                    self,
+                    write::{self, error},
+                },
+                handler::{Application, events, failures},
+            },
+        },
     },
+    dope_test::harness::{peer, signals::Gate},
+    o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _},
+    std::{convert, mem::MaybeUninit, pin::Pin},
 };
-use dope_manifold::network::conn::slot::types::CloseGate;
-use dope_test::harness::{peer, signals::Gate};
-use o3::buffer::{bytes::TryRetain, resident};
-
-use crate::common::manifold::listener::finish::close::wire::Wire;
 
 pub const REPLY: &[u8] = b"<<EOF-REPLY>>";
 
@@ -39,39 +38,20 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
     const NOTIFY: bool = true;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(Phase::Fresh)
-    }
-
-    fn eof(
-        self: Pin<&mut Self>,
-        state: &mut Phase<'d>,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
-        _: receive::End,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let input = match *state {
-            Phase::Seen(input) => Ok(input),
-            phase => Err(phase),
-        }
-        .expect("EOF before input");
-        *state = Phase::Held(input);
-        let mut output_slot = std::mem::MaybeUninit::uninit();
-        let mut output = write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot).expect("prefix admission");
-        let mut prefix = output.get_mut().header();
-        assert!(matches!(state, Phase::Held(_)));
-        prefix.write_slice(REPLY).unwrap();
-        write::raw::Output::finish(output, write::End::Open);
     }
 
     fn close_gate(
@@ -85,15 +65,6 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
         }
     }
 
-    fn close(
-        self: Pin<&mut Self>,
-        state: &mut Phase<'d>,
-        _: conn::Id<'d, ID>,
-    ) {
-        assert!(matches!(state, Phase::Seen(_)));
-        self.as_ref().get_ref().close.hit();
-    }
-
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Phase<'d>,
@@ -101,27 +72,77 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
-        assert!(
-            !chunk.as_ref().is_empty() && matches!(state, Phase::Fresh | Phase::Seen(_))
-        );
+    where
+        'w: 'call,
+    {
+        assert!(!chunk.as_ref().is_empty() && matches!(state, Phase::Fresh | Phase::Seen(_)));
         *state = Phase::Seen(driver.driver_ref().clock().now());
         Outcome::Continue
     }
+}
 
-    fn send(
+impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Fence {
+    fn wake(
         self: Pin<&mut Self>,
         state: &mut Phase<'d>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         driver: &mut driver::Local<'d>,
+        reason: events::Wake,
     ) {
-        let input = match *state {
-            Phase::Held(input) => Ok(input),
-            phase => Err(phase),
+        match reason {
+            events::Wake::Sent => {
+                assert!(
+                    match *state {
+                        Phase::Held(input) => {
+                            assert!(input <= driver.driver_ref().clock().now());
+                            *state = Phase::Seen(input);
+                            true
+                        }
+                        _ => false,
+                    },
+                    "send after EOF"
+                );
+            }
+            events::Wake::Eof(_) => {
+                assert!(
+                    match *state {
+                        Phase::Seen(input) => {
+                            *state = Phase::Held(input);
+                            let mut slot = MaybeUninit::uninit();
+                            match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+                                Ok(mut output) => {
+                                    assert!(output.get_mut().header().write_slice(REPLY).is_ok());
+                                    write::raw::Output::finish(output, write::End::Open);
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        }
+                        _ => false,
+                    },
+                    "EOF after input and prefix admission"
+                );
+            }
+            _ => {}
         }
-        .expect("send before EOF");
-        assert!(input <= driver.driver_ref().clock().now());
-        *state = Phase::Seen(input);
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Fence {
+    fn closing(self: Pin<&mut Self>, state: &mut Phase<'d>, end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            assert!(matches!(state, Phase::Seen(_)));
+            self.as_ref().get_ref().close.hit();
+        }
     }
 }
 
@@ -148,52 +169,74 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(Stage::Fresh)
-    }
-
-    fn close(self: Pin<&mut Self>, state: &mut Stage,
- _: conn::Id<'d, ID>) {
-        assert!(matches!(state, Stage::Seen));
-        self.as_ref().get_ref().close.hit();
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Stage,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         assert!(!chunk.as_ref().is_empty());
         match *state {
             Stage::Fresh => {
                 *state = Stage::Seen;
-                let mut output_slot = std::mem::MaybeUninit::uninit();
-                let mut output = write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot).expect("prefix admission");
-                let mut prefix = output.get_mut().header();
-                assert!(matches!(state, Stage::Seen));
-                prefix.write_slice(REPLY).unwrap();
-                write::raw::Output::finish(output, write::End::Open);
+                let mut slot = MaybeUninit::uninit();
+                assert!(
+                    match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+                        Ok(mut output) => {
+                            assert!(output.get_mut().header().write_slice(REPLY).is_ok());
+                            write::raw::Output::finish(output, write::End::Open);
+                            true
+                        }
+                        Err(_) => false,
+                    },
+                    "prefix admission"
+                );
                 conn.shutdown();
-                let mut output_slot = std::mem::MaybeUninit::uninit();
+                let mut slot = MaybeUninit::uninit();
                 assert!(matches!(
-                    write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot),
-                    Err(write::error::Admission::Closed)
+                    write::raw::Output::try_prefix(&mut conn, driver, &mut slot),
+                    Err(error::Admission::Closed)
                 ));
             }
             Stage::Seen => conn.close_after(),
         }
         Outcome::Continue
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Duplex {
+    fn closing(self: Pin<&mut Self>, state: &mut Stage, end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            assert!(matches!(state, Stage::Seen));
+            self.as_ref().get_ref().close.hit();
+        }
     }
 }

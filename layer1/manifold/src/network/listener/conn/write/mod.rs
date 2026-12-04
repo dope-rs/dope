@@ -1,7 +1,6 @@
-use crate::network::{conn::egress::reserve::error::Full, listener::writer::memory::WRITE_BUF_CAP};
+use crate::network::listener::writer::memory::WRITE_BUF_CAP;
 
 pub mod body;
-pub(super) mod direct;
 pub mod error;
 pub mod raw;
 
@@ -13,12 +12,6 @@ pub enum Deferred {
     Turn,
     Capacity,
     OrderedDrain,
-}
-
-#[derive(Debug)]
-pub enum Reject {
-    Geometry(Full),
-    Header,
 }
 
 #[derive(Clone, Copy)]

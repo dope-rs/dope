@@ -32,7 +32,7 @@ impl Inet {
     }
 
     #[must_use]
-    fn to_std(self) -> net::SocketAddrV4 {
+    fn into_std(self) -> net::SocketAddrV4 {
         let ip = net::Ipv4Addr::from(u32::from_be(self.0.sin_addr.s_addr));
         net::SocketAddrV4::new(ip, u16::from_be(self.0.sin_port))
     }
@@ -64,7 +64,7 @@ impl Inet6 {
     }
 
     #[must_use]
-    fn to_std(self) -> net::SocketAddrV6 {
+    fn into_std(self) -> net::SocketAddrV6 {
         net::SocketAddrV6::new(
             net::Ipv6Addr::from(self.0.sin6_addr.s6_addr),
             u16::from_be(self.0.sin6_port),
@@ -105,7 +105,6 @@ impl Internet {
     /// # Safety
     /// `bytes` must retain `actual` immutable native-address bytes, `actual <= CAPACITY`,
     /// with initialized native fields; native ABI padding need not be initialized.
-    #[inline]
     pub(super) unsafe fn decode(bytes: *const u8, actual: usize) -> Result<net::SocketAddr, Error> {
         if actual < FAMILY_BYTES {
             return Err(Error::Header {
@@ -126,8 +125,8 @@ impl Internet {
         // checks their full extent before reading either selected payload.
         Ok(unsafe {
             match family {
-                libc::AF_INET => read::<Inet>(bytes, actual, family)?.to_std().into(),
-                libc::AF_INET6 => read::<Inet6>(bytes, actual, family)?.to_std().into(),
+                libc::AF_INET => read::<Inet>(bytes, actual, family)?.into_std().into(),
+                libc::AF_INET6 => read::<Inet6>(bytes, actual, family)?.into_std().into(),
                 other => {
                     return Err(Error::Unsupported {
                         family: other,

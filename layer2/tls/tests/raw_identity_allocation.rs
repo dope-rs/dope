@@ -1,5 +1,5 @@
 use dope_test::alloc::Tracker;
-use dope_tls::{Error, config::raw::Identity};
+use dope_tls::{Error, config::keys::Identity};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -16,9 +16,9 @@ fn identity_alloc_fails() {
     let first = count
         .checked_sub(3)
         .expect("three final ownership allocations");
-    let (public_only, public_count) = Tracker::count(|| Identity::try_public_key_from_seed(&seed));
-    assert_eq!(public_only.expect("public key derivation"), public);
-    assert_eq!(public_count, first);
+    let (key, count) = Tracker::count(|| Identity::try_public(&seed));
+    assert_eq!(key.expect("public key derivation"), public);
+    assert_eq!(count, first);
     for allows in [first, first + 1] {
         let (result, activity) =
             Tracker::activity(|| Tracker::fail_after(allows, || Identity::from_seed(&seed)));
@@ -38,7 +38,7 @@ fn identity_alloc_fails() {
 }
 
 #[test]
-fn configs_reclaim_allocations() {
+fn reclaims_configs() {
     let (_, activity) = Tracker::activity(|| {
         let identity = Identity::from_seed(&[17; 32]).expect("client identity");
         let public = identity.public_key();

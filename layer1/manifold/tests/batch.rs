@@ -1,14 +1,16 @@
-use std::{cell::Cell, num::NonZero};
-
-use dope_manifold::network::conn::egress::NonEmpty;
-use dope_manifold::network::conn::egress::metadata::{arena, batch};
-use dope_net::link::egress::{self, lane};
-use dope_test::alloc::Tracker;
-use o3::base::cell::region;
+use {
+    common::contract::chain::Payload,
+    dope_manifold::network::conn::egress::{
+        NonEmpty,
+        metadata::{arena, batch},
+    },
+    dope_net::link::egress::{self, lane},
+    dope_test::alloc::Tracker,
+    o3::base::cell::region,
+    std::{cell::Cell, num::NonZero},
+};
 
 pub mod common;
-
-use common::chain::Payload;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();

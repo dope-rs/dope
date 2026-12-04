@@ -1,10 +1,10 @@
-use crate::conn::output::delivery;
+use crate::conn::stream::state::transmit::log::NodeTag;
 use crate::conn::stream::state::transmit::{self, queue};
 use crate::conn::{
-    machine::storage::{self, capacity, compact},
-    stream::state::transmit::log,
+    life::options::capacity, machine::storage::compact, stream::state::transmit::log,
 };
 use crate::stream::outbound;
+use o3::depot::arena::slab::key;
 use o3::depot::{
     self,
     arena::slab::key::Generation,
@@ -30,10 +30,6 @@ pub(super) struct Ledger {
 }
 
 pub(in crate::conn) enum Entry {
-    Fresh {
-        owner: queue::Handle,
-        written: outbound::Written,
-    },
     Retry(log::Retry),
     Probe(log::Probe),
 }
@@ -48,33 +44,27 @@ pub(in crate::conn) enum ReserveError {
 
 pub(in crate::conn) fn reserve(
     state: &mut transmit::State<'_>,
-    entries: &[Entry],
+    fresh: &[[u8; 4]],
+    bytes: u64,
 ) -> Result<(usize, u64), ReserveError> {
-    let mut pending = state.map.pending();
     let mut sent = state.peer.total_sent();
-    let mut count = 0;
-    for entry in entries {
-        if let Entry::Fresh { written, .. } = entry {
-            let bytes = usize::from(written.len());
-            pending -= bytes;
-            let extra = bytes as u64;
-            let Some(next) = sent.checked_add(extra) else {
-                return Err(ReserveError::Credit {
-                    sent,
-                    additional: extra,
-                });
-            };
-            sent = next;
-            count += 1;
+    if let Some(next) = sent.checked_add(bytes) {
+        sent = next;
+    } else {
+        for &row in fresh {
+            let added = u64::from(outbound::Written::selected_len(row));
+            sent = sent
+                .checked_add(added)
+                .ok_or(ReserveError::Credit { sent, additional: added })?;
         }
     }
-    if let Err(reason) = state.deliveries.try_grow(count) {
+    if let Err(reason) = state.deliveries.try_grow(fresh.len()) {
         return Err(ReserveError::Capacity {
             reason,
-            records: count,
+            records: fresh.len(),
         });
     }
-    Ok((pending, sent))
+    Ok((state.map.pending() - bytes as usize, sent))
 }
 
 impl Ledger {
@@ -173,7 +163,7 @@ impl Journal {
     }
 
     pub(in crate::conn) fn arm_probes(&mut self) {
-        let Some(scan) = log::raw::Scan::<true>::first(self) else {
+        let Some(scan) = log::Scan::<true>::first(self) else {
             self.queues.probe.cursor = None;
             return;
         };
@@ -186,7 +176,7 @@ impl Journal {
         }
     }
 
-    pub(in crate::conn) fn cancel(&mut self, key: storage::Key<log::GroupTag>) {
+    pub(in crate::conn) fn cancel(&mut self, key: key::Handle<log::GroupTag>) {
         let Some(value) = self.groups.get(key.index(), key.generation()) else {
             return;
         };
@@ -202,7 +192,7 @@ impl Journal {
         }
     }
 
-    pub(in crate::conn) fn lose(&mut self, handle: delivery::StreamKey) {
+    pub(in crate::conn) fn lose(&mut self, handle: key::Handle<NodeTag>) {
         let Some(value) = self.nodes.get(handle.index(), handle.generation()) else {
             return;
         };
@@ -242,7 +232,7 @@ impl Journal {
 
 const _: () = {
     assert!(mem::size_of::<Ledger>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<Entry>() == 32);
+    assert!(mem::size_of::<Entry>() <= 3 * mem::size_of::<u64>());
     assert!(
         mem::size_of::<queue::Occupied<'static, 'static, Insert>>() == 4 * mem::size_of::<usize>()
     );

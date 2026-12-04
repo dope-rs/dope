@@ -1,28 +1,30 @@
-use dope::core::executor::session::Completion;
+use dope::core::{
+    driver::{settings::claim::Needs, storage},
+    executor::{
+        Build as _,
+        session::Session,
+        task::{PollFn, Task, context::Continue},
+    },
+};
 use dope_core::driver::route::KeyTag;
 use dope_test::harness::{peer::TcpScript, scenario};
 
-use crate::common::runtime;
 pub mod common;
 
-use std::array;
+use std::{array, task::Poll};
 
 use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::manifold::network::wire::Identity;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope_fiber::{
-    BlockOn as _,
-    net::{client::Plan, error::Write},
-};
+use dope_fiber::net::{client::Plan, error::Write};
 use dope_test::reclaim::Reports;
 
 use crate::common::network::rounds::client::shutdown::*;
 
 #[test]
 fn shutdown_preserves_write() {
-    let mut finish = Completion::new();
     TcpScript::with_many::<4, _>(
         |streams| {
             for stream in streams {
@@ -39,21 +41,16 @@ fn shutdown_preserves_write() {
                 Plan::<Tcp, Identity, KeyTag<0>>::new(Capacity::fixed::<1>(), Identity),
                 Plan::<Tcp, Identity, KeyTag<1>>::new(Capacity::fixed::<257>(), Identity),
             );
-            let runtime = dope::core::driver::settings::claim::Needs::from_tree(&plans)
+            let runtime = Needs::from_tree(&plans)
                 .and_then(|needs| needs.resolve::<Balanced>())
                 .expect("runtime configuration");
             let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>(), Id::fixed::<1>()]);
-            dope_test::scope::Driver::new(runtime).run(
-                dope::core::driver::storage::Value::new(plans),
-                dope_test::scope::Run::new::<
-                    dope::core::driver::storage::Value<(
-                        Plan<Tcp, Identity, KeyTag<0>>,
-                        Plan<Tcp, Identity, KeyTag<1>>,
-                    )>,
-                    (),
-                    _,
-                    _,
-                >(|loan, mut sess| {
+            ().run(
+                runtime,
+                storage::Value::new(plans),
+                (),
+                &mut reports,
+                |(), loan, sess| {
                     let plans = loan.pinned().get_ref();
                     let first = plans
                         .0
@@ -64,13 +61,13 @@ fn shutdown_preserves_write() {
                         .try_build(sess.driver().storage())
                         .expect("second port");
                     {
-                        let one = first.machine(&mut sess.driver()).expect("first machine");
+                        let one = first.machine(sess.driver()).expect("first machine");
                         {
-                            let two = second.machine(&mut sess.driver()).expect("second machine");
+                            let two = second.machine(sess.driver()).expect("second machine");
                             let handle1 = first.handle();
                             let handle2 = second.handle();
-                            let held = sess.with_quiesce(
-                                &mut finish,
+                            let held = Session::run_for(
+                                sess,
                                 App {
                                     first: one,
                                     second: two,
@@ -78,12 +75,12 @@ fn shutdown_preserves_write() {
                                 scenario::TIMEOUT,
                                 |app| {
                                     let first = app
-                                        .block_on(handle1.connect(addr))
+                                        .drive(handle1.connect(addr))
                                         .expect("first connect progresses")
                                         .ok()
                                         .expect("first connects");
                                     let second = array::from_fn::<_, 3, _>(|_| {
-                                        app.block_on(handle2.connect(addr))
+                                        app.drive(handle2.connect(addr))
                                             .expect("second connect progresses")
                                             .ok()
                                             .expect("second connects")
@@ -92,8 +89,17 @@ fn shutdown_preserves_write() {
                                         let mut first = first;
                                         first.write_all(PAYLOAD).await
                                     });
+                                    let mut writer = Some(Box::pin(Task::new(writer)));
                                     let (writer, poll) = app
-                                        .block_on(retain_pending(writer))
+                                        .drive(PollFn::admitted(move |admit| {
+                                            let Some(mut child) = writer.take() else {
+                                                return Poll::Pending;
+                                            };
+                                            let (poll, context) = admit.poll(child.as_mut());
+                                            while let Continue::Permit(_) = context.try_continue() {
+                                            }
+                                            Poll::Ready((child, poll))
+                                        }))
                                         .expect("write is staged");
                                     assert!(poll.is_pending(), "write remains pending");
                                     (writer, second)
@@ -104,15 +110,12 @@ fn shutdown_preserves_write() {
                                 "shutdown completes with both domains retained"
                             );
                             let (mut writer, _second) = held.ok().expect("shutdown");
-                            let wrote = sess
-                                .with_app(&mut finish, runtime::Empty, |app| {
-                                    app.block_on(writer.as_mut())
-                                })
+                            let wrote = Session::run(sess, (), |app| app.drive(writer.as_mut()))
                                 .ok()
                                 .expect("completed application")
                                 .expect("retained write progresses");
-                            let payload = match wrote.expect_err("retained write fails") {
-                                Write::ConnectionClosed { payload } => payload,
+                            let payload = match wrote {
+                                Err(Write::ConnectionClosed { payload }) => payload,
                                 _ => None,
                             }
                             .expect("shutdown preserves the exact write failure");
@@ -120,9 +123,8 @@ fn shutdown_preserves_write() {
                         }
                     }
                     server.finish().expect("shutdown peers finish");
-                }),
-                &mut reports,
-                runtime::check_scope,
+                },
+                |native| native.expect("native lifecycle"),
             );
             assert!(
                 reports

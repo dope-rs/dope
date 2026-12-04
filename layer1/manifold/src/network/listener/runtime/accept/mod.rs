@@ -24,10 +24,11 @@ use table::conn::Capacity;
 
 use crate::{
     app::{creation, env::quota::PerIp},
-    network::listener::{AcceptError, Watch},
+    network::listener::{AcceptError, Watch, handler::Application},
 };
 
 pub(in crate::network::listener) mod mode;
+pub(in crate::network::listener) mod open;
 mod peers;
 pub(in crate::network::listener) mod phase;
 
@@ -83,17 +84,21 @@ impl<'d, ID: Identity> Prepared<'d, ID> {
         })
     }
 
-    pub(in crate::network::listener) fn bind<'n>(
+    pub(in crate::network::listener) fn bind<'n, 'w, A>(
         self,
         fd: handles::Descriptor<'d>,
         opts: option::Set,
         watch: &'n Watch<'d>,
-    ) -> Result<Binding<'n, 'd, ID>, alloc::Error> {
+    ) -> Result<Binding<'n, 'd, ID>, alloc::Error>
+    where
+        'd: 'w,
+        A: Application<'w, 'd, ID>,
+    {
         let Prepared { capacity, quota } = self;
         let total = table::Capacity::from(capacity);
         let edge = indices::Edge::from(capacity);
         let routes = fd.driver().targets::<Route<ID>>();
-        let (flights, mode) = if quota.is_limited() {
+        let (flights, mode) = if A::PEER_ADDRESS || quota.is_limited() {
             let cap = total.count().get().min(MAX_ONESHOT_LANES) as u16;
             let flights = flight::Need::new(flight::Capacity::capped::<MAX_ONESHOT_LANES>(total));
             (flights, mode::Mode::try_oneshot(routes, edge, cap)?)

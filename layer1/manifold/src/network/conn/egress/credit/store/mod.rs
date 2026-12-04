@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::{marker, mem, ptr};
 
 use dope_core::driver::schedule::ready;
@@ -6,8 +7,8 @@ use o3::alloc;
 pub(super) use nodes::{NodeView, Nodes};
 
 use crate::network::conn::egress::credit;
-use bound::Bound;
 use crate::network::conn::egress::credit::tree;
+use bound::Bound;
 use dope_net::link::egress::{create, lane};
 
 mod bound;
@@ -126,9 +127,7 @@ impl<'a, 'd> Ready<'a, 'd> {
 }
 
 impl<'d> Core<'d> {
-    pub(super) fn try_new(
-        lanes: lane::LaneCount,
-    ) -> Result<Self, create::Error> {
+    pub(super) fn try_new(lanes: lane::Capacity) -> Result<Self, create::Error> {
         let capacity = Bound::try_new(lanes).map_err(create::Error::Wait)?;
         let memory = alloc::raw::Uninit::try_from_fn(
             capacity,
@@ -168,15 +167,15 @@ impl<'d> Core<'d> {
         }
     }
 
-    pub(super) fn try_bypass(&mut self, index: tree::Candidate) -> bool {
+    pub(super) fn try_bypass(&mut self, index: tree::Candidate) -> ControlFlow<()> {
         let limit = self.memory.extent().len.get() as usize - 1;
         let record = unsafe { self.memory.as_mut().get_unchecked_mut(index.offset()) };
         let waiting = unsafe { &mut *record.payload.waiting };
         if waiting.bypasses >= limit {
-            return false;
+            return ControlFlow::Break(());
         }
         waiting.bypasses += 1;
-        true
+        ControlFlow::Continue(())
     }
 }
 

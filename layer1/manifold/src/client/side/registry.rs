@@ -21,7 +21,7 @@ use o3::{
 
 use crate::{
     app::env,
-    client::{app, app::resume, conn, conn::engine::liveness, side},
+    client::{app, conn, conn::engine::liveness, side},
     network::{
         conn::{oneshot, pool},
         wire,
@@ -358,7 +358,6 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
         'd: 'w,
         ID: 'd,
         A: app::Application<'w, 'd, E::Wire, ID>,
-        A::Continuation: resume::Mode<'w, 'd, E::Wire, A, ID>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
     {

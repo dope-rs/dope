@@ -1,33 +1,32 @@
 use std::marker;
+use std::ops::ControlFlow;
 
-use super::{Claim, Lease};
-use crate::network::conn::pool as connections;
+use crate::network::conn::pool::Physical;
+use crate::network::listener::writer::memory::release::{Claim, Lease};
 use dope_core::driver::{
     self,
     route::{Identity, table},
     schedule::ready,
 };
 use o3::{
-    alloc,
+    alloc::{self, array},
     depot::{
+        self,
         arena::pool::{self, recycle},
         capacity,
         queue::links,
-        raw::{Hooks as _, StagedNode, StagedPhase},
     },
 };
 
 pub(in crate::network::listener) struct Gate<'d, T, ID: Identity> {
-    permits: alloc::array::raw::Block<
-        StagedNode<ready::Retained<'d>, (), Lease<T>>,
+    permits: array::raw::Block<
+        depot::raw::StagedNode<ready::Retained<'d>, (), Lease<T>>,
         capacity::Count,
         links::raw::Chain,
     >,
     store: recycle::Store<T>,
     owner: driver::Reference<'d>,
-    index: marker::PhantomData<
-        fn(connections::Physical<'d, ID>) -> connections::Physical<'d, ID>,
-    >,
+    index: marker::PhantomData<fn(Physical<'d, ID>) -> Physical<'d, ID>>,
 }
 
 impl<'d, T, ID: Identity> Gate<'d, T, ID> {
@@ -37,7 +36,7 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
         lanes: Option<table::Capacity>,
     ) -> Result<Self, alloc::Error> {
         let capacity = lanes.map_or(capacity::Count::new(0), |lanes| lanes.count());
-        let permits = StagedNode::init(alloc::array::raw::Block::try_new(
+        let permits = depot::raw::StagedNode::init(array::raw::Block::try_new(
             capacity,
             links::raw::Chain::new(),
         )?);
@@ -51,10 +50,10 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
 
     pub(in crate::network::listener) fn member(
         &self,
-        lane: connections::Physical<'d, ID>,
+        lane: Physical<'d, ID>,
     ) -> Option<(
-        connections::Physical<'d, ID>,
-        &StagedNode<ready::Retained<'d>, (), Lease<T>>,
+        Physical<'d, ID>,
+        &depot::raw::StagedNode<ready::Retained<'d>, (), Lease<T>>,
     )> {
         Some((lane, self.permits.get(lane.lane().index().get() as usize)?))
     }
@@ -64,16 +63,17 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
     pub(in crate::network::listener) unsafe fn claim(
         &self,
         (lane, node): (
-            connections::Physical<'d, ID>,
-            &StagedNode<ready::Retained<'d>, (), Lease<T>>,
+            Physical<'d, ID>,
+            &depot::raw::StagedNode<ready::Retained<'d>, (), Lease<T>>,
         ),
         target: ready::Target<'d>,
     ) -> Claim<Lease<T>> {
+        use o3::depot::raw::Hooks as _;
         let index = links::Index::from(lane.lane().index());
         let key = target.key();
         let queued = self.permits.state();
         match node.phase.get() {
-            StagedPhase::Vacant => match self.store.take() {
+            depot::raw::StagedPhase::Vacant => match self.store.take() {
                 Some(slot) => Claim::Acquired(Lease {
                     entry: slot.into_raw(),
                 }),
@@ -82,12 +82,12 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
                         node.key_ptr().write(key);
                         node.queued_ptr().write(());
                     }
-                    node.phase.set(StagedPhase::Queued);
+                    node.phase.set(depot::raw::StagedPhase::Queued);
                     unsafe { queued.link_back::<0, _>(self.permits.as_ref(), index, &node.hook) };
                     Claim::Waiting
                 }
             },
-            StagedPhase::Queued => {
+            depot::raw::StagedPhase::Queued => {
                 if unsafe { *node.key_ptr() } != key {
                     let detached = unsafe {
                         queued
@@ -99,40 +99,39 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
                 }
                 Claim::Waiting
             }
-            StagedPhase::Parked => {
-                node.phase.set(StagedPhase::Vacant);
+            depot::raw::StagedPhase::Parked => {
+                node.phase.set(depot::raw::StagedPhase::Vacant);
                 Claim::Acquired(unsafe { node.parked_ptr().read() })
             }
         }
     }
 
-    /// # Safety
-    /// The member belongs to this Gate and its slot is exclusively held.
-    pub(in crate::network::listener) unsafe fn cancel(
+    pub(in crate::network::listener) fn cancel(
         &self,
-        (lane, node): (
-            connections::Physical<'d, ID>,
-            &StagedNode<ready::Retained<'d>, (), Lease<T>>,
-        ),
+        lane: Physical<'d, ID>,
         target: ready::Target<'d>,
-    ) {
+    ) -> ControlFlow<()> {
+        let Some((lane, node)) = self.member(lane) else {
+            return ControlFlow::Break(());
+        };
         let index = links::Index::from(lane.lane().index());
         let key = target.key();
         let queued = self.permits.state();
         match node.phase.get() {
-            StagedPhase::Vacant => {}
-            StagedPhase::Queued if unsafe { *node.key_ptr() } == key => {
+            depot::raw::StagedPhase::Vacant => {}
+            depot::raw::StagedPhase::Queued if unsafe { *node.key_ptr() } == key => {
                 let _ = unsafe {
                     queued.detach_hook::<false, 0, _>(self.permits.as_ref(), index, &node.hook)
                 };
-                node.phase.set(StagedPhase::Vacant);
+                node.phase.set(depot::raw::StagedPhase::Vacant);
             }
-            StagedPhase::Parked if unsafe { *node.key_ptr() } == key => {
-                node.phase.set(StagedPhase::Vacant);
+            depot::raw::StagedPhase::Parked if unsafe { *node.key_ptr() } == key => {
+                node.phase.set(depot::raw::StagedPhase::Vacant);
                 self.wake(unsafe { node.parked_ptr().read() });
             }
-            StagedPhase::Queued | StagedPhase::Parked => {}
+            depot::raw::StagedPhase::Queued | depot::raw::StagedPhase::Parked => {}
         }
+        ControlFlow::Continue(())
     }
 
     pub(in crate::network::listener) fn wake(&self, slot: Lease<T>) {
@@ -157,7 +156,7 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
                     let _ = unsafe {
                         queued.detach_hook::<true, 0, _>(self.permits.as_ref(), index, &node.hook)
                     };
-                    node.phase.set(StagedPhase::Vacant);
+                    node.phase.set(depot::raw::StagedPhase::Vacant);
                 }
             }
         }

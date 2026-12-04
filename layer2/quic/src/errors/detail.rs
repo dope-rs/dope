@@ -116,12 +116,12 @@ impl From<Flow> for Plan {
 }
 
 impl Plan {
-    pub(crate) fn try_capacity(slot: Slot, needed: usize, available: usize) -> Result<(), Self> {
-        if needed > available {
+    pub(crate) fn try_capacity(slot: Slot, needed: usize, free: usize) -> Result<(), Self> {
+        if needed > free {
             return Err(Self::Capacity {
                 slot,
                 needed,
-                available,
+                available: free,
             });
         }
         Ok(())

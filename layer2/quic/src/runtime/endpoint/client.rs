@@ -7,14 +7,15 @@ use dope::core::driver;
 use dope::manifold::network::datagram::Source;
 
 use crate::conn::id;
-use crate::runtime::endpoint::{self, config, owner};
+use crate::runtime::endpoint::{self, config, owner, udp};
 use crate::runtime::mux::{self, app, auth, handler};
 use crate::runtime::receive;
 use crate::runtime::routing;
 
 /// Single-use client socket and resource plan.
 #[must_use = "a client plan must be consumed by one endpoint binding"]
-pub struct Plan<const ID: u8, R: receive::Policy = receive::Copied> {
+pub struct Plan<const ID: u8, R: receive::Policy = receive::Copied, U = udp::Off> {
+    udp: U,
     bind: net::SocketAddr,
     endpoint: endpoint::Plan<ID, R>,
 }
@@ -22,9 +23,18 @@ pub struct Plan<const ID: u8, R: receive::Policy = receive::Copied> {
 impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
     pub fn new(bind: net::SocketAddr, config: config::Config) -> Result<Self, config::Error> {
         Ok(Self {
+            udp: udp::Off,
             bind,
             endpoint: endpoint::Plan::new(config)?,
         })
+    }
+
+    pub fn with_udp<U: udp::Protocol>(self, udp: U) -> Plan<ID, R, U> {
+        Plan {
+            udp,
+            bind: self.bind,
+            endpoint: self.endpoint,
+        }
     }
 
     pub(crate) const fn capacity(&self) -> capacity::Limit<{ mux::MAX_CONNECTIONS }> {
@@ -32,30 +42,30 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
     }
 }
 
-impl<const ID: u8, R: receive::Policy> AsRef<endpoint::Plan<ID, R>> for Plan<ID, R> {
+impl<const ID: u8, R: receive::Policy, U> AsRef<endpoint::Plan<ID, R>> for Plan<ID, R, U> {
     fn as_ref(&self) -> &endpoint::Plan<ID, R> {
         &self.endpoint
     }
 }
 
-impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
+impl<const ID: u8, R: receive::Policy, U: udp::Protocol> Plan<ID, R, U> {
     pub fn bind<'pool, 'd, H, M>(
         self,
         events: H,
         driver: &mut driver::Local<'d>,
-    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, M, datagram::Sealed<'pool>>
+    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, M, datagram::Sealed<'pool>, U>
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
-            id::Handle<id::Driver<'d>, ID>,
-            &'peer std::net::SocketAddr,
-        >,
         M: owner::Binding<'d, ID>,
         M::Mode: auth::Mode<'d, ID, LocalRoute = routing::Plain, Random = <auth::Owned<routing::Plain, id::Driver<'d>> as auth::Mode<'d, ID>>::Random>,
 {
-        let socket =
-            self.endpoint
-                .open::<H, M, _>(Source::Bind(self.bind), driver, routing::Plain, None)?;
+        let socket = self.endpoint.open::<H, M, _, _>(
+            Source::Bind(self.bind),
+            self.udp,
+            driver,
+            routing::Plain,
+            None,
+        )?;
         Ok(endpoint::Endpoint::new(
             socket,
             events,
@@ -68,17 +78,14 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         events: H,
         app: A,
         driver: &mut driver::Local<'d>,
-    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Run<A>, owner::Owned, datagram::Sealed<'pool>>
+    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Run<A>, owner::Owned, datagram::Sealed<'pool>, U>
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
-                id::Handle<id::Driver<'d>, ID>,
-                &'peer std::net::SocketAddr,
-            >,
         A: app::Driver<'d, H, ID, R::Buffer<'d>>,
     {
-        let socket = self.endpoint.open::<H, owner::Owned, _>(
+        let socket = self.endpoint.open::<H, owner::Owned, _, _>(
             Source::Bind(self.bind),
+            self.udp,
             driver,
             routing::Plain,
             None,

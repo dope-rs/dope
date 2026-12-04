@@ -1,5 +1,6 @@
 use std::{
     num,
+    ops::ControlFlow,
     os::fd::{AsFd as _, AsRawFd as _},
 };
 
@@ -13,14 +14,14 @@ use o3::buffer;
 use crate::{Backend, sockets::Handle};
 
 impl socket::raw::Receive for Handle {
-    fn recv(&self, mut output: buffer::raw::Output<'_>) -> Result<Option<()>, Errno> {
+    fn recv(&self, mut output: buffer::raw::Output<'_>) -> Result<ControlFlow<()>, Errno> {
         let bytes = Backend::recv::<0, Errno>(self.as_fd(), output.as_mut_slice())?;
         let Some(actual) = num::NonZero::new(bytes.len()) else {
-            return Ok(None);
+            return Ok(ControlFlow::Break(()));
         };
         // SAFETY: recv returned this positive prefix of the exact borrowed output.
         unsafe { output.complete(actual) };
-        Ok(Some(()))
+        Ok(ControlFlow::Continue(()))
     }
 
     unsafe fn receive(&self, mut output: buffer::raw::Output<'_>) -> Result<(), Errno> {

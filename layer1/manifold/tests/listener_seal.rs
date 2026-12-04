@@ -1,37 +1,37 @@
 pub mod common;
 
-use std::{
-    io::{self, Read as _},
-    net::TcpStream,
-    time::Duration,
+use {
+    common::manifold::listener::{
+        finish::{seal, teardown::Teardown},
+        trace::One,
+    },
+    dope_core::driver::{
+        life::{creation::Attempt, domain::Teardown},
+        route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
+    },
+    dope_manifold::{
+        app::env::{Bundle, quota::PerIp},
+        network::{listener, wire::Identity},
+        timing::Throughput,
+    },
+    dope_net::tcp::Tcp,
+    dope_runtime::{
+        executor::{self, drain, session::Completion},
+        random::HashState,
+        shutdown,
+    },
+    dope_test::{
+        harness::{observe::Trace, peer::Peer},
+        reclaim::Reports,
+        scope::Run,
+    },
+    o3::base::time::Positive,
+    std::{
+        io::{self, Read as _},
+        net::TcpStream,
+        time::Duration,
+    },
 };
-
-use common::manifold::listener::{
-    finish::{seal, teardown::try_config},
-    trace::One,
-};
-use dope_core::driver::{
-    life::{creation::Attempt, domain::Teardown},
-    route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
-};
-use dope_manifold::network::wire::Identity;
-use dope_manifold::{
-    app::env::{Bundle, quota::PerIp},
-    network::listener,
-    timing::Throughput,
-};
-use dope_net::tcp::Tcp;
-use dope_runtime::{
-    executor::{self, drain, session::Completion},
-    random::HashState,
-    shutdown,
-};
-use dope_test::{
-    harness::{observe::Trace, peer::Peer},
-    reclaim::Reports,
-    scope::Run,
-};
-use o3::base::time::Positive;
 
 #[test]
 fn drains_existing() {
@@ -39,7 +39,7 @@ fn drains_existing() {
         let mut config = One::config();
         config.connections = Capacity::fixed::<4>();
         config.per_ip = per_ip;
-        let settings = try_config(config.connections).expect("listener settings");
+        let settings = Teardown::try_config(config.connections).expect("listener settings");
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         let (source, trigger) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut attempt = Attempt::new();

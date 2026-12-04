@@ -17,19 +17,15 @@ use dope_net::link::egress::data;
 use o3::{buffer::hold, depot::capacity};
 
 use crate::{
-    app::{env, receive::ingress::Consumer},
+    app::env,
     network::{
-        conn::pool::recv::input,
         listener::{
             self, AcceptError, Listener, handler,
             runtime::{
                 Phase,
-                accept::{
-                    mode,
-                    phase::{accept, tune},
-                },
+                accept::{mode, open::tune, phase::accept},
                 control::{admit, expire, shutdown},
-                policies,
+                ingress, policies,
             },
             writer::{memory, memory::release::Lease, phase, phase::send::pump_send},
         },
@@ -72,7 +68,7 @@ unsafe impl<'d> data::raw::Payload<'d> for Owned {
         hold::Charge::from_owner(self.len(), memory::WRITE_BUF_CAP)
     }
 
-    fn resident_bytes(&self) -> usize {
+    fn retained(&self) -> usize {
         memory::WRITE_BUF_CAP
     }
 
@@ -96,7 +92,7 @@ pub unsafe trait Control<'d, ID: Identity>: Sized {
 }
 
 // SAFETY: Control cannot move or release the listener or retained buffers.
-unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> control::Control<'d>
+unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> control::raw::Project<'d>
     for Listener<'watch, 'w, 'd, ID, A, E>
 where
     Self: executor::raw::App<'d>,
@@ -348,7 +344,7 @@ where
             }
         };
         if let Some(waits) = state {
-            if let Some(until) = this.owner.deadlines.earliest() {
+            if let Some(until) = this.owner.deadlines.roots.earliest() {
                 waits.until(until);
             }
             if !retained && let Some(until) = A::deadline(this.app, view.clock()) {
@@ -372,38 +368,33 @@ where
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
             Selected::RecvData(member) => {
-                <Self as Consumer<'d, ID, (<A::Input as input::Mode<A::Wire>>::Kind, ())>>::data(
-                    this.as_mut(),
-                    member,
-                    turn.reborrow(),
-                    &mut *driver,
-                )?;
+                ingress::data(this.as_mut(), member, turn.reborrow(), &mut *driver)?;
             }
-            Selected::RecvEof(member) => Self::receive_done::<true, _, _>(
+            Selected::RecvEof(member) => ingress::done::<true, _, _, _, _, _>(
                 this.as_mut(),
                 member,
                 turn.reborrow(),
                 &mut *driver,
             ),
-            Selected::RecvCancelled(member) => Self::receive_done::<false, _, _>(
+            Selected::RecvCancelled(member) => ingress::done::<false, _, _, _, _, _>(
                 this.as_mut(),
                 member,
                 turn.reborrow(),
                 &mut *driver,
             ),
-            Selected::RecvExhausted(member) => Self::receive_done::<false, _, _>(
+            Selected::RecvExhausted(member) => ingress::done::<false, _, _, _, _, _>(
                 this.as_mut(),
                 member,
                 turn.reborrow(),
                 &mut *driver,
             ),
-            Selected::RecvStarved(member) => Self::receive_done::<false, _, _>(
+            Selected::RecvStarved(member) => ingress::done::<false, _, _, _, _, _>(
                 this.as_mut(),
                 member,
                 turn.reborrow(),
                 &mut *driver,
             ),
-            Selected::RecvFailed(member) => Self::receive_done::<false, _, _>(
+            Selected::RecvFailed(member) => ingress::done::<false, _, _, _, _, _>(
                 this.as_mut(),
                 member,
                 turn.reborrow(),

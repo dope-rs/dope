@@ -289,8 +289,10 @@ pub struct Server<'peer> {
     stub: Stub,
 }
 
-impl<'peer> Server<'peer> {
-    pub(crate) fn new(stub: Stub) -> Result<Self, Failure> {
+impl TryFrom<Stub> for Server<'_> {
+    type Error = Failure;
+
+    fn try_from(stub: Stub) -> Result<Self, Self::Error> {
         let (addr, tcp, udp) = socket::bind().map_err(Failure::Io)?;
         let tcp = TcpAcceptor::try_adopt(tcp).map_err(Failure::Io)?;
         let udp = udp::Socket::try_adopt(udp).map_err(Failure::Io)?;
@@ -303,7 +305,9 @@ impl<'peer> Server<'peer> {
             stub,
         })
     }
+}
 
+impl Server<'_> {
     pub const fn addr(&self) -> SocketAddr {
         self.addr
     }

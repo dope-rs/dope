@@ -1,51 +1,50 @@
-use crate::common::manifold::client::Report;
-use crate::common::manifold::client::{self};
-use dope_core::dope_sys::io::reactor::complete::flags::Flow;
-use dope_core::executor::Build as _;
-use dope_core::{Backend, dope_sys::io::socket::option::Source as _, executor::session::Session};
+use {
+    crate::common::{
+        manifold::client::{
+            self, Report,
+            send::{
+                Flight, Profile,
+                reject::{self, Reject},
+                wait::{self, PAYLOAD_BYTES},
+            },
+        },
+        scenario::case::Connector,
+    },
+    dope_core::{
+        Backend, Errno,
+        dope_sys::io::{reactor::complete::flags::Flow, socket::option::Source as _},
+        driver::{
+            route::{Id, KeyTag, Tag},
+            settings::claim::Needs,
+        },
+        executor::{Build as _, session::Session},
+    },
+    dope_manifold::{
+        app::env::Bundle,
+        client::{close::Reason, deadline},
+        network::{conn::egress, wire::Identity},
+        service::bindings::failures,
+    },
+    dope_net::{
+        link::egress::{Config, Credit, Entries, Resident},
+        tcp::Tcp,
+    },
+    dope_runtime::random,
+    dope_test::{
+        fibers,
+        harness::{
+            GUARD,
+            observe::Trace,
+            peer,
+            signals::{Gate, LocalGate, Progress as _},
+        },
+        reclaim::Reports,
+    },
+    o3::buffer::storage::{self, Shared},
+    std::{cell::Cell, net, rc::Rc, time::Duration},
+};
+
 pub mod common;
-
-use std::{cell::Cell, net, rc::Rc, time::Duration};
-
-use dope_core::{
-    Errno,
-    driver::{
-        route::{Id, KeyTag, Tag},
-        settings::claim::Needs,
-    },
-};
-use dope_manifold::network::conn::egress;
-use dope_manifold::network::wire::Identity;
-use dope_manifold::{
-    app::env::Bundle,
-    client::{close::Reason, deadline},
-    service::bindings::failures,
-};
-use dope_net::{
-    link::egress::{Config, Credit, Entries, Resident},
-    tcp::Tcp,
-};
-use dope_runtime::random;
-use dope_test::{
-    fibers,
-    harness::{
-        GUARD,
-        observe::Trace,
-        peer,
-        signals::{Gate, LocalGate, Progress as _},
-    },
-    reclaim::Reports,
-};
-use o3::buffer::storage::{self, Shared};
-
-use crate::common::{
-    manifold::client::send::{
-        Flight, profile,
-        reject::{self, Reject},
-        wait::{self, PAYLOAD_BYTES},
-    },
-    scenario::case::Connector,
-};
 
 #[test]
 fn impossible_send() {
@@ -68,7 +67,7 @@ fn impossible_send() {
         reason: &reason,
     };
     let (settings, plan, catalog) = setup
-        .prepare::<KeyTag<0>, Bundle<Tcp, Identity, profile::Slow>>()
+        .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Profile<2000>>>()
         .expect("prepare actual client layout");
 
     {
@@ -79,7 +78,7 @@ fn impossible_send() {
             (),
             &mut reports,
             |(), _, session| {
-                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, profile::Slow>>(
+                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
                     plan,
                     catalog,
                     logic,
@@ -147,7 +146,7 @@ fn flight_flushes_input() {
             let logic =
                 Flight::new(payload, canceled, closed, &reason, audit.clone()).blocked(flushed);
             let (settings, plan, catalog) = setup
-                .prepare::<KeyTag<0>, Bundle<Tcp, Identity, profile::Slow>>()
+                .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Profile<2000>>>()
                 .expect("prepare actual client layout");
 
             {
@@ -161,7 +160,7 @@ fn flight_flushes_input() {
                         let host = Connector::build::<
                             KeyTag<0>,
                             _,
-                            Bundle<Tcp, Identity, profile::Slow>,
+                            Bundle<Tcp, Identity, Profile<2000>>,
                         >(plan, catalog, logic, session.driver())
                         .expect("native preparation");
                         Session::run_for(session, host, Duration::from_secs(2), |case| {
@@ -264,7 +263,7 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
     )
     .expect("client layout");
     let runtime = match Needs::from_tree(&plan) {
-        Ok(needs) => needs.resolve::<profile::Fast>(),
+        Ok(needs) => needs.resolve::<Profile<100>>(),
         Err(cause) => Err(cause),
     }
     .expect("client settings");
@@ -282,7 +281,7 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
         {
             let host = plan
                 .bind(wire, hash)
-                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, wire::Wire, profile::Fast>, 1>(
+                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, wire::Wire, Profile<100>>, 1>(
                     ingress::Plan::none(),
                     failures::Root,
                     app,
@@ -364,7 +363,7 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
     .expect("client layout");
     let config = Needs::from_tree(&plan)
         .expect("client claims")
-        .resolve::<profile::Slow>()
+        .resolve::<Profile<2000>>()
         .expect("client settings");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     ().run(
@@ -378,7 +377,7 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
             let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
             let native = plan
                 .bind(Identity, hash)
-                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, profile::Slow>, 1>(
+                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Profile<2000>>, 1>(
                     ingress::Plan::none(),
                     failures::Root,
                     Logic::<TAKE, REPORT>::new(

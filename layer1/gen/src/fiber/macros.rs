@@ -43,7 +43,7 @@ impl Config {
                 #body
             };
             // SAFETY: the body awaits only this brand and retains no waker.
-            unsafe { #abi::future::FiberAdapter::<#driver, #scope, _>::new(#brand) }
+            unsafe { #abi::future::raw::FiberAdapter::<#driver, #scope, _>::new(#brand) }
         })
     }
 
@@ -248,7 +248,7 @@ impl Macro {
                 let Config { driver, abi } = config;
                 let business = match context {
                     Some(context) => quote::quote!(
-                        #abi::future::FiberAdapter::<#driver, #scope, _>::input(#context, #business)
+                        #abi::future::raw::FiberAdapter::<#driver, #scope, _>::input(#context, #business)
                     ),
                     None => quote::quote!(#business),
                 };
@@ -256,7 +256,7 @@ impl Macro {
                     #decl
                     let #run = #business;
                     move |#input| unsafe {
-                        #abi::future::FiberAdapter::<#driver, #scope, _>::new(#run(#input))
+                        #abi::future::raw::FiberAdapter::<#driver, #scope, _>::new(#run(#input))
                     }
                 })
                 .into())
@@ -308,7 +308,7 @@ impl Entry {
                 let #future = #run(#app.root_client());
                 // SAFETY: this machine awaits only its affine brand and retains no waker.
                 let #future = unsafe {
-                    #abi::future::FiberAdapter::<'_, #scope, _>::new(#future)
+                    #abi::future::raw::FiberAdapter::<'_, #scope, _>::new(#future)
                 };
                 #app.drive(#future)
             } }

@@ -1,3 +1,4 @@
+use o3::buffer;
 use std::ops;
 
 use crate::wire::packet::{cid, header};
@@ -28,7 +29,7 @@ impl<P> Opened<P> {
     }
 }
 
-impl<P: o3::buffer::raw::Source> Opened<P> {
+impl<P: buffer::raw::Source> Opened<P> {
     pub fn body(&self) -> &[u8] {
         // SAFETY: open admitted this initialized range in the same retained source.
         unsafe { self.packet.as_ref().get_unchecked(self.body.clone()) }

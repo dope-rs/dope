@@ -65,8 +65,8 @@ fn full_keeps_owner() {
     assert!(pending.is_pending());
 
     use delivery::Event as _;
-    let quota = quota::Ledger::new(1);
-    let mut budget = quota::Lease::reserve_all(&quota);
+    let quota = quota::Ledger::<()>::new(1);
+    let mut budget = quota::Lease::<()>::reserve_all(&quota);
     let mut storage = Poll::storage();
     pending.peer.write_all(b"x").expect("peer write");
     let mut events = pending
@@ -169,8 +169,8 @@ fn cancels_unpublished_full() {
         .try_cancel::<Failure>(NonZeroUsize::MIN, read::Family::Recv, &mut pending.queue)
         .expect("pending read");
     assert!(pending.queue.vacant().is_none());
-    let source = quota::Ledger::new(1);
-    let mut budget = quota::Lease::reserve_all(&source);
+    let source = quota::Ledger::<()>::new(1);
+    let mut budget = quota::Lease::<()>::reserve_all(&source);
     let mut storage = Poll::storage();
     assert!(
         pending
@@ -187,7 +187,7 @@ fn cancels_unpublished_full() {
             .is_none()
     );
     assert!(pending.files.changes().is_empty());
-    assert_eq!(dope_sys::Budget::remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     assert_eq!(pending.poll.check(), Ok(()));
     assert!(pending.queue.is_terminal(NonZeroUsize::MIN));
 }
@@ -195,8 +195,8 @@ fn cancels_unpublished_full() {
 #[test]
 fn cancels_persistent_read() {
     let mut pending = Pending::try_new().expect("pending fixture");
-    let source = quota::Ledger::new(2);
-    let mut budget = quota::Lease::reserve_all(&source);
+    let source = quota::Ledger::<()>::new(2);
+    let mut budget = quota::Lease::<()>::reserve_all(&source);
     let mut storage = Poll::storage();
     pending
         .poll
@@ -274,8 +274,8 @@ fn receipts_keep_readiness() {
         .expect("second interest")
         .arm(libc::EV_ADD | libc::EV_DISPATCH, key);
     peer.write_all(b"x").expect("second peer write");
-    let source = quota::Ledger::new(2);
-    let mut budget = quota::Lease::reserve_all(&source);
+    let source = quota::Ledger::<()>::new(2);
+    let mut budget = quota::Lease::<()>::reserve_all(&source);
     let mut storage = Poll::storage();
     assert!(
         poll.wait(
@@ -289,7 +289,7 @@ fn receipts_keep_readiness() {
         .next()
         .is_none()
     );
-    assert_eq!(dope_sys::Budget::remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     let mut events = poll
         .wait(
             &mut files,

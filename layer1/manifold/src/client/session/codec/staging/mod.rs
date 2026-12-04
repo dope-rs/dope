@@ -1,7 +1,5 @@
 //! Statically dispatched connector ingress storage policies.
 
-use std::num;
-
 use dope_core::driver::{self, route::table::conn::Capacity};
 use o3::buffer::resident;
 
@@ -14,6 +12,7 @@ mod buffer;
 mod buffered;
 mod direct;
 mod empty;
+mod limit;
 mod policy;
 mod seal;
 
@@ -21,21 +20,10 @@ pub(crate) use buffer::Buffer;
 pub use buffered::Buffered;
 pub use direct::Direct;
 pub(crate) use empty::Empty;
+pub(in crate::client::session) use limit::Bound;
+pub use limit::Limit;
 pub use policy::Policy;
 pub(crate) use seal::Seal;
-
-/// Exact parser staging bound selected by its validated policy.
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub struct Limit(pub(super) Bound);
-
-#[derive(Clone, Copy)]
-pub(super) enum Bound {
-    Direct,
-    Buffered(num::NonZero<u32>),
-}
-
-const _: () = assert!(size_of::<Limit>() == size_of::<num::NonZero<u32>>());
 
 pub struct Storage<'d, C: codec::Codec> {
     pub(in crate::client) budget: resident::Budget<'d>,

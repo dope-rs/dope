@@ -1,3 +1,4 @@
+use crate::reactor::register::owned;
 use dope_sys::{
     Errno,
     io::{
@@ -16,10 +17,9 @@ use dope_sys::{
 };
 
 use crate::{
-    Observed, Ring, Backend, error,
+    Backend, Observed, Ring, error,
     reactor::{
         op::sockets,
-        register,
         ring::{Accepted, Outcome, Range, Recover, Waiting},
         sq,
     },
@@ -34,7 +34,7 @@ pub(crate) struct Listener<T: token::Codec> {
     pub(in crate::reactor::ring) ring: Ring<T>,
     pub(in crate::reactor::ring) link: Loopback,
     pub(in crate::reactor::ring) range: Range,
-    pub(in crate::reactor::ring) file: register::raw::Occupied,
+    pub(in crate::reactor::ring) file: owned::Occupied,
 }
 
 impl<T: token::Codec> Listener<T>
@@ -50,13 +50,9 @@ where
             + From<accept::Check<Identity<T>>>,
     {
         const {
+            assert!(size_of::<Self>() == size_of::<(Ring<T>, Loopback, Range, owned::Occupied)>());
             assert!(
-                size_of::<Self>()
-                    == size_of::<(Ring<T>, Loopback, Range, register::raw::Occupied)>()
-            );
-            assert!(
-                align_of::<Self>()
-                    == align_of::<(Ring<T>, Loopback, Range, register::raw::Occupied)>()
+                align_of::<Self>() == align_of::<(Ring<T>, Loopback, Range, owned::Occupied)>()
             );
         }
         match self.try_direct::<P>() {
@@ -112,8 +108,8 @@ where
             Ok(done) => done,
             Err(stopped) => return Err(Recover::accept(stopped.state, stopped.cause.into(), file)),
         };
-        let closed =
-            <Backend as Fd>::close::<Errno>(client).map_err(|error| probe::Syscall { probe, error });
+        let closed = <Backend as Fd>::close::<Errno>(client)
+            .map_err(|error| probe::Syscall { probe, error });
         let active = match Stopped::attach(active, closed) {
             Ok((active, ())) => active,
             Err(stopped) => return Err(Recover::accept(stopped.state, stopped.cause.into(), file)),

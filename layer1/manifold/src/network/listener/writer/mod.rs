@@ -1,4 +1,7 @@
+use crate::network::listener::handler::events;
+use crate::network::conn::egress::storage::Storage;
 use crate::network::conn::slot::types::Readiness;
+use crate::network::wire::receive::{Policy, reserve};
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::driver::retained::flight;
 use o3::base::Either;
@@ -9,8 +12,8 @@ use std::{
     task::Poll,
 };
 
+use crate::network::wire;
 use crate::network::wire::receive::reserve::Kind as _;
-use crate::network::wire::{self, receive};
 use dope_core::driver::{
     life, receive::credit::Slot, result::SubmitCause, route::Identity, schedule,
 };
@@ -22,7 +25,7 @@ use crate::{
     network::{
         conn::{
             Rearm,
-            egress::{self, credit},
+            egress::credit,
             event,
             pool::{
                 self,
@@ -38,7 +41,7 @@ use crate::{
         },
         listener::{
             self, Payload, Receive, Reserve, Resident,
-            conn::{self, state::Control},
+            conn::{self, Control},
             handler,
         },
     },
@@ -46,11 +49,11 @@ use crate::{
 
 use crate::network::listener::writer::memory::release::Gate;
 
-pub(in crate::network::listener) mod deadline;
 pub(in crate::network::listener) mod flow;
 pub(in crate::network::listener) mod memory;
 pub(in crate::network::listener) mod phase;
 pub(in crate::network::listener) mod state;
+pub(in crate::network::listener) mod timers;
 
 pub(in crate::network::listener) fn received<'a, 'watch, 'w, 'd: 'w, ID, A>(
     mut resident: Resident<'a, 'w, 'd, ID, A>,
@@ -58,10 +61,10 @@ pub(in crate::network::listener) fn received<'a, 'watch, 'w, 'd: 'w, ID, A>(
     next: Result<Outcome, event::Disposition>,
     mut app: pin::Pin<&mut A>,
     accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
-    timers: &mut deadline::Schedule<'d, ID>,
+    timers: &mut timers::Schedule<'d, ID>,
     writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
     flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut egress::Storage<
+    egress: &mut Storage<
         'd,
         ID,
         Payload<A::Egress>,
@@ -118,7 +121,7 @@ pub(in crate::network::listener) fn finish<'a, 'watch, 'w, 'd: 'w, const REPLAY:
     ended: bool,
     mut app: pin::Pin<&mut A>,
     mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
-    timers: &mut deadline::Schedule<'d, ID>,
+    timers: &mut timers::Schedule<'d, ID>,
     writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
     flights: &flight::raw::Slots<'d, ID>,
     output: &mut Control<'d, A::Egress, A::EgressTag>,
@@ -135,7 +138,7 @@ where
     let key = recv.rearm.key();
     let close = match step {
         ControlFlow::Break(close) => close,
-        ControlFlow::Continue(unheld) => {
+        ControlFlow::Continue(observed) => {
             phase::current(
                 &mut resident,
                 &mut recv,
@@ -143,7 +146,7 @@ where
                 &output.send,
                 queue,
                 pending.bound(key),
-                unheld,
+                observed,
             ) == Readiness::Due
         }
     };
@@ -160,7 +163,7 @@ where
                 }
                 break 'closing;
             }
-            writes.cancel_wait(pool::Physical::bind(key), conn.io().wake_target());
+            let _ = writes.cancel_wait(pool::Physical::bind(key), conn.io().wake_target());
         }
         credit::Lane::new(queue).cancel(driver.context().region_token());
         let retry = 'close: {
@@ -191,7 +194,7 @@ where
                         && !conn.io().is_discarded()
                         && !conn.control.terminal.is_done()
                     {
-                        timers.closing(&mut conn.control, driver.driver_ref().clock().now());
+                        timers.closing(conn.control.key(), driver.driver_ref().clock().now());
                         match transmit::seal(&mut conn.control, flights, driver.context()) {
                             transmit::Finalize::Armed(()) => {
                                 let waiting = conn.send_status().is_waiting();
@@ -217,9 +220,10 @@ where
                     if conn.control.terminal.is_pending() {
                         break 'close None;
                     }
-                    timers.clear(&mut conn.control);
+                    timers.roots.clear(conn.control.key());
                     if conn.io().is_connected() {
-                        A::close(app.as_mut(), &mut conn.state.conn, conn::Id::from_key(key));
+                        events::End::Closing(conn::Id::from_key(key))
+                            .dispatch::<A>(app.as_mut(), &mut conn.state.conn);
                     }
                     if let Some(admit) = conn.state.admission.take() {
                         accept.as_mut().release(admit);
@@ -266,7 +270,7 @@ where
             if conn.control.engine.recv.is_armed() {
                 break 'close None;
             }
-            let active = <input::Ingress<A::Wire, A::Input> as storage::raw::Mode>::credit::<()>(
+            let active = <<<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as reserve::Kind<A::Wire>>::Store<<A::Input as input::Mode<A::Wire>>::Storage> as storage::raw::Mode>::credit::<()>(
                 &recv.storage,
             )
             .is_some_and(Slot::is_active);
@@ -289,18 +293,17 @@ where
             // its retired backing transfers that one destruction right.
             unsafe { native.consume(driver) };
             let send = unsafe { change::raw::release::<true, _, _>(&raw mut (*pointer).control) };
-            receive::Reserve::<A::Wire>::release::<ID>(send, runtime);
+            <<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve::release::<ID>(
+                send, runtime,
+            );
             drop(recv.storage);
             pending.retire(key);
             close::release_send::<ID, A::Wire>(pending, runtime);
             release(app.as_mut(), key, body, handler::Disposition::Closed);
             if matches!(kind, close::Kind::Connected) {
                 let state = unsafe { &mut *ptr::addr_of_mut!((*pointer).state) };
-                A::retired(
-                    app.as_mut(),
-                    &mut state.conn,
-                    conn::Retired::new(key, output.failure.as_ref(), transmit),
-                );
+                events::End::Retired(conn::Retired::new(key, output.failure.as_ref(), transmit))
+                    .dispatch::<A>(app.as_mut(), &mut state.conn);
                 unsafe { change::raw::drop_state(pointer) };
                 drop(output.failure.take());
             }

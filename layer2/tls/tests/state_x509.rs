@@ -6,7 +6,7 @@ use common::{Signer, fiber::client::Case, times::Fixed};
 use dope_tls::{config::Ext as _, tls::client::Plan};
 use rustls::{
     ClientConfig, HandshakeKind, RootCertStore, ServerConfig,
-    pki_types::{CertificateDer, UnixTime},
+    pki_types::{CertificateDer, ServerName, UnixTime},
 };
 
 #[test]
@@ -27,7 +27,10 @@ fn clones_resume() {
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.time_provider = clock.clone();
-    let plan = Plan::new(Arc::new(config), "host.local".try_into().expect("name"));
+    let plan = Plan::from((
+        Arc::new(config),
+        ServerName::try_from("host.local").expect("name"),
+    ));
     let mut server = ServerConfig::try_tls13()
         .expect("server builder")
         .with_no_client_auth()

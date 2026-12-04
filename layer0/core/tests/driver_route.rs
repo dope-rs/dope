@@ -1,5 +1,6 @@
+use dope_core::dope_sys::io::reactor::event::kind::Send;
+use dope_core::driver::Driver;
 use o3::base::num::Epoch;
-use dope_core::driver::life::creation;
 
 use crate::common::rt::profile::{Batched, Prompt};
 pub mod common;
@@ -16,7 +17,6 @@ use dope_core::{
         },
         settings,
         settings::{
-            demands,
             demands::{Accept, Files, Outbound, Submit},
             errors::{Claim, Config},
         },
@@ -24,7 +24,7 @@ use dope_core::{
 };
 use settings::demands::slots;
 
-use crate::common::{driver::support::ROUTE, rt::Runtime};
+use crate::common::{driver::support::ROUTE, rt::profile};
 
 #[test]
 fn tokens_preserve_identity() {
@@ -200,8 +200,7 @@ fn queue_layout_resolves() {
     );
     assert!((settings::Config::default().queue_layout()) == (QueueLayout::fixed::<1024, 2048>()));
     assert!(
-        (Runtime::quic::<2, 8>()
-            .config()
+        (settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_domains(settings::Domain::ONE)
             .queue_layout())
             == (QueueLayout::fixed::<256, 1024>())
@@ -212,8 +211,7 @@ fn queue_layout_resolves() {
 fn keeps_completion_policy() {
     assert!((settings::Config::default().progress()) == (settings::Progress::Prompt));
     assert!(
-        (Runtime::quic::<2, 8>()
-            .config()
+        (settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_domains(settings::Domain::ONE)
             .progress())
             == (settings::Progress::Prompt)
@@ -232,7 +230,7 @@ fn keeps_schedule_capacity() {
 
     assert_eq!(Slots::ZERO.count().get(), 0);
     let base = Schedule::fixed::<0, 0>();
-    let maximum = base.resolve(demands::Schedule::new(Slots::MAX, Slots::ZERO));
+    let maximum = base.resolve(settings::Schedule::new(Slots::MAX, Slots::ZERO));
     assert_eq!(maximum.ready().count().get(), u32::MAX as usize);
     if let Some(overflow) = (u32::MAX as usize).checked_add(1) {
         assert!(Slots::try_from(overflow).is_err());
@@ -242,7 +240,7 @@ fn keeps_schedule_capacity() {
     assert_eq!(layout.ready().count().get(), 7);
     assert_eq!(layout.timers().count().get(), 11);
 
-    let changed = settings::Schedule::fixed::<0, 0>().resolve(demands::Schedule::new(
+    let changed = settings::Schedule::fixed::<0, 0>().resolve(settings::Schedule::new(
         Slots::fixed::<13>(),
         layout.timers(),
     ));
@@ -250,12 +248,11 @@ fn keeps_schedule_capacity() {
     assert!((changed.timers()) == (layout.timers()));
 
     let changed = settings::Schedule::fixed::<0, 0>()
-        .resolve(demands::Schedule::new(layout.ready(), Slots::ZERO));
+        .resolve(settings::Schedule::new(layout.ready(), Slots::ZERO));
     assert!((changed.ready()) == (layout.ready()));
     assert!((changed.timers()) == (Slots::ZERO));
     assert!(
-        (Runtime::quic::<2, 8>()
-            .config()
+        (settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_domains(settings::Domain::ONE)
             .schedule())
             == (Schedule::DEFAULT)
@@ -264,10 +261,9 @@ fn keeps_schedule_capacity() {
 
 #[test]
 fn rejects_ready_overflow() {
-    let config = Runtime::quic::<2, 8>()
-        .config()
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_domains(settings::Domain::ONE);
-    let layout = settings::Schedule::fixed::<0, 0>().resolve(demands::Schedule::new(
+    let layout = settings::Schedule::fixed::<0, 0>().resolve(settings::Schedule::new(
         slots::Slots::MAX,
         config.schedule().timers(),
     ));
@@ -276,24 +272,14 @@ fn rejects_ready_overflow() {
         ready: u32::MAX,
         maximum: u32::MAX,
     };
-    let mut creation = creation::Attempt::new();
     assert!(matches!(
-        creation.try_driver(config.set_schedule(layout)),
-        Err(CreateError::Plan(actual)) if *actual == expected
-    ));
-    assert!(matches!(
-        creation.try_driver(config),
-        Err(CreateError::Plan(_))
+        Driver::try_new(config.set_schedule(layout)),
+        Err(CreateError::Plan(actual)) if actual == expected
     ));
     let seed = Seed::acquire().expect("driver seed");
     assert!(matches!(
-        creation.try_seed(config, seed),
-        Err(CreateError::Plan(_))
-    ));
-    let seed = Seed::acquire().expect("driver seed");
-    assert!(matches!(
-        creation::Attempt::new().try_seed(config.set_schedule(layout), seed),
-        Err(CreateError::Plan(actual)) if *actual == expected
+        Driver::try_seed(config.set_schedule(layout), seed),
+        Err(CreateError::Plan(actual)) if actual == expected
     ));
 }
 
@@ -301,7 +287,7 @@ fn rejects_ready_overflow() {
 fn slabs_bound_keys() {
     let capacity = settings::FileSlots::fixed::<0, 1>().outbound();
     let mut slab =
-        (Slab::<_, KeyTag<ROUTE, kind::Send>>::try_new(capacity)).expect("slab allocation failed");
+        (Slab::<_, KeyTag<ROUTE, Send>>::try_new(capacity)).expect("slab allocation failed");
     let vacant = (slab.access().try_reserve()).expect("empty slab rejected its slot");
     let key = vacant.key();
     vacant.insert(7);

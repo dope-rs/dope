@@ -12,7 +12,8 @@ use crate::{
     network::{
         conn::{egress::exec, pool::change},
         listener::{
-            self, IOV_CAP, config, conn::state, handler, runtime::accept,
+            self, IOV_CAP, config, conn, handler,
+            runtime::accept,
             writer::memory::{self, geometry::Geometry},
         },
     },
@@ -120,7 +121,7 @@ where
         let (writes, setup) =
             memory::Arena::<ID, B, K>::try_new(shape, conns.into(), driver.driver_ref())
                 .map_err(creation::Error::Allocation)?;
-        let pool = change::raw::Storage::<ID, _, K, IOV_CAP, _, state::Control<'d, B, K>>::try_new(
+        let pool = change::raw::Storage::<ID, _, K, IOV_CAP, _, conn::Control<'d, B, K>>::try_new(
             setup, driver,
         )?;
         Ok(listener::Prepared {

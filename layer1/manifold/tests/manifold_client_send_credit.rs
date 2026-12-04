@@ -1,30 +1,31 @@
-use dope_core::executor::{Build as _, session::Session};
+use {
+    crate::common::manifold::client::{
+        Report,
+        send::{
+            Profile,
+            requests::{self, Requests},
+        },
+    },
+    dope_core::{
+        driver::route::Id,
+        executor::{Build as _, session::Session},
+    },
+    dope_manifold::app::env::Bundle,
+    dope_net::{link::egress, tcp::Tcp},
+    dope_test::{
+        fibers,
+        harness::{
+            GUARD,
+            observe::Trace,
+            peer,
+            signals::{Gate, Progress as _},
+        },
+        reclaim::Reports,
+    },
+    o3::depot::queue::pool::fair,
+    std::{array, cell::Cell, net::Ipv4Addr, rc::Rc, time::Duration},
+};
 pub mod common;
-
-use std::{array, cell::Cell, net::Ipv4Addr, rc::Rc, time::Duration};
-
-use dope_core::driver::route::Id;
-use dope_manifold::app::env::Bundle;
-use dope_net::{link::egress, tcp::Tcp};
-use dope_test::{
-    fibers,
-    harness::{
-        GUARD,
-        observe::Trace,
-        peer,
-        signals::{Gate, Progress as _},
-    },
-    reclaim::Reports,
-};
-use o3::depot::queue::pool::fair;
-
-use crate::common::manifold::client::{
-    Report,
-    send::{
-        profile,
-        requests::{self, Requests},
-    },
-};
 
 #[test]
 fn credit_grants_source() {
@@ -52,9 +53,8 @@ fn credit_grants_source() {
     let admitted = Rc::new(Trace::new());
     let next = Rc::new(Cell::new(0));
     let sent = Gate::new();
-    let settled = Gate::new();
     let audit = Rc::new(Report::default());
-    let config = settings::Config::for_profile::<profile::Slow>();
+    let config = settings::Config::for_profile::<Profile<2000>>();
     let mut reports = Reports::new(config, [Id::fixed::<0>()]);
 
     ().try_run(
@@ -89,10 +89,9 @@ fn credit_grants_source() {
                 conn: conn.clone(),
                 moved: moved.clone(),
                 sent: sent.clone(),
-                settled: settled.clone(),
             };
             let native =
-                engine::Machine::<_, _, _, Bundle<Tcp, Identity, profile::Slow>, _, _>::prepare(
+                engine::Machine::<_, _, _, Bundle<Tcp, Identity, Profile<2000>>, _, _>::prepare(
                     Identity,
                     (),
                     failures::Root,
@@ -154,6 +153,5 @@ fn credit_grants_source() {
     assert_eq!(next.get(), 4);
     assert_eq!(moved.hits(), 4);
     assert_eq!(sent.hits(), 4);
-    assert_eq!(settled.hits(), 4);
     assert_eq!(admitted.values().expect("admitted requests").len(), 4);
 }

@@ -21,12 +21,12 @@ impl<Kind> Credit<Kind> {
         self.limit
     }
 
-    pub(in crate::conn) fn replace(&mut self, limit: varint::VarInt, ctrl: &mut control::Pending) {
+    pub(in crate::conn) fn replace(&mut self, limit: varint::VarInt, ctrl: &mut control::State) {
         self.limit = limit;
         ctrl.storage.remove(&mut self.blocked);
     }
 
-    pub(in crate::conn) fn raise(&mut self, limit: varint::VarInt, ctrl: &mut control::Pending) {
+    pub(in crate::conn) fn raise(&mut self, limit: varint::VarInt, ctrl: &mut control::State) {
         if limit > self.limit {
             self.replace(limit, ctrl);
         }

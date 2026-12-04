@@ -22,19 +22,13 @@ use dope_core::driver::{
     retained::flight,
     route::{self, KeyTag, indices::SlotIndex},
     schedule,
-    settings::{
-        self, Config,
-        demands::{Schedule, slots::Slots},
-    },
+    settings::{self, Config, demands::slots::Slots},
     storage::Loan,
 };
 use dope_core::executor::Build as _;
 use dope_runtime::shutdown;
 
-use crate::common::{
-    runtime::executor::turns::*,
-    scenario::{dispatch, rt::Configured},
-};
+use crate::common::{runtime::executor::turns::*, scenario::rt::Configured};
 
 #[test]
 fn bounds_ready_cascade() {
@@ -53,12 +47,12 @@ fn bounds_ready_cascade() {
         ready.activate();
         Session::run_for(
             session,
-            dispatch::Builder::new(Cascade {
+            Cascade {
+                ready,
                 polls: Rc::clone(&polls),
                 first: Rc::clone(&first),
                 stop: 4,
-            })
-            .ready::<KeyTag<254>>(ready),
+            },
             TIMEOUT,
             |app| app.run(()).map(|_| ()),
         )
@@ -87,11 +81,11 @@ fn admits_root_and_park() {
         ready.activate();
         let result = Session::run_for(
             session,
-            dispatch::Builder::new(Saturate {
+            Saturate {
+                ready,
                 activated: &active,
                 parked: &parked,
-            })
-            .ready::<KeyTag<254>>(ready),
+            },
             TIMEOUT,
             |app| matches!(app.drive_until(Admitted), Ok(ControlFlow::Break(true))),
         )
@@ -109,11 +103,10 @@ fn preserves_ready_storm() {
     let config = Configured::quic::<2, 8>()
         .config()
         .with_domains(settings::Domain::ONE);
-    let sched = settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
+    let config = config.set_schedule(settings::Schedule::new(
         Slots::fixed::<300>(),
         config.schedule().timers(),
     ));
-    let config = config.set_schedule(sched);
     stopped(config, |(), _, session| {
         let driver = session.driver().driver_ref();
         let space = driver.targets::<KeyTag<254>>();
@@ -130,11 +123,11 @@ fn preserves_ready_storm() {
         }
         Session::run_for(
             session,
-            dispatch::Builder::new(Storm {
+            Storm {
+                ready: slots,
                 polls: Rc::clone(&polls),
                 first: Rc::clone(&first),
-            })
-            .ready_set::<KeyTag<254>>(slots),
+            },
             TIMEOUT,
             |app| app.run(()).map(|_| ()),
         )
@@ -162,10 +155,10 @@ fn keeps_turn_clock_stable() {
         ready.activate();
         Session::run_for(
             session,
-            dispatch::Builder::new(Clock {
+            Clock {
+                ready,
                 stable: Rc::clone(&stable),
-            })
-            .ready::<KeyTag<254>>(ready),
+            },
             TIMEOUT,
             |app| app.run(()).map(|_| ()),
         )
@@ -202,30 +195,27 @@ fn retains_deferred_event() {
             (),
             (),
             |(), _, session| {
-                let (socket, address) =
-                    {
-                        let mut driver = session.driver();
-                        let (socket, address) = (Install::bind_udp(
-                            driver.reborrow(),
-                            ([127, 0, 0, 1], 0).into(),
-                            socket::Config::for_datagram(None),
-                        ))
-                        .expect("bind datagram socket");
-                        let target = driver
-                            .driver_ref()
-                            .targets::<KeyTag<1>>()
-                            .bind(SlotIndex::ZERO, Epoch::INITIAL);
-                        let flights =
-                            (driver.storage.reborrow().try_flights(
-                                flight::Need::<KeyTag<1>>::new(flight::Capacity::fixed::<1>()),
-                            ))
-                            .expect("receive flight");
-                        let slots = flights.slots();
-                        let flight =
-                            (slots.recv(driver.reborrow(), &socket, target)).expect("arm receive");
-                        drop(flight);
-                        (socket, address)
-                    };
+                let (socket, address) = {
+                    let driver = session.driver();
+                    let (socket, address) = (Install::bind_udp(
+                        driver,
+                        ([127, 0, 0, 1], 0).into(),
+                        socket::Config::for_datagram(None),
+                    ))
+                    .expect("bind datagram socket");
+                    let target = driver
+                        .driver_ref()
+                        .targets::<KeyTag<1>>()
+                        .bind(SlotIndex::ZERO, Epoch::INITIAL);
+                    let flights = (driver.storage().try_flights(flight::Need::<KeyTag<1>>::new(
+                        flight::Capacity::fixed::<1>(),
+                    )))
+                    .expect("receive flight");
+                    let slots = flights.slots();
+                    let flight = (slots.recv(driver, &socket, target)).expect("arm receive");
+                    drop(flight);
+                    (socket, address)
+                };
 
                 let peer = (UdpSocket::bind("127.0.0.1:0")).expect("bind deferred completion peer");
                 assert!(
@@ -239,19 +229,17 @@ fn retains_deferred_event() {
                             other_route: &Trace::<_, 0>::new(),
                             app: None,
                         },
-                        second: dispatch::Builder::new(Deferred {
+                        second: Deferred {
                             calls: &mut calls,
                             shutdown: Some(trigger),
                             fired: &mut fired,
-                        })
-                        .probe::<KeyTag<1>>(),
+                        },
                     },
                     TIMEOUT,
                     |app| app.run(TIMEOUT),
                 );
 
-                let mut driver = session.driver();
-                Descriptor::from(socket).close(&mut driver);
+                session.split().1.release(Descriptor::from(socket));
                 let fired = fired.transpose().expect("shutdown");
                 assert!(
                     matches!(driven, Ok(Ok(_))),

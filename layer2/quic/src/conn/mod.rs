@@ -1,8 +1,9 @@
+use o3::base::num::bounded;
 use o3::{
     alloc,
     depot::{self, index::Initialized},
 };
-use std::{collections, mem, time};
+use std::{borrow::BorrowMut, collections, mem, time};
 
 use crate::proto::{datagram::Size, param, recovery::numbers};
 use crate::stream::Recv;
@@ -14,14 +15,14 @@ mod error;
 pub use error::{Error, timing::Timing};
 pub mod id;
 pub mod life;
-pub(crate) mod machine;
+mod machine;
 pub mod output;
 pub mod scope;
 pub mod stream;
 pub mod wire;
 
-use life::options;
-pub use machine::Machine;
+pub use machine::{Machine, packets::Packets};
+pub(crate) use machine::Reset;
 use wire::{ingress::frames::record, scratch};
 
 /// The retained owner and exact key prove initialization in one operation plane.
@@ -31,7 +32,7 @@ pub(in crate::conn) struct ReceiveState<B: Recv> {
     pub(in crate::conn) packet_numbers: numbers::Spaces,
     pub(in crate::conn) crypto: record::Spaces,
     pub(in crate::conn) datagrams: collections::VecDeque<B>,
-    pub(in crate::conn) datagram_capacity: options::Capacity,
+    pub(in crate::conn) datagram_capacity: bounded::Usize<{ crate::conn::MAX_QUEUE_CAPACITY }>,
     pub(in crate::conn) local_max_datagram_frame_size: Option<u64>,
 }
 
@@ -40,11 +41,11 @@ pub(in crate::conn) struct Scratch {
     pub(in crate::conn) header: Vec<u8>,
 }
 
-pub(in crate::conn) struct PeerState<const TRACKED: usize = 1> {
-    pub(in crate::conn) local: Initiator,
+pub struct PeerState<const TRACKED: usize = 1> {
+    pub local: Initiator,
     pub(in crate::conn) application_timeout: bool,
     pub(in crate::conn) reconcile: Effects<TRACKED>,
-    pub(in crate::conn) transport_params: Option<param::Set>,
+    pub transport_params: Option<param::Set>,
     pub(in crate::conn) local_max_idle_ms: u64,
     pub(in crate::conn) application_deadline: Option<time::Instant>,
 }
@@ -71,7 +72,7 @@ pub(crate) struct Effects<const TRACKED: usize = 1, T = u8>([T; TRACKED]);
 
 impl<const TRACKED: usize> Default for Effects<TRACKED> {
     fn default() -> Self {
-        Self::none()
+        Self([0; TRACKED])
     }
 }
 
@@ -133,10 +134,10 @@ impl Effects {
     }
 }
 
-impl<const TRACKED: usize, T: std::borrow::BorrowMut<u8>> Effects<TRACKED, T> {
+impl<const TRACKED: usize, T: BorrowMut<u8>> Effects<TRACKED, T> {
     pub(in crate::conn) fn insert(&mut self, bits: u8) {
         for current in &mut self.0 {
-            *std::borrow::BorrowMut::<u8>::borrow_mut(current) |= bits;
+            *BorrowMut::<u8>::borrow_mut(current) |= bits;
         }
     }
 }
@@ -213,7 +214,7 @@ const CRYPTO_JOURNAL_CAPACITY: usize = 4096;
 const CONTROL_JOURNAL_CAPACITY: usize = 8192;
 const STREAM_JOURNAL_CAPACITY: usize = 1024;
 const PACKET_CONTROL_CAPACITY: usize = 16;
-const PACKET_STREAM_CAPACITY: usize = 16;
+const RECOVERY_STREAM_LIMIT: usize = 16;
 const STREAM_SCHEDULE_CAPACITY: usize = 256;
 const STREAM_SCHEDULE_WORK_LIMIT: usize = 256;
 const MAX_PATH_TOKENS: usize = 64;
@@ -245,6 +246,24 @@ pub enum State {
     Draining,
     /// Terminal retention has ended and the transport can be reclaimed.
     Closed,
+}
+
+impl State {
+    pub const fn is_opening(self) -> bool {
+        matches!(self, Self::Handshaking)
+    }
+
+    pub const fn is_ready(self) -> bool {
+        matches!(self, Self::Established)
+    }
+
+    pub const fn is_closed(self) -> bool {
+        matches!(self, Self::Closed)
+    }
+
+    pub const fn is_closing(self) -> bool {
+        matches!(self, Self::Closing | Self::Draining | Self::Closed)
+    }
 }
 
 /// QUIC packet-number space and its matching protection epoch.

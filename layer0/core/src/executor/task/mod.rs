@@ -5,7 +5,8 @@ pub mod time;
 pub mod wait;
 
 pub mod future;
-pub mod race;
+mod race;
+pub use race::Race;
 
 use core::{convert, marker, pin, task::Poll};
 
@@ -172,7 +173,7 @@ impl<'d, F> PollFn<'d, F> {
         F: FnMut(&mut context::Context<'_, 'd>) -> Poll<T>,
     {
         PollFn {
-            f: move |admit: context::Admission<'_, '_, 'd>| f(admit.into_context()),
+            f: move |admit: context::raw::Admission<'_, '_, 'd>| f(admit.into_context()),
             driver: marker::PhantomData,
         }
     }
@@ -180,7 +181,7 @@ impl<'d, F> PollFn<'d, F> {
     /// Retains the poll's initial admission for one child task or ready group.
     pub const fn admitted<T>(f: F) -> Self
     where
-        F: FnMut(context::Admission<'_, '_, 'd>) -> Poll<T>,
+        F: FnMut(context::raw::Admission<'_, '_, 'd>) -> Poll<T>,
     {
         Self {
             f,
@@ -191,7 +192,7 @@ impl<'d, F> PollFn<'d, F> {
 
 impl<'d, F, T> Fiber<'d> for PollFn<'d, F>
 where
-    F: FnMut(context::Admission<'_, '_, 'd>) -> Poll<T>,
+    F: FnMut(context::raw::Admission<'_, '_, 'd>) -> Poll<T>,
 {
     type Output = T;
 
@@ -210,9 +211,9 @@ where
     R: Fiber<'d>,
 {
     #[pin]
-    left: slots::Task<L, L::Output>,
+    left: slots::raw::Entry<L, L::Output>,
     #[pin]
-    right: slots::Task<R, R::Output>,
+    right: slots::raw::Entry<R, R::Output>,
     next: Side,
     driver: marker::PhantomData<fn(&'d ()) -> &'d ()>,
 }
@@ -224,8 +225,8 @@ where
 {
     pub fn new(left: L, right: R) -> Self {
         Self {
-            left: slots::Task::new(left),
-            right: slots::Task::new(right),
+            left: slots::raw::Entry::new(left),
+            right: slots::raw::Entry::new(right),
             next: Side::Left,
             driver: marker::PhantomData,
         }

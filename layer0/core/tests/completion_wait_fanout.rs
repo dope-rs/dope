@@ -1,6 +1,7 @@
+use dope_core::driver::settings;
+use dope_core::executor::Build as _;
 pub mod common;
 
-use o3::base::num::Epoch;
 use dope_core::driver::{
     route::{KeyTag, indices::SlotIndex},
     schedule::ready::{
@@ -8,17 +9,24 @@ use dope_core::driver::{
         wake::{Drain, fanout},
     },
 };
+use o3::base::num::Epoch;
 
 use dope_test::reclaim::Events;
-
-use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn reuse_is_bounded() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |turn, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let (_, life, schedule) = core.split();
+            let turn = schedule.begin();
+            let driver = life.context();
+
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -69,12 +77,7 @@ fn reuse_is_bounded() {
             assert!(matches!(slot_b.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }

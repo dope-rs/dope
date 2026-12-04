@@ -6,7 +6,7 @@ use dope_core::{
 };
 use o3::buffer::hold::limits;
 
-use crate::network::wire;
+use crate::network::{conn::pool::change, wire};
 
 /// Resources retained for the full lifetime of one wire route.
 #[repr(transparent)]
@@ -76,15 +76,14 @@ impl<'w, W: wire::Spec + 'w, ID: Identity + 'w> Endpoint<'w, W, ID> {
             owner: marker::PhantomData,
         }
     }
+}
 
-    pub(crate) fn try_init<'d>(
-        self,
-        limits: Limits,
-    ) -> Result<W::Runtime<'w, 'd, ID>, dope_net::Resource>
-    where
-        W::Bootstrap: Bootstrap<W>,
-        'd: 'w,
-    {
+impl<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w> change::Prepare<'w, 'd, ID, W>
+    for Endpoint<'w, W, ID>
+where
+    W::Bootstrap: Bootstrap<W>,
+{
+    fn try_runtime(self, limits: Limits) -> Result<W::Runtime<'w, 'd, ID>, dope_net::Resource> {
         <W::Bootstrap as Bootstrap<W>>::try_runtime::<'w, 'd, ID>(limits, self.binding)
     }
 }

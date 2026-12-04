@@ -1,8 +1,6 @@
-use crate::{
-    manifold::network::conn::identity,
-    net::port::{table, table::queues},
-};
-
+use crate::manifold::network::conn::identity;
+use crate::net::port::table;
+use crate::net::port::table::queues;
 pub(super) enum Deferred<I: identity::Identity> {
     Direct,
     Queue(queues::Fifo<I, queues::Deferred>),
@@ -19,7 +17,7 @@ impl<I: identity::Identity> Deferred<I> {
 
     pub(super) fn notify<'a, 'd, E>(
         &self,
-        entries: &'a table::raw::Entries<'d, E, I>,
+        entries: &'a table::Entries<'d, E, I>,
         bound: &queues::Bound<'a, 'd, E, I>,
     ) {
         let Self::Queue(queue) = self else {
@@ -33,7 +31,7 @@ impl<I: identity::Identity> Deferred<I> {
 
     pub(super) fn pop<'a, 'd, E>(
         &'a self,
-        entries: &'a table::raw::Entries<'d, E, I>,
+        entries: &'a table::Entries<'d, E, I>,
     ) -> Option<queues::Bound<'a, 'd, E, I>> {
         let Self::Queue(queue) = self else {
             return None;

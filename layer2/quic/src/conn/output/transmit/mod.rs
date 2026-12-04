@@ -1,3 +1,4 @@
+use crate::security::crypto::error;
 use o3::{
     alloc,
     depot::capacity::{self, Reason},
@@ -6,7 +7,6 @@ use o3::{
 use std::{collections, convert::Infallible, num::NonZero};
 
 use crate::conn::output::{Count, control};
-use crate::security::crypto;
 use crate::wire::packet::header;
 use crate::{conn, proto::datagram};
 
@@ -19,7 +19,7 @@ pub(crate) mod permit;
 mod stage;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Admission<P = crypto::Error> {
+pub enum Admission<P = error::Error> {
     Amplification {
         bytes: NonZero<usize>,
     },
@@ -116,7 +116,7 @@ impl<P> From<control::Admission> for Admission<P> {
     }
 }
 
-impl Admission<crypto::Dimensions> {
+impl Admission<error::Dimensions> {
     pub fn into_error(self) -> Admission {
         match self {
             Self::Amplification { bytes } => Admission::Amplification { bytes },

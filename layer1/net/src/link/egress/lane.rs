@@ -1,6 +1,6 @@
-use std::num::{self, NonZero};
 use dope_core::driver::route::{indices, table::conn};
 use o3::{base::num::bounded, depot::capacity};
+use std::num::{self, NonZero};
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(transparent)]
@@ -8,7 +8,7 @@ pub struct Lane(NonZero<u32>);
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(transparent)]
-pub struct LaneCount(NonZero<u32>);
+pub struct Capacity(NonZero<u32>);
 
 /// Exact lane count rejected by the lane position encoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,7 +48,7 @@ impl Lane {
     }
 }
 
-impl LaneCount {
+impl Capacity {
     pub const fn try_new(count: num::NonZero<usize>) -> Result<Self, Count> {
         if count.get() >= u32::MAX as usize {
             return Err(Count::new(count));
@@ -75,7 +75,7 @@ impl LaneCount {
     }
 }
 
-impl From<conn::Capacity> for LaneCount {
+impl From<conn::Capacity> for Capacity {
     fn from(count: conn::Capacity) -> Self {
         Self(count.count())
     }
@@ -84,7 +84,6 @@ impl From<conn::Capacity> for LaneCount {
 const _: () = {
     assert!(std::mem::size_of::<Lane>() == std::mem::size_of::<NonZero<u32>>());
     assert!(std::mem::size_of::<Option<Lane>>() == std::mem::size_of::<Lane>());
-    assert!(std::mem::size_of::<LaneCount>() == std::mem::size_of::<NonZero<u32>>());
-    assert!(std::mem::size_of::<Option<LaneCount>>() == std::mem::size_of::<LaneCount>());
+    assert!(std::mem::size_of::<Capacity>() == std::mem::size_of::<NonZero<u32>>());
+    assert!(std::mem::size_of::<Option<Capacity>>() == std::mem::size_of::<Capacity>());
 };
-

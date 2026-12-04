@@ -1,41 +1,42 @@
 pub mod common;
 
-use std::time::Duration;
-
-use common::{
-    manifold::{
-        listener::{
-            defer::Profile,
-            finish::close::{script, wire::Wire},
+use {
+    common::{
+        manifold::{
+            listener::{
+                defer::Profile,
+                finish::close::{script, wire::Wire},
+            },
+            root::Until,
         },
-        root::until_hits,
+        scenario::case::{Failure, Listener},
     },
-    scenario::case::{Failure, Listener},
-};
-use dope_core::{
-    driver::{
-        route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
-        settings::{Resource as _, claim::Needs},
+    dope_core::{
+        driver::{
+            route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
+            settings::{Resource as _, claim::Needs},
+        },
+        executor::{Build as _, session::Session},
+        io::socket,
     },
-    executor::{Build as _, session::Session},
-    io::socket,
-};
-use dope_manifold::{
-    app::{env::Bundle, receive},
-    network::listener::{self, config, conn::deadline::Kind, handler, topology},
-};
-use dope_net::{link::egress, tcp::Tcp};
-use dope_runtime::random;
-use dope_test::{
-    fibers,
-    harness::{
-        observe::Trace,
-        peer::Peer,
-        signals::{Gate, Progress as _},
+    dope_manifold::{
+        app::{env::Bundle, receive},
+        network::listener::{self, config, conn::deadline::Kind, handler, topology},
     },
-    reclaim::Reports,
+    dope_net::{link::egress, tcp::Tcp},
+    dope_runtime::random,
+    dope_test::{
+        fibers,
+        harness::{
+            observe::Trace,
+            peer::Peer,
+            signals::{Gate, Progress as _},
+        },
+        reclaim::Reports,
+    },
+    o3::base::time::Positive,
+    std::time::Duration,
 };
-use o3::base::time::Positive;
 
 #[test]
 fn wait_keeps_deadlines() {
@@ -116,7 +117,7 @@ fn wait_keeps_deadlines() {
                             peer.write_all(b"REQ").expect("write request");
                             app.drive_on(
                                 (start, Duration::from_secs(1)),
-                                until_hits(if abandon { &entered } else { &received }, 1),
+                                Until(|| (if abandon { &entered } else { &received }).hits() >= 1),
                             )
                             .expect("initial listener progress");
                             let begin = start
@@ -130,10 +131,10 @@ fn wait_keeps_deadlines() {
                                 .expect("close coordinate");
                             app.drive_on(
                                 (begin, Duration::from_secs(1)),
-                                until_hits(
-                                    if abandon { &received } else { &entered },
-                                    if abandon { 2 } else { 1 },
-                                ),
+                                Until(|| {
+                                    (if abandon { &received } else { &entered }).hits()
+                                        >= (if abandon { 2 } else { 1 })
+                                }),
                             )
                             .expect("close waits for wire storage");
                             assert_eq!(closed.hits(), 0);
@@ -141,7 +142,10 @@ fn wait_keeps_deadlines() {
                                 .try_add(Duration::from_millis(if draining { 42 } else { 101 }))
                                 .expect("deadline coordinate");
                             let bounded = app
-                                .drive_on((due, Duration::from_millis(200)), until_hits(&closed, 1))
+                                .drive_on(
+                                    (due, Duration::from_millis(200)),
+                                    Until(|| closed.hits() >= 1),
+                                )
                                 .is_ok();
                             assert_eq!(release.hits(), 0);
                             release.hit();

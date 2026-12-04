@@ -1,6 +1,12 @@
-use dope_core::io::transfer;
-use dope_manifold::network::wire::send;
-use o3::{base::marker::ThreadBound, buffer::storage::inline};
+use {
+    dope_core::io::transfer,
+    dope_manifold::network::wire::send::{self, progress},
+    o3::{
+        base::marker::ThreadBound,
+        buffer::{storage::inline, write::Sink as _},
+        mem::slot,
+    },
+};
 
 #[derive(Default)]
 pub struct Buffer<const CAP: usize> {
@@ -13,7 +19,7 @@ impl<const CAP: usize> send::Store for Buffer<CAP> {
         self.bytes.as_ref()
     }
 
-    fn release(_: o3::mem::slot::Occupied<'_, Self>) -> send::Availability {
+    fn release(_: slot::Occupied<'_, Self>) -> send::Availability {
         send::Availability::Unchanged
     }
 }
@@ -25,5 +31,13 @@ impl<const CAP: usize> send::Consume for Buffer<CAP> {
         let len = self.bytes.len();
         self.bytes.backing_mut().copy_within(used..len, 0);
         self.bytes.truncate(len - used);
+    }
+}
+
+impl<const CAP: usize> Buffer<CAP> {
+    pub(crate) fn prepare<'a, I: send::Source<'a>>(&mut self, input: &mut progress::Input<'a, I>) {
+        for part in input.take(self.bytes.available()) {
+            assert!(self.bytes.write_slice(part.bytes()).is_ok());
+        }
     }
 }

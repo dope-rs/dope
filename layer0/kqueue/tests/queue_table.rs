@@ -18,7 +18,7 @@ use crate::common::{
         Slots,
         inputs::{Layout, Missing, Physical},
     },
-    socket::{try_exchange, try_pair},
+    socket::try_pair,
 };
 
 type Files = <Backend as table::Source>::Files<Slots>;
@@ -33,7 +33,7 @@ fn owns_successful_install() {
     assert!(files.install(slot, handle).is_ok());
     assert_eq!(files.raw(slot), Some(raw));
     assert_eq!(
-        try_exchange(&files, slot, &mut peer).expect("connected peer"),
+        peer.try_exchange(&files, slot).expect("connected peer"),
         *b"x"
     );
     assert_eq!(files.close(slot), File::Closed(Ok(())));
@@ -75,7 +75,7 @@ fn rejects_replacement() {
             assert_eq!(files.raw(outside), None);
             assert_eq!(files.raw(slot), Some(raw));
             assert_eq!(
-                try_exchange(&files, slot, &mut peer).expect("connected peer"),
+                peer.try_exchange(&files, slot).expect("connected peer"),
                 *b"x"
             );
         }
@@ -104,10 +104,11 @@ fn keeps_accepted_prefix() {
         let (second, mut spare) = try_pair().expect("socket pair");
         let second = files
             .establish(second)
-            .expect_err("outbound rows must stay reserved");
+            .err()
+            .expect("outbound rows must stay reserved");
         assert_eq!(files.raw(Physical::at::<1>()), None);
         assert_eq!(
-            try_exchange(&files, slot, &mut peer).expect("connected peer"),
+            peer.try_exchange(&files, slot).expect("connected peer"),
             *b"x"
         );
         assert_eq!(files.close(slot), File::Closed(Ok(())));
@@ -120,7 +121,9 @@ fn keeps_accepted_prefix() {
             .expect("closing the accepted row must free it");
         assert_eq!(accepted.physical(), slot);
         assert_eq!(
-            try_exchange(&files, accepted.physical(), &mut spare).expect("connected peer"),
+            spare
+                .try_exchange(&files, accepted.physical())
+                .expect("connected peer"),
             *b"x"
         );
         drop(files);
@@ -157,14 +160,14 @@ fn rejects_stale_identity() {
         0
     );
     assert_eq!(
-        files.try_socket(id).expect_err("vacant identity"),
+        files.try_socket(id).err().expect("vacant identity"),
         Missing::Vacant {
             index: slot.index()
         }
     );
     files.install(slot, second).expect("replacement socket");
     assert_eq!(
-        files.try_socket(id).expect_err("replaced identity"),
+        files.try_socket(id).err().expect("replaced identity"),
         Missing::Replaced {
             index: slot.index(),
             expected,
@@ -172,7 +175,7 @@ fn rejects_stale_identity() {
         },
     );
     assert_eq!(
-        try_exchange(&files, slot, &mut next).expect("connected peer"),
+        next.try_exchange(&files, slot).expect("connected peer"),
         *b"x"
     );
     assert_eq!(files.close(slot), File::Closed(Ok(())));
@@ -229,11 +232,11 @@ fn commits_staged_changes() {
     tail.commit();
     assert!(files.changes().is_empty());
     assert_eq!(
-        try_exchange(&files, first, &mut peer).expect("connected peer"),
+        peer.try_exchange(&files, first).expect("connected peer"),
         *b"x"
     );
     assert_eq!(
-        try_exchange(&files, second, &mut next).expect("connected peer"),
+        next.try_exchange(&files, second).expect("connected peer"),
         *b"x"
     );
 }
@@ -294,7 +297,7 @@ fn counts_pending_changes() {
     tail.commit();
     assert!(files.changes().is_empty());
     assert_eq!(
-        try_exchange(&files, slot, &mut peer).expect("connected peer"),
+        peer.try_exchange(&files, slot).expect("connected peer"),
         *b"x"
     );
 }

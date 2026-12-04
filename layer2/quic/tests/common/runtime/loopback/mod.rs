@@ -3,6 +3,7 @@ use dope::core::control;
 use dope::core::driver::schedule::{self, clock};
 use dope_quic::runtime::endpoint::config::Config;
 use dope_quic::{
+    errors,
     proto::cid,
     runtime::endpoint::{self, Endpoint},
 };
@@ -61,13 +62,15 @@ impl<'d> App<'d> {
             this.server.seal();
             this.client.seal();
             if let Some(handle) = this.server.sole()
-                && let Err(error) = this.server.try_close(this.step.now(), handle)
+                && let Err(error) = this.server.connections(this.step.now()).try_close(handle)
+                && error != errors::Access::Closed
             {
                 this.client.view().fail(load::Failure::Selection(error));
                 return control::Flow::Idle;
             }
             if let Some(handle) = this.client.sole()
-                && let Err(error) = this.client.try_close(this.step.now(), handle)
+                && let Err(error) = this.client.connections(this.step.now()).try_close(handle)
+                && error != errors::Access::Closed
             {
                 this.client.view().fail(load::Failure::Selection(error));
                 return control::Flow::Idle;

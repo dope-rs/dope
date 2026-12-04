@@ -6,9 +6,9 @@ use vacancy::Vacancy;
 use crate::driver::schedule::{
     clock::timer::{
         self,
-        heap::{IDLE, Lease, Minimum, State, core, order},
+        heap::{IDLE, Lease, Minimum, State, core},
     },
-    ready::wake,
+    ready::{wake, wake::resident::slot},
 };
 
 pub(in crate::driver::schedule::clock::timer::heap) mod vacancy;
@@ -51,11 +51,18 @@ impl<'a, 'id, P: Ord, R, Tag> Min<'a, 'id, P, R, Tag> {
     }
 
     pub fn state(&self, lease: &Lease<'id, Tag>) -> State<&P> {
-        self.core.state(lease.slot())
+        match self.core.phase(lease.slot()) {
+            State::Armed(position) => State::Armed(self.core.priority_at(position)),
+            State::Idle => State::Idle,
+            State::Fired => State::Fired,
+        }
     }
 
     pub fn priority(&self, lease: &Lease<'id, Tag>) -> Option<&P> {
-        self.core.priority(lease.slot())
+        match self.state(lease) {
+            State::Armed(priority) => Some(priority),
+            State::Idle | State::Fired => None,
+        }
     }
 
     pub fn resident(&self, lease: &Lease<'id, Tag>) -> &R {
@@ -78,11 +85,38 @@ impl<'a, 'id, P: Ord, R, Tag> Min<'a, 'id, P, R, Tag> {
     }
 
     pub fn peek(&self) -> Option<&P> {
-        self.core.peek()
+        let root = self.core.root()?;
+        Some(self.core.priority_at(root.position()))
     }
 }
 
-impl<'d> timer::Command<'_, 'd> {
+impl<'d> Min<'_, 'd, time::Instant, slot::Slot, timer::Tag> {
+    pub(in crate::driver::schedule::clock::timer) fn due(
+        &mut self,
+        now: time::Instant,
+    ) -> Option<Minimum<'_, 'd, time::Instant, slot::Slot, timer::Tag>> {
+        let minimum = self.minimum()?;
+        (*minimum.priority() <= now).then_some(minimum)
+    }
+
+    pub(in crate::driver::schedule::clock::timer) fn arm_alarm(
+        &mut self,
+        slot: &Lease<'d, timer::Tag>,
+        due: time::Instant,
+        wake: &wake::Waker<'d>,
+    ) {
+        self.resident(slot).set(*wake.key());
+        self.set(slot, due);
+    }
+
+    pub(in crate::driver::schedule::clock::timer) fn clear_alarm(
+        &mut self,
+        slot: &Lease<'d, timer::Tag>,
+    ) {
+        self.clear(slot);
+        self.resident(slot).clear();
+    }
+
     pub(in crate::driver::schedule::clock::timer) fn poll_alarm(
         &mut self,
         lease: &Lease<'d, timer::Tag>,
@@ -99,7 +133,7 @@ impl<'d> timer::Command<'_, 'd> {
                 if due <= now {
                     return task::Poll::Ready(());
                 }
-                order::insert(self.core, slot, due);
+                self.core.insert(slot, due);
             }
             State::Armed(position) if *self.core.priority_at(position) > now => {}
             phase @ (State::Armed(_) | State::Fired) => {

@@ -1,11 +1,14 @@
 use crate::common::peer;
 pub mod bounds;
+pub(crate) mod cid;
 pub mod config;
 pub mod packet;
+pub mod path;
 pub mod tls;
 
 use dope_quic::conn::life::{accept, options::Options};
-use dope_quic::proto::{early::ReplayCap, param};
+use dope_quic::proto::{early, param};
+use o3::depot::capacity;
 use peer::Setup;
 use rustls::{ClientConfig, client::Resumption};
 use std::sync::Arc;
@@ -40,16 +43,20 @@ impl Authority {
     }
 
     pub fn try_new(options: Options) -> Result<Self, Setup> {
-        use dope_tls::config;
+        use dope_tls::config::keys;
 
         let (signing, key) = peer::raw(0x77).map_err(Setup::Identity)?;
-        let mut client = config::raw::Identity::client(key).map_err(Setup::Tls)?;
+        let mut client = keys::Identity::client(key).map_err(Setup::Tls)?;
         client.resumption = Resumption::in_memory_sessions(16);
         client.enable_early_data = true;
         let mut config = signing.server().map_err(Setup::Tls)?;
         config.send_tls13_tickets = 2;
-        let server = accept::Authority::with_early(config, options, ReplayCap::fixed::<64>())
-            .map_err(Setup::Authority)?;
+        let server = accept::Authority::with_early(
+            config,
+            options,
+            capacity::Limit::<{ early::CAPACITY }>::fixed::<64>(),
+        )
+        .map_err(Setup::Authority)?;
         Ok(Self {
             server,
             client: Arc::new(client),

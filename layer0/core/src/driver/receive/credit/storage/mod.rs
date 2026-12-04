@@ -8,7 +8,6 @@ pub use slots::Slots;
 use crate::driver::receive::credit::error;
 
 mod owner;
-mod raw;
 mod slots;
 
 #[derive(Clone, Copy)]
@@ -194,11 +193,9 @@ impl<T: Copy, S: Copy, C> Lease<'_, T, S, C> {
         let entry = self.entry;
         let group = entry.header();
         if matches!(group.attachment.get(), Attachment::Retired) {
-            // Retired slots cannot be observed; reactivation initializes their exact extent.
             group.release();
             return None;
         }
-        // This sole lease keeps the slot Held or DetachedHeld until this transition.
         let attached = matches!(entry.state.get(), State::Held);
         entry
             .state

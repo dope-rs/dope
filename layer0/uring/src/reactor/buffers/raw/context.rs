@@ -5,7 +5,10 @@ use dope_sys::{
     memory,
     memory::{buffer, buffer::provided},
 };
-use o3::{base::num::bounded, buffer::{bytes::bounded::MAX, storage::provided::native}};
+use o3::{
+    base::num::bounded,
+    buffer::{bytes::bounded::MAX, storage::provided::native},
+};
 
 use crate::reactor::{
     buffers::{Cleanup, Create, Selected},
@@ -15,7 +18,7 @@ use crate::reactor::{
 
 #[derive(Debug)]
 pub struct Context<L: memory::raw::Receive> {
-    buffers: mappings::Mapping<u8>,
+    buffers: mappings::Buffer<u8>,
     layout: L,
 }
 
@@ -26,7 +29,7 @@ impl<L: memory::raw::Receive> provided::Context for Context<L> {
 
     fn new(layout: L) -> Result<Self, Self::Error> {
         let bytes = usize::from(layout.entries().get()) * layout.capacity().get() as usize;
-        let buffers = mappings::Mapping::allocate(bytes)?;
+        let buffers = mappings::Buffer::allocate(bytes)?;
         Ok(Self { buffers, layout })
     }
 }
@@ -60,9 +63,7 @@ impl<L: memory::raw::Receive> memory::Context for Context<L> {
 }
 
 // SAFETY: this mapping retains its admitted layout; each selected BID names one disjoint slot.
-unsafe impl<L: memory::raw::Receive> native::raw::Context
-    for Context<L>
-{
+unsafe impl<L: memory::raw::Receive> native::raw::Context for Context<L> {
     fn resident(&self) -> NonZero<u32> {
         self.layout.capacity()
     }
@@ -74,7 +75,7 @@ unsafe impl<L: memory::raw::Receive> native::raw::Context
 }
 
 impl<L: memory::raw::Receive> Close for Context<L> {
-    type State = <mappings::Mapping<u8> as Close>::State;
+    type State = <mappings::Buffer<u8> as Close>::State;
 
     fn try_close(self) -> Result<(), Self::State> {
         self.buffers.try_close()

@@ -1,3 +1,4 @@
+use o3::alloc;
 use std::ops;
 
 use crate::{
@@ -187,7 +188,7 @@ pub(super) fn try_collect(
         }
         // SAFETY: the same admission bounds this exclusive vector's length by
         // both the protocol limit and physical capacity before issuing its slot.
-        unsafe { o3::alloc::raw::Vacant::new(parts) }.insert(part);
+        unsafe { alloc::raw::Vacant::new(parts) }.insert(part);
     }
     Ok(())
 }

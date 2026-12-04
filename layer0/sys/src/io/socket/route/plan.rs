@@ -31,9 +31,9 @@ impl Plan {
         }
     }
 
-    pub const fn with_bootstrap(self, bootstrap: Bootstrap) -> Self {
+    pub const fn with_boot(self, boot: Bootstrap) -> Self {
         Self {
-            bootstrap: Some(bootstrap),
+            bootstrap: Some(boot),
             ..self
         }
     }

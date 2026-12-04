@@ -1,16 +1,17 @@
-use std::{cell::Cell, collections::VecDeque, net, rc::Rc};
-
-use dope_core::{
-    dope_sys::io::reactor::event::kind,
-    driver::{
-        route::{self, KeyTag},
-        schedule::clock,
+use {
+    dope_core::{
+        dope_sys::io::reactor::event::kind,
+        driver::{
+            route::{self, KeyTag},
+            schedule::clock,
+        },
+        io::datagram::ReceiveError,
     },
-    io::datagram::ReceiveError,
+    dope_manifold::network::datagram::send::{Outcome, owners},
+    dope_test::harness::signals::Gate,
+    o3::buffer::bytes::bounded,
+    std::{cell::Cell, collections::VecDeque, net, rc::Rc},
 };
-use dope_manifold::network::datagram::send::{Outcome, owners};
-use dope_test::harness::signals::Gate;
-use o3::buffer::bytes::bounded;
 
 pub struct Event {
     pub addr: net::SocketAddr,
@@ -20,8 +21,9 @@ pub struct Event {
 
 pub struct Owners<'d> {
     pub(crate) queued: Option<owners::Queued<'d, KeyTag<0>>>,
-    pub(crate) flight:
-        Option<route::Operation<'d, <KeyTag<0> as route::Materialize<kind::Send>>::With, kind::Send>>,
+    pub(crate) flight: Option<
+        route::Operation<'d, <KeyTag<0> as route::Materialize<kind::Send>>::With, kind::Send>,
+    >,
 }
 
 pub struct FailingSend<'d> {
@@ -35,11 +37,12 @@ pub struct FailingSend<'d> {
     pub events: Rc<Cell<Vec<Event>>>,
 }
 
-pub struct Reinstallation<'a, 'd> {
+pub struct Reinstall<'a, 'd> {
     pub addr: net::SocketAddr,
     pub queued: &'a mut Vec<owners::Queued<'d, KeyTag<0>>>,
-    pub flights:
-        &'a mut Vec<route::Operation<'d, <KeyTag<0> as route::Materialize<kind::Send>>::With, kind::Send>>,
+    pub flights: &'a mut Vec<
+        route::Operation<'d, <KeyTag<0> as route::Materialize<kind::Send>>::With, kind::Send>,
+    >,
     pub received: &'a Cell<Vec<Result<net::SocketAddr, ReceiveError>>>,
     pub current: Owners<'d>,
     pub settled: Gate,

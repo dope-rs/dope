@@ -1,40 +1,50 @@
+use dope_sys::Errno;
+use dope_uring::Backend;
+use o3::base::marker::ThreadBound;
+use std::{
+    env,
+    path::Path,
+    process,
+    time::{self, SystemTime, SystemTimeError},
+};
+
 pub mod cleanup;
-pub mod layout;
-pub mod message;
+mod layout;
 pub mod options;
 pub mod packets;
-pub mod receive;
 pub mod ring;
+pub mod storage;
+pub use layout::Layout;
 
 #[derive(Debug)]
 pub enum DirectoryError {
     Path(std::ffi::NulError),
-    Syscall(dope_sys::Errno),
+    Clock(SystemTimeError),
+    Syscall(Errno),
 }
 
-pub struct Directory(std::ffi::CString, o3::base::marker::ThreadBound);
+pub struct Directory(std::ffi::CString, ThreadBound);
 
 impl Directory {
     pub fn try_new(tag: &str) -> Result<Self, DirectoryError> {
         use dope_sys::io::file::{File as _, Mode};
         use std::os::unix::ffi::OsStrExt as _;
 
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("fixture clock")
+        let nonce = SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
+            .map_err(DirectoryError::Clock)?
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("du-{tag}-{}-{nonce}", std::process::id()));
+        let path = env::temp_dir().join(format!("du-{tag}-{}-{nonce}", process::id()));
         let encoded =
             std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(DirectoryError::Path)?;
-        dope_uring::Backend::mkdir::<dope_sys::Errno>(&encoded, Mode::new(0o700))
-            .map_err(DirectoryError::Syscall)?;
-        Ok(Self(encoded, o3::base::marker::ThreadBound::NEW))
+        Backend::mkdir::<Errno>(&encoded, Mode::new(0o700)).map_err(DirectoryError::Syscall)?;
+        Ok(Self(encoded, ThreadBound::NEW))
     }
 
-    pub fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &Path {
         use std::os::unix::ffi::OsStrExt as _;
 
-        std::path::Path::new(std::ffi::OsStr::from_bytes(self.0.to_bytes()))
+        Path::new(std::ffi::OsStr::from_bytes(self.0.to_bytes()))
     }
 
     pub fn c_path(&self) -> &std::ffi::CStr {
@@ -46,7 +56,9 @@ impl Drop for Directory {
     fn drop(&mut self) {
         use dope_sys::io::file::File as _;
 
-        dope_uring::Backend::remove_dir_at::<dope_sys::Errno>(None, &self.0)
-            .expect("fixture directory cleanup");
+        assert!(
+            Backend::rmdir_at::<Errno>(None, &self.0).is_ok(),
+            "fixture directory cleanup"
+        );
     }
 }

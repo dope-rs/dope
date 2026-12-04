@@ -2,15 +2,12 @@ use crate::conn::output::delivery;
 use crate::conn::stream::state::transmit::{log, peer, queue};
 use crate::conn::{
     self,
-    machine::storage::capacity,
+    life::options::capacity,
     output::{
         control::{self, encode},
         journals, transmit,
     },
-    stream::{
-        Local,
-        state::{resident::Table, streams},
-    },
+    stream::state::{Local, resident::table::Table, streams},
     wire::path,
 };
 use crate::proto::param;
@@ -21,7 +18,7 @@ use crate::wire::{
 };
 use log::journal;
 use o3::depot::array;
-use std::num::NonZero;
+use std::{mem::MaybeUninit, num::NonZero};
 
 pub(in crate::conn) struct State<'d> {
     pub(in crate::conn) scratch_pending: Vec<queue::Handle>,
@@ -53,26 +50,30 @@ impl<'d> State<'d> {
         }
     }
 
+    /// The active connection lends its cleared BASE_PMTU scratch and the packet's admitted suffix.
     pub(in crate::conn) unsafe fn write<
         const EARLY: bool,
         W: encode::Transaction,
         const C: usize,
-        const S: usize,
     >(
         &mut self,
-        control: &mut control::Pending,
+        control: &mut control::State,
         path: &path::State,
         unbound: bool,
         controls: &mut array::Vec<encode::Written, C>,
-        streams: &mut array::Vec<journal::Entry, S>,
+        retries: usize,
+        extras: usize,
+        selected: &mut Vec<u8>,
         capacity: journals::Demand,
         frames: &mut W,
         limit: usize,
         elicit: &mut bool,
-    ) -> Result<(), transmit::Admission> {
+    ) -> Result<u64, transmit::Admission> {
         use crate::stream::send;
 
         let len = self.scratch_pending.len();
+        let slots = conn::MAX_FRAMES_PER_PACKET - retries - extras;
+        let rows = selected.spare_capacity_mut().as_chunks_mut::<4>().0;
         let mut next = 0;
         let mut count = 0;
         let mut fresh = 0;
@@ -83,12 +84,11 @@ impl<'d> State<'d> {
                 }
                 break;
             }
-            if streams.len() >= usize::from(capacity.streams.get()) {
+            if retries + count >= usize::from(capacity.streams.get())
+                || controls.len() + count == slots
+            {
                 break;
             }
-            let Some(vacancy) = streams.vacancy() else {
-                break;
-            };
             if !self.deliveries.has_room(count + 1) {
                 break;
             }
@@ -102,6 +102,9 @@ impl<'d> State<'d> {
             };
             let (credit, boundary) = {
                 let entry = occupied.state();
+                if !matches!(entry.phase(), queue::Phase::Open | queue::Phase::Marked) {
+                    continue;
+                }
                 (
                     entry
                         .credit()
@@ -144,6 +147,7 @@ impl<'d> State<'d> {
                     if credit == 0
                         && pending
                         && controls.len() < usize::from(capacity.controls.get())
+                        && controls.len() + count < slots
                         && let Some(slot) = controls.vacancy()
                     {
                         let id = occupied.id();
@@ -167,15 +171,12 @@ impl<'d> State<'d> {
                 break;
             }
             let entry = occupied.state();
-            if !matches!(entry.phase(), queue::Phase::Open | queue::Phase::Marked) {
-                continue;
-            }
             if !entry.has_pending() {
                 continue;
             }
             // SAFETY: take leaves the maximum STREAM header in this same
             // admitted packet; the original occupied entry issues the source.
-            let Some((owner, written)) =
+            let Some(written) =
                 unsafe { occupied.write(take, frames, limit) }.map_err(|error| {
                     transmit::Admission::Payload {
                         error: error.into(),
@@ -186,14 +187,20 @@ impl<'d> State<'d> {
                 break;
             };
             fresh += u64::from(written.len());
-            vacancy.insert(journal::Entry::Fresh { owner, written });
+            // SAFETY: the whole turn admits at most MAX_FRAMES_PER_PACKET four-byte selections.
+            unsafe {
+                *rows.get_unchecked_mut(count) =
+                    written.selection(index as u8).map(MaybeUninit::new);
+            }
             count += 1;
             *elicit = true;
             if EARLY && limit.saturating_sub(frames.as_ref().len()) <= conn::STREAM_FRAME_OVERHEAD {
                 break;
             }
         }
-        Ok(())
+        // SAFETY: exactly one complete selection was written for each accepted range.
+        unsafe { selected.set_len(count * 4) };
+        Ok(fresh)
     }
 
     pub(in crate::conn) fn has_snapshot(&self) -> bool {
@@ -201,22 +208,26 @@ impl<'d> State<'d> {
     }
 
     /// A retained window owns one bounded cleanup turn after its last packet.
-    pub(in crate::conn) fn has_work(&self, control: &control::Pending, permit: bool) -> bool {
+    pub(in crate::conn) fn has_work(&self, control: &control::State, permit: bool) -> bool {
         self.schedule_remaining != 0
             || !self.scratch_pending.is_empty()
-            || self.map.has_work(control, permit)
+            || self
+                .map
+                .data
+                .schedule
+                .has_work(&self.map.core, control, permit)
     }
 
     pub(in crate::conn) fn wake_data(&mut self) {
-        self.map.wake(queue::DATA);
+        self.map.data.schedule.wake(queue::DATA);
     }
 
     pub(in crate::conn) fn retry_data(&mut self) {
-        self.map.wake(queue::DATA | queue::ADVISORY);
+        self.map.data.schedule.wake(queue::DATA | queue::ADVISORY);
     }
 
     pub(in crate::conn) fn wake_streams(&mut self, dir: Direction) {
-        self.map.wake(queue::mask(dir));
+        self.map.data.schedule.wake(queue::mask(dir));
     }
 
     pub(in crate::conn) fn wake_stream(&mut self, id: Id, registry: &Table) {
@@ -227,7 +238,7 @@ impl<'d> State<'d> {
 
     pub(in crate::conn) fn snapshot(
         &mut self,
-        control: &mut control::Pending,
+        control: &mut control::State,
         work: usize,
         permit: bool,
         admit: &Local,
@@ -238,11 +249,17 @@ impl<'d> State<'d> {
         if !self.scratch_consumed && !self.scratch_pending.is_empty() {
             return Ok(());
         }
-        self.map
-            .retain(&self.scratch_pending, &self.peer, control, permit);
+        self.map.data.schedule.retain(
+            &mut self.map.core,
+            &self.scratch_pending,
+            &self.peer,
+            control,
+            permit,
+        );
         self.scratch_consumed = false;
         self.scratch_start = 0;
-        let result = self.map.snapshot(
+        let result = self.map.data.schedule.snapshot(
+            &mut self.map.core,
             &mut self.scratch_pending,
             &mut self.schedule_remaining,
             control,
@@ -269,16 +286,12 @@ impl<'d> State<'d> {
         peer: &param::Set,
         local: Initiator,
         early: bool,
-        control: &mut control::Pending,
+        control: &mut control::State,
     ) {
         self.scratch_pending.clear();
         for index in (0..self.map.core.slot_count()).rev() {
-            let Some(entry) = self.map.core.bind_at(index) else {
+            let Some(mut occupied) = self.map.at(index) else {
                 continue;
-            };
-            let mut occupied = queue::Occupied {
-                entry,
-                data: &mut self.map.data,
             };
             let relative = streams::Relative::new(occupied.id(), local);
             let limit = queue::Entry::limit(Some(peer), relative);
@@ -294,15 +307,11 @@ impl<'d> State<'d> {
 
     pub(in crate::conn) fn reject_early(
         &mut self,
-        control: &mut control::Pending,
+        control: &mut control::State,
     ) -> Result<(), conn::Error> {
         for index in (0..self.map.core.slot_count()).rev() {
-            let Some(entry) = self.map.core.bind_at(index) else {
+            let Some(mut occupied) = self.map.at(index) else {
                 continue;
-            };
-            let mut occupied = queue::Occupied {
-                entry,
-                data: &mut self.map.data,
             };
             occupied.reject_early(&mut self.deliveries, control)?;
             occupied.refresh(true);
@@ -311,3 +320,9 @@ impl<'d> State<'d> {
         Ok(())
     }
 }
+
+const _: () = {
+    assert!(conn::STREAM_SCHEDULE_CAPACITY <= u8::MAX as usize + 1);
+    assert!(conn::STREAM_FRAME_OVERHEAD < 1 << 6);
+    assert!(conn::MAX_FRAMES_PER_PACKET * 4 <= crate::proto::recovery::pmtud::BASE_PMTU as usize);
+};

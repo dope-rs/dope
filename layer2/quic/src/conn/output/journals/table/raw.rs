@@ -2,10 +2,10 @@ use crate::conn;
 use crate::conn::output::journals::table::Table;
 use crate::conn::output::{
     control::{encode, journal::storage},
-    delivery,
     journals::{self, pools},
 };
 use crate::conn::stream::state::transmit::log::{self, journal};
+use crate::conn::wire::crypto::tx::stores;
 use crate::stream;
 use crate::wire::packet::header;
 use o3::depot::{array, capacity};
@@ -32,7 +32,7 @@ pub(in crate::conn::output) unsafe fn record<
     tx: journals::Transmission,
     now: time::Instant,
     bytes: u16,
-    crypto: Option<delivery::CryptoKey>,
+    crypto: Option<stores::Key>,
 ) {
     let Table {
         rings,
@@ -61,6 +61,7 @@ pub(in crate::conn::output) unsafe fn record<
             log::raw::commit_streams(
                 &mut conn.streams.state.transmit,
                 streams,
+                conn.scratch.frames.as_chunks::<4>().0,
                 pending,
                 sent,
                 pools,

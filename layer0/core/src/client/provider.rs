@@ -1,80 +1,11 @@
-use std::marker;
-
-use crate::driver;
-
-use crate::driver::{life::domain, settings, settings::{claim, errors}};
+use crate::driver::{
+    life::domain,
+    settings,
+    settings::{claim, errors},
+};
 use crate::executor::{self, session};
-use crate::{client, topology::lending};
+use crate::{driver, topology::lending};
 use std::convert::Infallible;
-
-/// Produces a client from the exact selected provider.
-/// The provider type carries its storage loans; each client requires those loans
-/// and its driver domain to outlive the issued application scope.
-pub trait Provider<'d> {
-    type Client<'app>: 'app
-    where
-        Self: 'app,
-        'd: 'app;
-
-    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
-    where
-        Self: 'app,
-        'd: 'app;
-}
-
-/// Owns two providers and issues their clients in the same lending scope.
-/// Both pinned roots remain owned until their dependent application is released.
-#[pin_project::pin_project]
-#[derive(dope_gen::Application)]
-#[dispatcher(core = crate, driver = 'd)]
-pub struct Pair<'d, A: lending::Root<'d>, B: lending::Root<'d>> {
-    #[dispatcher(state)]
-    scope: marker::PhantomData<(
-        driver::Reference<'d>,
-        *const A::Provider,
-        *const B::Provider,
-    )>,
-    #[pin]
-    #[app]
-    first: A,
-    #[pin]
-    #[app]
-    second: B,
-}
-
-impl<'d, A: lending::Root<'d>, B: lending::Root<'d>> Pair<'d, A, B> {
-    pub const fn new(first: A, second: B) -> Self {
-        Self {
-            scope: marker::PhantomData,
-            first,
-            second,
-        }
-    }
-}
-
-impl<'d, A: lending::Root<'d>, B: lending::Root<'d>> Provider<'d> for Pair<'d, A, B> {
-    type Client<'app>
-        = (
-        <A::Provider as Provider<'d>>::Client<'app>,
-        <B::Provider as Provider<'d>>::Client<'app>,
-    )
-    where
-        Self: 'app,
-        'd: 'app;
-
-    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
-    where
-        Self: 'app,
-        'd: 'app,
-    {
-        let (pair, _) = context.into_parts();
-        let pair = pair.project_ref();
-        (
-            Provider::provide(client::Context::new(lending::Root::provider(pair.first))),
-            Provider::provide(client::Context::new(lending::Root::provider(pair.second))),
-        )
-    }
-}
 
 pub trait Setup: settings::Resource + Sized {
     type Profile: settings::Profile;
@@ -133,7 +64,13 @@ pub enum Error<O, B, T, E, Q: executor::Startup = ()> {
     },
     Output(E),
     Run(lending::Error<B, Result<T, E>, Q::Error>),
-    Close(domain::Closing<Infallible, lending::Result<B, Result<T, E>, Q::Error>, Q>),
+    Close(
+        domain::Closing<
+            Infallible,
+            Result<Result<T, E>, lending::Error<B, Result<T, E>, Q::Error>>,
+            Q,
+        >,
+    ),
 }
 
 #[derive(Debug)]
@@ -155,8 +92,12 @@ impl<O, B, T, E, Q: executor::Startup> Error<O, B, T, E, Q> {
 
     pub fn completed(
         result: Result<
-            lending::Result<B, Result<T, E>, Q::Error>,
-            domain::Error<Infallible, lending::Result<B, Result<T, E>, Q::Error>, Q>,
+            Result<Result<T, E>, lending::Error<B, Result<T, E>, Q::Error>>,
+            domain::Error<
+                Infallible,
+                Result<Result<T, E>, lending::Error<B, Result<T, E>, Q::Error>>,
+                Q,
+            >,
         >,
     ) -> Result<T, Self> {
         match result {

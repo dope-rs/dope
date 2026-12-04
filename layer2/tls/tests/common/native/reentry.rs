@@ -1,3 +1,4 @@
+use rustls::ServerConnection;
 use std::{
     alloc::{GlobalAlloc, Layout},
     cell::{BorrowError, Cell, RefCell},
@@ -11,11 +12,10 @@ use dope_test::alloc::Tracker;
 use dope_tls::tls::{
     Tls,
     endpoint::{self, layout::Staged},
-    roles,
 };
 
 pub struct Context {
-    pub sessions: endpoint::Sessions<roles::Server>,
+    pub sessions: endpoint::Sessions<ServerConnection>,
     pub config: Arc<rustls::ServerConfig>,
 }
 
@@ -55,7 +55,7 @@ impl Reentrant {
             State::After(0) => State::Complete(CONTEXT.with(|owner| {
                 let owner = owner.try_borrow().map_err(Error::Borrow)?;
                 let owner = owner.as_ref().ok_or(Error::Missing)?;
-                Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
+                Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
                     Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
                     endpoint::Config::from(owner.config.clone())
                         .with_staged(Staged::fixed::<0>())

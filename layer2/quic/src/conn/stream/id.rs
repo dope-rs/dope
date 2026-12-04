@@ -22,27 +22,18 @@ impl<'conn, const ROLE: u8> Identity<'conn, ROLE> {
     }
 }
 
-/// Authority for a send half in one connection scope.
-pub type Send<'conn> = Identity<'conn, 0>;
-
-/// Authority for a receive half in one connection scope.
-pub type Receive<'conn> = Identity<'conn, 1>;
-
-/// Authority for both halves of a bidirectional stream in one scope.
-pub type Bidi<'conn> = Identity<'conn, 2>;
-
-impl<'conn> Bidi<'conn> {
-    pub const fn send(self) -> Send<'conn> {
+impl<'conn> Identity<'conn, 2> {
+    pub const fn send(self) -> Identity<'conn, 0> {
         Identity(self.0, self.1)
     }
 
-    pub const fn receive(self) -> Receive<'conn> {
+    pub const fn receive(self) -> Identity<'conn, 1> {
         Identity(self.0, self.1)
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Send<'static>>() == mem::size_of::<u64>());
-    assert!(mem::size_of::<Receive<'static>>() == mem::size_of::<u64>());
-    assert!(mem::size_of::<Bidi<'static>>() == mem::size_of::<u64>());
+    assert!(mem::size_of::<Identity<'static, 0>>() == mem::size_of::<u64>());
+    assert!(mem::size_of::<Identity<'static, 1>>() == mem::size_of::<u64>());
+    assert!(mem::size_of::<Identity<'static, 2>>() == mem::size_of::<u64>());
 };

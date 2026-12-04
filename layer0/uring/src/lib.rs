@@ -39,7 +39,7 @@ use reactor::{
     ring::{Recover, Released, Resources},
     sq,
 };
-pub(crate) use reactor::{register::Register, ring::Ring};
+use reactor::{register::Register, ring::Ring};
 
 use crate::{
     driver::{
@@ -58,7 +58,7 @@ use crate::{
     system::{Cpus, Fifo, Timer},
 };
 
-mod reactor;
+pub mod reactor;
 
 mod driver;
 

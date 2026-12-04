@@ -348,7 +348,7 @@ impl<'peer> Connection<'peer> {
                         if error.is_pipe()
                             || error.is_aborted()
                             || error.is_reset()
-                            || error.is_not_connected() =>
+                            || error.is_not_conn() =>
                     {
                         return Ok(Poll::Ready(Event::Closed(peer::Error::Syscall(error))));
                     }

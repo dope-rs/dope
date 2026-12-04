@@ -1,5 +1,6 @@
 use dope_core::{driver::route::table::conn, io::socket};
 use dope_net;
+use dope_net::link::egress;
 
 use crate::{ConfigError, app::env::quota};
 
@@ -29,7 +30,7 @@ pub struct Config<T: dope_net::Listen> {
     pub backlog: socket::Backlog,
     pub stream: T::StreamConfig,
     pub transport: T::ListenerConfig,
-    pub egress: dope_net::link::egress::Config,
+    pub egress: egress::Config,
 }
 
 /// Listener configuration carrying its exact connection-capacity proof.
@@ -41,7 +42,7 @@ pub struct Prepared<T: dope_net::Listen> {
     pub backlog: socket::Backlog,
     pub stream: T::StreamConfig,
     pub transport: T::ListenerConfig,
-    pub egress: dope_net::link::egress::Config,
+    pub egress: egress::Config,
 }
 
 impl<T: dope_net::Listen> Config<T> {

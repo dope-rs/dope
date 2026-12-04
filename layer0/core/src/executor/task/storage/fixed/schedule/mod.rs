@@ -27,7 +27,7 @@ pub struct Pool<'d, F, D, T: Copy = (), Source = T> {
     #[pin]
     pub(in crate::executor::task::storage) slots: external::Pinned<raw::Node<'d, F, T>, Epoch>,
     #[pin]
-    pub(in crate::executor::task::storage) queue: queue::Owned<'d, Source>,
+    pub(in crate::executor::task::storage) queue: owned::Queue<'d, Source>,
     domain: marker::PhantomData<(fn(&'d (), D) -> (&'d (), D), ThreadBound)>,
 }
 
@@ -38,12 +38,12 @@ impl<'d, F, D, T: Copy, Source> Pool<'d, F, D, T, Source> {
     ) -> Result<Self, queue::PrepareError> {
         Ok(Self {
             slots: external::Pinned::try_new(count).map_err(queue::PrepareError::Routes)?,
-            queue: queue::Owned::try_new(count, owners).map_err(queue::PrepareError::Queue)?,
+            queue: owned::Queue::try_new(count, owners).map_err(queue::PrepareError::Queue)?,
             domain: marker::PhantomData,
         })
     }
 
-    pub fn owners(self: pin::Pin<&Self>) -> pin::Pin<&queue::Owned<'d, Source>> {
+    pub fn owners(self: pin::Pin<&Self>) -> pin::Pin<&owned::Queue<'d, Source>> {
         self.project_ref().queue
     }
 }

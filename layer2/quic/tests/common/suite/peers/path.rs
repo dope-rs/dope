@@ -1,0 +1,172 @@
+use crate::common::{
+    peer::udp,
+    recovery::Teardown,
+    retry::{BIND, ENDPOINT, Events},
+    runtime::Error,
+    suite::{
+        mux::dispatch::ReplyEvents,
+        peers::{
+            cid,
+            packet::{self, Session},
+        },
+    },
+};
+use dope::{
+    core::{
+        driver::{route::Id, schedule::clock::Deadline},
+        executor::{Build as _, session},
+    },
+    runtime::shutdown,
+};
+use dope_quic::{
+    conn::{id, life::options::Options},
+    runtime::{
+        endpoint::{Endpoint, server},
+        receive,
+    },
+};
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
+use std::{net::SocketAddr, time::Duration};
+
+pub struct Link<'d> {
+    pub handle: id::Handle<id::Driver<'d>, 0>,
+    pub deadline: Deadline<'d>,
+    pub remote: SocketAddr,
+    pub session: Session,
+}
+
+impl<'d> Link<'d> {
+    pub fn send(&mut self, socket: &Socket<'_>, frames: &[u8]) -> Result<(), Error> {
+        let packet = self.session.packet(frames).map_err(Error::Peer)?;
+        udp::send(socket, self.remote, &packet).map_err(Error::Relay)
+    }
+
+    pub fn receive<'a>(
+        &mut self,
+        socket: &Socket<'_>,
+        buffer: &'a mut [u8],
+    ) -> Result<Option<Packet<'a>>, Error> {
+        let Some(data) = udp::recv(socket, self.remote, buffer).map_err(Error::Socket)? else {
+            return Ok(None);
+        };
+        let Some(opened) = packet::receive_open(&mut self.session, data, socket, self.remote)
+            .map_err(Error::Peer)?
+        else {
+            return Ok(None);
+        };
+        let (number, wire, body) = opened.into_parts();
+        Ok(Some(Packet {
+            number: number.get(),
+            len: wire.len(),
+            cid: &wire[1..1 + self.session.local.as_slice().len()],
+            body: &wire[body],
+        }))
+    }
+
+    pub fn wait_pn(
+        &mut self,
+        app: &mut session::App<
+            '_,
+            '_,
+            'd,
+            Endpoint<'d, 0, ReplyEvents<'d>>,
+            Teardown<1>,
+            shutdown::Source,
+        >,
+        socket: &Socket<'_>,
+        numbers: &mut Vec<u64>,
+        buffer: &mut [u8],
+    ) -> Result<(), Error> {
+        while numbers.is_empty() {
+            if let Some(packet) = self.receive(socket, buffer)? {
+                numbers.push(packet.number);
+            } else {
+                cid::advance(app, self.deadline)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run(
+        options: Options,
+        test: impl for<'a, 'env, 'run> FnOnce(
+            &mut session::App<
+                'a,
+                'env,
+                'run,
+                Endpoint<'run, 0, ReplyEvents<'run>>,
+                Teardown<1>,
+                shutdown::Source,
+            >,
+            Link<'run>,
+            &Socket<'_>,
+            &Socket<'_>,
+            Vec<u64>,
+        ),
+    ) -> Result<(), Error> {
+        let (cert, mut peer) = cid::server(0x39, &options)?;
+        let initial = peer.initial().map_err(Error::Peer)?;
+        let plan = server::Plan::<0, receive::Copied>::new(BIND, cert, options, ENDPOINT)
+            .map_err(Error::Plan)?;
+        let settings = Events::settings(32, plan.as_ref()).map_err(Error::Claim)?;
+        let active = Socket::bind(BIND).map_err(Error::Socket)?;
+        let alt = Socket::bind(SocketAddr::from(([127, 0, 0, 2], 0))).map_err(Error::Socket)?;
+        active.nonblock(true);
+        alt.nonblock(true);
+        let (source, stop) = shutdown::Pair::new().map_err(Error::Shutdown)?.split();
+        let mut teardown = Teardown::new([Id::fixed::<0>()]);
+        source.run(
+            settings,
+            (),
+            (),
+            &mut teardown,
+            |(), _, core| {
+                let deadline = core
+                    .driver_ref()
+                    .clock()
+                    .now()
+                    .try_add(Duration::from_secs(2))
+                    .map_err(Error::Timer)?;
+                let endpoint = plan
+                    .bind(ReplyEvents::default(), core.driver())
+                    .map_err(Error::Bind)?;
+                let remote = endpoint.local_addr();
+                Ok(session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+                    let mut numbers =
+                        cid::handshake(app, &mut peer, &active, remote, &initial, deadline)?;
+                    let handle =
+                        cid::establish(app, &mut peer, &active, remote, deadline, &mut numbers)?;
+                    test(
+                        app,
+                        Link {
+                            handle,
+                            deadline,
+                            remote,
+                            session: peer,
+                        },
+                        &active,
+                        &alt,
+                        numbers,
+                    );
+                    stop.fire().map_err(Error::Signal)?;
+                    app.run(TIMEOUT).map(|_| ()).map_err(Error::Drive)
+                }))
+            },
+            crate::assert_session,
+        )?;
+        teardown.verify().map_err(Error::Retire)
+    }
+}
+
+pub struct Packet<'a> {
+    pub number: u64,
+    pub len: usize,
+    pub cid: &'a [u8],
+    pub body: &'a [u8],
+}
+
+pub(crate) fn token_frame(tag: u8, token: [u8; 8]) -> [u8; 9] {
+    let mut bytes = [tag; 9];
+    bytes[1..].copy_from_slice(&token);
+    bytes
+}

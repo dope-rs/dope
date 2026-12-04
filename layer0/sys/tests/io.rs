@@ -13,7 +13,7 @@ use dope_sys::io::socket::{
 use o3::buffer::bytes::scope;
 
 #[test]
-fn prefix_admission_retains_packet_borrows() {
+fn prefix_borrows() {
     let plan = PrefixPlan::fixed::<31, 0xc0, 0x14, 0x16>();
     for first in [0x40, 0x80, 0xc0] {
         let packet = [first];
@@ -26,14 +26,14 @@ fn prefix_admission_retains_packet_borrows() {
             packet[31] = first;
             let pointer = packet.as_ptr();
             let body = scope::Owner::with(packet.as_mut_slice(), |owner| {
-                let Frame::Prefixed { prefix, remaining } =
+                let Frame::Prefixed { prefix, rest } =
                     plan.try_parse(owner.view()).expect("valid prefix rejected")
                 else {
                     panic!("prefix classified as direct");
                 };
                 assert_eq!(prefix.as_ptr(), pointer);
                 assert_eq!(prefix.len(), 31);
-                owner.project(remaining)
+                owner.project(rest)
             });
             assert_eq!(body.as_ptr(), pointer.wrapping_add(31));
             assert_eq!(body, &[first]);

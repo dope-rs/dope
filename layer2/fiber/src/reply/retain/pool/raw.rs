@@ -1,10 +1,10 @@
-use std::{cell, marker};
-
-use o3::{depot, depot::arena::linked::fifo::ends};
-
-use super::state::Entry;
-use crate::reply::arena::state::{Index, Retired};
-
+use crate::reply;
+use crate::reply::retain::pool::state::Resident;
+use o3::depot;
+use o3::depot::arena::linked::fifo::ends;
+use std::cell;
+use std::marker;
+use std::mem::size_of;
 const END: u32 = u32::MAX - 1;
 const VACANT: u32 = u32::MAX;
 
@@ -19,32 +19,31 @@ impl Queue {
         self.0.is_empty()
     }
 
-    pub(super) fn push_retired(&self, states: &[Entry], retired: Retired) {
+    pub(super) fn push_retired(&self, states: &[Resident], retired: reply::raw::Retired) {
         let index = retired.index();
-        // SAFETY: the arena's registration was minted for this pool's entry tail.
+        // SAFETY: the arena's admission was minted for this pool's entry tail.
         let entry = unsafe { states.get_unchecked(index.get()) };
-        self.append(states, index, entry);
+        self.push(states, index, entry);
     }
 
-    pub(super) fn push(&self, states: &[Entry], entry: &Entry) {
-        self.append(states, entry.index(), entry);
-    }
-
-    fn append(&self, states: &[Entry], index: Index, entry: &Entry) {
+    pub(super) fn push(&self, states: &[Resident], index: reply::raw::Index, entry: &Resident) {
         let index = index.get() as u32;
         entry.next.set(u32::MAX);
         let previous = self.0.back();
         if let Some(tail) = previous {
-            unsafe { states.get_unchecked(tail as usize) }.next.set(index);
+            unsafe { states.get_unchecked(tail as usize) }
+                .next
+                .set(index);
         }
-        ends::Cell::push_back(unsafe {
-            depot::raw::Proof::new((&self.0, index, previous))
-        });
+        ends::Cell::push_back(unsafe { depot::raw::Proof::new((&self.0, index, previous)) });
     }
 
-    pub(super) fn pop<'a>(&self, states: &'a [Entry]) -> Option<(Index, &'a Entry)> {
+    pub(super) fn pop<'a>(
+        &self,
+        states: &'a [Resident],
+    ) -> Option<(reply::raw::Index, &'a Resident)> {
         let front = self.0.head()?;
-        let index: Index = unsafe { depot::raw::Compact::from_raw(front) };
+        let index: reply::raw::Index = unsafe { depot::raw::Compact::from_raw(front) };
         let entry = unsafe { states.get_unchecked(index.get()) };
         unsafe { depot::raw::EndsPop::advance(&self.0, entry.next.get()) };
         Some((index, entry))
@@ -241,12 +240,10 @@ fn push<I: depot::raw::Compact, D: Domain<I> + ?Sized>(domain: &D, index: I) {
     if let Some(previous) = previous {
         domain.link(previous.index()).append(word);
     }
-    ends::Cell::push_back(unsafe {
-        depot::raw::Proof::new((chain, word, previous))
-    });
+    ends::Cell::push_back(unsafe { depot::raw::Proof::new((chain, word, previous)) });
 }
 
-const _: [(); std::mem::size_of::<Queue>()] = [(); 2 * std::mem::size_of::<u32>()];
-const _: [(); std::mem::size_of::<Link<()>>()] = [(); std::mem::size_of::<u32>()];
-const _: [(); std::mem::size_of::<ends::Cell<Slot<()>>>()] = [(); 2 * std::mem::size_of::<u32>()];
-const _: [(); std::mem::size_of::<Round<()>>()] = [(); 4 * std::mem::size_of::<u32>()];
+const _: [(); size_of::<Queue>()] = [(); 2 * size_of::<u32>()];
+const _: [(); size_of::<Link<()>>()] = [(); size_of::<u32>()];
+const _: [(); size_of::<ends::Cell<Slot<()>>>()] = [(); 2 * size_of::<u32>()];
+const _: [(); size_of::<Round<()>>()] = [(); 4 * size_of::<u32>()];

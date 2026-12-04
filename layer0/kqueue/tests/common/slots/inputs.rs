@@ -75,7 +75,7 @@ impl From<Layout> for (Capacity, Capacity) {
 pub struct Physical(pub(super) Index);
 
 impl Physical {
-    pub fn at<const VALUE: u32>() -> Self {
+    pub(crate) fn at<const VALUE: u32>() -> Self {
         Self(Index::exact::<VALUE>())
     }
 

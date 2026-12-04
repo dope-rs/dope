@@ -1,4 +1,5 @@
-use dope_quic::security::crypto::sha256::{self, Prk};
+use dope_quic::security::crypto::sha256::{Digest as _, Prk};
+use std::array;
 
 #[test]
 fn preserves_identity_keys() {
@@ -27,8 +28,8 @@ fn preserves_identity_keys() {
 }
 
 #[test]
-fn admits_long_salt_and_full_context() {
-    let salt = std::array::from_fn::<_, 256, _>(|index| index as u8);
+fn admits_full_context() {
+    let salt = array::from_fn::<_, 256, _>(|index| index as u8);
     let root = Prk::try_extract(&salt, &[7; 32]).expect("long salt");
     let mut output = [0; 32];
     root.try_expand(&[0xa5; 80], &mut output)
@@ -46,7 +47,7 @@ fn admits_long_salt_and_full_context() {
 #[test]
 fn hashes_one_shot() {
     assert_eq!(
-        sha256::digest(b"abc"),
+        b"abc".sha256(),
         [
             0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
             0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,

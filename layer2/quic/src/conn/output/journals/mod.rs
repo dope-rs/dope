@@ -1,4 +1,5 @@
 //! Demand-backed packet recovery journals.
+use crate::conn::wire::crypto::tx::stores;
 
 pub(in crate::conn::output) use window::Window;
 
@@ -10,7 +11,7 @@ pub(in crate::conn) mod table;
 pub(in crate::conn) mod pools;
 mod window;
 
-use crate::conn::output::{Count, delivery};
+use crate::conn::output::Count;
 use crate::wire::packet::header;
 use std::{mem, num::NonZero, time};
 
@@ -31,7 +32,7 @@ pub(in crate::conn) struct Packet {
     pub(in crate::conn::output) pn: header::Number,
     pub(in crate::conn::output) sent_time: time::Instant,
     pub(in crate::conn::output) bytes_sent: NonZero<u16>,
-    pub(in crate::conn::output) crypto: Option<delivery::CryptoKey>,
+    pub(in crate::conn::output) crypto: Option<stores::Key>,
 }
 
 pub(in crate::conn::output::journals) struct Carriers {
@@ -110,7 +111,7 @@ impl Transmission {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Demand>() == 2);
+    assert!(mem::size_of::<Demand>() == 4);
     assert!(mem::size_of::<Transmission>() == 1);
     assert!(mem::size_of::<Packet>() == 40);
 };

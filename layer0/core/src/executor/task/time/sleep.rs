@@ -2,17 +2,10 @@ use std::{mem, task, time};
 
 use crate::{
     driver::schedule::clock::{self, timer},
-    executor::task as abi,
-    executor::task::context,
+    executor::task::{Fiber, context},
 };
 
 pub const MAXIMUM_DURATION: time::Duration = time::Duration::new(i64::MAX as u64 / 2, 999_999_999);
-
-impl<'d> timer::Timer<'d> {
-    pub fn sleep(&self, duration: time::Duration) -> Result<Sleep<'d>, Error> {
-        Sleep::new(*self, duration)
-    }
-}
 
 /// Sleep could not be represented or admitted to the fixed timer store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,7 +67,7 @@ impl<'d> Sleep<'d, clock::Deadline<'d>> {
     }
 }
 
-impl<'d> abi::Fiber<'d> for Sleep<'d> {
+impl<'d> Fiber<'d> for Sleep<'d> {
     type Output = ();
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<()> {
@@ -83,7 +76,7 @@ impl<'d> abi::Fiber<'d> for Sleep<'d> {
     }
 }
 
-impl<'d> abi::Fiber<'d> for Sleep<'d, clock::Deadline<'d>> {
+impl<'d> Fiber<'d> for Sleep<'d, clock::Deadline<'d>> {
     type Output = ();
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<()> {

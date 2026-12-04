@@ -1,3 +1,4 @@
+use crate::client::session::Observation as _;
 use crate::client::close::Request as _;
 
 use dope_core::driver::{
@@ -9,7 +10,7 @@ use dope_core::driver::{
 use crate::{
     app::env,
     client::{
-        app,
+        app::{self, resume::Mode},
         conn::{
             self,
             engine::{self, liveness},
@@ -32,7 +33,6 @@ pub(in crate::client::conn::engine) fn inspect<'w, 'd: 'w, ID, N, E, X>(
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
     if matches!(
@@ -45,11 +45,8 @@ pub(in crate::client::conn::engine) fn inspect<'w, 'd: 'w, ID, N, E, X>(
     let Some(active) = &slot.state.phase else {
         return;
     };
-    if !<N::Continuation as app::resume::Mode<'w, 'd, E::Wire, N, ID>>::RESUMABLE {
-        liveness.cancel(&slot.control, target, deadline::Kind::Inbound);
-        return;
-    }
-    match app.inbound(
+    match <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::Observation::inbound(
+        app,
         conn::Id::from_key(slot.key()),
         &active.conn.conn_state,
         <E::Timing as timing::Policy>::IDLE_WINDOW,

@@ -14,13 +14,16 @@ use dope::core::{
 };
 use o3::base::cell::region::Identity;
 
-use crate::client::{self, auth, build, control::Control, life::topology, protocol};
-use crate::conn::{life::options, wire::path::local::routes::Admission};
-use crate::errors;
+use crate::client::{self, auth::Auth, build, control::Control, life::topology, protocol};
+use crate::conn::{
+    life::{options, tls::clients},
+    wire::path::local::routes::Admission,
+};
 use crate::proto::datagram;
 use crate::runtime::{
     endpoint::{self, owner},
-    mux, routing,
+    mux::{self, handler::Delivery, router},
+    routing,
 };
 
 /// The dialer binds its protocol bridge and receive storage to the same endpoint.
@@ -30,7 +33,7 @@ type Endpoint<'pool, 'd, const ID: u8, P, B, A> = endpoint::Endpoint<
     client::Bridge<'d, ID, P, B>,
     <P as protocol::Protocol<'d>>::Receive,
     endpoint::Idle,
-    <A as auth::Mode>::Binding,
+    A,
     endpoint::Native<
         'd,
         ID,
@@ -48,12 +51,10 @@ pub struct Dialer<
     const ID: u8,
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    A: auth::Mode = auth::Owned,
+    A: owner::Binding<'d, ID> = clients::Authority,
     C: client::ConfigSource = options::Options,
     R: routing::PeerRoute = routing::Plain,
-> where
-    A::Binding: owner::Binding<'d, ID>,
-{
+> {
     #[pin]
     pub(in crate::client) endpoint: Endpoint<'pool, 'd, ID, P, B, A>,
     pub(in crate::client) topology: topology::Topology<A, R>,
@@ -65,8 +66,7 @@ impl<'pool, 'd, const ID: u8, P, B, A, C, R> Dialer<'pool, 'd, ID, P, B, A, C, R
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
+    A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
@@ -85,7 +85,7 @@ where
     }
 
     pub fn len(&self) -> usize {
-        self.endpoint.handler().lifecycle().len()
+        self.topology.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -93,19 +93,19 @@ where
     }
 
     pub fn smoothed_rtt(&self, slot: client::SlotId) -> Option<time::Duration> {
-        let handle = self.endpoint.handler().lifecycle().handle(slot)?;
+        let handle = self.endpoint.handler().lifecycle().endpoints.handle(slot)?;
         let (_, conn) = self.endpoint.mux.state.inspect(handle)?;
-        conn.smoothed_rtt()
+        conn.output().recovery.rtt.smoothed_rtt
     }
 
     pub fn path_stats(&self, slot: client::SlotId) -> Option<client::PathStats> {
-        let handle = self.endpoint.handler().lifecycle().handle(slot)?;
+        let handle = self.endpoint.handler().lifecycle().endpoints.handle(slot)?;
         let (_, conn) = self.endpoint.mux.state.inspect(handle)?;
         Some(client::PathStats {
-            srtt: conn.smoothed_rtt(),
-            min_rtt: conn.min_rtt(),
-            cwnd: conn.window(),
-            bytes_in_flight: conn.in_flight(),
+            srtt: conn.output().recovery.rtt.smoothed_rtt,
+            min_rtt: conn.output().recovery.rtt.min_rtt,
+            cwnd: conn.output().cc.metrics().window(),
+            bytes_in_flight: conn.output().recovery.packet_journals.flight(),
         })
     }
 
@@ -117,7 +117,7 @@ where
     /// establishment. This deliberately differs from physical mux connection
     /// count during handshakes and reconnect teardown.
     pub fn live_len(&self) -> usize {
-        self.endpoint.handler().lifecycle().live()
+        self.endpoint.handler().lifecycle().active as usize
     }
 
     /// Seals retry admission and requests closure of every retained generation
@@ -137,33 +137,24 @@ where
     /// into one new app generation after any constituent path fails.
     pub(in crate::client) fn restart_all(mut self: pin::Pin<&mut Self>, now: clock::Moment<'d>) {
         let now = now.into_raw();
-        let capacity = self.as_ref().get_ref().endpoint.handler().lifecycle().len();
-        for index in 0..capacity {
-            let handle = self
-                .as_ref()
-                .get_ref()
-                .endpoint
-                .handler()
-                .lifecycle()
-                .handle_at(index);
-            if let Some(handle) = handle {
-                let _ = self
-                    .as_mut()
-                    .project()
-                    .endpoint
-                    .project()
-                    .mux
-                    .project()
-                    .state
-                    .try_close(handle, now);
-            }
+        let mux = self.as_mut().project().endpoint.project().mux.project();
+        let mut peers = router::Set::new(mux.state, now);
+        for handle in mux
+            .handler
+            .as_ref()
+            .get_ref()
+            .lifecycle()
+            .endpoints
+            .handles()
+        {
+            let _ = peers.try_close(handle);
         }
         self.as_mut().drain_ready(now, usize::MAX);
     }
 
     /// Existing transport deadlines own capacity wakeup.
     fn next_retry(&self) -> Option<time::Instant> {
-        let retry = self.endpoint.handler().lifecycle().next_retry()?;
+        let retry = self.endpoint.handler().lifecycle().endpoints.next_retry()?;
         match self.endpoint.mux.state.admission() {
             Admission::Retained => None,
             Admission::Available | Admission::Full => Some(retry),
@@ -174,79 +165,75 @@ where
         self: pin::Pin<&mut Self>,
         scope: Identity<'_>,
         now: clock::Moment<'d>,
-    ) -> Option<bool> {
-        let retry = self.as_ref().get_ref().next_retry()?;
+    ) -> Option<bool>
+    where
+        A: Auth<'d, ID>,
+    {
+        let endpoint = &self.as_ref().get_ref().endpoint;
         let raw = now.into_raw();
-        if retry > raw {
+        let due = endpoint
+            .handler()
+            .lifecycle()
+            .endpoints
+            .next_due(endpoint.mux.state.domain().identity(), raw)?;
+        if matches!(endpoint.mux.state.admission(), Admission::Retained) {
             return None;
         }
-        let due = {
-            let endpoint = &self.as_ref().get_ref().endpoint;
-            endpoint
-                .handler()
-                .lifecycle()
-                .next_due(endpoint.mux.state.domain().identity(), raw)
-        }?;
-        enum Failure {
-            Fresh(errors::Connect),
-            Reconnect(errors::Reconnect),
-        }
-        let mut this = self.project();
-        let Some(config) = this.config.config(due.scope(scope.reborrow(), now)) else {
+        let this = self.project();
+        let Some(mut config) = this.config.config(due.scope(scope.reborrow(), now)) else {
             let bridge = this.endpoint.project().mux.handler_mut();
             bridge.life_mut().defer_due(scope.reborrow(), due, raw);
             return Some(false);
         };
-        let result = {
-            let (addr, auth, route) = this.topology.peer(due.slot.index() as usize)?;
-            let life = this
-                .endpoint
-                .as_mut()
-                .project()
-                .mux
-                .handler_mut()
-                .life_mut();
-            let again = life.take_again(&due);
-            match again {
-                Some(again) => auth
-                    .reconnect(
-                        scope.reborrow(),
-                        this.endpoint.as_mut(),
-                        config,
-                        again,
-                        route,
-                        raw,
-                    )
-                    .map_err(Failure::Reconnect),
-                None => auth
-                    .connect(
-                        scope.reborrow(),
-                        this.endpoint.as_mut(),
-                        *addr,
-                        config,
-                        route,
-                        raw,
-                    )
-                    .map_err(Failure::Fresh),
-            }
+        let (addr, auth, route) = this.topology.peer(due.slot.index() as usize)?;
+        let endpoint = this.endpoint.project();
+        config.cap_udp(endpoint.transport.packet);
+        let mux = endpoint.mux.project();
+        let mut bridge = mux.handler;
+        let again = bridge
+            .as_mut()
+            .life_mut()
+            .endpoints
+            .saved(&due)
+            .and_then(Option::take);
+        let source = auth.admission();
+        let result = match again {
+            Some(again) => mux
+                .state
+                .reconnect_in(
+                    bridge.as_mut(),
+                    scope.reborrow(),
+                    source,
+                    &mut config,
+                    again,
+                    route,
+                    raw,
+                )
+                .map_err(|failure| {
+                    let (error, again) = failure.into_parts();
+                    if let Some(again) = again
+                        && let Some(slot) = bridge.as_mut().life_mut().endpoints.saved(&due)
+                    {
+                        slot.get_or_insert(again);
+                    }
+                    error
+                }),
+            None => mux.state.route_in(
+                bridge.as_mut(),
+                scope.reborrow(),
+                *addr,
+                source,
+                &mut config,
+                route,
+                raw,
+            ),
         };
-        let mut bridge = this.endpoint.project().mux.handler_mut();
         match result {
             Ok(handle) => {
-                bridge.life_mut().bind_due(due, handle);
+                bridge.life_mut().endpoints.bind_due(due, handle);
                 Some(true)
             }
-            Err(failure) => {
-                let error = match failure {
-                    Failure::Fresh(error) => error,
-                    Failure::Reconnect(failure) => {
-                        let (error, again) = failure.into_parts();
-                        if let Some(again) = again {
-                            bridge.as_mut().life_mut().put_again(&due, again);
-                        }
-                        error
-                    }
-                };
+            Err(error) => {
                 bridge
                     .as_mut()
                     .split()
@@ -275,8 +262,7 @@ impl<'pool, 'd, const ID: u8, P, B, A, C, R> executor::raw::Layout<'d>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
+    A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
@@ -290,8 +276,7 @@ unsafe impl<'pool, 'd, const ID: u8, P, B, A, C, R> executor::raw::App<'d>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
+    A: Auth<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
     Endpoint<'pool, 'd, ID, P, B, A>:
@@ -380,9 +365,8 @@ where
         let core = owner.get_ref();
         let bridge = core.endpoint.handler();
         if bridge.lifecycle().has_events()
-            || ((P::DATAGRAMS == protocol::Datagrams::Pull
-                || P::STREAMS == protocol::Streams::Pull)
-                && !core.endpoint.mux.state.table.entries.state()[mux::APPLICATION_QUEUE]
+            || ((P::DATAGRAMS == Delivery::Pull || P::STREAMS == Delivery::Pull)
+                && !core.endpoint.mux.state.table.registry.entries.state()[mux::APPLICATION_QUEUE]
                     .is_empty())
         {
             return ControlFlow::Break(());
@@ -412,13 +396,12 @@ where
 
 // SAFETY: the control contains exactly one exclusive pinned borrow of this
 // installed owner. Its auth parameter retains the same TLS lifetime.
-unsafe impl<'pool, 'd, const ID: u8, P, B, A, C, R> control::Control<'d>
+unsafe impl<'pool, 'd, const ID: u8, P, B, A, C, R> control::raw::Project<'d>
     for Dialer<'pool, 'd, ID, P, B, A, C, R>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
+    A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
     Self: executor::raw::App<'d>,

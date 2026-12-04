@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use crate::{
     config,
     lookup::error,
@@ -6,7 +8,7 @@ use crate::{
     wire::cookies,
 };
 
-pub(in crate::storage::queries::tx) struct Cookies {
+pub(in crate::storage::queries) struct Cookies {
     generation: Epoch,
     retired: Epoch,
     values: [Option<Pair>; config::MAX_SERVERS],
@@ -70,19 +72,19 @@ impl Cookies {
         Some(&server.get(&self.values).as_ref()?.server)
     }
 
-    pub(in crate::storage::queries::tx) fn cache(
+    pub(in crate::storage::queries) fn cache(
         &mut self,
         cookie: Cookie,
         server: index::Server,
         value: cookies::Server,
-    ) -> bool {
+    ) -> ControlFlow<()> {
         if cookie.generation <= self.retired {
-            return false;
+            return ControlFlow::Break(());
         }
         *server.get_mut(&mut self.values) = Some(Pair {
             cookie,
             server: value,
         });
-        true
+        ControlFlow::Continue(())
     }
 }

@@ -1,3 +1,4 @@
+use crate::security::crypto::error;
 use std::marker;
 
 use o3::base::marker::ThreadBound;
@@ -23,11 +24,11 @@ pub(crate) struct Packet<O> {
 impl<O> Cipher<O> {
     pub(in crate::security::crypto) fn try_new(
         keys: quic::DirectionalKeys,
-    ) -> Result<Self, crypto::Dimensions> {
+    ) -> Result<Self, error::Dimensions> {
         let sample = keys.header.sample_len();
         let tag = keys.packet.tag_len();
         if sample != header::SAMPLE_LEN || tag != packet::TAG_LEN {
-            return Err(crypto::Dimensions { sample, tag });
+            return Err(error::Dimensions { sample, tag });
         }
         Ok(Self {
             packet: Packet::new(keys.packet, ThreadBound::NEW),
@@ -48,10 +49,10 @@ impl<O> Packet<O> {
     pub(in crate::security::crypto) fn try_next(
         &self,
         packet: Box<dyn quic::PacketKey>,
-    ) -> Result<Self, crypto::Dimensions> {
+    ) -> Result<Self, error::Dimensions> {
         let tag = packet.tag_len();
         if tag != packet::TAG_LEN {
-            return Err(crypto::Dimensions {
+            return Err(error::Dimensions {
                 sample: header::SAMPLE_LEN,
                 tag,
             });
@@ -75,10 +76,10 @@ impl Cipher<op::Seal> {
         sample: &[u8; header::SAMPLE_LEN],
         first: &mut u8,
         number: &mut [u8],
-    ) -> Result<(), crypto::Error> {
+    ) -> Result<(), error::Error> {
         self.header
             .encrypt_in_place(sample, first, number)
-            .map_err(crypto::Error::HeaderEncrypt)
+            .map_err(error::Error::HeaderEncrypt)
     }
 
     pub(in crate::security::crypto) fn seal(
@@ -86,15 +87,15 @@ impl Cipher<op::Seal> {
         number: Number,
         header: &[u8],
         body: &mut [u8],
-    ) -> Result<[u8; packet::TAG_LEN], crypto::Error> {
+    ) -> Result<[u8; packet::TAG_LEN], error::Error> {
         let tag = self
             .packet
             .packet
             .encrypt_in_place(number.get(), header, body)
-            .map_err(crypto::Error::Encrypt)?;
+            .map_err(error::Error::Encrypt)?;
         tag.as_ref()
             .try_into()
-            .map_err(|_| crypto::Error::TagDimensions {
+            .map_err(|_| error::Error::TagDimensions {
                 actual: tag.as_ref().len(),
                 required: packet::TAG_LEN,
             })
@@ -108,10 +109,10 @@ impl Cipher<op::Open> {
         sample: &[u8; header::SAMPLE_LEN],
         first: &mut u8,
         number: &mut [u8; header::SAMPLE_OFFSET],
-    ) -> Result<(), crypto::Error> {
+    ) -> Result<(), error::Error> {
         self.header
             .decrypt_in_place(sample, first, number)
-            .map_err(crypto::Error::HeaderDecrypt)
+            .map_err(error::Error::HeaderDecrypt)
     }
 }
 

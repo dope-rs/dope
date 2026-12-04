@@ -1,30 +1,37 @@
 use crate::{conn, proto::datagram::Size, proto::param};
-use conn::{machine::storage, stream};
-use storage::capacity;
+use conn::stream;
 
-pub mod builder;
+pub mod capacity;
 mod dgram;
-mod journals;
 mod path;
 mod security;
 mod streams;
 
-use dgram::Dgram;
-pub(in crate::conn) use dgram::{Capacity, Datagrams};
-use journals::Journals;
-use path::Path;
+use capacity::Capacities;
+use dgram::Datagrams;
+pub use dgram::Dgram;
+pub use path::Path;
 pub(in crate::conn) use path::{Flow, Identity, Transport};
-use security::Security;
-use streams::Streams;
+pub use security::Security;
+pub use streams::Streams;
 pub(in crate::conn) use streams::{Limits, Parts};
 
-/// Protocol-ready connection options produced by one checked builder.
+#[derive(Default)]
+pub struct Config {
+    pub path: Path,
+    pub dgrams: Dgram,
+    pub streams: Streams,
+    pub journals: Capacities,
+    pub security: Security,
+}
+
+/// Protocol-ready connection options produced by checked configuration.
 pub struct Options {
     pub(in crate::conn) transport: Transport,
     pub(in crate::conn) datagrams: Datagrams,
     pub(in crate::conn) streams: Limits,
-    pub(in crate::conn) journals: capacity::Capacities,
-    pub(crate) security: Security,
+    pub journals: Capacities,
+    pub security: Security,
 }
 
 impl Default for Options {
@@ -49,40 +56,56 @@ impl Default for Options {
                     Err(_) => panic!("streams"),
                 }
             },
-            journals: capacity::Capacities::default(),
+            journals: Capacities::default(),
             security: Security::default(),
         }
     }
 }
 
-impl Options {
-    pub fn builder() -> builder::Builder {
-        builder::Builder {
-            path: Path::default(),
-            dgrams: Dgram::default(),
-            streams: Streams::default(),
-            journals: Journals::default(),
-            security: Security::default(),
-        }
-    }
-
-    pub fn into_builder(self) -> builder::Builder {
-        let Self {
+impl From<Options> for Config {
+    fn from(options: Options) -> Self {
+        let Options {
             transport: path,
             datagrams: dgrams,
             streams,
             journals,
             security,
-        } = self;
-        builder::Builder {
+        } = options;
+        Self {
             path: path.into_draft(),
             dgrams: dgrams.into_draft(),
             streams: streams.into_draft(),
-            journals: Journals::from(journals),
+            journals,
             security,
         }
     }
+}
 
+impl TryFrom<Config> for Options {
+    type Error = Invalid;
+
+    fn try_from(config: Config) -> Result<Self, Invalid> {
+        let Config {
+            path,
+            dgrams,
+            streams,
+            journals,
+            security,
+        } = config;
+        let (path, peer) = path.try_prove()?;
+        let dgrams = dgrams.try_prove()?;
+        let streams = streams.try_prove(peer)?;
+        Ok(Self {
+            transport: path,
+            datagrams: dgrams,
+            streams,
+            journals,
+            security,
+        })
+    }
+}
+
+impl Options {
     pub const fn params(&self) -> &param::Set {
         self.transport.params()
     }
@@ -115,11 +138,122 @@ impl Options {
 }
 
 impl TryFrom<param::Set> for Options {
-    type Error = builder::Invalid;
+    type Error = Invalid;
 
     fn try_from(params: param::Set) -> Result<Self, Self::Error> {
-        Self::builder()
-            .params(params)
-            .try_build()
+        let mut config = Config::default();
+        config.path.params = params;
+        Self::try_from(config)
     }
+}
+
+/// Exact reason connection options could not be promoted.
+#[derive(Debug)]
+pub enum Invalid {
+    PacketJournal {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    CryptoJournal {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    ControlJournal {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    StreamJournal {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    Pmtu {
+        actual: u64,
+        minimum: u64,
+        maximum: u64,
+    },
+    PendingDatagrams {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    IncomingDatagrams {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    StreamEvents {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    ReceiveSegments {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    SendBytes {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    SendResident {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    SendSegments {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    LocalBidi {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    LocalUni {
+        actual: usize,
+        minimum: usize,
+        maximum: usize,
+    },
+    InitialData {
+        actual: u64,
+        minimum: u64,
+        maximum: u64,
+    },
+    LocalBidiData {
+        actual: u64,
+        minimum: u64,
+        maximum: u64,
+    },
+    RemoteBidiData {
+        actual: u64,
+        minimum: u64,
+        maximum: u64,
+    },
+    StreamUniData {
+        actual: u64,
+        minimum: u64,
+        maximum: u64,
+    },
+    PeerBidi {
+        actual: u64,
+        minimum: u64,
+        maximum: u64,
+    },
+    PeerUni {
+        actual: u64,
+        minimum: u64,
+        maximum: u64,
+    },
+    ConnectionIds {
+        actual: u64,
+        minimum: u64,
+        maximum: u64,
+    },
+    Reconnect,
 }

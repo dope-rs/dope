@@ -1,9 +1,10 @@
+use dope_core::driver::settings::Config;
 pub mod common;
 
 use common::{
     contract::reclaim::Canceled,
     driver::{CancelQueue, FullQueue, SocketQueue},
-    rt,
+    rt::profile,
     wake::Seen,
 };
 use dope_core::{
@@ -37,7 +38,8 @@ use {
 #[test]
 fn full_queue_retries_once() {
     for wait in [false, true] {
-        let config = rt::quic::<64, 2048>().with_queues(settings::QueueLayout::fixed::<8, 16>());
+        let config = Config::for_profile::<profile::Datagram<64, 2048>>()
+            .with_queues(settings::QueueLayout::fixed::<8, 16>());
         let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
         ().run(
             config,
@@ -173,7 +175,8 @@ fn full_queue_retries_once() {
 
 #[test]
 fn cancel_retries_once() {
-    let config = rt::quic::<64, 2048>().with_queues(settings::QueueLayout::fixed::<8, 8>());
+    let config = Config::for_profile::<profile::Datagram<64, 2048>>()
+        .with_queues(settings::QueueLayout::fixed::<8, 8>());
     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
     ().run(
         config,
@@ -283,7 +286,7 @@ fn socket_retries_once() {
     let buffer = option::Buffer::try_from(4096_usize).expect("buffer size");
     let options = option::Set::new(Some(buffer), None, None, None, None, None, None);
     for connect in [false, true] {
-        let config = rt::quic::<64, 2048>()
+        let config = Config::for_profile::<profile::Datagram<64, 2048>>()
             .with_queues(settings::QueueLayout::fixed::<8, 8>())
             .with_files(settings::FileSlots::fixed::<0, 32>());
         let mut reports = Reports::new(

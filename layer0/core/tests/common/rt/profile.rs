@@ -36,3 +36,13 @@ pub struct Batched;
 impl settings::Profile for Batched {
     const QUEUES: settings::QueueLayout = settings::QueueLayout::fixed::<64, 128>();
 }
+
+pub struct Datagram<const SLOTS: u16, const BYTES: u32>;
+
+impl<const SLOTS: u16, const BYTES: u32> settings::Profile for Datagram<SLOTS, BYTES> {
+    const QUEUES: settings::QueueLayout = settings::QueueLayout::fixed::<256, 1024>();
+    const FILES: settings::FileSlots = settings::FileSlots::fixed::<0, 16>();
+    const RECEIVE: settings::Receive = settings::Datagram::fixed::<SLOTS, BYTES>().receive();
+    const RESIDENT_DOMAINS: settings::Domain = settings::Domain::fixed::<2>();
+    const COMPLETION_PROGRESS: settings::Progress = settings::Progress::Prompt;
+}

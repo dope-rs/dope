@@ -2,7 +2,7 @@ use std::{mem, ops};
 
 use o3::alloc::{self, VecExt as _};
 
-use crate::conn::stream::resident::slot::store::recv::map::scope;
+use crate::conn::stream::resident::slot::store::recv::map;
 use crate::conn::wire::ingress::frames::record;
 use crate::wire::ranges::{self, inserts};
 
@@ -17,7 +17,7 @@ pub(in crate::conn) struct Buffers {
     pub(in crate::conn) segments: Vec<ops::Range<u64>>,
     pub(in crate::conn) parts: Vec<inserts::Part>,
     pub(in crate::conn) crypto: record::Scratch,
-    pub(in crate::conn) streams: scope::Storage,
+    pub(in crate::conn) streams: map::Storage,
 }
 
 impl Scratch {
@@ -28,7 +28,7 @@ impl Scratch {
                 segments: Vec::try_new(ranges::MAX)?,
                 parts: Vec::try_new(ranges::MAX)?,
                 crypto: record::Scratch::try_new()?,
-                streams: scope::Storage::try_new()?,
+                streams: map::Storage::try_new()?,
             },
         })
     }
@@ -40,5 +40,5 @@ const _: () = assert!(
             + std::mem::size_of::<Vec<ops::Range<u64>>>()
             + std::mem::size_of::<Vec<inserts::Part>>()
             + std::mem::size_of::<record::Scratch>()
-            + std::mem::size_of::<scope::Storage>()
+            + std::mem::size_of::<map::Storage>()
 );

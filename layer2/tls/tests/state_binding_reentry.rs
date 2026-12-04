@@ -1,3 +1,4 @@
+use rustls::ServerConnection;
 pub mod common;
 
 use std::sync::Arc;
@@ -8,8 +9,8 @@ use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
 use dope::net::{BindingError, Resource};
 use dope_test::alloc::Tracker;
 use dope_tls::{
-    config::raw::Identity,
-    tls::{Tls, endpoint, roles},
+    config::keys::Identity,
+    tls::{Tls, endpoint},
 };
 
 #[global_allocator]
@@ -23,7 +24,6 @@ fn rejects_reentry() {
             .server()
             .expect("server configuration"),
     );
-    // First pool allocation and waiter allocation.
     for after in [0, 2] {
         let sessions = endpoint::Sessions::try_new(1).expect("one session slot");
         CONTEXT.with_borrow_mut(|owner| {
@@ -37,7 +37,7 @@ fn rejects_reentry() {
             let observed = CONTEXT.with_borrow(|owner| {
                 let owner = owner.as_ref().expect("binding context");
                 let (outer, inner) = Reentrant::on_alloc(after, || {
-                    Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
+                    Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
                         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
                         endpoint::Config::from(owner.config.clone()).bind(&owner.sessions),
                     )

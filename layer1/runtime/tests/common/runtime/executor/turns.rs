@@ -1,80 +1,147 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
-use std::{cell::Cell, ops::ControlFlow, rc::Rc, task::Poll, thread, time::Instant};
+use std::{cell::Cell, marker, ops::ControlFlow, pin, rc::Rc, task::Poll, thread, time::Instant};
 
 use dope_core::driver::{
-    self,
-    route::{Erased, KeyTag, kind},
+    life,
+    route::{self, KeyTag, kind},
     schedule::{self, ready::Slot},
+    settings,
 };
-use dope_core::executor::root;
+use dope_core::executor::{self, root};
 use dope_runtime::shutdown;
 
-use crate::common::scenario::dispatch;
-
-pub struct Cascade {
+pub struct Cascade<'d> {
+    pub ready: Slot<'d, KeyTag<254>>,
     pub polls: Rc<Cell<Option<usize>>>,
     pub first: Rc<Cell<Option<usize>>>,
     pub stop: usize,
 }
 
-impl<'d> dispatch::Hooks<'d, Slot<'d, KeyTag<254>>> for Cascade {
-    type Park = dispatch::On;
+impl<'d> executor::raw::Layout<'d> for Cascade<'d> {
+    type Scope = marker::PhantomData<KeyTag<254>>;
+    type ParkPlan = ();
+}
 
-    const WAKE: bool = true;
+/// SAFETY: the exact ready owner and its admitted route stay in this pinned application.
+unsafe impl<'d> executor::raw::App<'d> for Cascade<'d> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<254>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
 
-    fn activate(
-        &mut self,
-        ready: &mut Slot<'d, KeyTag<254>>,
-        _: Erased<'d, kind::Any>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Local<'d>,
-    ) {
-        let polls = self.polls.get().and_then(|polls| polls.checked_add(1));
-        self.polls.set(polls);
-        if polls.is_some_and(|polls| polls < self.stop) {
-            ready.activate();
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        _: route::Erased<'d, kind::Any>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
+    where
+        'd: 'driver + 'turn,
+    {
+        let this = app.get_mut();
+        let polls = this.polls.get().and_then(|polls| polls.checked_add(1));
+        this.polls.set(polls);
+        if polls.is_some_and(|polls| polls < this.stop) {
+            this.ready.activate();
+        }
+        ControlFlow::Break(())
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        if app.first.get().is_none() {
+            app.first.set(app.polls.get());
         }
     }
 }
 
-impl<'d> dispatch::Park<'d, Slot<'d, KeyTag<254>>> for Cascade {
-    fn pre_park(&mut self, _: &mut Slot<'d, KeyTag<254>>, _: schedule::Turn<'_, 'd>) {
-        if self.first.get().is_none() {
-            self.first.set(self.polls.get());
-        }
-    }
-}
-
-pub struct Clock {
+pub struct Clock<'d> {
+    pub ready: Slot<'d, KeyTag<254>>,
     pub stable: Rc<Cell<Option<bool>>>,
 }
 
-impl<'d> dispatch::Hooks<'d, Slot<'d, KeyTag<254>>> for Clock {
-    type Park = dispatch::Off;
+impl<'d> executor::raw::Layout<'d> for Clock<'d> {
+    type Scope = marker::PhantomData<KeyTag<254>>;
+    type ParkPlan = ();
+}
 
-    const WAKE: bool = true;
+/// SAFETY: the admitted ready route stays owned until this application is retired.
+unsafe impl<'d> executor::raw::App<'d> for Clock<'d> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<254>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
 
-    fn activate(
-        &mut self,
-        _: &mut Slot<'d, KeyTag<254>>,
-        _: Erased<'d, kind::Any>,
-        _: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let start = driver.driver_ref().clock().now();
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        _: route::Erased<'d, kind::Any>,
+        _: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
+    where
+        'd: 'driver + 'turn,
+    {
+        let driver = driver.context().driver_ref();
+        let start = driver.clock().now();
         let tick = Instant::now();
         let advanced = (0..1_000).any(|_| {
             thread::yield_now();
             Instant::now() != tick
         });
-        self.stable
-            .set(Some(advanced && start == driver.driver_ref().clock().now()));
+        app.stable
+            .set(Some(advanced && start == driver.clock().now()));
+        ControlFlow::Break(())
     }
 }
 
-pub struct Storm {
+pub struct Storm<'d> {
+    pub ready: Box<[Slot<'d, KeyTag<254>>]>,
     pub polls: Rc<Cell<Option<usize>>>,
     pub first: Rc<Cell<Option<usize>>>,
+}
+
+impl<'d> executor::raw::Layout<'d> for Storm<'d> {
+    type Scope = marker::PhantomData<KeyTag<254>>;
+    type ParkPlan = ();
+}
+
+/// SAFETY: all ready slots belong to this exact admitted route and pinned owner.
+unsafe impl<'d> executor::raw::App<'d> for Storm<'d> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<254>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        _: route::Erased<'d, kind::Any>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
+    where
+        'd: 'driver + 'turn,
+    {
+        app.polls
+            .set(app.polls.get().and_then(|polls| polls.checked_add(1)));
+        ControlFlow::Break(())
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        if app.first.get().is_none() {
+            app.first.set(app.polls.get());
+        }
+    }
 }
 
 pub struct Deferred<'a> {
@@ -107,82 +174,81 @@ pub struct Fallback<F, T> {
     pub second: T,
 }
 
-impl<'d> dispatch::Hooks<'d, ()> for Deferred<'_> {
-    type Park = dispatch::Off;
+impl<'d> executor::raw::Layout<'d> for Deferred<'_> {
+    type Scope = marker::PhantomData<KeyTag<1>>;
+    type ParkPlan = ();
+}
 
-    fn dispatch<'event, S: driver::route::Selection>(
-        &mut self,
-        _: &mut (),
-        event: Dispatch<'event, 'd, S>,
-    ) -> ControlFlow<Dispatch<'event, 'd, S>> {
-        *self.calls = self.calls.and_then(|calls| calls.checked_add(1));
-        if *self.calls == Some(1) {
+/// SAFETY: this receiver returns the original event until its admitted owner consumes it.
+unsafe impl<'d> executor::raw::App<'d> for Deferred<'_> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<1>>();
+
+    fn dispatch<'event>(
+        app: pin::Pin<&mut Self>,
+        event: Dispatch<'event, 'd, Self::Scope>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        let this = app.get_mut();
+        *this.calls = this.calls.and_then(|calls| calls.checked_add(1));
+        if *this.calls == Some(1) {
             ControlFlow::Break(event)
         } else {
-            if let Some(trigger) = self.shutdown.take() {
-                *self.fired = Some(trigger.fire());
+            if let Some(trigger) = this.shutdown.take() {
+                *this.fired = Some(trigger.fire());
             }
             ControlFlow::Continue(())
         }
     }
 }
 
-impl<'d> dispatch::Hooks<'d, Box<[Slot<'d, KeyTag<254>>]>> for Storm {
-    type Park = dispatch::On;
-
-    const WAKE: bool = true;
-
-    fn activate(
-        &mut self,
-        _: &mut Box<[Slot<'d, KeyTag<254>>]>,
-        _: Erased<'d, kind::Any>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.polls
-            .set(self.polls.get().and_then(|polls| polls.checked_add(1)));
-    }
-}
-
-impl<'d> dispatch::Park<'d, Box<[Slot<'d, KeyTag<254>>]>> for Storm {
-    fn pre_park(&mut self, _: &mut Box<[Slot<'d, KeyTag<254>>]>, _: schedule::Turn<'_, 'd>) {
-        if self.first.get().is_none() {
-            self.first.set(self.polls.get());
-        }
-    }
-}
-
-pub struct Saturate<'a> {
+pub struct Saturate<'a, 'd> {
+    pub ready: Slot<'d, KeyTag<254>>,
     pub activated: &'a Cell<Option<usize>>,
     pub parked: &'a Cell<Option<usize>>,
 }
 
-impl<'d> dispatch::Hooks<'d, Slot<'d, KeyTag<254>>> for Saturate<'_> {
-    type Park = dispatch::On;
-    const WAKE: bool = true;
-
-    fn activate(
-        &mut self,
-        ready: &mut Slot<'d, KeyTag<254>>,
-        _: Erased<'d, kind::Any>,
-        turn: schedule::Turn<'_, 'd>,
-        _: &mut driver::Local<'d>,
-    ) {
-        if self.parked.get().is_none() {
-            if self.activated.get().is_none() {
-                self.activated.set(Some(turn.app().remaining()));
-            }
-            while turn.app().permit().is_some() {}
-            ready.activate();
-        }
-    }
+impl<'d> executor::raw::Layout<'d> for Saturate<'_, 'd> {
+    type Scope = marker::PhantomData<KeyTag<254>>;
+    type ParkPlan = ();
 }
 
-impl<'d> dispatch::Park<'d, Slot<'d, KeyTag<254>>> for Saturate<'_> {
-    fn pre_park(&mut self, _: &mut Slot<'d, KeyTag<254>>, turn: schedule::Turn<'_, 'd>) {
-        if self.parked.get().is_none() {
+/// SAFETY: the retained ready slot and both turn admissions belong to this exact root.
+unsafe impl<'d> executor::raw::App<'d> for Saturate<'_, 'd> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<254>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        _: route::Erased<'d, kind::Any>,
+        turn: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()>
+    where
+        'd: 'driver + 'turn,
+    {
+        if app.parked.get().is_none() {
+            if app.activated.get().is_none() {
+                app.activated.set(Some(turn.app().remaining()));
+            }
+            while turn.app().permit().is_some() {}
+            app.ready.activate();
+        }
+        ControlFlow::Break(())
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        turn: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        if app.parked.get().is_none() {
             let work = turn.app();
-            self.parked.set(work.permit().map(|_| work.remaining()));
+            app.parked.set(work.permit().map(|_| work.remaining()));
         }
     }
 }

@@ -1,7 +1,4 @@
-use dope::core::driver::life::{
-    creation::Attempt,
-    domain,
-};
+use dope::core::driver::life::{creation::Attempt, domain};
 use dope_test::scope::Run;
 pub mod common;
 
@@ -111,7 +108,7 @@ fn parts_preserve_ipv6() {
 }
 
 #[test]
-fn unbracketed_ipv6_is_rejected() {
+fn rejects_unbracketed_ipv6() {
     for input in ["::1", "::2", "2001:db8::1:443", "api.example:443:53"] {
         assert_eq!(
             Target::parse(input),
@@ -304,13 +301,13 @@ fn literal_uses_clock() {
     ));
     let target = Target::try_from(address).expect("literal target must construct");
 
-    let generation =
+    let driver =
         ().try_build(&mut create, settings::Config::for_profile::<Throughput>())
             .ok()
             .expect("DNS test executor must construct");
     let mut teardown = domain::Teardown::default();
     let result = executor::try_enter(
-        generation,
+        driver,
         &mut teardown,
         storage,
         Run::new(|storage, mut session| {
@@ -359,9 +356,9 @@ fn literal_uses_clock() {
 }
 
 #[test]
-fn clock_failure_stops_refresh() {
+fn stops_on_clock_failure() {
     use dope::manifold::service::discover::{self, Action, PollAt as _, RefreshAt as _};
-    use dope_dns::lookup::error::{Failure, Kind};
+    use dope_dns::lookup::error::{Error, Kind};
 
     let mut refresh = fixture::configure(config::Servers::empty(), 2).refresh;
     refresh.minimum = time::Duration::MAX;
@@ -369,20 +366,21 @@ fn clock_failure_stops_refresh() {
     let storage = literal::Plan::new(refresh).expect("literal storage refresh must validate");
     let target = Target::try_new("::1", 443).expect("literal target must construct");
     let mut create = Attempt::new();
-    let generation =
+    let driver =
         ().try_build(&mut create, settings::Config::for_profile::<Throughput>())
             .ok()
             .expect("DNS test executor must construct");
     let mut teardown = domain::Teardown::default();
     let result = executor::try_enter(
-        generation,
+        driver,
         &mut teardown,
         storage,
         Run::new(|storage, mut session| {
             let now = session.driver().driver_ref().clock().now();
             let range = now
                 .try_add(time::Duration::MAX)
-                .expect_err("refresh exceeds the clock range");
+                .err()
+                .expect("refresh exceeds the clock range");
             let mut lookup = storage
                 .pinned()
                 .get_ref()
@@ -399,7 +397,7 @@ fn clock_failure_stops_refresh() {
             let terminal = error.terminal().expect("terminal DNS failure");
             assert!(matches!(
                 terminal,
-                Failure::Query { kind: Kind::Clock(source), .. } if source == range
+                Error::Query { kind: Kind::Clock(source), .. } if source == range
             ));
             assert_eq!(terminal.times(), error.times());
             lookup.refresh_at(now, discover::Reason::Startup);
@@ -414,7 +412,7 @@ fn clock_failure_stops_refresh() {
 }
 
 #[test]
-fn query_deadline_failure_stops_refresh() {
+fn stops_on_query_deadline() {
     use dope::runtime::executor::session::Completion;
     let servers = config::Servers::try_new([fixture::SERVER]).expect("DNS server");
     let mut config = fixture::configure(servers, 1);
@@ -424,10 +422,10 @@ fn query_deadline_failure_stops_refresh() {
         fixture::try_prepare::<2, 1, 4>(config, &mut received).expect("DNS resources");
     let mut finish = Completion::new();
     let mut attempt = Attempt::new();
-    let generation = ().try_build(&mut attempt, layout).ok().expect("DNS driver");
+    let driver = ().try_build(&mut attempt, layout).ok().expect("DNS driver");
     let mut teardown = domain::Teardown::default();
     executor::try_enter(
-        generation,
+        driver,
         &mut teardown,
         storage,
         Run::new(|storage, mut session| {
@@ -448,7 +446,8 @@ fn query_deadline_failure_stops_refresh() {
             let now = session.driver().driver_ref().clock().now();
             let range = now
                 .try_add(Positive::try_new(time::Duration::MAX).expect("positive total"))
-                .expect_err("query exceeds the clock range");
+                .err()
+                .expect("query exceeds the clock range");
             session
                 .with_quiesce(&mut finish, resolver, TIMEOUT, |mut app| {
                     let target = Target::parse("api.example:443").expect("named target");

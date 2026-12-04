@@ -31,7 +31,7 @@ impl<'d> State<'d> {
         let root = endpoint.key();
         let task = ready::Task::new(parent.key(), root, local.raw());
         let staged = arena.entries.slots.task(held, task);
-        let child = ready::Topology::get(&arena.entries.slots, root).attach(staged);
+        let child = ready::Root::get(&arena.entries.slots, root).attach(staged);
         Self { parent, child }
     }
 

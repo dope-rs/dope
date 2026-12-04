@@ -1,26 +1,22 @@
-use dope::core::driver::route::{Identity, KeyTag};
+use crate::core::driver::route::table::conn::Capacity;
+use crate::core::driver::settings;
+use crate::core::driver::settings::claim::Claim;
+use crate::core::driver::settings::claim::Needs;
+use crate::core::driver::settings::demands;
+use crate::core::driver::settings::errors;
+use crate::core::driver::storage;
+use crate::manifold::app::creation;
+use crate::net::port;
+use crate::net::port::table::Table;
+use crate::net::read;
+use crate::net::server;
+use crate::wait;
+use dope::core::driver::route::Identity;
+use dope::core::driver::route::KeyTag;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
-use o3::{alloc, depot::queue::indexed::fifo::store};
-
-use crate::{
-    core::driver::{
-        route::table::conn::Capacity,
-        settings::{
-            self,
-            claim::{Claim, Needs},
-            demands, errors,
-        },
-        storage,
-    },
-    manifold::app::creation,
-    net::{
-        port::{self, table::Table},
-        read, server,
-    },
-    wait,
-};
-
+use o3::alloc;
+use o3::depot::queue::indexed::fifo::store;
 pub struct Plan<W: wire::Spec, ID: Identity = KeyTag<0>> {
     layout: port::Plan,
     domain: domain::Owner<W, ID>,

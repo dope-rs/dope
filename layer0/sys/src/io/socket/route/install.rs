@@ -9,6 +9,6 @@ pub struct Error {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
-    ProgramAttach,
-    FilterAttach,
+    Program,
+    Filter,
 }

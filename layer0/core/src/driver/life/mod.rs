@@ -6,22 +6,19 @@ use std::{marker, mem, pin, time};
 
 use dope_sys::table::{self, Slots as _, reclaim::Queue as _};
 use dope_sys::{
-    engine::{self, Pending as _, register},
+    engine::{self, Pending as _, admit, register},
     kernel::Fatal,
 };
 use finish::Finish;
 use native::drain;
-use o3::base::{
-    cell::{brand, region},
-    marker::ThreadBound,
-};
+use o3::base::cell::{brand, region};
 
 use crate::{
-    Engine, Reported,
+    Backend, Engine, Reported,
     driver::{
         self, Local, Native,
         result::poll,
-        retained::flight::{self, cancel},
+        retained::flight,
         route::{self, lease::Registry},
         schedule::{clock, state},
         storage::{self, resident},
@@ -44,9 +41,6 @@ pub mod native;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Busy;
 
-/// Owner-bound primitives for generated installation roots.
-pub mod raw;
-
 /// Generation-owned source and the policy responsible for its transitions.
 pub struct Lifecycle<'d, Report> {
     pub(crate) local: Local<'d>,
@@ -65,7 +59,10 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
     }
 
     /// Reports one exact cancellation rejection to this scope's mandatory observer.
-    pub fn rejected(&mut self, failure: &cancel::Failure) {
+    pub fn rejected(
+        &mut self,
+        failure: &<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>,
+    ) {
         self.report.report(failure.into());
     }
 
@@ -185,12 +182,6 @@ where
     }
 }
 
-struct Key<'app, 'd: 'app, D> {
-    anchor: raw::Anchor<'app>,
-    driver: marker::PhantomData<*mut &'d ()>,
-    owner: marker::PhantomData<*mut D>,
-}
-
 /// Owns one native generation and every authority lent while it is running.
 pub struct Core<'env: 'd, 'd, Q, Report> {
     pub(crate) lifecycle: Lifecycle<'d, Report>,
@@ -214,12 +205,7 @@ impl<'env: 'd, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q,
         let (token, driver, schedule) = self.split();
         schedule.sample(start);
         let stored = backing.pin();
-        let key: Key<'app, 'd, D> = Key {
-            anchor: raw::Anchor::new(),
-            driver: marker::PhantomData,
-            owner: marker::PhantomData,
-        };
-        let mut install = Install::new(key, driver.driver_ref());
+        let mut install = Install::new(backing, driver.driver_ref());
         D::install(
             lending::raw::Project::exclusive(token.pin_mut(stored).project().app),
             install.reborrow(),
@@ -233,6 +219,7 @@ impl<'env: 'd, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q,
 
     /// # Safety
     /// Resume only the exact stopped head and plan returned by child native finish.
+    /// Transfer final destruction of that head; its enclosing owner must not drop it again.
     pub(crate) unsafe fn resume<'app, D, S>(
         &'app mut self,
         backing: pin::Pin<&'app executor::raw::Backing<'d, D, S>>,
@@ -243,19 +230,13 @@ impl<'env: 'd, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q,
         S: lending::raw::Project<App = D>,
     {
         let stored = backing.pin();
-        let driver = self.driver_ref();
-        let key: Key<'app, 'd, D> = Key {
-            anchor: raw::Anchor::new(),
-            driver: marker::PhantomData,
-            owner: marker::PhantomData,
-        };
         // SAFETY: child native finish ended the loans of this exact stopped parent.
         unsafe {
             D::released(lending::raw::Project::exclusive(
                 self.token.pin_mut(stored).project().app,
             ))
         };
-        let install = Install::new(key, driver);
+        let install = Install::new(backing, self.driver_ref());
         session::App {
             core: self,
             stored,
@@ -325,7 +306,7 @@ impl<'env: 'd, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q,
         self.lifecycle.finish::<false, true>();
     }
 
-    pub(crate) fn finish<'app, H, T>(
+    pub(crate) fn finish<'app, H, T, C: Copy>(
         app: session::App<
             'app,
             'env,
@@ -336,7 +317,8 @@ impl<'env: 'd, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q,
             impl lending::raw::Project<App = H::Joined<T>>,
         >,
         forced: bool,
-    ) -> (H::Retired, Option<dope_sys::Errno>)
+        source: C,
+    ) -> (H::Retired, H::Time<C>, Option<dope_sys::Errno>)
     where
         'd: 'app,
         H: lending::raw::Head<'d>,
@@ -352,17 +334,18 @@ impl<'env: 'd, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q,
             let mut finish = Finish::new(&mut core.lifecycle, forced);
             let mut stored = core.token.pin_mut(stored).project();
             // SAFETY: the sole stopped App consumed its root and Install after native suspension.
-            let output = unsafe {
-                H::retire::<T>(
+            let (head, source) = unsafe {
+                H::retire::<T, C>(
                     lending::raw::Project::exclusive(stored.app.as_mut()),
                     install,
                     &mut finish,
                     stored.park,
+                    source,
                 )
             };
             // SAFETY: final traversal ended every loan into this exact backing.
             unsafe { lending::raw::Project::release(stored.app) };
-            (output, finish.disarm_error())
+            (head, source, finish.disarm_error())
         };
         core.lifecycle.finish::<false, true>();
         result
@@ -470,15 +453,21 @@ impl<'env, Q, Report: event::Report<Event = Reported>> Root<'_, 'env, Q, Report>
 /// Proof that nested resources are installed beneath their pinned owner.
 #[must_use]
 pub struct Install<'a, 'd> {
-    owner: marker::PhantomData<(&'a mut raw::Anchor<'a>, ThreadBound)>,
+    owner: marker::PhantomData<&'a mut &'a ()>,
     _driver: driver::Invariant<'d>,
 }
 
 impl<'a, 'd> Install<'a, 'd> {
-    /// Binds installation to `root` and its driver generation.
-    pub fn new<T: raw::Root<'a>>(root: T, driver: driver::Reference<'d>) -> Self {
+    fn new<D, S>(
+        _: pin::Pin<&'a executor::raw::Backing<'d, D, S>>,
+        driver: driver::Reference<'d>,
+    ) -> Self
+    where
+        D: executor::raw::Layout<'d>,
+        S: lending::raw::Project<App = D>,
+    {
         Self {
-            owner: root.anchor().owner(),
+            owner: marker::PhantomData,
             _driver: driver.brand,
         }
     }
@@ -495,9 +484,3 @@ const _: () = {
     assert!(mem::size_of::<Install<'static, 'static>>() == 0);
     assert!(mem::align_of::<Install<'static, 'static>>() == 1);
 };
-
-unsafe impl<'app, 'd: 'app, D> raw::Root<'app> for Key<'app, 'd, D> {
-    fn anchor(self) -> raw::Anchor<'app> {
-        self.anchor
-    }
-}

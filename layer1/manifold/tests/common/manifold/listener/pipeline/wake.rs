@@ -1,30 +1,44 @@
-use o3::buffer::storage;
-use o3::buffer::write::Sink as _;
-use std::{cell::Cell, convert, pin::Pin, rc::Rc};
-
-use dope_core::{
-    driver::{self, route},
-    io::transfer,
-    driver::Seed,
-};
-use dope_manifold::network::conn::egress;
-use dope_manifold::network::wire::Identity;
-use dope_manifold::{
-    app::{receive, receive::Outcome},
-    network::listener::{
-        conn::{self, write},
-        handler::{Application, failures},
+use std::net::IpAddr;
+use {
+    crate::common::manifold::listener::coupled::QUEUED_BODY,
+    dope_core::{
+        driver::{self, Seed, route},
+        io::transfer,
     },
+    dope_manifold::{
+        app::receive::{self, Outcome},
+        network::{
+            conn::egress::{self, exec, reserve::error::Full},
+            listener::{
+                conn::{
+                    self,
+                    write::{self, body, error},
+                },
+                handler::{Application, events, failures},
+            },
+            wire::Identity,
+        },
+    },
+    dope_net::link::egress::{WireError, load},
+    dope_test::{
+        alloc::Tracker,
+        harness::{observe::VecCellExt as _, signals::Gate},
+    },
+    o3::{
+        buffer::{
+            bytes::TryRetain,
+            resident::{self, bound},
+            segments, storage,
+            write::Sink as _,
+        },
+        mem::slot,
+    },
+    std::{cell::Cell, convert, mem::MaybeUninit, pin::Pin, rc::Rc},
 };
-use dope_test::harness::observe::VecCellExt as _;
-use dope_test::{alloc::Tracker, harness::signals::Gate};
-use o3::buffer::{bytes::TryRetain, resident, resident::bound, segments};
-
-use crate::common::manifold::listener::coupled::QUEUED_BODY;
 
 pub enum Event {
     Chunk(usize),
-    Write(Option<u8>, Result<(), write::error::Admission>),
+    Write(Option<u8>, Result<(), error::Admission>),
 }
 
 pub struct Wake {
@@ -48,7 +62,7 @@ impl Wake {
             Identity,
             storage::Shared<resident::State<'d>>,
             (),
-            egress::exec::Fallible,
+            exec::Fallible,
         >,
         driver: &mut driver::Local<'d>,
     ) {
@@ -56,8 +70,8 @@ impl Wake {
             let commits = self.commits.clone();
             let mut callback = None;
             let result = if self.changed.replace(false) {
-                let mut place = std::mem::MaybeUninit::uninit();
-                let value = o3::mem::slot::raw::Vacant::new(&mut place)
+                let mut place = MaybeUninit::uninit();
+                let value = slot::raw::Vacant::new(&mut place)
                     .insert((egress::NonEmpty::from_array(b"C"), ()));
                 match conn.try_send(value, driver) {
                     Ok(()) => {
@@ -68,26 +82,20 @@ impl Wake {
                         Ok(())
                     }
                     Err(rejected) => match rejected.into_parts().1 {
-                        write::body::Error::Deferred(cause) => {
-                            Err(write::error::Admission::Deferred(cause))
-                        }
-                        write::body::Error::Closed => Err(write::error::Admission::Closed),
-                        write::body::Error::Rejected(cause) => {
-                            Err(write::error::Admission::Rejected(cause))
-                        }
-                        write::body::Error::Unavailable(cause) => {
-                            Err(write::error::Admission::Rejected(write::Reject::Geometry(
-                                egress::reserve::error::Full::Reserve(cause),
-                            )))
-                        }
+                        body::Error::Deferred(cause) => Err(error::Admission::Deferred(cause)),
+                        body::Error::Closed => Err(error::Admission::Closed),
+                        body::Error::Rejected(cause) => Err(error::Admission::Rejected(cause)),
+                        body::Error::Unavailable(cause) => Err(error::Admission::Rejected(
+                            egress::Reject::Geometry(Full::Reserve(cause)),
+                        )),
                     },
                 }
             } else {
-                let mut output_slot = std::mem::MaybeUninit::uninit();
-                match write::raw::Output::try_prefix(conn, driver, &mut output_slot) {
+                let mut slot = MaybeUninit::uninit();
+                match write::raw::Output::try_prefix(conn, driver, &mut slot) {
                     Ok(mut output) => {
                         let mut prefix = output.get_mut().header();
-                        prefix.write_byte(b'A' + *state).unwrap();
+                        assert!(prefix.write_byte(b'A' + *state).is_ok());
                         *state += 1;
                         commits.set(commits.get() + 1);
                         write::raw::Output::finish(output, write::End::Open);
@@ -97,7 +105,7 @@ impl Wake {
                 }
             };
             let ready = matches!(&result, Ok(()));
-            if matches!(&result, Err(write::error::Admission::Deferred(_))) {
+            if matches!(&result, Err(error::Admission::Deferred(_))) {
                 self.defers.set(self.defers.get() + 1);
                 self.changed.set(true);
             } else if !ready {
@@ -117,38 +125,34 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake {
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
-    type EgressMode = egress::exec::Fallible;
+    type EgressMode = exec::Fallible;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(0)
-    }
-
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        state: &mut u8,
-        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Self::EgressMode>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let this = self.get_mut();
-        this.wakes.set(this.wakes.get() + 1);
-        this.drain(state, &mut conn, driver);
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut u8, _: conn::Id<'d, ID>) {
-        self.get_mut().gate.hit();
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Self::EgressMode>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Self::EgressMode,
+        >,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -162,6 +166,39 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake {
     }
 }
 
+impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Wake {
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut u8,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Fallible,
+        >,
+        driver: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Activate = reason {
+            let this = self.get_mut();
+            this.wakes.set(this.wakes.get() + 1);
+            this.drain(state, &mut conn, driver);
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Wake {
+    fn closing(self: Pin<&mut Self>, _: &mut u8, end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            self.get_mut().gate.hit();
+        }
+    }
+}
+
 pub struct Zero {
     pub(crate) gate: Gate,
     pub(crate) attempts: Rc<Cell<Vec<ZeroEvent>>>,
@@ -172,13 +209,13 @@ pub enum ZeroEvent {
         input: usize,
         before: usize,
         capacity: Option<usize>,
-        result: Result<u8, write::error::Admission>,
+        result: Result<u8, error::Admission>,
         allocations: (usize, usize),
         remaining: usize,
         pending: egress::Pending,
     },
     Sent {
-        result: Result<(), write::error::Admission>,
+        result: Result<(), error::Admission>,
         allocations: (usize, usize),
         remaining: usize,
     },
@@ -189,21 +226,19 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = segments::raw::Data<'d>;
     type EgressTag = ();
-    type EgressMode = egress::exec::Guaranteed<bound::AtMost<0>>;
+    type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(())
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
-        self.get_mut().gate.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -219,39 +254,34 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
         let before = conn.work().remaining();
         for extra in [0, 1] {
             let mut source = None;
-            let mut remaining = transfer::MAX_BYTES + extra;
-            while remaining != 0 {
-                let len = remaining.min(QUEUED_BODY.len());
+            let mut left = transfer::MAX_BYTES + extra;
+            while left != 0 {
+                let len = left.min(QUEUED_BODY.len());
                 if let Some(segment) =
-                    segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(&QUEUED_BODY[..len]))
+                    segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
+                        &QUEUED_BODY[..len],
+                    ))
                 {
-                    segments::raw::Data::try_extend(&mut source, segment)
-                        .map_err(|error| error.into_parts().1)
-                        .expect("body segment");
+                    assert!(segments::raw::Data::try_extend(&mut source, segment).is_ok());
                 }
-                remaining -= len;
+                left -= len;
             }
             assert!(match source {
                 Some(source) => {
-                    let mut output_slot = std::mem::MaybeUninit::uninit();
-                    let mut output = write::raw::Output::try_new(&mut conn, driver, &mut output_slot)
-                        .expect("output admission");
-                    output
-                        .get_mut()
-                        .header()
-                        .write_byte(b'X')
-                        .expect("prefix capacity");
-                    let cause = write::raw::Output::try_publish(
-                        write::raw::Output::stage(output, source),
-                        (),
-                        write::End::Open,
-                    )
-                    .expect_err("oversized publication");
-                    matches!((extra, cause),
-                        (0, write::body::Failure::Mismatch(write::error::Cause::Wire(dope_net::link::egress::WireError::Total(cause))))
-                        | (1, write::body::Failure::Mismatch(write::error::Cause::Payload(dope_net::link::egress::load::Error::Transfer(cause))))
-                        if cause.actual() == transfer::MAX_BYTES + 1
-                    )
+                    let mut slot = MaybeUninit::uninit();
+                    match write::raw::Output::try_new(&mut conn, driver, &mut slot) {
+                        Ok(mut output) => {
+                            assert!(output.get_mut().header().write_byte(b'X').is_ok());
+                            matches!((extra, write::raw::Output::try_publish(
+                                write::raw::Output::stage(output, source), (), write::End::Open,
+                            )),
+                                (0, Err(egress::Failure::Mismatch(egress::Cause::Wire(WireError::Total(cause)))))
+                                | (1, Err(egress::Failure::Mismatch(egress::Cause::Payload(load::Error::Transfer(cause)))))
+                                if cause.actual() == transfer::MAX_BYTES + 1
+                            )
+                        }
+                        Err(_) => false,
+                    }
                 }
                 None => false,
             });
@@ -260,8 +290,8 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
         }
         let mut capacity = None;
         let measure = Tracker::begin();
-        let mut output_slot = std::mem::MaybeUninit::uninit();
-        let zero = match write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot) {
+        let mut slot = MaybeUninit::uninit();
+        let zero = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
             Ok(mut output) => {
                 capacity = Some(output.get_mut().header().remaining());
                 write::raw::Output::finish(output, write::End::Open);
@@ -280,10 +310,10 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
             pending: conn.pending(),
         };
         let measure = Tracker::begin();
-        let mut output_slot = std::mem::MaybeUninit::uninit();
-        let sent = match write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot) {
+        let mut slot = MaybeUninit::uninit();
+        let sent = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
             Ok(mut output) => {
-                output.get_mut().header().write_byte(b'Z').unwrap();
+                assert!(output.get_mut().header().write_byte(b'Z').is_ok());
                 write::raw::Output::finish(output, write::End::Close);
                 Ok(())
             }
@@ -299,5 +329,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
         attempts.extend([zero, sent]);
         self.attempts.set(attempts);
         Outcome::Continue
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Zero {
+    fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            self.get_mut().gate.hit();
+        }
     }
 }

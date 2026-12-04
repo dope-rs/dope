@@ -79,7 +79,7 @@ impl<L: memory::raw::Receive> Close for Pending<L> {
 }
 
 impl<L: memory::raw::Receive> Cleanup<L> {
-    pub(in crate::reactor) fn region(current: mappings::Cleanup) -> Self {
+    pub(in crate::reactor) fn region(current: <mappings::Region as Close>::State) -> Self {
         let (current, cause) = current.into_parts();
         Self(Rejected::new(
             Pending {

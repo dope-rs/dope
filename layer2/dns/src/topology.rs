@@ -162,10 +162,13 @@ impl<
 > settings::Resource for Plan<DatagramTag, StreamTag, OUTBOUND, LANES, ADDRESSES, R>
 {
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        let needs =
-            needs.include(self.datagram.claim().receive(
-                settings::Datagram::fixed::<2, { frames::EDNS_PAYLOAD as u32 }>().into(),
-            ))?;
+        let needs = needs.include(
+            self.datagram.claim().receive(
+                settings::Datagram::fixed::<2, { frames::EDNS_PAYLOAD as u32 }>()
+                    .receive()
+                    .into(),
+            ),
+        )?;
         settings::Resource::include_in(&self.stream, needs)
     }
 }

@@ -1,22 +1,20 @@
-use std::{marker::PhantomData, mem};
+use std::{marker::PhantomData, mem, ops::ControlFlow};
 
-use crate::{client::attempt, service::discover};
-use discover::Access as _;
-use dope_core::driver::schedule::clock;
+use crate::service::discover;
+use dope_core::driver::{route::Identity, schedule::clock};
 use o3::base::cell::region;
 use o3::{
     depot,
-    depot::{
-        capacity,
-        queue::round::set,
-    },
+    depot::{capacity, queue::round::set},
 };
+use sync::State as _;
 
 use crate::{
+    client::attempt::Connection,
     service,
     service::{
         health,
-        pool::{Member, MemberKey, Target},
+        pool::{Member, MemberKey, Target, dials},
         sync,
     },
 };
@@ -30,14 +28,6 @@ pub(super) enum Update {
     Missing,
 }
 
-/// One member resolution for a pending dial's target.
-pub(super) enum Peer<R> {
-    Ready { target: Target, output: R },
-    Missing,
-    Disabled,
-    Exhausted,
-}
-
 pub(super) enum Selection<'a, 'd, A> {
     Ready { target: Target, addr: &'a A },
     Idle,
@@ -45,7 +35,7 @@ pub(super) enum Selection<'a, 'd, A> {
     Exhausted,
 }
 
-const _: [(); mem::size_of::<Selection<'static, 'static, ()>>()] = [(); 32];
+const _: [(); mem::size_of::<Selection<'_, '_, ()>>()] = [(); 32];
 const _: [(); mem::size_of::<Update>()] = [(); 1];
 
 mod entries;
@@ -62,9 +52,9 @@ type Unlinked<'a, I, A> = set::Occupied<'a, Record<I, A>, Member, set::Idle>;
 /// Owns canonical health, scheduled eligibility, and retry membership through every transition.
 pub(super) struct Set<'d, I, A, R: sync::Policy> {
     revision: service::Revision,
-    records: Records<I, A>,
-    queue: queues::Queue<'d>,
-    desired: u32,
+    pub(in crate::service::pool) records: Records<I, A>,
+    pub(in crate::service::pool) queue: queues::Queue<'d>,
+    pub(in crate::service::pool) desired: u32,
     policy: PhantomData<R>,
 }
 
@@ -144,8 +134,8 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         &mut self,
         source: &D,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> bool {
-        let mut withdrawn = false;
+    ) -> ControlFlow<()> {
+        let mut changed = false;
         for entry in self.records.entries() {
             if let set::Entry::Occupied(mut entry) = entry {
                 let Some(previous) = entry.get().health.demand else {
@@ -155,14 +145,18 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
                     source.is_eligible(&entry.get().id, token),
                     source.is_retained(&entry.get().id, token),
                 );
-                withdrawn |= previous.is_retained() && !next.is_retained();
+                changed |= previous.is_retained() && !next.is_retained();
                 entry.get_mut().health.demand = Some(next);
             }
         }
-        withdrawn
+        if changed {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     }
 
-    pub(in crate::service::pool) fn cancel_ineligible<F: discover::Eligibility<'d, I>>(
+    pub(in crate::service::pool) fn reconcile<F: discover::Eligibility<'d, I>>(
         &mut self,
         target: Target,
         feedback: &F,
@@ -182,27 +176,29 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         })
     }
 
-    fn recover<'record, F: discover::Eligibility<'d, I>>(
+    pub(in crate::service::pool) fn recover<
+        'record,
+        ID: Identity,
+        F: discover::Eligibility<'d, I>,
+    >(
         records: &'record mut Records<I, A>,
         queue: &mut queues::Queue<'d>,
-        target: Target,
+        connect: dials::Connect<'_, 'd, ID>,
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> Peer<&'record I> {
+    ) -> Connection<&'record I> {
+        let target = connect.target();
         let member = target.member;
-        let Ok(entry) =
-            set::Set::try_entry(unsafe { depot::raw::Proof::new((records, member.0)) })
+        let Ok(entry) = set::Set::try_entry(unsafe { depot::raw::Proof::new((records, member.0)) })
         else {
-            return Peer::Missing;
+            return Connection::Retired;
         };
         if !feedback.is_retained(&entry.get().id, token) {
-            return Peer::Disabled;
+            return Connection::Disabled;
         }
         if !entry.get().is_desired() {
-            return Peer::Ready {
-                target,
-                output: &entry.into_mut().id,
-            };
+            connect.commit(target);
+            return Connection::Applied(&entry.into_mut().id);
         }
         let record = match entry.state() {
             set::State::Ready(mut entry) => {
@@ -211,24 +207,22 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
                     && let Err(self::Exhausted) = entry.get_mut().health.try_ready(Ready::Healthy)
                 {
                     entry.remove();
-                    return Peer::Exhausted;
+                    return Connection::Exhausted;
                 }
                 entry.into_mut()
             }
             set::State::Idle(mut entry) => {
-                if let Idle::Exhausted = queue.release_retry(&mut entry) {
-                    return Peer::Exhausted;
+                if let Idle::Exhausted = queue.release(&mut entry) {
+                    return Connection::Exhausted;
                 }
                 match Record::try_resume(entry, Ready::Healthy) {
                     Ok(record) => record,
-                    Err(self::Exhausted) => return Peer::Exhausted,
+                    Err(self::Exhausted) => return Connection::Exhausted,
                 }
             }
         };
-        Peer::Ready {
-            target: record.health.target(member),
-            output: &record.id,
-        }
+        connect.commit(record.health.target(member));
+        Connection::Applied(&record.id)
     }
 
     /// Releases only this generation's unfinished probe without asserting peer health.
@@ -249,7 +243,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         mut entry: Occupied<'a, I, A>,
         queue: &mut queues::Queue<'d>,
     ) -> Option<Occupied<'a, I, A>> {
-        if R::AUTHORITATIVE {
+        if <R::State>::AUTHORITATIVE {
             return Some(entry);
         }
         entry.get_mut().health.owners -= 1;
@@ -299,7 +293,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> Selection<'_, 'd, A> {
-        if let Err(Exhausted) = self.try_promote(now) {
+        if let Err(self::Exhausted) = self.try_promote(now) {
             return Selection::Exhausted;
         }
         let mut left = self.desired;
@@ -326,7 +320,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
                     record
                 }
             };
-            if !R::AUTHORITATIVE {
+            if !<R::State>::AUTHORITATIVE {
                 record.health.owners += 1;
             }
             return Selection::Ready {
@@ -347,7 +341,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
             };
             if entry.get().is_desired() && !current.contains(&Some(MemberKey(entry.key()))) {
                 let mut entry = self.queue.remove(entry);
-                if !R::AUTHORITATIVE && entry.get().health.owners != 0 {
+                if !<R::State>::AUTHORITATIVE && entry.get().health.owners != 0 {
                     entry.get_mut().health.demand = None;
                 } else {
                     entry.discard();
@@ -385,7 +379,7 @@ impl<'d, I: Eq, A, R: sync::Policy> Set<'d, I, A, R> {
         let (keys, retained) = entries::try_apply(
             &mut self.records,
             snapshot,
-            !R::AUTHORITATIVE,
+            !<R::State>::AUTHORITATIVE,
             &mut self.queue,
         )?;
         self.prune(&keys);
@@ -396,58 +390,5 @@ impl<'d, I: Eq, A, R: sync::Policy> Set<'d, I, A, R> {
             retained,
             retired: prior - retained,
         })
-    }
-}
-
-impl<'d, ID: dope_core::driver::route::Identity, T, R, I, const N: usize, F>
-    service::Pool<'d, ID, T, R, I, N, F>
-where
-    T: dope_net::Transport,
-    R: sync::Policy,
-    I: Eq,
-    F: discover::Driver<'d>,
-{
-    pub(in crate::service::pool) fn attached(
-        &mut self,
-        key: attempt::Id<'d, ID>,
-        token: &region::Token<region::Identity<'d, 1>>,
-    ) -> attempt::Connection<&I>
-    where
-        F::Feedback: discover::Eligibility<'d, I>,
-    {
-        let service::Pool {
-            membership,
-            dials,
-            feedback,
-            ..
-        } = self;
-        let Some(connect) = dials.connection(key) else {
-            return attempt::Connection::Stale;
-        };
-        let Set {
-            records,
-            queue,
-            desired,
-            ..
-        } = membership;
-        let output = match Set::<I, T::Addr, R>::recover(
-            records,
-            queue,
-            connect.target(),
-            feedback,
-            token,
-        ) {
-            Peer::Ready { target, output } => {
-                connect.commit(target);
-                output
-            }
-            Peer::Missing => return attempt::Connection::Retired,
-            Peer::Disabled => return attempt::Connection::Disabled,
-            Peer::Exhausted => return attempt::Connection::Exhausted,
-        };
-        let present =
-            feedback.is_enabled() && (*desired != 0 || (!R::AUTHORITATIVE && dials.is_deferred()));
-        dials.refresh(present);
-        attempt::Connection::Applied(output)
     }
 }

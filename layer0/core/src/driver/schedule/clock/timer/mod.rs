@@ -8,6 +8,7 @@ use crate::{
         clock,
         ready::{wake, wake::resident::slot},
     },
+    executor::task::time::sleep,
 };
 
 pub mod heap;
@@ -30,6 +31,10 @@ pub struct Timer<'d> {
 impl<'d> Timer<'d> {
     pub(in crate::driver) const fn new(driver: driver::Reference<'d>) -> Self {
         Self { driver }
+    }
+
+    pub fn sleep(&self, duration: time::Duration) -> Result<sleep::Sleep<'d>, sleep::Error> {
+        sleep::Sleep::new(*self, duration)
     }
 
     pub fn earliest(self) -> Option<clock::Deadline<'d>> {
@@ -66,31 +71,6 @@ pub struct Alarm<'d, const STARTED: bool = false> {
     lease: Lease<Access<'d>, lease::Open>,
 }
 
-impl<'d> Command<'_, 'd> {
-    fn due(
-        &mut self,
-        now: time::Instant,
-    ) -> Option<heap::Minimum<'_, 'd, time::Instant, slot::Slot, Tag>> {
-        let minimum = self.minimum()?;
-        (*minimum.priority() <= now).then_some(minimum)
-    }
-
-    fn arm_alarm(
-        &mut self,
-        slot: &heap::Lease<'d, Tag>,
-        due: time::Instant,
-        wake: &wake::Waker<'d>,
-    ) {
-        self.resident(slot).set(*wake.key());
-        self.set(slot, due);
-    }
-
-    fn clear_alarm(&mut self, slot: &heap::Lease<'d, Tag>) {
-        self.clear(slot);
-        self.resident(slot).clear();
-    }
-}
-
 impl<'d> Timer<'d> {
     pub(in crate::driver) fn expire(self, ledger: &quota::Ledger<Tag>) {
         let now = self.driver.clock().now().into_raw();
@@ -104,11 +84,11 @@ impl<'d> Timer<'d> {
             loop {
                 take.commit();
                 minimum.fire().resident().wake_once(self.driver);
-                let Some(next_take) = budget.take() else {
+                let Some(permit) = budget.take() else {
                     break;
                 };
                 let Some(next) = cmd.due(now) else { break };
-                take = next_take;
+                take = permit;
                 minimum = next;
             }
         });
@@ -170,7 +150,7 @@ impl<'d> Alarm<'d> {
         self.poll_with(now, target, || Some(now.clamp_add(delay).into_raw()))
     }
 
-    pub fn pending_after(
+    pub fn pending_in(
         self,
         delay: &time::Duration,
         now: clock::Moment<'d>,

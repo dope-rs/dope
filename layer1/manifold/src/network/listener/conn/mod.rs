@@ -1,4 +1,7 @@
 use crate::app::receive;
+use crate::network::conn::egress::credit::Access as _;
+use crate::network::listener::conn::deadline::Kind;
+use std::ops::ControlFlow;
 use std::{
     mem::{MaybeUninit, align_of, size_of},
     task,
@@ -37,19 +40,20 @@ use crate::network::{
         Queue,
         runtime::accept,
         writer::{
-            deadline::Schedule,
             flow,
             memory::{
                 self,
                 direct::{Direct, Progress, advance_send},
             },
+            state,
+            timers::Schedule,
         },
     },
     wire::{self, receive::discard},
 };
 
 pub mod write;
-use write::{body, direct};
+use write::body;
 pub mod deadline;
 
 pub enum Failure {
@@ -59,7 +63,7 @@ pub enum Failure {
     Receive(dope_core::Errno),
     Application(receive::Failure),
     Park(event::ParkError),
-    Write(body::Failure),
+    Write(egress::Failure),
     Timeout(deadline::Kind),
     Deadline(deadline::Error),
 }
@@ -112,8 +116,6 @@ impl<ID: Identity> identity::Identity for Id<'_, ID> {
         self.0.lane()
     }
 }
-
-pub(in crate::network::listener) mod state;
 
 pub(in crate::network::listener) struct State<'d, ID: Identity, C> {
     pub(in crate::network::listener) conn: C,
@@ -199,7 +201,7 @@ pub struct Ctx<
     M: exec::Mode,
 > {
     pub(in crate::network::listener) source: &'a mut types::Control<'w, 'd, ID, W>,
-    pub(in crate::network::listener) state: &'a mut state::Control<'d, B, K>,
+    pub(in crate::network::listener) state: &'a mut Control<'d, B, K>,
     pub(in crate::network::listener) schedule: Option<&'a mut Schedule<'d, ID>>,
     pub(in crate::network::listener) writes: &'a mut memory::Arena<'d, ID, B, K>,
     pub(in crate::network::listener) slots: &'a flight::raw::Slots<'d, ID>,
@@ -268,7 +270,7 @@ where
             .schedule
             .as_deref_mut()
             .ok_or(deadline::Error::Sealed)?;
-        schedule.try_ensure(self.source, now)
+        schedule.try_ensure(self.source.key(), now, None)
     }
 
     pub fn try_arm(&mut self, at: clock::Deadline<'d>) -> Result<(), deadline::Error> {
@@ -276,12 +278,12 @@ where
             .schedule
             .as_deref_mut()
             .ok_or(deadline::Error::Sealed)?;
-        schedule.try_arm(self.source, at)
+        schedule.try_arm(self.source.key(), at)
     }
 
     pub fn cancel(&mut self) {
         if let Some(schedule) = self.schedule.as_deref_mut() {
-            schedule.cancel_app(self.source);
+            schedule.roots.cancel(self.source.key(), Kind::Application);
         }
     }
 
@@ -324,10 +326,9 @@ where
         let target = self.source.io().wake_target();
         let physical = pool::Physical::bind(self.source.key());
         let queued = self.queue.pending();
-        let progress = match body::claim_direct::<ID, W, B, K, M>(
+        let progress = match self.writes.try_claim::<W, M>(
             self.source,
             &self.state.send,
-            self.writes,
             self.queue,
             queued,
             physical,
@@ -348,7 +349,7 @@ where
                     body: Some(geometry.wire()),
                     progress: Progress::new(geometry.wire()),
                 });
-                schedule.ensure_send(self.source, now);
+                schedule.ensure_send(self.source.key(), now);
                 advance_send(
                     self.source,
                     &mut self.state.send,
@@ -362,23 +363,23 @@ where
                 let amount = credit::Amount::new(Entries::new(1), geometry.resident());
                 if !credit::Lane::new(self.queue).account().fits(amount) {
                     let cause = match direct {
-                        direct::Deferred::Absent => {
-                            self.writes.cancel_header(physical, target);
+                        memory::Deferred::Absent => {
+                            let _ = self.writes.headers.cancel(physical, target);
                             None
                         }
-                        direct::Deferred::Busy => self
-                            .writes
-                            .cancel_wait(physical, target)
-                            .then_some(write::Deferred::OrderedDrain),
-                        direct::Deferred::Capacity => Some(write::Deferred::Capacity),
+                        memory::Deferred::Busy => match self.writes.cancel_wait(physical, target) {
+                            ControlFlow::Continue(()) => Some(write::Deferred::OrderedDrain),
+                            ControlFlow::Break(()) => None,
+                        },
+                        memory::Deferred::Capacity => Some(write::Deferred::Capacity),
                     };
                     credit::Lane::new(self.queue).cancel(driver.region_token());
                     let cause = match cause {
                         Some(cause) => {
-                            schedule.ensure_send(self.source, now);
+                            schedule.ensure_send(self.source.key(), now);
                             Error::Deferred(cause)
                         }
-                        None => Error::Rejected(write::Reject::Geometry(Full::Reserve(
+                        None => Error::Rejected(egress::Reject::Geometry(Full::Reserve(
                             exact::Failure::Lane {
                                 lane: self.queue.lane,
                                 geometry,
@@ -387,7 +388,7 @@ where
                     };
                     return Err(Rejected::new(value, cause));
                 }
-                self.writes.cancel_wait(physical, target);
+                let _ = self.writes.cancel_wait(physical, target);
                 let token = driver.region_token();
                 match self.queue.pool.credit.mode.poll(
                     token,
@@ -396,7 +397,7 @@ where
                     target,
                 ) {
                     task::Poll::Pending => {
-                        schedule.ensure_send(self.source, now);
+                        schedule.ensure_send(self.source.key(), now);
                         return Err(Rejected::new(
                             value,
                             Error::Deferred(write::Deferred::Capacity),
@@ -414,7 +415,8 @@ where
                     task::Poll::Ready(Ok(())) => {}
                 }
                 let Some(index) = self.queue.pool.store.take_one(token) else {
-                    credit::Lane::new(self.queue).refund(token, amount);
+                    let lane = credit::Lane::new(self.queue);
+                    credit::Ready::refund(token, lane, lane.account(), amount);
                     return Err(Rejected::new(
                         value,
                         Error::Unavailable(exact::Failure::Storage {
@@ -469,4 +471,29 @@ const _: () = {
     type Stored<'d> = State<'d, KeyTag<0>, ()>;
     let fields = size_of::<()>() + size_of::<Option<accept::Admission<'_, KeyTag<0>>>>();
     assert!(size_of::<Stored<'_>>() == fields.next_multiple_of(align_of::<Stored<'_>>()));
+};
+
+pub(crate) struct Control<'d, B: data::raw::Payload<'d>, K: Copy> {
+    pub(in crate::network::listener) send: state::Send<'d, B, K>,
+    pub(in crate::network::listener) failure: Option<Failure>,
+}
+
+impl<'d, B: data::raw::Payload<'d>, K: Copy> Default for Control<'d, B, K> {
+    fn default() -> Self {
+        Self {
+            send: state::Send::new(None),
+            failure: None,
+        }
+    }
+}
+
+impl<'d, B: data::raw::Payload<'d>, K: Copy> Control<'d, B, K> {
+    pub(in crate::network::listener) fn fail(&mut self, failure: Failure) {
+        self.failure.get_or_insert(failure);
+    }
+}
+
+const _: () = {
+    assert!(size_of::<receive::Failure>() == 6 * size_of::<usize>());
+    assert!(size_of::<Option<Failure>>() == size_of::<receive::Failure>());
 };

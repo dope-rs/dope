@@ -181,7 +181,6 @@ impl<'d> Notifier<'d> {
         }
     }
 
-    #[inline]
     pub fn try_register<'target, 'poll>(
         &'target self,
         waiter: Pin<&Waiter<'target, 'd>>,
@@ -197,10 +196,9 @@ impl<'d> Notifier<'d> {
 
     /// Wakes at most one waiter within the application's work budget.
     pub fn flush(&self, work: app::Work<'_, 'd>) {
-        let remaining = self.remaining.get();
-        if remaining != 0 && self.queue.wake_one(work) == WakeStatus::Complete {
-            self.remaining
-                .set((remaining - 1).min(self.queue.len().get()));
+        let left = self.remaining.get();
+        if left != 0 && self.queue.wake_one(work) == WakeStatus::Complete {
+            self.remaining.set((left - 1).min(self.queue.len().get()));
         }
     }
 

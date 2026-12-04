@@ -11,7 +11,7 @@ use crate::wire::{
     ranges::{self, inserts},
     varint,
 };
-use map::ready;
+use frame::body;
 
 /// Metadata commit proof keeping driver-owned ranges within their dispatch turn.
 /// Segments remain sorted gaps strictly beyond `next` between operations.
@@ -29,7 +29,7 @@ pub(crate) struct Added {
 pub(crate) enum Piece<'body, B: stream::Recv> {
     Ready {
         part: inserts::Part,
-        bytes: <B::Ready as ready::raw::Queue<B>>::Input<'body>,
+        bytes: <B::Ready as map::raw::Queue<B>>::Input<'body>,
     },
     Gap {
         part: inserts::Part,
@@ -46,7 +46,7 @@ impl<'body, B: stream::Recv> Piece<'body, B> {
         Ok(match place {
             Placement::Ready => Self::Ready {
                 part,
-                bytes: <B::Ready as ready::raw::Queue<B>>::try_prepare(payload)?,
+                bytes: <B::Ready as map::raw::Queue<B>>::try_prepare(payload)?,
             },
             Placement::Gap => Self::Gap {
                 part,
@@ -167,7 +167,7 @@ impl<'body, B: stream::Recv> Prepared<'body, B> {
         self.pieces()
             .iter()
             .filter(|piece| {
-                <B::Ready as ready::raw::Queue<B>>::SEGMENTED || matches!(piece, Piece::Gap { .. })
+                <B::Ready as map::raw::Queue<B>>::SEGMENTED || matches!(piece, Piece::Gap { .. })
             })
             .count()
     }
@@ -253,14 +253,14 @@ impl Record {
         match place {
             Placement::Ready => {
                 for part in parts {
-                    out.write_slice(frame::body::part(body, data, part.range())?)?;
+                    out.write_slice(body::part(body, data, part.range())?)?;
                 }
                 *next = extent.end();
                 Plan::drain(next, segments);
             }
             Placement::Gap => {
                 for part in parts {
-                    out.write_slice(frame::body::part(body, data, part.range())?)?;
+                    out.write_slice(body::part(body, data, part.range())?)?;
                     Plan::try_gap(segments, *part)
                         .map_err(|error| detail::Copying::Range(limit(error)))?;
                 }

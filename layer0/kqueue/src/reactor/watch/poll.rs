@@ -4,8 +4,10 @@ use std::{
     ptr, time,
 };
 
+use o3::mem::quota;
+
 use dope_sys::{
-    Budget, Errno,
+    Errno,
     io::{
         reactor,
         reactor::ready::{self, delivery::Event as _},
@@ -104,13 +106,13 @@ where
         }
     }
 
-    fn wait<'a>(
+    fn wait<'a, Tag>(
         &mut self,
         files: &mut Self::Files,
         events: &'a mut Self::Storage,
         limit: usize,
         timeout: Option<time::Duration>,
-        changes: &mut impl Budget,
+        changes: &mut quota::Lease<'_, Tag>,
     ) -> Result<Self::Events<'a>, F> {
         use dope_sys::table::change::raw::Batch as _;
         use libc::time_t;

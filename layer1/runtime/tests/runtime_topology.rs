@@ -15,15 +15,15 @@ use crate::common::{
 };
 
 #[test]
-fn installs_preconstruction_time() {
+fn installs_earlier_clock() {
     let mut attempt = Attempt::new();
-    let generation =
+    let driver =
         ().try_build(&mut attempt, PROFILE_CONFIG)
             .map_err(|error| format!("{:?}", error.kind()))
             .expect("driver");
     let mut teardown = domain::Teardown::default();
     executor::enter(
-        generation,
+        driver,
         &mut teardown,
         (),
         Run::new(|_, session| {
@@ -31,11 +31,11 @@ fn installs_preconstruction_time() {
             let mut start = session.admit(None).ok().expect("start");
             let clock = start.driver().driver_ref().clock();
             let building = Instant::now();
-            let installed = start
+            let bound = start
                 .with_app::<_, Infallible, _>(Empty {}, |_| clock.now().into_raw())
                 .finish(&mut Completion::new())
                 .expect("owned application");
-            assert!((before..=building).contains(&installed));
+            assert!((before..=building).contains(&bound));
         }),
         drop,
     )
@@ -52,25 +52,25 @@ fn yields_before_publish() {
         storage::Value::new(Cell::new(0)),
     );
     let mut attempt = Attempt::new();
-    let generation =
+    let driver =
         ().try_build(&mut attempt, PROFILE_CONFIG)
             .map_err(|error| format!("{:?}", error.kind()))
             .expect("driver");
     let mut teardown = domain::Teardown::default();
     let mut reports = Vec::new();
     executor::enter(
-        generation,
+        driver,
         &mut teardown,
         storage,
         Run::new(|storage, mut session| {
-            let (left, right) = storage::path::split(storage.pinned());
+            let (left, right) = storage.pinned().get_ref();
             session
-                .drive(YieldOnce(left.get_ref()))
+                .drive(YieldOnce(left))
                 .expect("first boot")
                 .expect("first");
             assert_eq!((left.get(), right.get()), (2, 0));
             session
-                .drive(YieldOnce(right.get_ref()))
+                .drive(YieldOnce(right))
                 .expect("second boot")
                 .expect("second");
             session

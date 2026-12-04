@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use dope_quic::security::relay::{Key, Reject, Ticket};
 
 #[test]
-fn original_address_is_lossless() {
+fn preserves_address() {
     let key = Key::try_new().expect("worker entropy");
     let v4 = Ipv4Addr::new(192, 0, 2, 8);
     let v6 = "fe80::1234"
@@ -27,7 +27,7 @@ fn original_address_is_lossless() {
 }
 
 #[test]
-fn altered_route_and_other_worker_are_rejected() {
+fn rejects_foreign_routes() {
     let key = Key::try_new().expect("worker entropy");
     let other = Key::try_new().expect("independent worker entropy");
     let address = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 7, 3));
@@ -56,7 +56,7 @@ fn altered_route_and_other_worker_are_rejected() {
 }
 
 #[test]
-fn malformed_tickets_are_classified_before_authentication() {
+fn classifies_before_auth() {
     assert_eq!(Ticket::try_from(&[][..]), Err(Reject::Length { actual: 0 }));
     assert_eq!(
         Ticket::try_from(&[0; 32][..]),

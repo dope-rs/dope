@@ -1,10 +1,8 @@
+use crate::core::driver::route::table::conn;
+use std::num::NonZero;
 mod lease;
 
-use std::num::NonZero;
-
 pub use lease::Lease;
-
-use crate::core::driver::route::table::conn;
 
 /// Fixed receive storage and per-connection retention limits.
 #[derive(Clone, Copy, Debug)]

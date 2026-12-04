@@ -20,24 +20,18 @@ impl Resident {
         self.0
     }
 
-    pub const fn floor(self, lanes: lane::LaneCount) -> Self {
+    pub const fn floor(self, lanes: lane::Capacity) -> Self {
         Self(self.0 / lanes.position().get())
     }
 
-    pub const fn checked_add(
-        self,
-        added: Self,
-    ) -> Result<Self, egress::Overflow<Self>> {
+    pub const fn checked_add(self, added: Self) -> Result<Self, egress::Overflow<Self>> {
         match self.0.checked_add(added.0) {
             Some(total) => Ok(Self(total)),
             None => Err(egress::Overflow::new(self, added)),
         }
     }
 
-    pub const fn checked_sub(
-        self,
-        removed: Self,
-    ) -> Result<Self, egress::Deficit<Self>> {
+    pub const fn checked_sub(self, removed: Self) -> Result<Self, egress::Deficit<Self>> {
         match self.0.checked_sub(removed.0) {
             Some(rest) => Ok(Self(rest)),
             None => Err(egress::Deficit::new(self, removed)),

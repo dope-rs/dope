@@ -84,7 +84,7 @@ where
     }
 
     pub fn protocol(&self) -> Poll<Option<&[u8]>> {
-        W::negotiated_protocol::<ID>(&self.wire)
+        W::protocol::<ID>(&self.wire)
     }
 
     pub fn wake_target(&self) -> ready::Target<'d> {
@@ -93,10 +93,6 @@ where
 
     pub fn is_closing(&self) -> bool {
         self.engine.is_draining() || self.engine.is_closing()
-    }
-
-    pub(crate) const fn wire(&self) -> &W::Connection<'w, ID> {
-        &self.wire
     }
 
     pub(crate) fn close_due(&self, gate: CloseGate) -> Readiness {
@@ -196,7 +192,7 @@ where
             recv.defer();
             return Ok(Rearm::Idle);
         }
-        let probe = match self.engine.recv.exhaustion().bind() {
+        let probe = match self.engine.recv.arm.resume() {
             Some(resume) => {
                 let target = self.engine.establish.ready_handle().target();
                 match Registration::try_acquire(target).map(Registration::resume) {

@@ -50,23 +50,22 @@ pub(super) fn build(
     } else {
         1
     };
-    let bootstrap = shape + 15;
-    let reduce = plan.bootstrap().map_or(bootstrap, |config| {
-        bootstrap
-            + 18
+    let boot = shape + 15;
+    let reduce = plan.bootstrap().map_or(boot, |config| {
+        boot + 18
             + usize::from(config.max().get()) * HASH_STEP
             + usize::from(config.max().get() - config.min().get()) * 2
     });
     let accept = reduce + if plan.bootstrap().is_some() { 2 } else { 0 };
     let drop = accept + if worker.is_some() { 2 } else { 1 };
     let fallback = if plan.bootstrap().is_some() {
-        bootstrap
+        boot
     } else {
         drop
     };
     let selector = plan.selector();
     let count = u32::from(plan.count().encode());
-    code[shape..bootstrap].copy_from_slice(&[
+    code[shape..boot].copy_from_slice(&[
         step(LD_LEN, 0),
         step(SUB_X, 0),
         branch(
@@ -110,45 +109,33 @@ pub(super) fn build(
     if let Some(config) = plan.bootstrap() {
         let min = usize::from(config.min().get());
         let max = usize::from(config.max().get());
-        code[bootstrap..bootstrap + 18].copy_from_slice(&[
+        code[boot..boot + 18].copy_from_slice(&[
             step(LD_BYTE, u32::from(selector.branch_at())),
             branch(
                 JSET,
                 u32::from(selector.branch_mask().get()),
-                bootstrap + 1,
-                bootstrap + 2,
+                boot + 1,
+                boot + 2,
                 drop,
             ),
             step(LD_WORD, u32::from(config.version_at())),
-            branch(JEQ, 0, bootstrap + 3, drop, bootstrap + 4),
-            branch(
-                JEQ,
-                config.version().get(),
-                bootstrap + 4,
-                bootstrap + 7,
-                bootstrap + 5,
-            ),
+            branch(JEQ, 0, boot + 3, drop, boot + 4),
+            branch(JEQ, config.version().get(), boot + 4, boot + 7, boot + 5),
             step(LD_IMM, 0),
-            step(JA, link(bootstrap + 6, accept)),
+            step(JA, link(boot + 6, accept)),
             step(LD_BYTE, u32::from(selector.branch_at())),
             step(AND, u32::from(config.mask().get())),
-            branch(
-                JEQ,
-                u32::from(config.value()),
-                bootstrap + 9,
-                bootstrap + 10,
-                drop,
-            ),
+            branch(JEQ, u32::from(config.value()), boot + 9, boot + 10, drop),
             step(LD_BYTE, u32::from(selector.length_at())),
-            branch(JGE, min as u32, bootstrap + 11, bootstrap + 12, drop),
-            branch(JGT, max as u32, bootstrap + 12, drop, bootstrap + 13),
+            branch(JGE, min as u32, boot + 11, boot + 12, drop),
+            branch(JGT, max as u32, boot + 12, drop, boot + 13),
             step(ST, 0),
             step(XOR, 0x811c9dc5),
             step(MUL, 0x01000193),
             step(ST, 1),
             step(STX, 2),
         ]);
-        let mut at = bootstrap + 18;
+        let mut at = boot + 18;
         for byte in 0..max {
             code[at..at + HASH_STEP].copy_from_slice(&[
                 step(LD_BYTE, u32::from(selector.set_key()) + byte as u32),

@@ -1,27 +1,32 @@
-use o3::buffer::{storage, resident};
-use o3::buffer::write::Sink as _;
-use std::{convert, pin::Pin};
-
-use dope_core::{
-    driver::{self, route::Identity},
-    driver::Seed,
-};
-use dope_manifold::network::conn::egress;
-use dope_manifold::network::conn::slot::types::CloseGate;
-use dope_manifold::{
-    app::receive::{self, Outcome},
-    network::listener::{
-        conn::{self, write, write::error},
-        handler::{Application, failures},
+use std::net::IpAddr;
+use {
+    dope_core::driver::{self, Seed, route::Identity},
+    dope_manifold::{
+        app::receive::{self, Outcome},
+        network::{
+            conn::{egress::exec, slot::types::CloseGate},
+            listener::{
+                conn::{
+                    self,
+                    write::{self, error},
+                },
+                handler::{Application, events, failures},
+            },
+            wire,
+        },
     },
+    dope_test::{
+        alloc::Tracker,
+        harness::signals::{Gate, Progress as _},
+    },
+    o3::buffer::{
+        bytes::TryRetain,
+        resident::{self, bound},
+        storage,
+        write::Sink as _,
+    },
+    std::{convert, mem::MaybeUninit, pin::Pin},
 };
-use dope_test::{
-    alloc::Tracker,
-    harness::signals::{Gate, Progress as _},
-};
-use o3::buffer::bytes::TryRetain;
-
-use dope_manifold::network::wire;
 
 pub const BODY_LEN: usize = 1024 * 1024;
 pub(crate) static BODY: [u8; BODY_LEN] = [0x52; BODY_LEN];
@@ -33,7 +38,7 @@ pub enum State {
 }
 
 type Output<'d> = storage::Shared<resident::State<'d>>;
-type Mode = egress::exec::Guaranteed<o3::buffer::resident::bound::AtMost<BODY_LEN>>;
+type Mode = exec::Guaranteed<bound::AtMost<BODY_LEN>>;
 
 pub struct App {
     pub(crate) done: Gate,
@@ -54,19 +59,20 @@ impl App {
         }
         let body = storage::Shared::<resident::State<'_>>::from(&BODY[..]);
         let measure = Tracker::begin();
-        let mut output_slot = std::mem::MaybeUninit::uninit();
-        let result = match write::raw::Output::try_new(&mut conn, driver, &mut output_slot) {
+        let mut slot = MaybeUninit::uninit();
+        let result = match write::raw::Output::try_new(&mut conn, driver, &mut slot) {
             Ok(mut output) => {
                 let mut prefix = output.get_mut().header();
                 *state = State::Done;
-                prefix.write_byte(b'R').unwrap();
-                write::raw::Output::try_publish(
-                    write::raw::Output::stage(output, body),
-                    (),
-                    write::End::Close,
-                )
-                .ok()
-                .expect("publication");
+                assert!(prefix.write_byte(b'R').is_ok());
+                assert!(
+                    write::raw::Output::try_publish(
+                        write::raw::Output::stage(output, body),
+                        (),
+                        write::End::Close,
+                    )
+                    .is_ok()
+                );
                 Ok(())
             }
             Err(cause) => Err(cause),
@@ -90,16 +96,18 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Build = convert::Infallible;
     type Wire = wire::Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = Output<'d>;
     type EgressTag = ();
     type EgressMode = Mode;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(State::Fresh)
     }
 
@@ -112,15 +120,6 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
         Outcome::Continue
     }
 
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        state: &mut State,
-        conn: conn::Ctx<'e, 'w, 'd, ID, wire::Identity, Output<'d>, (), Mode>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        self.as_ref().get_ref().attempt(state, conn, driver);
-    }
-
     fn close_gate(
         self: Pin<&Self>,
         state: &State,
@@ -130,18 +129,6 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
             State::Fresh => CloseGate::Deferred,
             State::Done => CloseGate::Immediate,
         }
-    }
-
-    fn close(self: Pin<&mut Self>, state: &mut State, id: conn::Id<'d, ID>) {
-        let index = id.index().into_usize();
-        let done = self.done.hits();
-        let deferred = self.deferred.hits();
-        let closed = self.closed.hits();
-        assert!(
-            matches!(state, State::Done),
-            "fresh slot {index} closed: done={done}, deferred={deferred}, closed={closed}",
-        );
-        self.as_ref().get_ref().closed.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -156,5 +143,35 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     {
         assert_ne!(chunk.as_ref().len(), 0);
         Outcome::Continue
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App {
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut State,
+        conn: conn::Ctx<'_, 'w, 'd, ID, wire::Identity, Output<'d>, (), Mode>,
+        driver: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Activate = reason {
+            self.as_ref().get_ref().attempt(state, conn, driver);
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App {
+    fn closing(self: Pin<&mut Self>, state: &mut State, end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(id) = end {
+            let index = id.index().into_usize();
+            let done = self.done.hits();
+            let deferred = self.deferred.hits();
+            let closed = self.closed.hits();
+            assert!(
+                matches!(state, State::Done),
+                "fresh slot {index} closed: done={done}, deferred={deferred}, closed={closed}",
+            );
+            self.as_ref().get_ref().closed.hit();
+        }
     }
 }

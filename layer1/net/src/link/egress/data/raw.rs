@@ -1,12 +1,19 @@
+use std::convert::Infallible;
+
 use o3::base::Either;
-use o3::buffer::{self, hold, pool, resident, segments, storage};
+use o3::buffer::{
+    self, hold,
+    pool::{self, owners},
+    resident,
+    segments::{self, scatter},
+    storage::{self, inline},
+};
 
 use crate::link::egress::data::{self, position, position::State as _};
 
 /// # Safety
-/// Shared access fixes bytes, length, and charge. `resume` yields the
-/// exact suffix starting at the admitted offset, including zero for an empty payload.
-/// `Position::default()` starts traversal for a newly retained payload.
+/// Shared access fixes bytes, length, and charge; `resume` yields the admitted suffix.
+/// Offset zero admits empty payloads. `Position::default()` starts a new traversal.
 pub unsafe trait Payload<'d> {
     type Position: position::State;
 
@@ -20,7 +27,7 @@ pub unsafe trait Payload<'d> {
     }
     fn charge(&self) -> hold::Charge;
     /// Returns the resident component of `charge()`.
-    fn resident_bytes(&self) -> usize {
+    fn retained(&self) -> usize {
         self.charge().resident_bytes
     }
 
@@ -49,23 +56,20 @@ unsafe impl<'d> StableOwner<'d> for storage::Shared {}
 
 // SAFETY: this cursor owns its pool allocation. Moving the handle preserves
 // that allocation; shared access fixes its initialized suffix and charge.
-unsafe impl<'d, L> StableOwner<'d> for pool::Cursor<L> where
-    pool::owners::Plain<L>: buffer::raw::Backing
-{
-}
+unsafe impl<'d, L> StableOwner<'d> for pool::Cursor<L> where owners::Plain<L>: buffer::raw::Backing {}
 
 /// # Safety
 /// Shared access fixes the complete slice and its retained allocation charge.
 /// Cursors retain that borrow; moving the owner may change its byte addresses.
 pub unsafe trait Contiguous<'d>: AsRef<[u8]> + buffer::Residency {}
 
+// SAFETY: a shared borrow fixes the initialized inline prefix and capacity.
+unsafe impl<'d, const N: usize> Contiguous<'d> for inline::Bytes<N, u16> {}
+
 // SAFETY: shared owners keep their bytes and exact allocation charge immutable.
 unsafe impl<'d> Contiguous<'d> for storage::Shared<resident::State<'d>> {}
 unsafe impl<'d> Contiguous<'d> for storage::Shared {}
-unsafe impl<'d, L> Contiguous<'d> for pool::Cursor<L> where
-    pool::owners::Plain<L>: buffer::raw::Backing
-{
-}
+unsafe impl<'d, L> Contiguous<'d> for pool::Cursor<L> where owners::Plain<L>: buffer::raw::Backing {}
 // SAFETY: shared access fixes the owned span's initialized prefix and slot charge.
 unsafe impl<'d> Contiguous<'d> for pool::Span {}
 
@@ -88,7 +92,12 @@ unsafe impl<'d, T: Contiguous<'d>> Payload<'d> for T {
 
     /// Borrowed and static owners have zero retained allocation charge.
     fn charge(&self) -> hold::Charge {
-        hold::Charge::from_owner(self.as_ref().len(), self.resident())
+        let resident = self.resident();
+        if resident == 0 {
+            hold::Charge::from_commit(0, 0, 0)
+        } else {
+            hold::Charge::from_commit(self.as_ref().len(), resident, 1)
+        }
     }
 
     unsafe fn resume(&self, _: &mut Self::Position, offset: data::Offset) -> Self::Cursor<'_> {
@@ -99,7 +108,7 @@ unsafe impl<'d, T: Contiguous<'d>> Payload<'d> for T {
 }
 
 // SAFETY: no value or cursor can be produced from this uninhabited payload.
-unsafe impl<'d> Payload<'d> for core::convert::Infallible {
+unsafe impl<'d> Payload<'d> for Infallible {
     type Position = ();
     type Cursor<'a>
         = &'a [u8]
@@ -121,7 +130,7 @@ unsafe impl<'d> Payload<'d> for core::convert::Infallible {
 // SAFETY: Data fixes its owners, logical ranges, and charge during this borrow.
 // Cursors borrow bytes from the same retained Data, including inline storage.
 unsafe impl<'source: 'd, 'd, I: Copy, R: Copy> Payload<'d> for segments::raw::Data<'source, I, R> {
-    type Position = position::Saved;
+    type Position = (scatter::raw::Position, ());
     type Cursor<'a>
         = <Self as buffer::raw::Chunks>::Cursor<'a>
     where
@@ -135,7 +144,7 @@ unsafe impl<'source: 'd, 'd, I: Copy, R: Copy> Payload<'d> for segments::raw::Da
         segments::raw::Data::charge(self)
     }
 
-    fn resident_bytes(&self) -> usize {
+    fn retained(&self) -> usize {
         buffer::Residency::resident(self)
     }
 
@@ -174,10 +183,10 @@ unsafe impl<'d, A: data::raw::Payload<'d>, B: data::raw::Payload<'d>> data::raw:
         }
     }
 
-    fn resident_bytes(&self) -> usize {
+    fn retained(&self) -> usize {
         match self {
-            Self::Left(value) => value.resident_bytes(),
-            Self::Right(value) => value.resident_bytes(),
+            Self::Left(value) => value.retained(),
+            Self::Right(value) => value.retained(),
         }
     }
 

@@ -1,43 +1,43 @@
+use crate::network::conn::slot::recv;
+use o3::buffer::{self, bytes, hold, resident, storage, write::consume::scope};
 use std::marker;
+use std::mem::MaybeUninit;
+use std::option;
 
 use dope_core::{
     driver::{receive::credit, route::Identity},
     io::transfer,
 };
-use mode::access;
 use o3::buffer::write::consume;
-use reserve::Completion as _;
 
 use crate::network::wire::{self, receive, terminal};
 
 pub mod discard;
 pub mod eof;
 pub mod mode;
-pub mod publication;
+pub mod publish;
 pub mod raw;
 pub mod reserve;
 pub mod scoped;
 
-pub type Reserve<W> = <<W as wire::Spec>::Receive as Policy<W>>::Reserve;
-
 /// Receive conversion selected by the wire.
 pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
-    type Batch<'input>: Iterator<Item: o3::buffer::bytes::TryRetain + 'input> + raw::Batch
+    type Batch<'input>: Iterator<Item: bytes::TryRetain + 'input> + raw::Batch
     where
         W: 'input;
-    type Cursor<'w, 'd>: access::Cursor<'d> + o3::buffer::hold::raw::Retain<'d> + 'w
+    type Cursor<'w, 'd>: raw::Cursor<'d> + hold::raw::Retain<'d> + 'w
     where
         W: 'w,
         'd: 'w;
-    type Native<'w, 'd>: access::Cursor<'d> + Into<Chunk<'w, 'd, W, mode::Disabled>> + 'w
+    type Native<'w, 'd>: raw::Cursor<'d> + Into<Chunk<'w, 'd, W, mode::Disabled>> + 'w
     where
         W: 'w,
         'd: 'w;
-    type Eof: crate::network::conn::slot::recv::Capture<W>;
+    type Eof: recv::Capture<W>;
     type Reserve: reserve::Kind<W>;
     type Credit: mode::Credit;
     type Discard: discard::Policy;
-    type Publication: publication::Policy;
+    type Publication: publish::Policy;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<W>>::Transaction<'a, 'w, 'd, ID>,
@@ -69,7 +69,7 @@ where
     D: discard::Policy,
 {
     type Batch<'input>
-        = std::option::IntoIter<&'input [u8]>
+        = option::IntoIter<&'input [u8]>
     where
         W: 'input;
     type Cursor<'w, 'd>
@@ -86,10 +86,10 @@ where
     type Reserve = reserve::Direct;
     type Credit = mode::Disabled;
     type Discard = D;
-    type Publication = publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Guard<ID, W>,
+        (): (),
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
     ) -> Self::Batch<'input>
@@ -99,13 +99,12 @@ where
         'w: 'a + 'input,
     {
         let output = Some(&*bytes).into_iter();
-        txn.complete();
         drop(end);
         output
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Guard<ID, W>,
+        (): (),
         bytes: crate::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -115,7 +114,6 @@ where
         'w: 'a,
     {
         let output = Some(bytes);
-        txn.complete();
         drop(end);
         output
     }
@@ -147,20 +145,20 @@ where
     W::Receive: Policy<W, Cursor<'w, 'd> = crate::Shared<'d>>,
 {
     fn from(lease: crate::Received<'d>) -> Self {
-        Self::from_raw(lease.into())
+        Self {
+            inner: (lease.into(), ()),
+        }
     }
 }
 
 // SAFETY: head selection, shared views and prefix consumption all delegate to inner.0.
-unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w> access::Cursor<'d>
-    for Chunk<'w, 'd, W, mode::Disabled>
-{
-    fn head_len(&self) -> Result<Option<transfer::NonZero>, consume::scope::Error> {
-        access::Cursor::head_len(&self.inner.0)
+unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w> raw::Cursor<'d> for Chunk<'w, 'd, W, mode::Disabled> {
+    fn head_len(&self) -> Result<Option<transfer::NonZero>, scope::Error> {
+        raw::Cursor::head_len(&self.inner.0)
     }
 
-    fn successor(&mut self) -> Result<Option<transfer::NonZero>, consume::scope::Error> {
-        access::Cursor::successor(&mut self.inner.0)
+    fn successor(&mut self) -> Result<Option<transfer::NonZero>, scope::Error> {
+        raw::Cursor::successor(&mut self.inner.0)
     }
 }
 
@@ -213,3 +211,69 @@ const _: () = {
             == mem::size_of::<Option<crate::Shared<'static>>>()
     );
 };
+
+impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> buffer::Residency for Chunk<'w, 'd, W, C> {
+    fn resident(&self) -> usize {
+        buffer::Residency::resident(&self.inner.0)
+    }
+}
+
+// SAFETY: the view borrows the unchanged range of this chunk's original cursor.
+unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> hold::raw::Retain<'d>
+    for Chunk<'w, 'd, W, C>
+{
+    fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
+        view: buffer::View<'_, Self>,
+        budget: &resident::Budget<'d>,
+        place: &mut MaybeUninit<T>,
+    ) -> Result<(), hold::Error> {
+        let chunk = view.source();
+        // SAFETY: the inner cursor exposes this view's unchanged range.
+        let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, &chunk.inner.0) };
+        <<W::Receive as Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::try_copy(
+            view, budget, place,
+        )
+    }
+
+    fn try_retain<
+        T: From<storage::Shared<hold::Owner<'d>>> + From<storage::Owned<resident::Budget<'d>>>,
+    >(
+        view: buffer::View<'_, Self>,
+        budget: &resident::Budget<'d>,
+        place: &mut MaybeUninit<T>,
+    ) -> Result<(), hold::Error> {
+        let chunk = view.source();
+        // SAFETY: the inner cursor exposes this view's unchanged range.
+        let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, &chunk.inner.0) };
+        <<W::Receive as Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::try_retain(
+            view, budget, place,
+        )
+    }
+
+    fn try_share<T: From<storage::Shared<hold::Owner<'d>>>>(
+        view: buffer::View<'_, Self>,
+        budget: &resident::Budget<'d>,
+        limit: usize,
+        place: &mut MaybeUninit<T>,
+    ) -> Result<bool, hold::Error> {
+        let chunk = view.source();
+        // SAFETY: the inner cursor exposes this view's unchanged range.
+        let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, &chunk.inner.0) };
+        <<W::Receive as Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::try_share(
+            view, budget, limit, place,
+        )
+    }
+}
+
+// SAFETY: the inner cursor retains the same exclusive source and admitted prefix.
+unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> buffer::raw::Consume
+    for Chunk<'w, 'd, W, C>
+{
+    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
+        let (chunk, end) = prefix.into_parts();
+        // SAFETY: this projects the original owner's unchanged prefix to its inner field.
+        <<W::Receive as Policy<W>>::Cursor<'w, 'd> as buffer::raw::Consume>::consume(unsafe {
+            buffer::raw::Input::from_parts(&mut chunk.inner.0, end)
+        });
+    }
+}

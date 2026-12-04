@@ -1,9 +1,6 @@
-use std::mem;
-
-use o3::mem::rc;
-
 use crate::reply::retain::pool;
-
+use o3::mem::rc;
+use std::mem;
 /// Owns retained bytes for one exact reply entry.
 #[repr(transparent)]
 pub struct Bytes<'arena, 'region> {
@@ -11,9 +8,7 @@ pub struct Bytes<'arena, 'region> {
 }
 
 impl<'arena, 'region> Bytes<'arena, 'region> {
-    pub(in crate::reply::retain) const fn new(
-        active: pool::Active<'arena, 'region>,
-    ) -> Self {
+    pub(in crate::reply::retain) const fn new(active: pool::Active<'arena, 'region>) -> Self {
         Self { active }
     }
 
@@ -30,5 +25,5 @@ impl Drop for Bytes<'_, '_> {
     }
 }
 
-const _: [(); mem::size_of::<Bytes<'static, 'static>>()] = [(); mem::size_of::<usize>()];
-const _: [(); mem::size_of::<Option<Bytes<'static, 'static>>>()] = [(); mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Bytes<'_, '_>>()] = [(); mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Option<Bytes<'_, '_>>>()] = [(); mem::size_of::<usize>()];

@@ -203,9 +203,9 @@ impl Store {
         space.offsets.next_unsent = end;
         if epoch == conn::Epoch::Handshake {
             self.spare = Vec::new();
-            let application = conn::Epoch::Application.bind_mut(&mut self.spaces);
-            if application.bytes.is_empty() {
-                application.bytes = Vec::new();
+            let app = conn::Epoch::Application.bind_mut(&mut self.spaces);
+            if app.bytes.is_empty() {
+                app.bytes = Vec::new();
             }
         } else {
             bytes.clear();

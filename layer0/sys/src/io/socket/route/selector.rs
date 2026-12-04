@@ -220,21 +220,24 @@ impl PrefixPlan {
         if !self.tags.contains(&first) {
             return Err(PrefixError::Unknown(first));
         }
-        let truncated = PrefixError::Truncated {
+        let short = PrefixError::Truncated {
             actual: packet.len(),
             required: num::NonZero::<usize>::from(self.extent()).saturating_add(1),
         };
-        let (prefix, packet, remaining) = source
+        let (prefix, packet, rest) = source
             .try_split_at(self.extent().into())
-            .map_err(|_| truncated)?;
-        let first = *packet.first().ok_or(truncated)?;
+            .map_err(|_| short)?;
+        let first = *packet.first().ok_or(short)?;
         if self.tags.contains(&first) {
             return Err(PrefixError::Nested(first));
         }
         if first & raw_mask == 0 {
             return Err(PrefixError::Inner(first));
         }
-        Ok(Frame::Prefixed { prefix, remaining })
+        Ok(Frame::Prefixed {
+            prefix,
+            remaining: rest,
+        })
     }
 }
 

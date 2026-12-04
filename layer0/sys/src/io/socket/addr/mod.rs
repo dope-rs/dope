@@ -160,7 +160,7 @@ impl Storage<Length> {
         (&mut self.storage, &mut self.len.0)
     }
 
-    pub fn prepare_output(&mut self) -> (&mut Buffer, &mut u32) {
+    pub fn prepare(&mut self) -> (&mut Buffer, &mut u32) {
         self.len = Length(CAPACITY as libc::socklen_t);
         self.output_mut()
     }
@@ -224,12 +224,11 @@ pub enum Error {
 
 impl Storage<Socklen> {
     pub fn to_std(&self) -> Result<net::SocketAddr, Error> {
-        self.as_addr().to_std()
+        self.as_addr().into_std()
     }
 }
 
 impl Storage<Length> {
-    #[inline]
     pub fn to_std(&self) -> Result<net::SocketAddr, Error> {
         let actual = self.len.0 as usize;
         if actual > CAPACITY {
@@ -302,7 +301,7 @@ impl<'a> Addr<'a> {
         (self.addr.as_ptr().cast_const().cast(), self.len)
     }
 
-    pub fn to_std(self) -> Result<net::SocketAddr, Error> {
+    pub fn into_std(self) -> Result<net::SocketAddr, Error> {
         // SAFETY: this borrow retains its admitted native extent and initialized
         // fields; the shared decoder accepts unaligned fields and ABI padding.
         unsafe { Internet::decode(self.addr.as_ptr().cast(), self.len.get()) }
@@ -312,7 +311,7 @@ impl<'a> Addr<'a> {
         file: BorrowedFd<'_>,
         storage: &'a mut Storage<Length>,
     ) -> Result<Self, Local<E>> {
-        let (address, length) = storage.prepare_output();
+        let (address, length) = storage.prepare();
         // SAFETY: the exclusive address and length borrows retain their full
         // capacity through getsockname, which returns zero or minus one.
         let status =

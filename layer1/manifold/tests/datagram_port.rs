@@ -1,40 +1,38 @@
-use o3::base::num::Epoch;
-use dope_core::executor::{Build as _, session::Session};
+use {
+    crate::common::{
+        manifold::datagram::{
+            handler,
+            owners::{Owners, Reinstall},
+        },
+        scenario::{self, app::Empty},
+    },
+    dope_core::{
+        driver::{
+            route::{FrameworkTag, KeyTag, Tag, kind, lease},
+            settings,
+        },
+        executor::{Build as _, drive, session::Session},
+        io::socket::install,
+    },
+    dope_manifold::{
+        app::creation,
+        network::datagram::{RejectCause, plan},
+    },
+    dope_test::{
+        fibers,
+        harness::signals::{Gate, Progress as _},
+        reclaim::Reports,
+    },
+    o3::base::{marker::ThreadBound, num::Epoch},
+    std::{
+        cell::Cell,
+        net::{Ipv4Addr, UdpSocket},
+        num::NonZero,
+        time::Duration,
+    },
+};
+
 pub mod common;
-
-use std::{
-    cell::Cell,
-    net::{Ipv4Addr, UdpSocket},
-    num::NonZero,
-    time::Duration,
-};
-
-use dope_core::executor::drive;
-use dope_core::{
-    driver::{
-        route::{FrameworkTag, KeyTag, Tag, kind, lease},
-        settings,
-    },
-    io::socket::install,
-};
-use dope_manifold::{
-    app::creation,
-    network::datagram::{RejectCause, plan},
-};
-use dope_test::{
-    fibers,
-    harness::signals::{Gate, Progress as _},
-    reclaim::Reports,
-};
-use o3::base::marker::ThreadBound;
-
-use crate::common::{
-    manifold::datagram::{
-        handler,
-        owners::{Owners, Reinstallation},
-    },
-    scenario::{self, app::Empty},
-};
 
 #[test]
 fn binds_concurrently() {
@@ -48,7 +46,7 @@ fn binds_concurrently() {
                 .local_addr()
                 .expect("reserved address");
             assert_ne!(addr.port(), 0);
-            let config = scenario::quic::<4096, 2048>();
+            let config = scenario::Runtime::quic::<4096, 2048>().config();
             let mut events1 = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
             let result = ().run(
@@ -60,7 +58,7 @@ fn binds_concurrently() {
                     let endpoint =
                         handler::Handler::idle(received.clone(), addr, &errors, first.driver())?;
                     let result = Session::run_for(first, endpoint, Duration::from_secs(2), |_| {
-                        let config = scenario::quic::<4096, 2048>();
+                        let config = scenario::Runtime::quic::<4096, 2048>().config();
                         let mut events2 =
                             Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
@@ -124,7 +122,8 @@ fn binds_concurrently() {
 #[test]
 fn finish_reuses_slot() {
     let errors = Cell::new(Vec::new());
-    let config = scenario::quic::<64, 2048>()
+    let config = scenario::Runtime::quic::<64, 2048>()
+        .config()
         .with_files(settings::FileSlots::fixed::<0, 1>())
         .with_domains(settings::Domain::fixed::<8>());
     let received = Gate::new();
@@ -166,7 +165,8 @@ fn reinstall_keeps_identity() {
     let errors = Cell::new(Vec::new());
     let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("peer socket");
     let addr = peer.local_addr().expect("peer address");
-    let config = scenario::quic::<64, 2048>()
+    let config = scenario::Runtime::quic::<64, 2048>()
+        .config()
         .with_files(settings::FileSlots::fixed::<0, 1>())
         .with_domains(settings::Domain::fixed::<3>());
     let received = Cell::new(Vec::new());
@@ -214,7 +214,7 @@ fn reinstall_keeps_identity() {
                             .prepare(driver)
                             .expect("endpoint preparation"),
                         (Ipv4Addr::LOCALHOST, 0).into(),
-                        handler::State::Reinstallation(Reinstallation {
+                        handler::State::Reinstallation(Reinstall {
                             addr,
                             queued: &mut queued,
                             flights: &mut flights,
@@ -250,7 +250,9 @@ fn reinstall_keeps_identity() {
 
 #[test]
 fn retains_exhaustion() {
-    let config = scenario::quic::<64, 2048>().with_files(settings::FileSlots::fixed::<0, 1>());
+    let config = scenario::Runtime::quic::<64, 2048>()
+        .config()
+        .with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     ().run(
@@ -309,7 +311,8 @@ fn retains_exhaustion() {
 #[test]
 fn shutdown_reaps_slot() {
     let errors = Cell::new(Vec::new());
-    let config = scenario::quic::<64, 2048>()
+    let config = scenario::Runtime::quic::<64, 2048>()
+        .config()
         .with_files(settings::FileSlots::fixed::<0, 1>())
         .with_domains(settings::Domain::fixed::<2>());
     let received = Gate::new();

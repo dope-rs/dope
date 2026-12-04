@@ -1,6 +1,9 @@
 use crate::network::conn::pool::recv::input;
-use crate::network::wire;
-use dope_core::driver::{self, settings::Domain, storage};
+use crate::network::wire::{
+    self,
+    receive::{self, mode},
+};
+use dope_core::driver::{self, route::table::conn::Capacity, settings::Domain, storage};
 use o3::buffer::resident;
 use wire::domain;
 
@@ -18,12 +21,10 @@ pub enum Outcome {
     Failed(Failure),
 }
 
-pub mod ingress;
 mod policy;
 
 pub use failure::Failure;
 pub(crate) use policy::Policy;
-pub use wire::terminal::End;
 
 pub struct Borrowed;
 pub struct Coupled<const GATED: bool = false>;
@@ -85,7 +86,7 @@ pub trait Mode<W: wire::Spec>: input::Mode<W> + Policy + Resources + Sized {
 
     fn capacity(
         limit: Self::Limit,
-        conns: dope_core::driver::route::table::conn::Capacity,
+        conns: Capacity,
     ) -> Result<(domain::Retained, domain::Resident), crate::ConfigError>;
 }
 
@@ -102,22 +103,22 @@ impl Policy for Owned {}
 
 impl<W: wire::Spec> input::Mode<W> for Borrowed {
     type Kind = input::Borrowed;
-    type Storage = wire::receive::mode::Disabled;
+    type Storage = mode::Disabled;
 }
 
 impl<W: wire::Spec, const GATED: bool> input::Mode<W> for Coupled<GATED> {
     type Kind = input::Borrowed;
-    type Storage = wire::receive::mode::Parking;
+    type Storage = mode::Parking;
 }
 
 impl<W: wire::Spec, const GATED: bool> input::Mode<W> for Scoped<GATED> {
     type Kind = input::Scoped;
-    type Storage = wire::receive::mode::Parking;
+    type Storage = mode::Parking;
 }
 
 impl<W: wire::Spec> input::Mode<W> for Owned {
     type Kind = input::Retained;
-    type Storage = <<W::Receive as wire::receive::Policy<W>>::Credit as wire::receive::mode::Flag>::WithParking;
+    type Storage = <<W::Receive as receive::Policy<W>>::Credit as mode::Flag>::WithParking;
 }
 
 impl<W, I> Mode<W> for I
@@ -130,7 +131,7 @@ where
 
     fn capacity(
         _: (),
-        _: dope_core::driver::route::table::conn::Capacity,
+        _: Capacity,
     ) -> Result<(domain::Retained, domain::Resident), crate::ConfigError> {
         Ok((domain::Retained::ZERO, domain::Resident::ZERO))
     }
@@ -142,7 +143,7 @@ impl<W: wire::Spec, const GATED: bool> Mode<W> for Scoped<GATED> {
 
     fn capacity(
         limit: limits::Budget,
-        conns: dope_core::driver::route::table::conn::Capacity,
+        conns: Capacity,
     ) -> Result<(domain::Retained, domain::Resident), crate::ConfigError> {
         Ok((domain::Retained::ZERO, limit.capacity(conns)?))
     }
@@ -154,7 +155,7 @@ impl<W: wire::Spec> Mode<W> for Owned {
 
     fn capacity(
         limit: limits::Retention,
-        conns: dope_core::driver::route::table::conn::Capacity,
+        conns: Capacity,
     ) -> Result<(domain::Retained, domain::Resident), crate::ConfigError> {
         Ok((limit.capacity(conns)?, domain::Resident::ZERO))
     }

@@ -1,8 +1,8 @@
+use crate::security::crypto::error;
 use std::time;
 
 use crate::conn::wire::tls::ciphers::Update;
 use crate::conn::{self, life::status::phase::Close, output};
-use crate::security::crypto;
 use crate::stream;
 use output::transmit::Admission;
 
@@ -19,7 +19,7 @@ pub(in crate::conn) fn exhaust<const DOMAIN: u8, B: stream::Recv, const TRACKED:
 pub(in crate::conn) fn prepare<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
     now: time::Instant,
-) -> Result<Option<(time::Duration, time::Duration)>, Admission<crypto::Dimensions>> {
+) -> Result<Option<(time::Duration, time::Duration)>, Admission<error::Dimensions>> {
     if conn.try_terminal(now)? {
         return Ok(None);
     }
@@ -40,7 +40,7 @@ pub(in crate::conn) fn prepare<const DOMAIN: u8, B: stream::Recv, const TRACKED:
         return Ok(None);
     }
     let admitted = conn.try_pto()?;
-    if conn.is_closing() {
+    if conn.egress.lifecycle.state.is_closing() {
         return Ok(Some(admitted));
     }
     let pto = admitted.1;

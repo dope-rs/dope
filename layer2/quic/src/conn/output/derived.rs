@@ -18,7 +18,7 @@ impl Derived {
         self.0 != 0
     }
 
-    pub(super) fn is_sendable(&self, path: &path::State, control: &control::Pending) -> bool {
+    pub(super) fn is_sendable(&self, path: &path::State, control: &control::State) -> bool {
         let room = control.storage.available();
         self.0 & HANDSHAKE_DONE != 0 && room.raw() != 0
             || self.0 & NEW_CONNECTION_IDS != 0
@@ -38,7 +38,7 @@ impl Derived {
     pub(super) fn reconcile(
         &mut self,
         path: &mut path::State,
-        control: &mut control::Pending,
+        control: &mut control::State,
     ) -> Result<(), control::Admission> {
         if self.0 == 0 {
             return Ok(());

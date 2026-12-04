@@ -105,32 +105,27 @@ pub(in crate::network::conn::oneshot) struct Cell<'d, A: 'd, P: Prepared, B: 'd>
 }
 
 impl<'d, A, P: Prepared, B> Cell<'d, A, P, B> {
-    pub(super) fn consume<const NATIVE: bool>(mut owner: slot::Occupied<'_, Self>) -> Option<A> {
-        let cell = ptr::from_mut(owner.get_mut());
-        drop(owner.into_uninit());
-        // SAFETY: the caller retains native for quiescent Drop or consumed it
-        // before this final owner; neither path exposes the partial Cell again.
-        unsafe { Self::fields::<NATIVE>(cell) }
-    }
-
+    /// # Safety
+    /// The current row exclusively owns its descriptor prefix and must be forgotten after release.
     pub(super) unsafe fn close(
-        mut owner: slot::Occupied<'_, Self>,
+        cell: *mut Self,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Option<A> {
-        let cell = ptr::from_mut(owner.get_mut());
-        drop(owner.into_uninit());
         // SAFETY: the terminal phase left exactly its descriptor prefix initialized.
         // This final owner consumes payload fields before the retained descriptor.
         unsafe {
             let fd = (&raw mut (*cell).phase.native.descriptor)
                 .cast::<MaybeUninit<handles::Descriptor<'d>>>();
-            let value = Self::fields::<false>(cell);
+            let value = Self::consume::<false>(cell);
             driver.release(slot::raw::Vacant::new(&mut *fd).assume_init());
             value
         }
     }
 
-    unsafe fn fields<const NATIVE: bool>(cell: *mut Self) -> Option<A> {
+    /// # Safety
+    /// The current row retains its payload and authority. NATIVE must equal native ownership.
+    /// Forget the row after consuming its fields.
+    pub(super) unsafe fn consume<const NATIVE: bool>(cell: *mut Self) -> Option<A> {
         // SAFETY: the consumed owner transfers each initialized field once.
         unsafe {
             let value = (&raw const (*cell).authority).read();

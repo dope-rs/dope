@@ -1,3 +1,4 @@
+use dope_net::link::egress::{Entries, Resident};
 use o3::base::num::bounded;
 
 use crate::network::conn::egress::credit;
@@ -9,11 +10,11 @@ pub(in crate::network::conn::egress) struct Demand<const MAX: u32 = { u32::MAX }
 impl<const MAX: u32> Demand<MAX> {
     pub(super) const ZERO: Self = Self(credit::Amount::ZERO);
 
-    pub(super) const fn entries(self) -> dope_net::link::egress::Entries {
+    pub(super) const fn entries(self) -> Entries {
         self.0.entries()
     }
 
-    pub(super) const fn resident(self) -> dope_net::link::egress::Resident {
+    pub(super) const fn resident(self) -> Resident {
         self.0.resident()
     }
 

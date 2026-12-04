@@ -1,6 +1,6 @@
 use std::{mem, ptr};
 
-use dope_sys::{Errno, kernel::raw::Status};
+use dope_sys::{Errno, kernel};
 use dope_uring::Backend;
 
 #[derive(Debug)]
@@ -13,33 +13,32 @@ const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
 const EQUAL: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
 const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
 
-/// Denies ring-registration release on this calling thread only.
-pub fn deny_unregister() -> Result<(), Error> {
-    deny_argument(libc::SYS_io_uring_register, 1, 21, libc::EPERM)
+pub enum Filter {
+    Unregister,
+    Timer,
+    Populate,
+    Wait(Errno),
 }
 
-pub fn deny_timer_settime() -> Result<(), Error> {
-    install(&mut [
-        instruction(LOAD, 0, 0, mem::offset_of!(libc::seccomp_data, nr) as u32),
-        instruction(EQUAL, 0, 1, libc::SYS_timer_settime as u32),
-        instruction(RETURN, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
-        instruction(RETURN, 0, 0, libc::SECCOMP_RET_ALLOW),
-    ])
-}
-
-/// Rejects population while leaving mapping release available on this test thread.
-pub fn deny_populate() -> Result<(), Error> {
-    deny_argument(
-        libc::SYS_madvise,
-        2,
-        libc::MADV_POPULATE_WRITE as u64,
-        libc::ENOMEM,
-    )
-}
-
-/// Rejects only completion waits, leaving submission and native cleanup available.
-pub fn deny_wait(code: dope_sys::Errno) -> Result<(), Error> {
-    deny_argument(libc::SYS_io_uring_enter, 2, 1, code.code().get())
+impl Filter {
+    pub fn install(self) -> Result<(), Error> {
+        match self {
+            Self::Unregister => deny_argument(libc::SYS_io_uring_register, 1, 21, libc::EPERM),
+            Self::Timer => install(&mut [
+                instruction(LOAD, 0, 0, mem::offset_of!(libc::seccomp_data, nr) as u32),
+                instruction(EQUAL, 0, 1, libc::SYS_timer_settime as u32),
+                instruction(RETURN, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+                instruction(RETURN, 0, 0, libc::SECCOMP_RET_ALLOW),
+            ]),
+            Self::Populate => deny_argument(
+                libc::SYS_madvise,
+                2,
+                libc::MADV_POPULATE_WRITE as u64,
+                libc::ENOMEM,
+            ),
+            Self::Wait(code) => deny_argument(libc::SYS_io_uring_enter, 2, 1, code.code().get()),
+        }
+    }
 }
 
 fn deny_argument(
@@ -71,13 +70,14 @@ fn install(filter: &mut [libc::sock_filter]) -> Result<(), Error> {
     };
     // SAFETY: all prctl arguments are scalars; the flag changes only this thread.
     unsafe {
-        Status::new(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)).try_zero::<Backend, Errno>()
+        kernel::raw::Status::new(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+            .try_zero::<Backend, Errno>()
     }
     .map_err(Error::NoNewPrivileges)?;
     // SAFETY: the complete program remains live during installation. Zero flags
     // exclude thread synchronization, and every unmatched syscall is allowed.
     unsafe {
-        Status::new(libc::syscall(
+        kernel::raw::Status::new(libc::syscall(
             libc::SYS_seccomp,
             libc::SECCOMP_SET_MODE_FILTER,
             0,

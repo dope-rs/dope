@@ -8,14 +8,14 @@ use crate::conn::stream::{Event, id};
 pub enum Item<'conn> {
     Writable,
     Readable {
-        id: id::Receive<'conn>,
+        id: id::Identity<'conn, 1>,
     },
     Reset {
-        id: id::Receive<'conn>,
+        id: id::Identity<'conn, 1>,
         error_code: crate::errors::Code,
     },
     Stopped {
-        id: id::Send<'conn>,
+        id: id::Identity<'conn, 0>,
         error_code: crate::errors::Code,
     },
 }
@@ -25,20 +25,20 @@ impl<'conn> Item<'conn> {
         match event {
             Event::Writable => Self::Writable,
             Event::Readable { id } => Self::Readable {
-                id: id::Receive::new(brand, id),
+                id: id::Identity::new(brand, id),
             },
             Event::Reset {
                 id,
                 error_code: code,
             } => Self::Reset {
-                id: id::Receive::new(brand, id),
+                id: id::Identity::new(brand, id),
                 error_code: code,
             },
             Event::Stopped {
                 id,
                 error_code: code,
             } => Self::Stopped {
-                id: id::Send::new(brand, id),
+                id: id::Identity::new(brand, id),
                 error_code: code,
             },
         }

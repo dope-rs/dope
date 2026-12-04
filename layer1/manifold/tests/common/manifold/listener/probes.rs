@@ -1,25 +1,29 @@
-use o3::buffer::storage;
-use dope_manifold::network::conn::egress::exec::Fallible;
-use std::{cell::Cell, convert, pin::Pin, rc::Rc};
-
-use dope_core::{
-    driver::{self, route},
-    driver::Seed,
-};
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::mode;
-use dope_manifold::network::wire::{Identity, failure, open, receive, send, terminal};
-use dope_manifold::{
-    app::receive::{Borrowed, Outcome},
-    network::listener::{
-        conn,
-        handler::{Application, failures},
+use std::net::IpAddr;
+use {
+    dope_core::driver::{self, Seed, route},
+    dope_manifold::{
+        app::receive::{Borrowed, Outcome},
+        network::{
+            conn::egress::exec::Fallible,
+            listener::{
+                conn,
+                handler::{Application, events, failures},
+            },
+            wire::{
+                self, Identity, failure, open,
+                receive::{self, mode},
+                send::reclaim,
+                terminal,
+            },
+        },
     },
+    dope_test::harness::{observe::Trace, signals::Gate},
+    o3::{
+        alloc,
+        buffer::{bytes::TryRetain, resident, storage},
+    },
+    std::{cell::Cell, convert, pin::Pin, rc::Rc},
 };
-use dope_test::harness::{observe::Trace, signals::Gate};
-use o3::alloc;
-use o3::buffer::bytes::TryRetain;
-use o3::buffer::resident;
 
 pub struct Open;
 
@@ -58,7 +62,7 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = receive::Transparent<mode::Disabled>;
-    type Reclaim = send::reclaim::OnComplete;
+    type Reclaim = reclaim::OnComplete;
 }
 
 pub struct Opening {
@@ -68,9 +72,11 @@ pub struct Opening {
 }
 
 impl<'w, 'd: 'w, ID: route::Identity> failures::Policy<'w, 'd, Opening, ID> for Opening {
-    fn open_failed(app: Pin<&mut Self>, cause: open::Error<'w, Wire>) {
-        let Open = cause.into_cause();
-        app.get_mut().failed.hit();
+    fn open_failed(app: Pin<&mut Self>, cause: failures::Open<'w, Wire>) {
+        if let failures::Open::Wire(cause) = cause {
+            let Open = cause.into_cause();
+            app.get_mut().failed.hit();
+        }
     }
 
     fn wire_failed<'e>(
@@ -88,16 +94,18 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Opening {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = Self;
+    type Activity = ();
+    type Closing = ();
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 
@@ -135,30 +143,35 @@ pub struct Allocation {
     pub(crate) causes: Rc<Trace<alloc::Error, 1>>,
 }
 
+impl failures::Build<Allocation> for alloc::Error {
+    fn rejected(self, app: Pin<&mut Allocation>) {
+        app.causes.record(self);
+        app.failed.hit();
+    }
+}
+
 impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Allocation {
     type Conn = ();
     type Build = alloc::Error;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Borrowed;
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        peer: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
+        assert!(peer.is_none());
         if self.reject.replace(false) {
             return Err(alloc::Error::Overflow);
         }
         Ok(())
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        self.causes.record(cause);
-        self.failed.hit();
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
-        self.closed.hit();
     }
 
     fn accept(
@@ -183,5 +196,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Allocation {
         'w: 'call,
     {
         Outcome::Continue
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Allocation {
+    fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            self.closed.hit();
+        }
     }
 }

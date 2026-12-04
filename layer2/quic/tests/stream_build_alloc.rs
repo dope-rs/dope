@@ -1,5 +1,5 @@
 use dope_quic::{
-    config::raw::Identity,
+    config::keys::Identity,
     conn::{
         life::{
             accept::{Authority, Ids},

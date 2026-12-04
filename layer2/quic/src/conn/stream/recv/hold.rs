@@ -44,7 +44,7 @@ impl<'conn, B: stream::Recv> Held<'conn, B> {
         streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
     ) -> Detached<B> {
         Detached {
-            receipt: credits::Receipt::new(streams.resident_origin(), self.held),
+            receipt: credits::Receipt::new(streams.registry().origin(), self.held),
         }
     }
 
@@ -95,7 +95,7 @@ impl<B: stream::Recv> Detached<B> {
         self,
         streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
     ) -> Result<Held<'conn, B>, ReleaseError<Self>> {
-        if !streams.is_origin(&self.receipt) {
+        if !streams.registry().is_origin(&self.receipt) {
             return Err(ReleaseError::new(ErrorKind::ForeignConnection, self));
         }
         Ok(Held::new(self.receipt.into_parts().1, streams.brand()))

@@ -4,7 +4,11 @@ use crate::conn::stream::state::transmit::log::acks;
 use crate::conn::{
     self,
     machine::storage::compact,
-    stream::{self, event::queue, resident::slot::store::recv::map::Map, state::receive},
+    stream::{
+        event::queue,
+        resident::slot::store::recv::map::Map,
+        state::{self, receive},
+    },
 };
 use crate::stream::{Recv, release};
 use control::journal::State;
@@ -162,7 +166,7 @@ pub(in crate::conn::output) unsafe fn commit<B: Recv>(
     key: revision::Key,
     state: State,
     receive: &mut receive::State<B>,
-    peer: &mut stream::Peer,
+    peer: &mut state::Peer,
 ) {
     let parts = key.parts().0;
     let handle = Handle::<control::Tag, { owner::MAX }>::from_parts(parts);
@@ -216,9 +220,9 @@ pub(in crate::conn::output) unsafe fn commit<B: Recv>(
 }
 
 pub(in crate::conn) fn ack<B, J, E>(
-    pending: &mut control::Pending,
+    pending: &mut control::State,
     handle: revision::Key,
-    streams: &mut stream::State<'_, B>,
+    streams: &mut state::State<'_, B>,
     events: &mut queue::Pending,
     evidence: &mut E,
     identity: J,
@@ -259,7 +263,7 @@ where
 pub(in crate::conn) fn lose<B: Recv>(
     set: &mut Set,
     handle: revision::Key,
-    streams: &mut stream::State<'_, B>,
+    streams: &mut state::State<'_, B>,
 ) {
     let (parts, revision) = handle.parts();
     let Some(slot) = set.slots.get(parts.index(), parts.generation()) else {

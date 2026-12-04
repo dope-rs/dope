@@ -1,0 +1,367 @@
+use crate::common::{
+    peer::{self, sealer},
+    recovery,
+    retry::{BIND, ENDPOINT, Events},
+    suite::{
+        mux::dispatch::ReplyEvents,
+        peers::{
+            bounds::{CLIENT_SCID, INITIAL_DCID},
+            packet::{
+                bytes,
+                frames::{Frames, Item},
+            },
+        },
+    },
+};
+use dope::{
+    core::{
+        driver::{
+            route::Id,
+            settings::{self, claim::Needs},
+        },
+        executor::{Build as _, session},
+        io::datagram::payload::Len,
+    },
+    runtime::shutdown,
+};
+use dope_quic::{
+    conn::{self, life::options::Options},
+    runtime::{
+        endpoint::{config::Config, server},
+        receive,
+    },
+    security::qkdf,
+    wire::{
+        frame::decode::error,
+        packet::{
+            cid,
+            long::{self, raw},
+        },
+        varint::VarInt,
+    },
+};
+use dope_test::harness::{
+    peer::{Error, udp::Socket},
+    scenario::TIMEOUT,
+};
+use rustls::{pki_types::ServerName, quic};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+
+#[test]
+fn crypto_range_bound() {
+    let (identity, _) = peer::raw(0x61).expect("original server identity");
+    let plan = server::Plan::<0, receive::Copied>::new(
+        BIND,
+        identity.server().expect("server TLS"),
+        Options::default(),
+        Config {
+            packet_buffer_bytes: 1200,
+            ..ENDPOINT
+        },
+    )
+    .expect("native CRYPTO server");
+    let settings = Events::settings(32, plan.as_ref()).expect("native endpoint claim");
+    let socket = Socket::bind(BIND).expect("peer socket");
+    socket.nonblock(true);
+    let read = qkdf::Initial::try_new(&INITIAL_DCID)
+        .expect("Initial keys")
+        .try_server()
+        .expect("server Initial reader");
+    let mut next = 0;
+    let mut write =
+        sealer::Raw::initial(&INITIAL_DCID, rustls::Side::Client, 0).expect("client Initial keys");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    source.run(
+        settings,
+        (),
+        (),
+        &mut teardown,
+        |(), _, core| {
+            let (endpoint, timeout) = {
+                let driver = core.driver();
+                let timeout = driver
+                    .driver_ref()
+                    .clock()
+                    .now()
+                    .try_add(TIMEOUT)
+                    .expect("native deadline");
+                (
+                    plan.bind(ReplyEvents::default(), driver)
+                        .expect("native endpoint"),
+                    timeout,
+                )
+            };
+            let remote = endpoint.local_addr();
+            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+                for number in 0..=256 {
+                    let frames = bytes::crypto(
+                        VarInt::new(number * 2 + 1).expect("original gap offset"),
+                        &[number as u8],
+                    )
+                    .expect("original CRYPTO range");
+                    let packet = peer::Initial::new(&INITIAL_DCID, &CLIENT_SCID, number)
+                        .seal_with(&frames, &mut write)
+                        .expect("original protected Initial");
+                    assert_eq!(
+                        socket.send_to(&packet, remote).expect("Initial send"),
+                        packet.len()
+                    );
+                    loop {
+                        let acked = if number < 256 {
+                            let mut buffer = [0; 2048];
+                            match socket.recv_from(&mut buffer) {
+                                Err(Error::Syscall(error)) if error.is_block() => None,
+                                result => {
+                                    let (len, from) = result.expect("native Initial ACK");
+                                    assert_eq!(from, remote);
+                                    let long::Parsed::Initial(packet) =
+                                        long::Parsed::parse(&mut buffer[..len])
+                                            .expect("complete native Initial ACK")
+                                    else {
+                                        panic!("Initial packet");
+                                    };
+                                    let packet = packet
+                                        .decrypt(&read, next)
+                                        .expect("authenticated Initial ACK");
+                                    next = next.max(packet.number() + 1);
+                                    let mut acked = None;
+                                    for item in Frames::new(packet.body()) {
+                                        match item.expect("Initial frame") {
+                                            Item::Padding => {}
+                                            Item::Ack { largest, .. } => acked = Some(largest),
+                                            item => panic!("unexpected Initial frame {item:?}"),
+                                        }
+                                    }
+                                    acked
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let mut turn = app.turn(()).expect("native CRYPTO turn");
+                        let rejected = if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "CRYPTO range deadline");
+                            let errors = &endpoint.handler().errors;
+                            if number < 256 {
+                                assert!(errors.is_empty(), "accepted CRYPTO range: {errors:?}");
+                                false
+                            } else if errors.is_empty() {
+                                false
+                            } else {
+                                assert!(
+                                    matches!(
+                                        errors.as_slice(),
+                                        [dope_quic::errors::Receive::Packet(
+                                            conn::Error::CryptoBufferExceeded
+                                        )]
+                                    ),
+                                    "range limit: {errors:?}"
+                                );
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        if acked == Some(number) || rejected {
+                            let _ = turn.finish().expect("finish CRYPTO observation");
+                            break;
+                        }
+                        turn.wait((), Duration::from_millis(10))
+                            .expect("native CRYPTO wait");
+                    }
+                }
+                stop.fire().expect("shutdown");
+                app.run(TIMEOUT).map(|_| ())
+            })
+            .expect("native session retirement")
+            .expect("native CRYPTO application");
+        },
+        |result| result.expect("native driver retirement"),
+    );
+    teardown
+        .verify()
+        .expect("native completion and cancellation");
+}
+
+#[test]
+fn crypto_reassembly() {
+    use dope_tls::config::keys::Identity;
+
+    let (identity, public) = peer::raw(0x61).expect("original server identity");
+    let config = identity.server().expect("server TLS");
+    let crypto = {
+        let local = cid::Id::try_from(CLIENT_SCID).expect("original client CID");
+        let options = Options::default();
+        let mut encoded = Vec::new();
+        options
+            .params()
+            .bind_client(&local)
+            .encode(&mut encoded)
+            .expect("original transport parameters");
+        let mut client = quic::ClientConnection::new(
+            Arc::new(Identity::client(public).expect("client TLS")),
+            quic::Version::V1,
+            ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()),
+            encoded,
+        )
+        .expect("original client TLS session");
+        let mut crypto = Vec::new();
+        assert!(client.write_hs(&mut crypto).is_none());
+        assert!(crypto.len() > 2);
+        crypto
+    };
+
+    for pending in [false, true] {
+        let socket = Socket::bind(BIND).expect("peer socket");
+        socket.nonblock(true);
+        let read = qkdf::Initial::try_new(&INITIAL_DCID)
+            .expect("Initial keys")
+            .try_server()
+            .expect("server Initial reader");
+        let mut next = 0;
+        let mut suffix = crypto[2..].to_vec();
+        if pending {
+            suffix.push(0xff);
+        }
+        let tail = bytes::crypto(VarInt::new(2).expect("original suffix offset"), &suffix)
+            .expect("original CRYPTO suffix");
+        let prefix = bytes::crypto(VarInt::ZERO, &crypto[..2]).expect("original CRYPTO prefix");
+        let mut write = sealer::Raw::initial(&INITIAL_DCID, rustls::Side::Client, 0)
+            .expect("client Initial keys");
+        let inputs = [
+            peer::Initial::new(&INITIAL_DCID, &CLIENT_SCID, 0)
+                .seal_with(&tail, &mut write)
+                .expect("protected suffix"),
+            peer::Initial::new(&INITIAL_DCID, &CLIENT_SCID, 1)
+                .seal_with(&prefix, &mut write)
+                .expect("protected prefix"),
+        ];
+        let payload = u32::try_from(inputs[0].len().max(inputs[1].len()))
+            .expect("protected CRYPTO input length");
+        let plan = server::Plan::<0, receive::Copied>::new(
+            BIND,
+            config.clone(),
+            Options::default(),
+            Config {
+                packet_buffer_bytes: payload,
+                ..ENDPOINT
+            },
+        )
+        .expect("native CRYPTO server");
+        let settings = Needs::from_tree(plan.as_ref())
+            .expect("actual endpoint claim")
+            .apply_to(Config::driver(settings::Datagram::new(
+                settings::Buffers::try_from(32u32).expect("receive entries"),
+                Len::try_from(payload).expect("actual protected CRYPTO receive extent"),
+            )))
+            .expect("actual native receive capacity");
+        let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
+        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+        source.run(
+            settings,
+            (),
+            (),
+            &mut teardown,
+            |(), _, core| {
+            let (endpoint, timeout) = {
+                let driver = core.driver();
+                let timeout = driver.driver_ref().clock().now().try_add(TIMEOUT).expect("native deadline");
+                (plan.bind(ReplyEvents::default(), driver).expect("native endpoint"), timeout)
+            };
+            let remote = endpoint.local_addr();
+            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+                let mut flights = [None, None];
+                for (number, packet) in inputs.into_iter().enumerate() {
+                    assert_eq!(socket.send_to(&packet, remote).expect("Initial send"), packet.len());
+                    loop {
+                        let mut buffer = [0; 2048];
+                        let acked = match socket.recv_from(&mut buffer) {
+                            Err(Error::Syscall(error)) if error.is_block() => None,
+                            result => {
+                                let (len, from) = result.expect("native CRYPTO output");
+                                assert_eq!(from, remote);
+                                let mut wire = &mut buffer[..len];
+                                let mut acked = None;
+                                while !wire.is_empty() {
+                                    let packet = match raw::Sequence::first(&mut wire).expect("native Long extent") {
+                                        long::Parsed::Initial(packet) => packet,
+                                        long::Parsed::Handshake(_) => {
+                                            assert_eq!(number, 1, "no Handshake before gap closure");
+                                            flights[1] = Some(());
+                                            continue;
+                                        }
+                                        long::Parsed::ZeroRtt(_) => panic!("Initial or Handshake packet"),
+                                    };
+                                    let packet = packet.decrypt(&read, next)
+                                        .expect("authenticated Initial output");
+                                    next = next.max(packet.number() + 1);
+                                    let mut output = None;
+                                    for item in Frames::new(packet.body()) {
+                                        match item.expect("Initial frame") {
+                                            Item::Padding => {}
+                                            Item::Ack { largest, .. } => acked = Some(largest),
+                                            Item::Crypto { offset, data } => {
+                                                assert_eq!(number, 1, "no TLS output before gap closure");
+                                                let offset = VarInt::new(offset).expect("CRYPTO offset");
+                                                let len = VarInt::try_from(data.len()).expect("CRYPTO length");
+                                                error::Fault::check_span(offset, len).expect("CRYPTO span");
+                                                assert!(!data.is_empty());
+                                                output = Some(data);
+                                            }
+                                            Item::Close { .. } => {}
+                                            item => panic!("unexpected Initial frame {item:?}"),
+                                        }
+                                    }
+                                    if output.is_some() {
+                                        flights[0] = Some(());
+                                    }
+                                }
+                                acked
+                            }
+                        };
+                        let mut turn = app.turn(()).expect("native CRYPTO turn");
+                        let rejected = if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "CRYPTO reassembly deadline");
+                            let errors = &endpoint.handler().errors;
+                            if number == 0 || !pending {
+                                assert!(errors.is_empty(), "CRYPTO publication: {errors:?}");
+                                false
+                            } else if errors.is_empty() {
+                                false
+                            } else {
+                                assert!(matches!(
+                                    errors.as_slice(),
+                                    [dope_quic::errors::Receive::Packet(conn::Error::Handshake(cause))]
+                                        if matches!(
+                                            &cause.error,
+                                            rustls::Error::PeerMisbehaved(
+                                                rustls::PeerMisbehaved::KeyEpochWithPendingFragment
+                                            )
+                                        ) && cause.alert == Some(rustls::AlertDescription::UnexpectedMessage)
+                                ), "pending epoch fragment: {errors:?}");
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        if number == 0 && acked == Some(0)
+                            || number == 1 && (rejected || !pending && flights.iter().all(Option::is_some))
+                        {
+                            let _ = turn.finish().expect("finish CRYPTO observation");
+                            break;
+                        }
+                        turn.wait((), Duration::from_millis(10)).expect("native CRYPTO wait");
+                    }
+                }
+                stop.fire().expect("shutdown");
+                app.run(TIMEOUT).map(|_| ())
+            }).expect("native session retirement").expect("native CRYPTO application");
+        },
+        |result| result.expect("native driver retirement"),
+    );
+        teardown
+            .verify()
+            .expect("native completion and cancellation");
+    }
+}

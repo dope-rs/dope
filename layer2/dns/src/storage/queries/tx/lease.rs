@@ -18,10 +18,7 @@ pub(in crate::storage::queries) enum Lease<'s> {
         epoch: Epoch,
         cookie: Cookie,
     },
-    Tcp {
-        id: tx::Id,
-        capacity: Tcp,
-    },
+    Tcp(Occupied),
 }
 
 #[must_use = "an allocated UDP transaction must enter the waiting state"]
@@ -38,14 +35,14 @@ pub(in crate::storage::queries) struct Tcp;
 #[must_use = "an admitted TCP transaction must enter the waiting state"]
 pub(crate) struct Commit(tx::Id);
 
-#[must_use = "a cancelled TCP transaction must release its occupied ID"]
-pub(in crate::storage::queries) struct Cancel(tx::Id);
+#[must_use = "an occupied TCP identity must remain held until release"]
+pub(in crate::storage::queries) struct Occupied(tx::Id);
 
 impl Lease<'_> {
     pub(in crate::storage::queries) fn id(&self) -> tx::Id {
         match self {
             Self::Udp { removed, .. } => tx::Id::from_ordinal(removed.index()),
-            Self::Tcp { id, .. } => *id,
+            Self::Tcp(id) => id.0,
         }
     }
 }
@@ -84,15 +81,13 @@ impl Tcp {
     }
 
     pub(in crate::storage::queries) const fn commit<'s>(self, commit: Commit) -> Lease<'s> {
-        Lease::Tcp {
-            id: commit.0,
-            capacity: self,
-        }
+        let Self = self;
+        Lease::Tcp(Occupied(commit.0))
     }
 
-    pub(in crate::storage::queries) const fn cancel(self, returned: stream::Frame) -> Cancel {
+    pub(in crate::storage::queries) const fn cancel(self, returned: stream::Frame) -> Occupied {
         let Self = self;
-        Cancel(returned.cancel())
+        Occupied(returned.cancel())
     }
 }
 
@@ -102,7 +97,7 @@ impl Commit {
     }
 }
 
-impl Cancel {
+impl Occupied {
     pub(in crate::storage::queries::tx) const fn id(self) -> tx::Id {
         self.0
     }
@@ -126,5 +121,5 @@ impl<'s> From<Udp<'s>> for Lease<'s> {
 const _: () = {
     assert!(mem::size_of::<Tcp>() == 0);
     assert!(mem::size_of::<Commit>() == mem::size_of::<tx::Id>());
-    assert!(mem::size_of::<Cancel>() == mem::size_of::<tx::Id>());
+    assert!(mem::size_of::<Occupied>() == mem::size_of::<tx::Id>());
 };

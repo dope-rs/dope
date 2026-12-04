@@ -15,8 +15,6 @@ pub unsafe trait Buffer: Sized {
     /// `len` must not exceed this buffer's admitted extent.
     unsafe fn prefix(self, len: usize) -> Self;
 
-    /// Decodes an admitted completion, reading `errno` only for minus one.
-    ///
     /// # Safety
     /// `raw` is -1 or a nonnegative count within this owner's admitted extent.
     /// On failure, `S` reads this call's positive, unchanged errno.
@@ -48,8 +46,9 @@ unsafe impl Buffer for &mut [u8] {
 }
 
 // SAFETY: the exclusive slice retains its writable byte extent.
-unsafe impl Buffer for &mut [std::mem::MaybeUninit<u8>] {
+unsafe impl Buffer for &mut [MaybeUninit<u8>] {
     unsafe fn prefix(self, len: usize) -> Self {
         unsafe { self.get_unchecked_mut(..len) }
     }
 }
+use std::mem::MaybeUninit;

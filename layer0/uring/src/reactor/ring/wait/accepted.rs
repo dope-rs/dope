@@ -1,14 +1,14 @@
+use crate::reactor::register::owned;
 use dope_sys::{
     kernel,
     probe::{Cause, Outcome as _, Stopped, accept},
-    ring::Owner as _,
+    ring::Owner,
     table::token::{self, host},
 };
 
 use crate::{
     Observed, Ring, error,
     reactor::{
-        register,
         ring::{Outcome, Waiting},
         sq,
     },
@@ -30,8 +30,8 @@ impl<T: token::Codec> accept::Accept for Accepted<T> {
     type Probe = Identity<T>;
     type Outcome = Checked<T>;
     type Error = kernel::Errno<error::Enter>;
-    type File = register::raw::Occupied;
-    type Closing = register::Closing<T>;
+    type File = owned::Occupied;
+    type Closing = <Ring<T> as Owner>::Closing;
 
     fn new(ring: Ring<T>, probe: Identity<T>) -> Self {
         Self { ring, probe }
@@ -58,7 +58,7 @@ impl<T: token::Codec> accept::Accept for Accepted<T> {
         Ok(state.ring)
     }
 
-    fn try_close(self, file: Self::File) -> Result<(), register::Closing<T>> {
+    fn try_close(self, file: Self::File) -> Result<(), <Ring<T> as Owner>::Closing> {
         self.ring.close_file(file)
     }
 }

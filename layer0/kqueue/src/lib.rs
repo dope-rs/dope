@@ -1,4 +1,4 @@
-pub use reactor::{Completion, Event, Keyed};
+use reactor::entry::event::Event;
 use std::{
     convert, iter, mem, num,
     os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd},
@@ -49,9 +49,9 @@ use crate::{
 
 mod sockets;
 
-mod file;
+pub mod file;
 
-mod reactor;
+pub mod reactor;
 
 mod output;
 
@@ -205,7 +205,7 @@ impl kernel::Source for Backend {
 
 impl Thread for Backend {
     type Timer = convert::Infallible;
-    type Receiver = signal::raw::Receiver;
+    type Receiver = signal::Receiver;
     type Cpus = iter::Empty<affinity::raw::Cpu>;
 
     fn is_main() -> bool {
@@ -445,7 +445,7 @@ impl<C: request::Context> request::Source<C> for Backend {
 }
 
 impl entry::Source for Backend {
-    type Event<C: entry::Context, B: dope_sys::Buffer> = reactor::Event<C, B>;
+    type Event<C: entry::Context, B: dope_sys::Buffer> = Event<C, B>;
 }
 
 impl admit::Native for Backend {
@@ -454,4 +454,4 @@ impl admit::Native for Backend {
     type Error<F> = F;
 }
 
-mod raw;
+pub mod raw;

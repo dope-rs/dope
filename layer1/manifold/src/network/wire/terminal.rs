@@ -1,8 +1,9 @@
+use std::convert::Infallible;
 use std::{marker, mem};
 
-use o3::base::marker::ThreadBound;
+use crate::network::conn::slot::recv;
 use dope_core::driver::{receive::Registration, schedule::ready};
-use crate::network::conn;
+use o3::base::marker::ThreadBound;
 
 use crate::network::wire::{self, failure};
 
@@ -15,8 +16,8 @@ pub struct Error<'d, W: wire::Spec + 'd> {
     closing: Option<Cause<'d, W>>,
 }
 
-impl<'d, W: wire::Spec + 'd> From<std::convert::Infallible> for Error<'d, W> {
-    fn from(error: std::convert::Infallible) -> Self {
+impl<'d, W: wire::Spec + 'd> From<Infallible> for Error<'d, W> {
+    fn from(error: Infallible) -> Self {
         match error {}
     }
 }
@@ -98,14 +99,14 @@ pub struct State<E>(Phase<E>);
 /// Affine permission to commit the first send-side terminal value.
 pub struct Send<'a, 'd, E> {
     state: &'a mut State<E>,
-    recv: &'a mut conn::Receive<'d>,
+    recv: &'a mut recv::Receive<'d>,
     ready: ready::Handle<'d>,
 }
 
 /// Affine permission to end input or commit the first bidirectional terminal value.
 pub struct Both<'a, 'd, E> {
     state: &'a mut State<E>,
-    recv: &'a mut conn::Receive<'d>,
+    recv: &'a mut recv::Receive<'d>,
     ready: ready::Handle<'d>,
     arm: &'a mut bool,
 }
@@ -158,7 +159,7 @@ impl<E> Both<'_, '_, E> {
     pub fn eof(self) {
         self.state.0 = Phase::Eof;
         Registration::clear(self.ready.target());
-        self.recv.exhaustion().cancel();
+        self.recv.arm.cancel();
         self.recv.pause();
         self.ready.activate();
         *self.arm |= self.recv.has_cancel();
@@ -192,21 +193,34 @@ impl<E> State<E> {
     }
 
     pub(crate) fn send<'a, 'd>(
-        &'a mut self, recv: &'a mut conn::Receive<'d>, ready: ready::Handle<'d>,
+        &'a mut self,
+        recv: &'a mut recv::Receive<'d>,
+        ready: ready::Handle<'d>,
     ) -> Admission<Send<'a, 'd, E>> {
         if matches!(&self.0, Phase::Open | Phase::Eof | Phase::ReadClosed) {
-            Admission::Open(Send { state: self, recv, ready })
+            Admission::Open(Send {
+                state: self,
+                recv,
+                ready,
+            })
         } else {
             Admission::Closed
         }
     }
 
     pub(crate) fn both<'a, 'd>(
-        &'a mut self, recv: &'a mut conn::Receive<'d>, ready: ready::Handle<'d>,
+        &'a mut self,
+        recv: &'a mut recv::Receive<'d>,
+        ready: ready::Handle<'d>,
         arm: &'a mut bool,
     ) -> Admission<Both<'a, 'd, E>> {
         if self.is_open() {
-            Admission::Open(Both { state: self, recv, ready, arm })
+            Admission::Open(Both {
+                state: self,
+                recv,
+                ready,
+                arm,
+            })
         } else {
             Admission::Closed
         }
@@ -239,8 +253,11 @@ impl<E> State<E> {
                 self.0 = Phase::Posted;
                 return Receive::Ended(End::Both);
             }
-            Phase::RecvClean | Phase::ReadyClean | Phase::RecvFailed(_)
-            | Phase::ReadyFailed(_) | Phase::BothFailed(_) => {}
+            Phase::RecvClean
+            | Phase::ReadyClean
+            | Phase::RecvFailed(_)
+            | Phase::ReadyFailed(_)
+            | Phase::BothFailed(_) => {}
         }
         match mem::replace(&mut self.0, Phase::Done) {
             Phase::BothFailed(cause) => {
@@ -320,7 +337,16 @@ impl<E> State<E> {
 const _: () = assert!(mem::size_of::<Wake>() == 1);
 const _: () =
     assert!(mem::size_of::<Drain<'static, 'static, wire::Identity>>() == mem::size_of::<usize>());
-const _: () = assert!(mem::size_of::<Send<'static, 'static, ()>>() == 2 * mem::size_of::<usize>() + mem::size_of::<ready::Handle<'static>>());
-const _: () = assert!(mem::size_of::<Both<'static, 'static, ()>>() == 3 * mem::size_of::<usize>() + mem::size_of::<ready::Handle<'static>>());
-const _: () = assert!(mem::size_of::<Admission<Send<'static, 'static, ()>>>() == mem::size_of::<Send<'static, 'static, ()>>());
+const _: () = assert!(
+    mem::size_of::<Send<'static, 'static, ()>>()
+        == 2 * mem::size_of::<usize>() + mem::size_of::<ready::Handle<'static>>()
+);
+const _: () = assert!(
+    mem::size_of::<Both<'static, 'static, ()>>()
+        == 3 * mem::size_of::<usize>() + mem::size_of::<ready::Handle<'static>>()
+);
+const _: () = assert!(
+    mem::size_of::<Admission<Send<'static, 'static, ()>>>()
+        == mem::size_of::<Send<'static, 'static, ()>>()
+);
 const _: () = assert!(mem::size_of::<State<usize>>() <= 2 * mem::size_of::<usize>());

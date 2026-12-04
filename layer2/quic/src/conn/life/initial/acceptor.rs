@@ -54,7 +54,7 @@ impl<'a> Acceptor<'a> {
             state.into(),
             keys.peer,
             keys.local,
-            self.input.journals.crypto(),
+            self.input.journals.crypto,
             None,
         )
         .map_err(errors::Connect::TlsCrypto)?;

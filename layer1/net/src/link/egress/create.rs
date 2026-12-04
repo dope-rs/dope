@@ -6,11 +6,11 @@ use crate::link::egress::lane;
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum WaitLayout {
     Product {
-        lanes: lane::LaneCount,
+        lanes: lane::Capacity,
         stride: usize,
     },
     Limit {
-        lanes: lane::LaneCount,
+        lanes: lane::Capacity,
         size: usize,
         maximum: usize,
     },

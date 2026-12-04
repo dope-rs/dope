@@ -1,11 +1,9 @@
-mod key;
-mod raw;
+use o3::depot::{self, array};
+mod ordinal;
 pub(crate) mod routes;
 
-pub(crate) use key::LocalCidKey;
-
 use std::{
-    array,
+    array::from_fn,
     mem::{needs_drop, size_of},
     num,
 };
@@ -15,19 +13,38 @@ use o3::mem;
 
 use crate::conn::output::control::journal::storage::changes;
 use crate::conn::output::{Derived, control};
-use crate::conn::wire::path;
 use crate::{conn, security::secrets, wire::packet, wire::varint};
 
 use control::kind;
 use control::owner;
 use packet::cid;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct Key(num::NonZero<u64>);
+
+impl Key {
+    pub(crate) const INITIAL: Self = Self(num::NonZero::<u64>::MIN);
+
+    pub(crate) const fn slot(self) -> usize {
+        ((self.0.get() as u32) - 1) as usize
+    }
+
+    pub(crate) fn slot_index(self) -> array::Index<{ conn::MAX_ACTIVE_CONNECTION_IDS }> {
+        array::Index::from_bit(ordinal::Ordinal::from_key(self))
+    }
+
+    pub(in crate::conn) const fn generation(self) -> u32 {
+        (self.0.get() >> 32) as u32
+    }
+}
+
 /// An issued CID with an ordered retirement watermark.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::conn) struct Announcement {
     sequence: varint::VarInt,
     retire: varint::VarInt,
-    key: path::LocalCidKey,
+    key: Key,
 }
 
 impl Announcement {
@@ -39,7 +56,7 @@ impl Announcement {
         self.retire
     }
 
-    pub(in crate::conn) const fn key(self) -> path::LocalCidKey {
+    pub(in crate::conn) const fn key(self) -> Key {
         self.key
     }
 }
@@ -47,12 +64,12 @@ impl Announcement {
 /// The one CID value retained through detached, linked, and retiring phases.
 pub(crate) struct Assigned {
     value: cid::Id,
-    local: Option<LocalCidKey>,
+    local: Option<Key>,
     hook: tagged::raw::Hook,
 }
 
 impl Assigned {
-    pub(crate) fn new(value: cid::Id, local: Option<LocalCidKey>, index: links::Index) -> Self {
+    pub(crate) fn new(value: cid::Id, local: Option<Key>, index: links::Index) -> Self {
         Self {
             value,
             local,
@@ -64,7 +81,7 @@ impl Assigned {
         self.value
     }
 
-    pub(crate) const fn local(&self) -> Option<LocalCidKey> {
+    pub(crate) const fn local(&self) -> Option<Key> {
         self.local
     }
 
@@ -75,7 +92,7 @@ impl Assigned {
 
 type ControlKey = Option<owner::Key<kind::NewCid>>;
 
-struct LocalCid {
+struct Cid {
     sequence: varint::VarInt,
     reset_token: [u8; 16],
     control: ControlKey,
@@ -99,11 +116,11 @@ pub(in crate::conn) enum Publication {
     Available,
 }
 
-impl LocalCid {
+impl Cid {
     fn announce(
         &self,
         prior: varint::VarInt,
-        key: path::LocalCidKey,
+        key: Key,
         assigned: Option<&Assigned>,
     ) -> Option<(Announcement, Publication)> {
         let phase = match self.phase {
@@ -127,7 +144,7 @@ impl LocalCid {
 
 struct Slot {
     generation: u32,
-    cid: mem::raw::Storage<LocalCid>,
+    cid: mem::raw::Storage<Cid>,
     node: mem::raw::Storage<Assigned>,
 }
 
@@ -141,11 +158,11 @@ struct Set {
 
 impl Set {
     fn new(initial: cid::Id) -> Self {
-        let slots = array::from_fn(|index| Slot {
+        let slots = from_fn(|index| Slot {
             generation: 0,
             cid: if index == 0 {
                 mem::raw::Storage::filled(
-                    LocalCid {
+                    Cid {
                         sequence: varint::VarInt::ZERO,
                         reset_token: [0; 16],
                         control: None,
@@ -160,7 +177,7 @@ impl Set {
                 mem::raw::Storage::filled(
                     Assigned::new(
                         initial,
-                        Some(LocalCidKey::INITIAL),
+                        Some(Key::INITIAL),
                         links::Index::from(num::NonZero::<u32>::MIN),
                     ),
                     (),
@@ -178,7 +195,7 @@ impl Set {
         }
     }
 
-    fn resolve(&self, key: path::LocalCidKey) -> Option<(&LocalCid, &Assigned)> {
+    fn resolve(&self, key: Key) -> Option<(&Cid, &Assigned)> {
         let slot = self.slots.get(key.slot())?;
         if slot.generation != key.generation() {
             return None;
@@ -186,7 +203,7 @@ impl Set {
         Some((slot.cid.get()?, slot.node.get()?))
     }
 
-    fn iter(&self) -> impl Iterator<Item = &LocalCid> {
+    fn iter(&self) -> impl Iterator<Item = &Cid> {
         self.slots.iter().filter_map(|slot| slot.cid.get())
     }
 
@@ -213,7 +230,7 @@ impl Set {
             };
             let next = num::NonZero::<u64>::MIN.saturating_add(sequence.get());
             let Some((index, vacant)) =
-                routes::Ordinal::iter()
+                ordinal::Ordinal::iter()
                     .zip(&mut self.slots)
                     .find_map(|(index, slot)| {
                         let vacant = slot.cid.vacant()?;
@@ -227,7 +244,7 @@ impl Set {
             else {
                 break;
             };
-            vacant.insert(LocalCid {
+            vacant.insert(Cid {
                 sequence,
                 reset_token: [0; 16],
                 control: None,
@@ -250,7 +267,7 @@ pub(crate) enum Rotation {
     Unavailable,
 }
 
-pub(in crate::conn) struct State {
+pub struct State {
     initial: cid::Id,
     cids: Set,
     removals: u8,
@@ -290,13 +307,13 @@ impl State {
 
     pub(in crate::conn) fn identity(
         &self,
-        key: path::LocalCidKey,
+        key: Key,
     ) -> Option<(varint::VarInt, cid::Ref<'_>, [u8; 16])> {
         let (cid, node) = self.cids.resolve(key)?;
         Some((cid.sequence, node.value.as_ref_id(), cid.reset_token))
     }
 
-    pub(in crate::conn) fn cids(&self) -> impl Iterator<Item = (varint::VarInt, &[u8])> {
+    pub fn cids(&self) -> impl Iterator<Item = (varint::VarInt, &[u8])> {
         self.cids
             .slots
             .iter()
@@ -318,7 +335,7 @@ impl State {
         &self,
     ) -> impl Iterator<Item = (Announcement, Publication, ControlKey)> {
         let prior = self.cids.watermark();
-        routes::Ordinal::iter()
+        ordinal::Ordinal::iter()
             .zip(&self.cids.slots)
             .filter_map(move |(index, slot)| {
                 let cid = slot.cid.get()?;
@@ -332,7 +349,7 @@ impl State {
         &mut self,
     ) -> impl Iterator<Item = (Announcement, Publication, &mut ControlKey)> {
         let prior = self.cids.watermark();
-        routes::Ordinal::iter()
+        ordinal::Ordinal::iter()
             .zip(&mut self.cids.slots)
             .filter_map(move |(index, slot)| {
                 let cid = slot.cid.get_mut()?;
@@ -344,7 +361,7 @@ impl State {
 
     pub(in crate::conn) fn rotate(
         &mut self,
-        control: &control::Pending,
+        control: &control::State,
         derived: &mut Derived,
     ) -> Rotation {
         if self.cids.iter().any(|cid| cid.phase == Phase::Retiring) {
@@ -387,15 +404,15 @@ impl State {
     pub(in crate::conn) fn retire(
         &mut self,
         sequence: varint::VarInt,
-        routed: Option<path::LocalCidKey>,
+        routed: Option<Key>,
         dcid: &[u8],
-        control: &mut control::Pending,
+        control: &mut control::State,
         derived: &mut Derived,
     ) -> Result<(), conn::Error> {
         if self.initial.as_slice().is_empty() || sequence > self.cids.largest_sent {
             return Err(conn::Error::ProtocolViolation);
         }
-        for (index, slot) in routes::Ordinal::iter().zip(&mut self.cids.slots) {
+        for (index, slot) in ordinal::Ordinal::iter().zip(&mut self.cids.slots) {
             let Some(retired) = slot.cid.occupied() else {
                 continue;
             };
@@ -430,3 +447,20 @@ const _: () = {
     assert!(size_of::<Phase>() == 1);
     assert!(!needs_drop::<Phase>());
 };
+
+// SAFETY: successful encoding retained this original initialized metadata and
+// generation under the packet's exclusive owner until publication.
+unsafe impl depot::raw::Project<array::Index<{ conn::MAX_ACTIVE_CONNECTION_IDS }>> for &mut State {
+    type Output = ();
+
+    unsafe fn project(self, index: array::Index<{ conn::MAX_ACTIVE_CONNECTION_IDS }>) {
+        let cell = &mut index.get_mut(&mut self.cids.slots).cid;
+        let mut cid: mem::raw::Occupied<'_, Cid> =
+            unsafe { depot::raw::Project::<_, Cid>::project(cell, ()) };
+        let cid = cid.get_mut();
+        if cid.phase == Phase::Awaiting {
+            cid.phase = Phase::Available;
+        }
+        self.cids.largest_sent = self.cids.largest_sent.max(cid.sequence);
+    }
+}

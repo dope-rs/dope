@@ -1,34 +1,35 @@
+use dope_tls::config::keys::Identity;
 pub mod common;
 
 use std::sync::Arc;
 
 use common::{
     fiber::client::Case,
-    state::{name, signing_key},
+    state::{SEED, name},
 };
-use dope_tls::{config, tls::client::Plan};
+use dope_tls::tls::client::Plan;
 use rustls::{HandshakeKind, client::Resumption, server::ServerSessionMemoryCache};
 
 #[test]
 fn cloned_plan_policy() {
-    let key = signing_key().expect("server identity");
+    let key = Identity::from_seed(&SEED).expect("server identity");
     let pubkey = key.public_key();
     let mut server = key.server().expect("server config");
     server.send_tls13_tickets = 2;
     server.session_storage = ServerSessionMemoryCache::new(8);
     server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-    let mut config = config::raw::Identity::client(pubkey).expect("client config");
+    let mut config = Identity::client(pubkey).expect("client config");
     config.resumption = Resumption::in_memory_sessions(16);
     config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
-    let plan = Plan::new(Arc::new(config), name());
-    let mut config = config::raw::Identity::client(pubkey).expect("separate client config");
+    let plan = Plan::from((Arc::new(config), name()));
+    let mut config = Identity::client(pubkey).expect("separate client config");
     config.resumption = Resumption::in_memory_sessions(16);
     config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
-    let separate = Plan::new(Arc::new(config), name());
-    let mut config = config::raw::Identity::client(pubkey).expect("unmatched client config");
+    let separate = Plan::from((Arc::new(config), name()));
+    let mut config = Identity::client(pubkey).expect("unmatched client config");
     config.alpn_protocols = vec![b"other".to_vec()];
-    let other = Plan::new(Arc::new(config), name());
+    let other = Plan::from((Arc::new(config), name()));
 
     let (reports, peer) = Case {
         server,

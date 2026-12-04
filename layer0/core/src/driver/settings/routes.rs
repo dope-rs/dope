@@ -1,4 +1,4 @@
-use crate::driver::route;
+use crate::driver::{route, settings::RouteSpan};
 
 /// Words in one route set; its bit count equals the complete route namespace.
 const WORDS: usize = 4;
@@ -6,19 +6,6 @@ const WORDS: usize = 4;
 /// The non-framework route identities owned by one component or topology.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Routes([u64; WORDS]);
-
-/// The inclusive bounds of a contiguous, nonempty set of application routes.
-#[derive(Clone, Copy)]
-pub struct RouteSpan {
-    first: u8,
-    last: u8,
-}
-
-impl RouteSpan {
-    pub const fn has_route(self, route: route::Route) -> bool {
-        self.first <= route.raw() && route.raw() <= self.last
-    }
-}
 
 impl Routes {
     pub const EMPTY: Self = Self([0; WORDS]);

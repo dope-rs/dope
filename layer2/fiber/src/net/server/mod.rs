@@ -1,42 +1,44 @@
-use o3::buffer::{resident, storage};
-use std::{ops, ops::ControlFlow, pin};
-
+use dope::manifold::app::{Maintain, Park};
+use crate::core::driver;
+use crate::core::driver::schedule::app;
+use crate::manifold::app::creation;
+use crate::manifold::app::env;
+use crate::manifold::app::receive;
+use crate::manifold::app::receive::Failure;
+use crate::manifold::network::listener;
+use crate::manifold::network::listener::conn;
+use crate::manifold::network::listener::handler;
+use crate::manifold::timing;
+use crate::net::port::active::Activation;
+use crate::net::port::table::Table;
 use crate::net::server::requests::apply;
-use dope::core::{
-    dope_sys::io::reactor::event::{Kind, Report},
-    driver::{
-        life::{self, finish::Finish},
-        route::{self, kind},
-        schedule, settings,
-    },
-    executor,
-    io::event::Dispatch,
-};
-
-use dope::core::driver::route::{Identity, KeyTag};
+use crate::wait;
+use dope::core::dope_sys::io::reactor::event::Kind;
+use dope::core::dope_sys::io::reactor::event::Report;
+use dope::core::driver::life;
+use dope::core::driver::life::finish::Finish;
+use dope::core::driver::route;
+use dope::core::driver::route::Identity;
+use dope::core::driver::route::KeyTag;
+use dope::core::driver::route::kind;
+use dope::core::driver::schedule;
+use dope::core::driver::settings;
+use dope::core::executor;
+use dope::core::io::event::Dispatch;
 use dope::manifold::network::conn::egress::exec::Fallible;
 use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::wire;
+use dope::manifold::network::wire::open;
 use dope::manifold::network::wire::receive::Chunk;
-use dope::manifold::network::wire::{open, terminal};
+use dope::manifold::network::wire::terminal;
 use dope::net;
 use dope::runtime::random;
+use o3::buffer::resident;
+use o3::buffer::storage;
 use o3::depot::queue::indexed::fifo::store;
-
-use crate::{
-    core::{driver, driver::schedule::app},
-    manifold::{
-        app::{creation, env, receive, receive::Failure},
-        network::{
-            listener,
-            listener::{conn, handler},
-        },
-        timing,
-    },
-    net::port::{active::Activation, table::Table},
-    wait,
-};
-
+use std::ops;
+use std::ops::ControlFlow;
+use std::pin;
 pub mod accept;
 mod config;
 mod queue;
@@ -217,8 +219,10 @@ where
         'd: 'driver + 'turn,
     {
         let port = app.as_ref().get_ref().port;
-        port.connections
-            .pre_park(turn.app(), driver.context().region_token());
+        port.connections.park(Park {
+            work: turn.app(),
+            regions: driver.context().regions_mut(),
+        });
         loop {
             let Some(lease) = turn.reborrow().maint().lease() else {
                 break;

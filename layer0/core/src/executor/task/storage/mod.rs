@@ -14,7 +14,11 @@ use crate::{
         context::wake,
         storage::fixed::{
             Id, Slab, direct, local,
-            schedule::{self, Admission, Pool, queue, ready::Global, result::Selection},
+            schedule::{
+                self, Admission, Pool, queue,
+                ready::{Global, owned},
+                result::Selection,
+            },
         },
     },
 };
@@ -167,7 +171,7 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D
     }
 }
 impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D, T, Source>>> {
-    pub fn owners(self: pin::Pin<&Self>) -> pin::Pin<&queue::Owned<'d, Source>> {
+    pub fn owners(self: pin::Pin<&Self>) -> pin::Pin<&owned::Queue<'d, Source>> {
         self.get_ref().source.as_ref().owners()
     }
 }

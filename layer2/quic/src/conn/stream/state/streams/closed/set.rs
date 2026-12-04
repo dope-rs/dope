@@ -38,10 +38,10 @@ impl Set {
     pub(in crate::conn) fn contains(&self, half: closed::Half) -> bool {
         let number = half.number();
         match half.kind() {
-            Kind::LocalBidiRecv => self.contains_lane::<lane::LocalRecv>(number),
-            Kind::PeerBidiRecv => self.contains_lane::<lane::PeerBidiRecv>(number),
-            Kind::PeerUniRecv => self.contains_lane::<lane::PeerUniRecv>(number),
-            Kind::PeerBidiSend => self.contains_lane::<lane::PeerBidiSend>(number),
+            Kind::LocalBidiRecv => self.has_lane::<lane::LocalRecv>(number),
+            Kind::PeerBidiRecv => self.has_lane::<lane::PeerBidiRecv>(number),
+            Kind::PeerUniRecv => self.has_lane::<lane::PeerUniRecv>(number),
+            Kind::PeerBidiSend => self.has_lane::<lane::PeerBidiSend>(number),
         }
     }
 
@@ -55,7 +55,7 @@ impl Set {
         Entry::insert(edit, number)
     }
 
-    fn contains_lane<L: lane::Lane>(&self, number: Number) -> bool {
+    fn has_lane<L: lane::Lane>(&self, number: Number) -> bool {
         let lane = const { L::KIND.code() as usize };
         number.get() < self.prefixes[lane]
             || view::contains(&self.storage, self.roots[lane].brand::<L>(), number)

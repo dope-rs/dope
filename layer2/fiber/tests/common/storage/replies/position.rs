@@ -1,3 +1,5 @@
+use dope::manifold::client::app::SendEvents;
+use dope::manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, num::NonZero};
 
 use dope::core::driver::route::KeyTag;
@@ -6,12 +8,12 @@ use dope::core::{Errno, driver};
 use dope::manifold::app::receive::{self, limits::Retention};
 use dope::manifold::client::app::{self, connect, failure, request, resume};
 use dope::manifold::client::attempt::queue::mailbox::{self, Domain};
-use dope::manifold::client::{attempt, close, conn, open};
+use dope::manifold::client::{attempt, close, conn, conn::open};
 use dope::manifold::network::conn::egress;
 use dope::manifold::network::wire::{Identity, receive::Chunk};
 use dope::net::tcp::Tcp;
 use dope_fiber::reply::{
-    self, Storage, layout,
+    self, layout,
     recv::{Accepted, attach},
     usage::Usage,
 };
@@ -39,17 +41,9 @@ pub struct Session<'a, 'd> {
     pub errors: &'a Trace<Error<'d>, 4>,
 }
 
-impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_, 'd> {
-    type ConnState = ();
-    type Continuation = resume::Complete;
-    type Receipt = ();
-    type Connect = connect::Full;
-    type Failure = failure::Observed;
-    type Send = Shared;
-    type Requests = request::Disabled;
-
+impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Session<'_, 'd> {
     fn sent(
-        &mut self,
+        self,
         _: conn::Id<'d, KeyTag<0>>,
         _: egress::Pending,
         _: &mut region::Token<region::Identity<'d, 1>>,
@@ -57,12 +51,21 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_, 'd> {
         self.errors.record(Error::Send);
     }
 
-    fn cancel(
-        &mut self,
-        _: slot::Occupied<'_, Shared>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
+    fn cancel(self, _: slot::Occupied<'_, Shared>, _: &mut region::Token<region::Identity<'d, 1>>) {
         self.errors.record(Error::Send);
+    }
+}
+
+impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_, 'd> {
+    type ConnState = ();
+    type Continuation = resume::Complete;
+    type Connect = connect::Full;
+    type Failure = failure::Observed;
+    type Send = Shared;
+    type Requests = request::Disabled;
+
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self)
     }
 
     fn io_fail(
@@ -72,22 +75,10 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_, 'd> {
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Error::Receive(error));
-    }
-
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
     }
 
     fn policy(
@@ -100,15 +91,6 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_, 'd> {
         close::Policy::ImmediatePermanent
     }
 
-    fn disconnect(
-        &mut self,
-        _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
-        _: &close::Reason,
-        _: &mut Option<conn::Transmit>,
-        _: &mut driver::Local<'d>,
-    ) {
-    }
 }
 
 impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Session<'_, 'd> {
@@ -118,7 +100,6 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Session<'_, 'd> {
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
         _: Chunk<'w, 'd, Identity>,
-        _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         self.errors.record(Error::Input);
@@ -135,7 +116,7 @@ impl<'source, 'w, 'd: 'w>
         opened: conn::Activation<'_, 'd, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         driver: &mut driver::Local<'d>,
     ) {
         let (key, _, lifetime, _) = opened.into_parts();
@@ -150,8 +131,8 @@ impl<'source, 'w, 'd: 'w>
                         continue;
                     }
                 };
-                let arena = match Storage::<(), Usage>::try_new(layout, token.proof())
-                    .and_then(Storage::try_arena::<(), ()>)
+                let arena = match reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
+                    .and_then(reply::raw::Storage::try_arena::<(), ()>)
                 {
                     Ok(arena) => arena,
                     Err(cause) => {
@@ -159,13 +140,13 @@ impl<'source, 'w, 'd: 'w>
                         continue;
                     }
                 };
-                match arena.try_lane(reply::LaneIndex::from_conn(conn.lane())) {
+                match arena.try_lane(reply::raw::LaneIndex::from_conn(conn.lane())) {
                     Err(error) => {
                         assert_eq!(lanes, 1);
                         assert_eq!(
                             error,
-                            reply::Error::Lane {
-                                index: reply::LaneIndex::new::<1>(),
+                            reply::raw::Error::Lane {
+                                index: reply::raw::LaneIndex::new::<1>(),
                                 capacity: NonZero::<u32>::MIN,
                             }
                         );
@@ -173,7 +154,12 @@ impl<'source, 'w, 'd: 'w>
                     Ok(lane) => {
                         assert_eq!(lanes, 2);
                         lane.activate(token);
-                        let response = match lane.register(token, [Accepted::Payload], ()) {
+                        let response = match reply::raw::Receiver::try_new(
+                            lane,
+                            token,
+                            [Accepted::Payload],
+                            (),
+                        ) {
                             Ok(response) => response,
                             Err(cause) => {
                                 self.errors.record(Error::Register(cause));
@@ -183,7 +169,7 @@ impl<'source, 'w, 'd: 'w>
                         assert_eq!(lane.depth(token).get(), 1);
                         assert_eq!(
                             arena
-                                .try_lane(reply::LaneIndex::ZERO)
+                                .try_lane(reply::raw::LaneIndex::ZERO)
                                 .map(|first| first.depth(token).get()),
                             Ok(0)
                         );

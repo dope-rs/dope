@@ -9,9 +9,7 @@ use dope_sys::{
 };
 use o3::{alloc, base::num::bounded};
 
-use crate::reactor::{cq, sq};
-
-pub(crate) mod raw;
+use crate::reactor::{cq, op::sockets, sq};
 
 #[derive(Debug)]
 pub struct State<E, const N: usize> {
@@ -134,7 +132,7 @@ impl<E, const N: usize> Table<E, N> {
     /// Projects a slot without repeating admission.
     /// # Safety
     /// `slot` indexes this exact table's immutable extent through the same driver's retained descriptor or a retained `get` proof.
-    pub unsafe fn admitted(&mut self, slot: sq::Fixed) -> pin::Pin<&mut State<E, N>> {
+    pub(crate) unsafe fn admitted(&mut self, slot: sq::Fixed) -> pin::Pin<&mut State<E, N>> {
         // SAFETY: the caller proves the index is in range; the boxed allocation
         // is pinned, so the projection keeps the element at its address.
         unsafe {
@@ -208,7 +206,7 @@ impl<E: Copy, const N: usize> tuning::Occupied<E> for Occupied<'_, E, N> {
         self.target
     }
 
-    fn option_failed(&self) -> bool {
+    fn is_failed(&self) -> bool {
         // SAFETY: the occupied loan retains this pinned state exclusively.
         unsafe { self.state.as_ref() }.status.error.is_some()
     }
@@ -245,7 +243,7 @@ impl<E, const N: usize> State<E, N> {
     /// # Safety
     /// No previous native operation uses this state. Retain its values and any
     /// deferred terminal address until the complete two-stage flight terminates.
-    pub unsafe fn begin(
+    pub(crate) unsafe fn begin(
         self: pin::Pin<&mut Self>,
         target: E,
         count: num::NonZero<u32>,
@@ -344,7 +342,7 @@ fn fixed(index: u32) -> sq::Fixed {
 impl<E: Copy, const N: usize> State<E, N> {
     /// # Safety
     /// Retain the admitted descriptor, pinned output and target through terminal completion.
-    pub unsafe fn peer<T: Codec>(
+    pub(crate) unsafe fn peer<T: Codec>(
         mut self: pin::Pin<&mut Self>,
         ready: sq::raw::Vacancy<'_, T>,
         slot: sq::Fixed,
@@ -357,9 +355,45 @@ impl<E: Copy, const N: usize> State<E, N> {
         // SAFETY: phase and output initialization move no pinned value.
         let state = unsafe { self.get_unchecked_mut() };
         state.status.phase = Phase::Peer;
-        let request =
-            crate::reactor::op::sockets::peer_uid(slot, &mut state.values).user_data(token);
+        let request = sockets::peer_uid(slot, &mut state.values).user_data(token);
         // SAFETY: the request borrows the retained pinned output and ready owns capacity.
         unsafe { ready.borrow(&request) }.push();
+    }
+}
+
+// SAFETY: projection never moves the values, and only the consumed terminal
+// owner can clear the echo that marks their linked chain occupied.
+unsafe impl<E: Copy, const N: usize> tuning::raw::State<E, N> for State<E, N> {
+    type Occupied<'a>
+        = Occupied<'a, E, N>
+    where
+        Self: 'a;
+
+    fn bind(self: pin::Pin<&mut Self>) -> Option<Self::Occupied<'_>> {
+        const {
+            assert!(
+                mem::size_of::<Occupied<'_, E, N>>() == mem::size_of::<(pin::Pin<&mut Self>, E)>()
+            );
+            assert!(
+                mem::align_of::<Occupied<'_, E, N>>()
+                    == mem::align_of::<(pin::Pin<&mut Self>, E)>()
+            );
+        };
+        let target = self.as_ref().target?;
+        Some(Occupied {
+            state: ptr::NonNull::from(unsafe { self.get_unchecked_mut() }),
+            target,
+            loan: marker::PhantomData,
+        })
+    }
+
+    unsafe fn values(
+        self: pin::Pin<&mut Self>,
+        target: E,
+        count: num::NonZero<u32>,
+    ) -> &mut [libc::c_int; N] {
+        // SAFETY: the caller proves this exact option count and retains the
+        // pinned owner until every corresponding native CQE has arrived.
+        unsafe { self.begin(target, count, None) }
     }
 }

@@ -12,26 +12,26 @@ pub(crate) fn generate(app: &Spec) -> proc_macro2::TokenStream {
     .map(|name| app.brand.ident(name));
     let core = &app.core;
     let life = app.brand.lifetime();
-    let mut deadlines = proc_macro2::TokenStream::new();
+    let mut limits = proc_macro2::TokenStream::new();
     for field in app.states.iter().filter(|field| field.is_scheduled()) {
         let name = field.name();
         let ty = field.ty();
-        deadlines.extend(quote::quote! {
+        limits.extend(quote::quote! {
             if let ::core::option::Option::Some(#deadline) =
-                <#ty as #core::driver::schedule::timing::Schedule<#life>>::deadline(&#root.get_ref().#name, #clock)
+                <#ty as #core::driver::schedule::timing::Deadline<#life>>::deadline(&#root.get_ref().#name, #clock)
             {
                 #waits.until(#deadline);
             }
         });
     }
-    if app.owners.is_empty() && deadlines.is_empty() {
+    if app.owners.is_empty() && limits.is_empty() {
         return proc_macro2::TokenStream::new();
     }
-    let scheduled = (!deadlines.is_empty()).then(|| {
+    let timed = (!limits.is_empty()).then(|| {
         quote::quote! {
             if !#phase && let ::core::option::Option::Some(#waits) = #waits {
                 let #clock = #view.clock();
-                #deadlines
+                #limits
             }
         }
     });
@@ -54,7 +54,7 @@ pub(crate) fn generate(app: &Spec) -> proc_macro2::TokenStream {
             #mutable #waits: ::core::option::Option<&mut #core::driver::schedule::Waits<#life>>,
         ) -> ::core::ops::ControlFlow<()> {
             #(#owners)*
-            #scheduled
+            #timed
             ::core::ops::ControlFlow::Continue(())
         }
     }

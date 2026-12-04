@@ -1,4 +1,4 @@
-use std::{mem, pin};
+use std::{mem, pin, ptr};
 
 /// # Safety
 /// Both projections retain the same pinned application through its final traversal.
@@ -11,8 +11,12 @@ pub unsafe trait Project {
     fn exclusive(self: pin::Pin<&mut Self>) -> pin::Pin<&mut Self::App>;
 
     /// # Safety
-    /// Release this exact storage once after its final traversal.
-    unsafe fn release(self: pin::Pin<&mut Self>) {}
+    /// Destroy this exact application once after final traversal. Its enclosing
+    /// owner must suppress ordinary destruction, including for borrowed storage.
+    unsafe fn release(self: pin::Pin<&mut Self>) {
+        // SAFETY: the caller transfers final destruction of this unchanged pinned application.
+        unsafe { ptr::drop_in_place(Self::exclusive(self).get_unchecked_mut()) };
+    }
 }
 
 // SAFETY: the original mutable Pin retains its owner at the same address.
@@ -41,10 +45,5 @@ unsafe impl<T> Project for mem::ManuallyDrop<T> {
     fn exclusive(self: pin::Pin<&mut Self>) -> pin::Pin<&mut T> {
         // SAFETY: the projection retains the enclosing pin without moving T.
         unsafe { self.map_unchecked_mut(|value| &mut **value) }
-    }
-
-    unsafe fn release(self: pin::Pin<&mut Self>) {
-        // SAFETY: final traversal ended all projections of this owned storage.
-        unsafe { mem::ManuallyDrop::drop(self.get_unchecked_mut()) };
     }
 }

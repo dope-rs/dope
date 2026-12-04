@@ -1,3 +1,4 @@
+use crate::security::crypto::error;
 use rustls::quic;
 use std::{cell, mem, time};
 
@@ -47,10 +48,10 @@ impl ReadKeys {
         fails: &mut ciphers::Failures,
     ) -> Result<Self, conn::Error> {
         let cur = Key::try_new(keys)?;
-        let next = cur.try_next(packet).map_err(crypto::Error::from)?;
+        let next = cur.try_next(packet).map_err(error::Error::from)?;
         let ahead = next
             .try_next(secrets.next_packet_keys().remote)
-            .map_err(crypto::Error::from)?;
+            .map_err(error::Error::from)?;
         fails.admit(
             cur.open_limit()
                 .min(next.open_limit())
@@ -163,7 +164,7 @@ impl WriteKeys {
         keys: quic::DirectionalKeys,
         packet: Box<dyn quic::PacketKey>,
         secrets: quic::Secrets,
-    ) -> Result<Self, crypto::Error> {
+    ) -> Result<Self, error::Error> {
         let cur = Key::try_new(keys)?;
         let next = cur.try_next(packet)?;
         let limit = cur.seal_limit();
@@ -194,7 +195,7 @@ impl WriteKeys {
         self.next.is_some() && self.generation != u64::MAX
     }
 
-    fn try_fill(&mut self) -> Result<(), crypto::Dimensions> {
+    fn try_fill(&mut self) -> Result<(), error::Dimensions> {
         if self.next.is_none() {
             let next = self
                 .current
@@ -220,7 +221,7 @@ impl WriteKeys {
         self.encrypted.remaining()
     }
 
-    pub(super) fn begin(&self) -> Result<(), crypto::Error> {
+    pub(super) fn begin(&self) -> Result<(), error::Error> {
         self.encrypted.record()?;
         Ok(())
     }

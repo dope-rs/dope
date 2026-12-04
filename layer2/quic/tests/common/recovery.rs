@@ -2,20 +2,7 @@ use dope::core::dope_sys::io::reactor::{
     complete::flags::Flow,
     event::{Reclaimed, Report},
 };
-use dope::core::{
-    Errno,
-    driver::{life::domain, route, settings},
-    executor::Build,
-};
-
-pub fn executor<B: Build>(source: B, config: settings::Config) -> domain::Generation<B::Shutdown> {
-    let admitted = source.try_build(config);
-    match admitted {
-        Ok(generation) => Ok(generation),
-        Err(ref error) => Err(error.kind()),
-    }
-    .expect("driver admission")
-}
+use dope::core::{Errno, driver::route};
 
 #[derive(Debug)]
 pub struct Teardown<const N: usize> {

@@ -1,9 +1,9 @@
-use std::{cell, mem::size_of};
-
-use o3::{mem, mem::rc};
-
-use crate::reply::retain::{grant::payload, pool::state::Refs};
-
+use crate::reply::retain::grant::payload;
+use crate::reply::retain::pool::state::Refs;
+use o3::mem;
+use o3::mem::rc;
+use std::cell;
+use std::mem::size_of;
 pub(in crate::reply::retain::pool) struct Axis<A: mem::raw::Sum<3, usize>> {
     refs: Refs,
     amount: cell::Cell<Option<A>>,

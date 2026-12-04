@@ -1,13 +1,13 @@
-use dope::manifold::network::datagram::packet as datagram;
+use dope::manifold::network::datagram::packet;
 use o3::buffer::{self, storage::provided};
 
 use std::{mem, ops, time};
 
-use crate::{conn, security::crypto, stream, wire::packet};
-use conn::wire::{ingress, path};
-use frames::record::sources;
+use crate::wire::packet::{cid, kind, long};
+use crate::{conn, security::crypto, stream};
+use conn::wire::{ingress, path::local};
+use frames::record::{commit, sources};
 use ingress::{events, frames};
-use packet::{cid, kind, long};
 use stream::retain;
 
 pub(in crate::conn::wire::ingress) trait LongKind:
@@ -99,7 +99,7 @@ impl<P: buffer::raw::Source> Packet<P> {
         &self,
         input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
         work: &mut conn::Workspace,
-        route: Option<path::LocalCidKey>,
+        route: Option<local::Key>,
         source: impl sources::Source<B>,
         hooks: &mut E,
         identity: J,
@@ -119,8 +119,8 @@ impl<P: buffer::raw::Source> Packet<P> {
         // SAFETY: the constructor transfers the authenticated range and its original
         // storage together. Freeze preserves its exact backing, extent and contents.
         let body = unsafe { packet.get_unchecked(self.body.clone()) };
-        input.process_packet(
-            work, self.meta, cid, body, source, hooks, identity, from, wire_len,
+        commit::process(
+            input, work, self.meta, cid, body, source, hooks, identity, from, wire_len,
         )
     }
 }
@@ -138,7 +138,7 @@ pub(crate) trait Policy<P: long::Buffer, B: stream::Recv>: Copy {
         self,
         input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
         work: &mut conn::Workspace,
-        route: Option<path::LocalCidKey>,
+        route: Option<local::Key>,
         packet: Packet<P>,
         hooks: &mut E,
         identity: J,
@@ -159,7 +159,7 @@ impl<'a, B: stream::Recv> Policy<&'a mut [u8], B> for () {
         self,
         input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
         work: &mut conn::Workspace,
-        route: Option<path::LocalCidKey>,
+        route: Option<local::Key>,
         auth: Packet<&'a mut [u8]>,
         hooks: &mut E,
         identity: J,
@@ -180,9 +180,9 @@ impl<'a, B: stream::Recv> Policy<&'a mut [u8], B> for () {
 }
 
 impl<'d, const ADAPTIVE: bool, P: long::Buffer + buffer::raw::Freeze>
-    Policy<P, stream::RecvBuffer<'d, ADAPTIVE>> for datagram::Retainer<'d>
+    Policy<P, stream::RecvBuffer<'d, ADAPTIVE>> for packet::Retainer<'d>
 where
-    P::Output: datagram::Backing<Storage: provided::Frozen<'d, Account: retain::Retain<'d>>>,
+    P::Output: packet::Backing<Storage: provided::Frozen<'d, Account: retain::Retain<'d>>>,
 {
     fn try_process<
         'source,
@@ -195,7 +195,7 @@ where
         self,
         input: &mut conn::Machine<'source, DOMAIN, stream::RecvBuffer<'d, ADAPTIVE>, TRACKED>,
         work: &mut conn::Workspace,
-        route: Option<path::LocalCidKey>,
+        route: Option<local::Key>,
         auth: Packet<P>,
         hooks: &mut E,
         identity: J,

@@ -1,51 +1,52 @@
-use dope_core::executor::{Build as _, session};
-pub mod common;
-
-use std::{
-    cell::Cell,
-    net,
-    rc::Rc,
-    time::{Duration, Instant},
-};
-
-use dope_core::{
-    driver::{
-        route::{self, Id, KeyTag},
-        schedule::ready,
-    },
-    io::socket,
-};
-use dope_manifold::network::wire::Identity;
-use dope_manifold::{
-    app::env::Bundle,
-    client::{close::Reason, deadline},
-    service::bindings::failures,
-    timing::{Balanced, Throughput},
-};
-use dope_net::tcp::Tcp;
-use dope_runtime::random;
-use dope_test::{
-    fibers,
-    harness::{
-        GUARD,
-        observe::Trace,
-        peer,
-        signals::{Gate, LocalGate, Progress as _},
-    },
-    reclaim::Reports,
-};
-
-use crate::common::{
-    manifold::client::{
-        Report,
-        finish::{
-            lifetime::{self, LIMIT, Lifetime, Profile},
-            shutdown::{CONNECTIONS, Shutdown},
+use {
+    crate::common::{
+        manifold::client::{
+            Report,
+            finish::{
+                close::Epoch,
+                lifetime::{self, LIMIT, Lifetime, Profile},
+                shutdown::CONNECTIONS,
+            },
+            probe::{self, IDLE_TIMEOUT, Probe, REDIAL_BACKOFF},
         },
-        probe::{self, IDLE_TIMEOUT, Probe, REDIAL_BACKOFF},
+        scenario::case::Connector,
     },
-    scenario::case::Connector,
+    dope_core::{
+        driver::{
+            route::{self, Id, KeyTag},
+            schedule::ready,
+        },
+        executor::{Build as _, session},
+        io::socket,
+    },
+    dope_manifold::{
+        app::env::Bundle,
+        client::{close::Reason, deadline},
+        network::wire::Identity,
+        service::bindings::failures,
+        timing::{Balanced, Throughput},
+    },
+    dope_net::tcp::Tcp,
+    dope_runtime::random,
+    dope_test::{
+        fibers,
+        harness::{
+            GUARD,
+            observe::Trace,
+            peer,
+            signals::{Gate, LocalGate, Progress as _},
+        },
+        reclaim::Reports,
+    },
+    std::{
+        cell::Cell,
+        net,
+        rc::Rc,
+        time::{Duration, Instant},
+    },
 };
+
+pub mod common;
 
 #[test]
 fn age_timeout_is_typed() {
@@ -129,7 +130,7 @@ fn drains_over_turn_limit() {
 
     let setup =
         Connector::<CONNECTIONS>::new(address, Duration::from_millis(1), Duration::from_millis(1));
-    let handler = Shutdown {
+    let handler = Epoch::<true> {
         audit: audit.clone(),
 
         conn: ready.clone(),

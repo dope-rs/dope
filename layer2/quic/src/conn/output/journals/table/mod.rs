@@ -1,20 +1,23 @@
+use crate::conn::output::control;
 use crate::conn::output::control::journal::storage;
 use crate::conn::output::journals::pools;
 use std::{num::NonZero, time};
 
 use o3::depot::capacity::Reason;
 
-use crate::conn::machine::storage::capacity;
-use crate::conn::output::control;
+use crate::conn::life::options::capacity;
 use crate::conn::output::{self, cc, journals, recovery};
-use crate::conn::stream::{State, event::queue, state::transmit::log::acks};
+use crate::conn::stream::{
+    event::queue,
+    state::{State, transmit::log::acks},
+};
 use crate::conn::wire::tls;
-use crate::proto::recovery::rtt;
+use crate::proto::recovery::{INITIAL_RTT, PACKET_THRESHOLD};
 use crate::stream::release;
 use crate::wire::{frame::ack::ranges, packet::header};
 use crate::{conn, stream};
 
-pub(in crate::conn) struct Table {
+pub struct Table {
     rings: [journals::Window; 3],
     pub(in crate::conn::output) pools: pools::Pools,
     len: usize,
@@ -48,7 +51,7 @@ impl Table {
             .fold(self.pools.resident(), usize::saturating_add)
     }
 
-    pub(in crate::conn) const fn flight(&self) -> u64 {
+    pub const fn flight(&self) -> u64 {
         self.flight as u64
     }
 
@@ -82,7 +85,7 @@ impl Table {
         largest: u64,
     ) -> Option<time::Instant> {
         let ring = epoch.bind(&self.rings);
-        let lowest = largest.saturating_sub(rtt::PACKET_THRESHOLD - 1);
+        let lowest = largest.saturating_sub(PACKET_THRESHOLD - 1);
         (lowest..=largest)
             .filter_map(|pn| ring.get(pn))
             .map(|packet| packet.sent_time)
@@ -99,7 +102,7 @@ impl Table {
             && epoch.bind(&self.rings).has_room_for(pn, needed)
     }
 
-    pub(in crate::conn) fn count(&self, epoch: conn::Epoch) -> usize {
+    pub fn count(&self, epoch: conn::Epoch) -> usize {
         epoch.bind(&self.rings).len()
     }
 
@@ -131,7 +134,7 @@ impl Table {
 
     pub(in crate::conn) fn requeue<'d, const EARLY: bool, const DOMAIN: u8, B: stream::Recv>(
         &mut self,
-        control: &mut control::Pending,
+        control: &mut control::State,
         session: &mut tls::Handshake<DOMAIN>,
         streams: &mut State<'d, B>,
     ) {
@@ -165,14 +168,14 @@ impl Table {
 fn lose_packet<'d, const DOMAIN: u8, B: stream::Recv>(
     pools: &mut pools::Pools,
     packet: &mut journals::Packet,
-    control: &mut control::Pending,
+    control: &mut control::State,
     session: &mut tls::Handshake<DOMAIN>,
     streams: &mut State<'d, B>,
 ) {
     let crypto = packet.crypto;
     let (controls, sends) = pools.drain(packet);
     if let Some(handle) = crypto {
-        session.crypto.lose(handle);
+        session.crypto.deliveries.lose(handle);
     }
     for handle in controls {
         storage::raw::lose(&mut control.storage, handle, streams);
@@ -192,7 +195,7 @@ fn removed(step: usize, edge: &mut usize, holes: &mut usize) {
 
 pub(in crate::conn) fn try_ack<'d, const DOMAIN: u8, B, J, E, const TRACKED: usize>(
     egress: &mut output::Egress,
-    control: &mut control::Pending,
+    control: &mut control::State,
     session: &mut tls::Handshake<DOMAIN>,
     streams: &mut State<'d, B>,
     events: &mut queue::Pending,
@@ -321,7 +324,7 @@ where
     result?;
     if elicits && let Some(sample) = sample {
         let recovery = &mut egress.recovery;
-        if recovery.rtt.update(sample, delay) {
+        if recovery.rtt.update(sample, delay).is_break() {
             for (streak, space) in recovery.streaks.iter_mut().zip(&recovery.spaces) {
                 *streak = recovery::Streak {
                     first: None,
@@ -339,7 +342,7 @@ where
 
 pub(in crate::conn) fn try_loss<'d, const DOMAIN: u8, B: stream::Recv>(
     egress: &mut output::Egress,
-    control: &mut control::Pending,
+    control: &mut control::State,
     session: &mut tls::Handshake<DOMAIN>,
     streams: &mut State<'d, B>,
     now: time::Instant,
@@ -380,7 +383,7 @@ pub(in crate::conn) fn try_loss<'d, const DOMAIN: u8, B: stream::Recv>(
         } = &mut recovery.packet_journals;
         for (epoch, largest) in conn::Epoch::ALL.into_iter().zip(largest) {
             let Some(largest) = largest else { continue };
-            let limit = largest.saturating_sub(rtt::PACKET_THRESHOLD - 1);
+            let limit = largest.saturating_sub(PACKET_THRESHOLD - 1);
             if cutoff.is_none() && limit == 0 {
                 continue;
             }
@@ -452,7 +455,7 @@ pub(in crate::conn) fn try_loss<'d, const DOMAIN: u8, B: stream::Recv>(
         cc.collapse();
     }
     if changed || any {
-        cc.finish(now, recovery.rtt.smoothed_rtt.unwrap_or(rtt::INITIAL_RTT));
+        cc.finish(now, recovery.rtt.smoothed_rtt.unwrap_or(INITIAL_RTT));
     }
     Ok(any)
 }

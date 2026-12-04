@@ -2,8 +2,6 @@ use dope_quic::client::{
     self, AttemptId, AttemptScope, ConfigSource, RetryCause, RetryScope, SlotId,
 };
 use dope_quic::conn::life::options::Options;
-use dope_quic::conn::life::options::builder::Invalid;
-use dope_quic::proto::param;
 use dope_test::harness::observe::VecCellExt as _;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -20,24 +18,27 @@ impl client::Backoff for Immediate {
     }
 }
 
-pub struct Config<'state>(pub &'state History);
+pub struct Config<'state> {
+    pub history: &'state History,
+    pub options: Option<Options>,
+}
 
 impl ConfigSource for Config<'_> {
     fn config<'scope, 'd>(&'scope mut self, attempt: AttemptScope<'scope, 'd>) -> Option<Options> {
-        self.0.attempts.push(Attempt {
+        self.history.attempts.push(Attempt {
             id: attempt.id(),
             ordinal: attempt.attempt(),
         });
-        None
+        self.options.as_mut()?.config(attempt)
     }
 }
 
-pub struct Backoff<'state>(pub &'state History);
+pub struct Backoff<'state>(pub &'state History, pub Duration);
 
 impl client::Backoff for Backoff<'_> {
     fn retry_after<'scope>(&'scope self, retry: RetryScope<'scope>) -> Duration {
         self.0.retries.push(Transition::from(retry));
-        Duration::from_secs(1)
+        self.1
     }
 }
 
@@ -72,35 +73,4 @@ impl<'scope> From<RetryScope<'scope>> for Transition {
 pub struct History {
     pub attempts: Cell<Vec<Attempt>>,
     pub retries: Cell<Vec<Transition>>,
-    pub errors: Cell<Vec<Invalid>>,
-}
-
-pub struct CausalConfig<'state> {
-    pub trace: &'state History,
-    pub params: param::Set,
-}
-
-impl ConfigSource for CausalConfig<'_> {
-    fn config<'scope, 'd>(&'scope mut self, attempt: AttemptScope<'scope, 'd>) -> Option<Options> {
-        self.trace.attempts.push(Attempt {
-            id: attempt.id(),
-            ordinal: attempt.attempt(),
-        });
-        match Options::try_from(self.params.clone()) {
-            Ok(options) => Some(options),
-            Err(error) => {
-                self.trace.errors.push(error);
-                None
-            }
-        }
-    }
-}
-
-pub struct CauseBackoff<'state>(pub &'state History);
-
-impl client::Backoff for CauseBackoff<'_> {
-    fn retry_after<'scope>(&'scope self, retry: RetryScope<'scope>) -> Duration {
-        self.0.retries.push(Transition::from(retry));
-        Duration::ZERO
-    }
 }

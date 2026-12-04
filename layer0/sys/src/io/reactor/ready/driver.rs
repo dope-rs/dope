@@ -1,4 +1,5 @@
 use crate::{
+    engine::register,
     io::reactor::{
         complete,
         ready::store::{Context, Exec, State},
@@ -14,6 +15,6 @@ pub trait Driver {
     type Queue: complete::Queue<Event = <Self::Context as Exec>::Event>;
 
     fn shutdown(
-        interest: crate::engine::register::Interest,
+        interest: register::Interest,
     ) -> <<Self::Context as Context>::Slots as change::raw::Slots>::Data;
 }

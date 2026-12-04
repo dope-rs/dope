@@ -1,4 +1,5 @@
 use dope_sys::{
+    io::request,
     probe,
     probe::receive,
     table::{token, token::host},
@@ -12,11 +13,17 @@ use crate::{
         route::{indices, kind},
         storage::Failure,
     },
-    io::fd::{Returned, domain::retire},
+    io::fd::{Returned, domain::retire, handles},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Context;
+
+impl request::Context for Context {
+    type Target = handles::PhysicalSlot;
+    type Outbound = handles::OutboundSlot;
+    type Datagram<'d> = handles::Datagram<'d>;
+}
 
 impl token::Context for Context {
     type Slot = indices::SlotIndex;

@@ -1,6 +1,6 @@
 use std::{mem::size_of, num};
 
-use dope_core::driver::storage::{resident::Alloc, Exhausted};
+use dope_core::driver::storage::{Exhausted, resident::Alloc};
 use hold::limits;
 use o3::{
     buffer::{hold, resident},
@@ -58,12 +58,8 @@ pub trait Source<'d>: Copy + origin::Seal {
         true
     }
     /// Acquires exact resident authority for one retained capacity.
-    fn acquire(
-        self,
-        capacity: Bytes,
-        allocator: Alloc<'d>,
-    ) -> Result<resident::Budget<'d>, Exhausted> {
-        allocator.try_budget(capacity.0)
+    fn acquire(self, capacity: Bytes, alloc: Alloc<'d>) -> Result<resident::Budget<'d>, Exhausted> {
+        alloc.try_budget(capacity.0)
     }
 }
 
@@ -136,11 +132,7 @@ impl<'d> Source<'d> for In<'d> {
         self.admit.capacity()
     }
 
-    fn acquire(
-        self,
-        _: Bytes,
-        _: Alloc<'d>,
-    ) -> Result<resident::Budget<'d>, Exhausted> {
+    fn acquire(self, _: Bytes, _: Alloc<'d>) -> Result<resident::Budget<'d>, Exhausted> {
         Ok(self.admit.0)
     }
 }
@@ -199,12 +191,12 @@ impl<S> Plan<S> {
     pub(super) fn acquire<'d>(
         self,
         capacity: Bytes,
-        allocator: Alloc<'d>,
+        alloc: Alloc<'d>,
     ) -> Result<resident::Budget<'d>, Exhausted>
     where
         S: Source<'d>,
     {
-        self.source.acquire(capacity, allocator)
+        self.source.acquire(capacity, alloc)
     }
 }
 

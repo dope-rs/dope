@@ -1,8 +1,9 @@
+use dope_core::driver::settings::Config;
 pub mod common;
 
 use common::{
     driver::{support::Targets as _, tuning::Tuned},
-    rt,
+    rt::profile,
     wake::Seen,
 };
 use dope_core::{
@@ -31,7 +32,7 @@ use std::{cell::Cell, mem::MaybeUninit, net::UdpSocket, os::fd::AsFd as _, time:
 fn empty_preserves_flight() {
     let setting = option::Buffer::try_from(4096_usize).expect("valid buffer size");
     let options = option::Set::new(Some(setting), Some(setting), None, None, None, None, None);
-    let config = rt::quic::<2, 8>();
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     ().run(
         config,
@@ -120,7 +121,8 @@ fn empty_preserves_flight() {
 fn settled_reuses_flight() {
     let setting = option::Buffer::try_from(4096_usize).expect("valid buffer size");
     let options = option::Set::new(Some(setting), None, None, None, None, None, None);
-    let config = rt::quic::<2, 8>().with_queues(QueueLayout::fixed::<8, 8>());
+    let config =
+        Config::for_profile::<profile::Datagram<2, 8>>().with_queues(QueueLayout::fixed::<8, 8>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     ().run(
         config,
@@ -241,7 +243,7 @@ fn failure_reuses_slot() {
     let setting = option::Buffer::try_from(4096_usize).expect("valid buffer size");
     let options = option::Set::new(Some(setting), None, None, None, None, None, None);
     let invalid = option::Set::new(None, None, Some(option::Switch::On), None, None, None, None);
-    let config = rt::quic::<2, 8>();
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     ().run(
         config,

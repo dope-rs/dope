@@ -33,7 +33,7 @@ impl<'w, 'd: 'w, W, ID: Identity, A, R> Report<'w, 'd, W, ID, A, R> for convert:
     }
 }
 
-impl<'w, 'd: 'w, W, ID: Identity, A, R> Report<'w, 'd, W, ID, A, R>
+impl<'w, 'd: 'w, W, ID: Identity + 'd, A, R> Report<'w, 'd, W, ID, A, R>
     for storage::Error<attempt::Tag<'d, ID>>
 where
     W: wire::Spec + 'd,

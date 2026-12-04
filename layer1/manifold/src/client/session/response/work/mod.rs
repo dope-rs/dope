@@ -1,4 +1,4 @@
-use std::mem;
+use std::{mem, task};
 
 use dope_core::driver::schedule::app;
 pub(crate) use seal::Seal;
@@ -6,12 +6,15 @@ pub(crate) use seal::Seal;
 mod seal;
 
 pub trait Admission: Seal {
-    fn admit(&mut self) -> bool;
+    fn admit(&mut self) -> task::Poll<()>;
 }
 
 impl Admission for app::Work<'_, '_> {
-    fn admit(&mut self) -> bool {
-        self.permit().is_some()
+    fn admit(&mut self) -> task::Poll<()> {
+        match self.permit() {
+            Some(_) => task::Poll::Ready(()),
+            None => task::Poll::Pending,
+        }
     }
 }
 
@@ -30,8 +33,12 @@ impl<'turn, 'd> Reserve<'turn, 'd> {
 }
 
 impl Admission for Reserve<'_, '_> {
-    fn admit(&mut self) -> bool {
-        self.credit.take().is_some() || self.work.permit().is_some()
+    fn admit(&mut self) -> task::Poll<()> {
+        if self.credit.take().is_some() {
+            task::Poll::Ready(())
+        } else {
+            self.work.admit()
+        }
     }
 }
 

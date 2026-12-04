@@ -1,35 +1,41 @@
-use o3::buffer::storage;
-use dope_manifold::network::conn::egress::exec::Fallible;
-use std::{cell::Cell, convert::Infallible, marker::PhantomData, pin::Pin, ptr};
-
-use dope_core::{
-    driver::{
-        self, Seed,
-        receive::credit,
-        route::{Identity, table::conn::Capacity},
+use dope_manifold::network::conn::pool::recv::storage;
+use std::net::IpAddr;
+use {
+    crate::common::contract::Pair,
+    dope_core::{
+        driver::{
+            self, Seed,
+            receive::credit,
+            route::{Identity, table::conn::Capacity},
+        },
+        io::socket,
     },
-    io::socket,
-};
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::{Policy, eof, mode, reserve, scoped};
-use dope_manifold::network::wire::{failure, open, terminal};
-use dope_manifold::{
-    app::receive::{self, limits::Budget},
-    network::listener::{
-        conn,
-        handler::{self, failures},
+    dope_manifold::{
+        app::receive::{self, limits::Budget},
+        network::{
+            conn::egress::exec::Fallible,
+            listener::{
+                conn,
+                handler::{self, events, failures},
+            },
+            wire::{
+                self, failure, open,
+                receive::{Chunk, Policy, eof, mode, publish, reserve, scoped},
+                send::reclaim,
+                terminal,
+            },
+        },
     },
+    dope_test::harness::{
+        observe::Trace,
+        signals::{Gate, Progress as _},
+    },
+    o3::{
+        buffer::{bytes::TryRetain, hold::limits, resident, storage::Shared},
+        depot::queue::tagged::entry,
+    },
+    std::{cell::Cell, convert::Infallible, marker::PhantomData, pin::Pin, ptr},
 };
-use dope_test::harness::{
-    observe::Trace,
-    signals::{Gate, Progress as _},
-};
-use o3::buffer::bytes::TryRetain;
-use o3::buffer::hold::limits;
-use o3::buffer::resident;
-use o3::depot::queue::tagged::entry;
-
-use crate::common::contract::batch::Pair;
 
 pub struct State {
     pub(crate) source: u8,
@@ -55,10 +61,10 @@ impl State {
     }
 
     pub fn check(&self) {
-        assert_eq!(
-            &*self.events.values().expect("receive events"),
-            &[Event::Wire(ptr::from_ref(&self.source), None)]
-        );
+        assert!(matches!(
+            self.events.values(),
+            Ok(events) if *events == [Event::Wire(ptr::from_ref(&self.source), None)]
+        ));
         assert_eq!(self.reservations.get(), 1 + usize::from(self.retry));
         assert_eq!(self.registered.get(), usize::from(self.retry));
         assert_eq!(
@@ -88,19 +94,13 @@ pub enum Transaction {}
 pub struct Wait<'a>(&'a State);
 pub struct Registration<'d, ID: Identity>(credit::Pending<'d, ID>);
 
-impl reserve::Completion for Transaction {
-    fn complete(self) {
-        match self {}
-    }
-}
-
 impl<ID: Identity> reserve::Registration for Registration<'_, ID> {
     fn commit(self) {
         self.0.claim().retry();
     }
 }
 
-impl<'d, ID: Identity> reserve::Wait<'d, ID, Wire> for Wait<'_> {
+impl<'d, ID: Identity> reserve::Wait<'d, ID> for Wait<'_> {
     type Registration = Registration<'d, ID>;
 
     fn register(
@@ -112,9 +112,11 @@ impl<'d, ID: Identity> reserve::Wait<'d, ID, Wire> for Wait<'_> {
     }
 }
 
-impl reserve::Try<Wire> for Receive {
-    type Block<'a, 'w, 'd, ID: Identity + 'w>
-        = Wait<'a>
+impl reserve::Kind<Wire> for Receive {
+    type Store<M: storage::raw::Mode> = mode::Enabled;
+    type Failure<'w> = terminal::Error<'w, Wire>;
+    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>
+        = reserve::Waiting<Wait<'a>>
     where
         'd: 'w,
         'w: 'a;
@@ -124,11 +126,11 @@ impl reserve::Try<Wire> for Receive {
         'd: 'w,
         'w: 'a;
 
-    fn try_reserve<'a, 'w, 'd, ID: Identity + 'w>(
+    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>(
         _: &'a mut wire::Identity,
         _: Option<&'a mut ()>,
         state: &'a mut &'w State,
-    ) -> reserve::Outcome<Transaction, Wait<'a>, terminal::Error<'w, Wire>>
+    ) -> reserve::Outcome<Transaction, reserve::Waiting<Wait<'a>>, terminal::Error<'w, Wire>>
     where
         'd: 'w,
         'w: 'a,
@@ -136,31 +138,33 @@ impl reserve::Try<Wire> for Receive {
         let state = *state;
         let first = state.reservations.replace(state.reservations.get() + 1) == 0;
         if first && state.retry {
-            reserve::Outcome::Blocked(Wait(state))
+            reserve::Outcome::Blocked(reserve::Waiting(Wait(state)))
         } else {
             reserve::Outcome::Failed(terminal::Error::from_cause(Cause(&state.source)))
         }
     }
 
-    fn cancel<'w, 'd, ID: Identity + 'w>(state: &mut &'w State, _: credit::Id<'d, ID>)
+    fn resources<'a, 'w, 'd: 'w, ID: Identity + 'w>(
+        run: &'a mut &'w State,
+    ) -> Option<impl reserve::Resources<'d, ID> + 'a>
     where
-        'd: 'w,
+        Wire: 'w,
+        'w: 'a,
     {
-        state.cancelled.set(state.cancelled.get() + 1);
+        Some(*run)
+    }
+}
+
+impl<'d, ID: Identity> reserve::Resources<'d, ID> for &State {
+    fn wake(self, resource: reserve::Resource) {
+        self.events.record(match resource {
+            reserve::Resource::Recv => Event::RecvCredit,
+            reserve::Resource::Send => Event::SendCredit,
+        });
     }
 
-    fn release_recv<'w, 'd, ID: Identity + 'w>(state: &mut &'w State)
-    where
-        'd: 'w,
-    {
-        state.events.record(Event::RecvCredit);
-    }
-
-    fn release_send<'w, 'd, ID: Identity + 'w>(state: &mut &'w State)
-    where
-        'd: 'w,
-    {
-        state.events.record(Event::SendCredit);
+    fn cancel(self, _: credit::Id<'d, ID>) {
+        self.cancelled.set(self.cancelled.get() + 1);
     }
 }
 
@@ -171,14 +175,14 @@ impl Policy<Wire> for Receive {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = wire::receive::Chunk<'w, 'd, Wire, mode::Disabled>
+        = Chunk<'w, 'd, Wire, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::Clean;
-    type Reserve = reserve::Waiting<Self>;
+    type Reserve = Self;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
-    type Publication = wire::receive::publication::Decoded;
+    type Publication = publish::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction,
@@ -228,7 +232,7 @@ impl wire::Spec for Wire {
     type TerminalFailure = failure::Possible;
     type Bootstrap = Self;
     type Receive = Receive;
-    type Reclaim = wire::send::reclaim::OnComplete;
+    type Reclaim = reclaim::OnComplete;
 }
 
 pub struct App<'a, I> {
@@ -252,27 +256,21 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     type Conn = ();
     type Wire = Wire;
     type WireFailure = Failure;
-    type Egress = storage::Shared<resident::State<'d>>;
+    type Activity = ();
+    type Closing = events::Enabled;
+    type Egress = Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<(), Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<(), Infallible> {
         Ok(())
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
-        self.state.closed.hit();
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared<resident::State<'d>>, (), Fallible>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> receive::Outcome
@@ -289,31 +287,25 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     type Conn = ();
     type Wire = Wire;
     type WireFailure = Failure;
-    type Egress = storage::Shared<resident::State<'d>>;
+    type Activity = ();
+    type Closing = events::Enabled;
+    type Egress = Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Scoped;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<(), Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<(), Infallible> {
         Ok(())
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
-        self.state.closed.hit();
     }
 
     fn retention(&self) -> Budget {
         Budget::new(limits::Bound::new(0), 4096)
     }
 
-    fn receive<'s, R: o3::buffer::bytes::TryRetain>(
+    fn receive<'s, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared<resident::State<'d>>, (), Fallible>,
         _: scoped::Input<'s, 'w, 'd, Wire>,
         _: &mut driver::Local<'d>,
     ) -> Result<receive::Outcome, scoped::Pending<'s>>
@@ -322,6 +314,17 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     {
         self.state.events.record(Event::Chunk);
         Ok(receive::Outcome::CloseAfter)
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity, I> events::Closing<'w, 'd, ID, Self> for App<'_, I>
+where
+    Self: handler::Application<'w, 'd, ID, Conn = ()>,
+{
+    fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            self.state.closed.hit();
+        }
     }
 }
 
@@ -334,23 +337,22 @@ where
             ID,
             Conn = (),
             Wire = Wire,
-            Egress = storage::Shared<resident::State<'d>>,
+            Egress = Shared<resident::State<'d>>,
             EgressTag = (),
             EgressMode = Fallible,
         >,
 {
-    fn open_failed(_: Pin<&mut App<'_, I>>, cause: open::Error<'w, Wire>) {
-        cause.eliminate()
-    }
-
-    fn peer(app: Pin<&mut App<'state, I>>, cause: socket::Error) {
-        app.state.events.record(Event::Peer(cause));
+    fn open_failed(app: Pin<&mut App<'_, I>>, cause: failures::Open<'w, Wire>) {
+        match cause {
+            failures::Open::Wire(cause) => cause.eliminate(),
+            failures::Open::Peer(cause) => app.state.events.record(Event::Peer(cause)),
+        }
     }
 
     fn wire_failed<'e>(
         app: Pin<&mut App<'_, I>>,
         _: &mut (),
-        _: conn::Ctx<'e, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: conn::Ctx<'e, 'w, 'd, ID, Wire, Shared<resident::State<'d>>, (), Fallible>,
         cause: terminal::Error<'w, Wire>,
     ) {
         let (cause, closing) = cause.into_parts();

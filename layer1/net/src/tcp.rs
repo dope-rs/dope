@@ -1,6 +1,5 @@
 use std::net;
 
-pub use dope_core::io::socket::Config;
 use dope_core::{
     driver,
     io::{
@@ -41,14 +40,14 @@ impl crate::Transport for Tcp {
 }
 
 impl crate::Listen for Tcp {
-    type ListenerConfig = Config;
+    type ListenerConfig = socket::Config;
     type BoundListener = socket::Listener;
 
     fn bind<'d>(
         driver: &mut driver::Local<'d>,
         addr: &net::SocketAddr,
         cap: socket::Backlog,
-        config: &Config,
+        config: &socket::Config,
     ) -> Result<(handles::Descriptor<'d>, net::SocketAddr), crate::BindingError> {
         Install::bind_stream(&mut *driver, *addr, cap, config)
             .map_err(crate::BindingError::Bootstrap)

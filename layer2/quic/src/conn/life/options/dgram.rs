@@ -1,14 +1,14 @@
 use o3::base::num::bounded;
 
 use crate::conn;
-use crate::conn::life::options::builder;
+use crate::conn::life::options::Invalid;
 
-pub(super) struct Dgram {
-    pub(super) pending: usize,
-    pub(super) incoming: usize,
+pub struct Dgram {
+    pub pending: usize,
+    pub incoming: usize,
 }
 
-pub(in crate::conn) type Capacity = bounded::Usize<{ conn::MAX_QUEUE_CAPACITY }>;
+type Capacity = bounded::Usize<{ conn::MAX_QUEUE_CAPACITY }>;
 
 #[derive(Clone, Copy)]
 pub(in crate::conn) struct Datagrams {
@@ -22,16 +22,16 @@ impl Dgram {
         incoming: 1024,
     };
 
-    pub(super) const fn try_prove(self) -> Result<Datagrams, builder::Invalid> {
+    pub(super) const fn try_prove(self) -> Result<Datagrams, Invalid> {
         let Ok(pending) = Capacity::ZERO.try_add(self.pending) else {
-            return Err(builder::Invalid::PendingDatagrams {
+            return Err(Invalid::PendingDatagrams {
                 actual: self.pending,
                 minimum: 0,
                 maximum: conn::MAX_QUEUE_CAPACITY,
             });
         };
         let Ok(incoming) = Capacity::ZERO.try_add(self.incoming) else {
-            return Err(builder::Invalid::IncomingDatagrams {
+            return Err(Invalid::IncomingDatagrams {
                 actual: self.incoming,
                 minimum: 0,
                 maximum: conn::MAX_QUEUE_CAPACITY,

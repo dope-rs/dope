@@ -1,3 +1,4 @@
+use dope_core::driver::settings::Config;
 use std::{cell::Cell, mem::MaybeUninit, os::unix::net::UnixStream, path::Path, time::Duration};
 use {
     dope_core::dope_sys::io::reactor::{
@@ -27,7 +28,7 @@ use common::{
         accept::{Capture, Eof, Next},
         tuning,
     },
-    rt,
+    rt::profile,
 };
 
 pub mod common;
@@ -43,7 +44,8 @@ fn uid_and_retirement() {
     // SAFETY: geteuid has no preconditions and observes this process's identity.
     let expected = unsafe { libc::geteuid() };
 
-    let config = rt::quic::<2, 8>().with_files(FileSlots::fixed::<1, 1>());
+    let config =
+        Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<1, 1>());
     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
     ().run(
         config,

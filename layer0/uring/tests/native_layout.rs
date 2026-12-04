@@ -5,7 +5,7 @@ use std::{fs, mem, os::fd::AsFd as _, process, slice, time::Duration};
 use dope_sys::{
     Errno,
     io::{
-        file::{self, Mode},
+        file::{self, Mode, metadata},
         request,
         socket::{Domain, Socket as _, addr},
     },
@@ -14,7 +14,7 @@ use dope_sys::{
 };
 use dope_uring::Backend;
 
-use crate::common::{Directory, layout::encoded};
+use crate::common::{Directory, Layout as _};
 
 type Borrowed<'a> = <Backend as file::File>::Request<'a>;
 type Offset = file::Offset;
@@ -145,7 +145,7 @@ fn open_keeps_paths() {
     let options = Borrowed::options(file::Open::READ, file::Mode::new(0));
     let path = c"entry";
     let entry = Borrowed::open(fd::AsFd::as_fd(&dir), path, &options);
-    let data = encoded(&entry);
+    let data = entry.encoded();
 
     assert_eq!(data[0], 28, "IORING_OP_OPENAT2");
     assert_eq!(data[1], 0);
@@ -160,7 +160,7 @@ fn open_keeps_paths() {
 }
 
 #[test]
-fn metadata_keeps_descriptor() {
+fn metadata_keeps_fd() {
     use std::{os::fd::AsRawFd as _, ptr};
 
     use request::Request as _;
@@ -170,7 +170,7 @@ fn metadata_keeps_descriptor() {
     let mut output = Metadata::UNINIT;
     let address = ptr::from_mut(&mut output).cast::<libc::statx>();
     let entry = Borrowed::metadata(file.as_fd(), &mut output);
-    let data = encoded(&entry);
+    let data = entry.encoded();
     assert_eq!(data[0], 21, "IORING_OP_STATX");
     assert_eq!(data[1], 1 << 4, "IOSQE_ASYNC");
     assert_eq!(&data[4..8], &file.as_raw_fd().to_ne_bytes());
@@ -221,13 +221,13 @@ fn metadata_keeps_descriptor() {
     // SAFETY: the initialized result has no remaining native writer.
     assert_eq!(
         unsafe { output.try_result() },
-        Err(file::MetadataError::Overflow(size))
+        Err(metadata::Error::Overflow(size))
     );
     // SAFETY: the initialized result remains exclusively owned.
     unsafe { (*ptr::from_mut(&mut output).cast::<libc::statx>()).stx_mask &= !libc::STATX_TYPE };
     // SAFETY: the initialized result has no remaining native writer.
     assert!(
-        matches!(unsafe { output.try_result() }, Err(file::MetadataError::Missing(mask)) if mask.get() == libc::STATX_TYPE)
+        matches!(unsafe { output.try_result() }, Err(metadata::Error::Missing(mask)) if mask.get() == libc::STATX_TYPE)
     );
 }
 
@@ -243,8 +243,8 @@ fn names_keep_async() {
     let new = c"new";
     let rename = Borrowed::rename(fd::AsFd::as_fd(&dir), old, new);
     let unlink = Borrowed::unlink(fd::AsFd::as_fd(&dir), old);
-    let rename = encoded(&rename);
-    let unlink = encoded(&unlink);
+    let rename = rename.encoded();
+    let unlink = unlink.encoded();
 
     assert_eq!(rename[0], 35, "IORING_OP_RENAMEAT");
     assert_eq!(unlink[0], 36, "IORING_OP_UNLINKAT");
@@ -264,19 +264,19 @@ fn names_keep_async() {
 fn offset_keeps_position() {
     use std::{fs::File, os::fd};
 
-    use o3::buffer::bytes;
+    use o3::buffer::bytes::{self, bounded};
     use request::Request as _;
 
     let file = File::open(env!("CARGO_MANIFEST_DIR")).expect("package directory");
     let input = bytes::Prefix::try_new(b"data".as_slice()).expect("bounded input");
-    let mut output = [std::mem::MaybeUninit::uninit(); 4];
+    let mut output = [mem::MaybeUninit::uninit(); 4];
     for offset in [0, i64::MAX as u64] {
         let entry = Borrowed::write(
             fd::AsFd::as_fd(&file),
             input,
             Offset::new(offset).expect("absolute position"),
         );
-        let data = encoded(&entry);
+        let data = entry.encoded();
         assert_eq!(data[0], 23, "IORING_OP_WRITE");
         assert_eq!(data[1], 1 << 4, "IOSQE_ASYNC");
         assert_eq!(&data[8..16], &offset.to_ne_bytes());
@@ -285,10 +285,10 @@ fn offset_keeps_position() {
         let address = output.as_mut_ptr() as u64;
         let entry = Borrowed::read(
             fd::AsFd::as_fd(&file),
-            bytes::bounded::Value::try_from(output.as_mut_slice()).expect("bounded output"),
+            bounded::Value::try_from(output.as_mut_slice()).expect("bounded output"),
             Offset::new(offset).expect("absolute position"),
         );
-        let data = encoded(&entry);
+        let data = entry.encoded();
         assert_eq!(data[0], 22, "IORING_OP_READ");
         assert_eq!(data[1], 1 << 4, "IOSQE_ASYNC");
         assert_eq!(&data[4..8], &fd::AsRawFd::as_raw_fd(&file).to_ne_bytes());
@@ -301,7 +301,9 @@ fn offset_keeps_position() {
 #[test]
 fn captures_before_call() {
     let closed = unsafe { libc::close(-1) };
-    let fd_fault = Backend::try_get().expect("errno slot").expect("failed close");
+    let fd_fault = Backend::try_get()
+        .expect("errno slot")
+        .expect("failed close");
     Backend::clear();
     assert_eq!(Backend::try_get(), Ok(None));
     let missing = unsafe { libc::access(c"".as_ptr(), libc::F_OK) };

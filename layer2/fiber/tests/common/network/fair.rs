@@ -1,12 +1,12 @@
-use std::{cell::Cell, convert::Infallible, rc::Rc};
+use std::{cell::Cell, convert::Infallible, option, rc::Rc};
 
 use dope::core::io::transfer;
 use dope::core::io::transfer::Len;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::receive::mode::access;
-use dope::manifold::network::wire::receive::{eof, mode, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
+use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
-use dope::manifold::network::wire::{domain, failure, open, receive, send, terminal};
+use dope::manifold::network::wire::{domain, failure, open, receive, terminal};
 use dope::net;
 use dope_core::driver::route::Identity;
 use dope_test::harness::signals::Gate;
@@ -17,7 +17,7 @@ use o3::{
         pool::state,
         storage,
         storage::Shared,
-        write::{consume, consume::Consume},
+        write::{consume, consume::Consume, consume::scope},
     },
 };
 
@@ -80,7 +80,7 @@ impl domain::Bootstrap<PooledWire> for Bootstrap {
 pub struct Cursor(pub(crate) storage::Shared);
 
 // SAFETY: the default admits the Shared slice; consumption preserves its exact suffix.
-unsafe impl<'d> access::Cursor<'d> for Cursor {}
+unsafe impl<'d> receive::raw::Cursor<'d> for Cursor {}
 
 impl transfer::Length for Cursor {
     fn len(&self) -> transfer::Len {
@@ -105,7 +105,7 @@ impl AsRef<[u8]> for Cursor {
 
 // SAFETY: every source view exposes the inner owner's exact current range.
 unsafe impl buffer::raw::Consume for Cursor {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, consume::scope::Prefix<MAX>>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         let (cursor, end) = prefix.into_parts();
         // SAFETY: this transparent projection preserves the admitted owner and end.
         <Shared as buffer::raw::Consume>::consume(unsafe {
@@ -150,7 +150,7 @@ impl Ingress {
 
 impl receive::Policy<PooledWire> for Ingress {
     type Batch<'a>
-        = std::option::IntoIter<storage::Shared>
+        = option::IntoIter<storage::Shared>
     where
         Self: 'a;
     type Cursor<'w, 'd>
@@ -165,10 +165,10 @@ impl receive::Policy<PooledWire> for Ingress {
     type Reserve = reserve::Borrowed;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
-    type Publication = receive::publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, PooledWire>,
+        pool: &'a mut &'w Endpoint,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
     ) -> Self::Batch<'input>
@@ -177,12 +177,11 @@ impl receive::Policy<PooledWire> for Ingress {
         'd: 'w,
         'w: 'a + 'input,
     {
-        let pool = txn.into_wire();
         Self::finish(pool.try_retain(bytes), end).into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, PooledWire>,
+        pool: &'a mut &'w Endpoint,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -191,7 +190,6 @@ impl receive::Policy<PooledWire> for Ingress {
         'd: 'w,
         'w: 'a,
     {
-        let pool = txn.into_wire();
         let chunk = {
             let bytes = bytes;
             pool.try_retain(bytes.as_ref())
@@ -221,7 +219,7 @@ impl wire::Spec for PooledWire {
 
     type Bootstrap = Bootstrap;
     type Receive = Ingress;
-    type Reclaim = send::reclaim::OnComplete;
+    type Reclaim = reclaim::OnComplete;
 }
 
 impl<ID: Identity> domain::Plan<PooledWire, ID> for () {

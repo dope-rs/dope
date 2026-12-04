@@ -1,4 +1,4 @@
-use std::{num, pin};
+use std::{convert::Infallible, num, pin};
 
 use crate::conn::id;
 use crate::runtime::mux::{self, auth, handler, router};
@@ -20,7 +20,9 @@ pub trait Driver<
     B: stream::Recv,
 >
 {
-    fn accepted(&mut self) {}
+    fn admission(&mut self) -> Option<impl handler::Observe<()>> {
+        None::<Infallible>
+    }
 
     fn has_work(&self, handler: pin::Pin<&H>) -> bool;
 
@@ -50,7 +52,8 @@ where
     T: Driver<'d, H, ID, B>,
     A: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
 {
-    !state.table.entries.state()[mux::APPLICATION_QUEUE].is_empty() || app.has_work(handler)
+    !state.table.registry.entries.state()[mux::APPLICATION_QUEUE].is_empty()
+        || app.has_work(handler)
 }
 
 pub(in crate::runtime) fn drive<'d, H, B, T, A, const ID: u8>(

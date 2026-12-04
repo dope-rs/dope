@@ -42,12 +42,13 @@ pub trait Arm<'a, C: Context, E: Complete<Key = C::Key, Flow = C::Flow>, P>: Siz
         slot: <C::Slots as change::raw::Slots>::Physical,
         vacant: impl complete::Vacancy<Event = E>,
     );
-    fn message<I: request::Context<Target = <C::Slots as change::raw::Slots>::Physical>>(
+    fn message<I: request::Context>(
         &mut self,
         key: C::Key,
         fd: &I::Datagram<'_>,
         vacant: impl complete::Vacancy<Event = E>,
-    );
+    ) where
+        C::Slots: change::raw::Slots<Physical = I::Target>;
     fn try_cancel<F: From<Self::Failure>>(
         self,
         key: C::Key,

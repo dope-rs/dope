@@ -2,13 +2,11 @@
 
 mod cause;
 mod mode;
-mod sink;
 
 pub use cause::Cause;
 pub use mode::Mode;
-pub use sink::Sink;
 
-use std::{convert::Infallible, mem::MaybeUninit, ptr};
+use std::{convert::Infallible, marker::PhantomData, mem::MaybeUninit, ptr};
 
 use o3::{
     buffer::{Residency, hold::evidence, segments},
@@ -16,8 +14,55 @@ use o3::{
     mem::slot,
 };
 
-use crate::stream::{self, outbound};
-use outbound::chunk;
+use crate::stream::{self, outbound, send};
+use send::admit::Source;
+
+pub trait Sink<I = ()> {
+    type Mode: Mode;
+
+    fn receipts(&mut self) -> Option<&mut impl Observer<I, Mode = Self::Mode>> {
+        None::<&mut (Infallible, PhantomData<Self>)>
+    }
+}
+
+pub trait Observer<I = ()> {
+    type Mode: Mode;
+    const ENABLED: bool = true;
+
+    fn release(
+        &mut self,
+        owner: I,
+        proof: <Self::Mode as evidence::Mode>::Projection,
+        source: Source,
+        cause: Cause,
+    );
+}
+
+impl<I, S: Sink<I> + ?Sized> Observer<I> for (Infallible, PhantomData<S>) {
+    type Mode = S::Mode;
+
+    fn release(
+        &mut self,
+        _: I,
+        _: <S::Mode as evidence::Mode>::Projection,
+        _: Source,
+        _: Cause,
+    ) {
+        match self.0 {}
+    }
+}
+
+impl<I, O: Observer<I>> Sink<I> for O {
+    type Mode = O::Mode;
+
+    fn receipts(&mut self) -> Option<&mut impl Observer<I, Mode = Self::Mode>> {
+        O::ENABLED.then_some(self)
+    }
+}
+
+impl Sink for () {
+    type Mode = evidence::Off;
+}
 
 /// Affine queue mutation awaiting its budget and mode-selected evidence.
 pub(crate) struct Batch<M: Mode> {
@@ -46,9 +91,9 @@ impl<M: Mode> Batch<M> {
 
     pub(crate) fn release<'a, 'd>(
         &mut self,
-        mut front: pool::Front<'a, chunk::Node<'d>, ()>,
+        mut front: pool::Front<'a, send::Buffer<'d>, ()>,
         buffers: &mut outbound::BufferCache,
-    ) -> pool::raw::Lane<'a, chunk::Node<'d>> {
+    ) -> pool::raw::Lane<'a, send::Buffer<'d>> {
         let value = ptr::from_mut(front.get_mut());
         let lane = front.forget();
         // SAFETY: this same exclusive Map/Lanes loan retains the allocation.
@@ -57,8 +102,8 @@ impl<M: Mode> Batch<M> {
         // The accumulated evidence is a subset of this admitted stream's owners.
         let (resident, segments) = unsafe {
             match &mut *value {
-                chunk::Node::Inline(_) => (0, 1),
-                chunk::Node::Copied(owner) => {
+                send::Buffer::Inline(_) => (0, 1),
+                send::Buffer::Copied(owner) => {
                     let resident = owner.resident();
                     if M::ENABLED {
                         self.owned(owner.as_slice().len(), resident);
@@ -66,7 +111,7 @@ impl<M: Mode> Batch<M> {
                     buffers.recycle(ptr::read(owner).into_vec());
                     (resident, 1)
                 }
-                chunk::Node::Owned(owner) => {
+                send::Buffer::Owned(owner) => {
                     let resident = owner.capacity();
                     if M::ENABLED {
                         self.owned(owner.len(), resident);
@@ -74,7 +119,7 @@ impl<M: Mode> Batch<M> {
                     ptr::drop_in_place(owner);
                     (resident, 1)
                 }
-                chunk::Node::Allocated(owner) => {
+                send::Buffer::Allocated(owner) => {
                     let resident = owner.capacity();
                     if M::ENABLED {
                         self.owned(owner.len(), resident);
@@ -82,7 +127,7 @@ impl<M: Mode> Batch<M> {
                     ptr::drop_in_place(owner);
                     (resident, 1)
                 }
-                chunk::Node::Complete(owner) => {
+                send::Buffer::Complete(owner) => {
                     let resident = owner.resident();
                     if M::ENABLED {
                         self.owned(resident, resident);
@@ -90,7 +135,7 @@ impl<M: Mode> Batch<M> {
                     ptr::drop_in_place(owner);
                     (resident, 1)
                 }
-                chunk::Node::Retained(source) => {
+                send::Buffer::Retained(source) => {
                     let resident = source.resident();
                     let segments = source.count().get() as usize;
                     let owner = slot::raw::Vacant::new(

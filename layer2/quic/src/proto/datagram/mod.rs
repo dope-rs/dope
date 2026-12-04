@@ -1,3 +1,4 @@
+use dope::core::io::datagram::payload;
 use o3::buffer::{self, pool};
 use pool::{borrowed, state};
 use std::num::NonZero;
@@ -25,7 +26,7 @@ pub struct Full;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Full(Full),
-    Extent(dope::core::io::datagram::payload::ExtentError),
+    Extent(payload::ExtentError),
     Storage(borrowed::Error),
     Maximum {
         bytes: usize,

@@ -10,24 +10,37 @@ type Outcome = <Entry as complete::Entry>::Outcome;
 type Returned = <Outcome as complete::Outcome>::Returned;
 type Token = <Backend as token::Source>::Token<cleanup::Host>;
 
-type Flags = <Entry as complete::Entry>::Flags;
+pub trait Word {
+    type Native;
 
-pub fn outcome(raw: i32) -> Outcome {
-    // SAFETY: the native result is transparent over i32 and admits every kernel word.
-    unsafe { mem::transmute(raw) }
+    fn native(self) -> Self::Native;
 }
 
-pub fn rejected(value: Returned) -> i32 {
-    // SAFETY: Returned preserves the transparent native result without changing its bits.
-    unsafe { mem::transmute(value) }
+impl Word for i32 {
+    type Native = Outcome;
+
+    fn native(self) -> Outcome {
+        // SAFETY: the native result is transparent over i32 and admits every kernel word.
+        unsafe { mem::transmute(self) }
+    }
 }
 
-pub fn flags(bits: u32) -> Flags {
-    // SAFETY: Flags is transparent over u32 and admits every kernel bit pattern.
-    unsafe { mem::transmute(bits) }
+impl Word for u64 {
+    type Native = Token;
+
+    fn native(self) -> Token {
+        // SAFETY: the native token is transparent over u64 and admits every kernel word.
+        unsafe { mem::transmute(self) }
+    }
 }
 
-pub fn token(raw: u64) -> Token {
-    // SAFETY: the native token is transparent over u64 and admits every kernel word.
-    unsafe { mem::transmute(raw) }
+pub trait Rejected {
+    fn word(self) -> i32;
+}
+
+impl Rejected for Returned {
+    fn word(self) -> i32 {
+        // SAFETY: Returned preserves the transparent native result without changing its bits.
+        unsafe { mem::transmute(self) }
+    }
 }

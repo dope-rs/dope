@@ -1,7 +1,7 @@
 use crate::conn::output::delivery;
 use crate::conn::wire::path;
 use crate::conn::wire::path::probe::Completion;
-use crate::conn::{self, machine::storage::capacity};
+use crate::conn::{self, life::options::capacity};
 use crate::wire::stream;
 use o3::depot::array::Index;
 use o3::depot::capacity::{Count, Reason};
@@ -10,7 +10,7 @@ pub(in crate::conn) mod encode;
 pub(in crate::conn) mod journal;
 pub(in crate::conn) mod kind;
 pub(in crate::conn) mod owner;
-pub(in crate::conn) mod probe;
+pub mod probe;
 pub(in crate::conn) mod revision;
 
 pub(in crate::conn::output::control) enum Tag {}
@@ -48,12 +48,12 @@ pub(in crate::conn) struct Admission {
 }
 
 /// Pending controls and their generation-checked delivery state.
-pub(in crate::conn) struct Pending {
+pub struct State {
     pub(in crate::conn) storage: Set,
-    pub(in crate::conn) probe: probe::State,
+    pub probe: probe::State,
 }
 
-impl Pending {
+impl State {
     pub(in crate::conn) fn new(limit: capacity::Capacity<capacity::Control>) -> Self {
         Self {
             storage: Set::new(limit),
@@ -166,7 +166,7 @@ impl Pending {
         }
     }
 
-    pub(in crate::conn) fn has_output(&self) -> bool {
+    pub fn has_output(&self) -> bool {
         self.probe
             .challenges
             .iter()
@@ -281,4 +281,4 @@ fn kind(record: delivery::Control) -> Option<Lane> {
 }
 
 const _: () = assert!(std::mem::size_of::<Option<owner::Key<kind::MaxData>>>() == 8);
-const _: () = assert!(std::mem::size_of::<owner::Signal<kind::ResetStream>>() == 8);
+const _: () = assert!(std::mem::size_of::<owner::Signal>() == 8);

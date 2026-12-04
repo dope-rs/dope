@@ -17,7 +17,11 @@ use dope_sys::{
 };
 use o3::mem::quota;
 
-use common::{Failure, slots::{Slots, inputs::Layout}, socket::try_pair};
+use common::{
+    Failure,
+    slots::{Slots, inputs::Layout},
+    socket::try_pair,
+};
 use dope_kqueue::Backend;
 
 type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
@@ -36,8 +40,8 @@ fn commits_interrupted() {
         .expect("socket interest")
         .arm(libc::EV_ADD | libc::EV_CLEAR, NonZeroUsize::MIN);
     let mut storage = Poll::storage();
-    let source = quota::Ledger::new(1);
-    let mut budget = quota::Lease::reserve_all(&source);
+    let source = quota::Ledger::<()>::new(1);
+    let mut budget = quota::Lease::<()>::reserve_all(&source);
 
     // SAFETY: zero initializes Darwin's sigaction, and the C handler borrows no state.
     let mut action: libc::sigaction = unsafe { mem::zeroed() };
@@ -62,13 +66,7 @@ fn commits_interrupted() {
     let mut mask = mem::MaybeUninit::uninit();
     // SAFETY: only this waiting test thread's mask is changed and retained.
     assert_eq!(
-        unsafe {
-            libc::pthread_sigmask(
-                libc::SIG_UNBLOCK,
-                &action.sa_mask,
-                mask.as_mut_ptr(),
-            )
-        },
+        unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &action.sa_mask, mask.as_mut_ptr(),) },
         0
     );
     // SAFETY: the successful call initialized the previous thread mask.
@@ -168,7 +166,7 @@ fn commits_interrupted() {
     );
     assert_eq!(queue.check(), Ok(()));
     assert_eq!(files.changes().len(), 0);
-    assert_eq!(dope_sys::Budget::remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
 
     peer.write_all(b"x").expect("ready peer");
     let mut events = queue

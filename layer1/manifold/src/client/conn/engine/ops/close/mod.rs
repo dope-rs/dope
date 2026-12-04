@@ -1,3 +1,4 @@
+use crate::client::conn::open;
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::driver::retained::flight;
 use std::{
@@ -10,7 +11,7 @@ use std::{
 use o3::mem::slot;
 
 use dope_core::driver::{
-    self, life,
+    life,
     receive::credit::Slot,
     result,
     route::Identity,
@@ -21,20 +22,19 @@ use dope_net::{Transport, link::egress::lane};
 use crate::{
     app::{env, receive::Owned},
     client::{
-        self,
         app::{self, resume},
         attempt,
         close::{Capacity, Directive, Policy, Reason},
         conn::{
-            self, claim, closing,
+            self, claim,
             engine::{self, liveness, ops::fail},
         },
-        deadline, open,
+        deadline, session,
         side::mode::Mode,
     },
     network::{
         conn::{
-            egress::{self, credit, flight::Lease, metadata, reserve::demand},
+            egress::{credit, metadata},
             event,
             pool::{
                 change::{self, close},
@@ -44,21 +44,19 @@ use crate::{
                     storage::{self, queue::Ops as _, tail},
                 },
             },
-            slot::{
-                transmit,
-                types::{CloseGate, Readiness},
-            },
+            slot::transmit,
             state::Ownership,
         },
         wire::{
             self,
-            receive::{self, publication, reserve::Kind as _},
+            receive::{self, reserve::Kind},
         },
     },
     timing,
 };
 
 mod finalize;
+pub(in crate::client::conn::engine) mod gate;
 pub(in crate::client) use finalize::Finalize;
 
 pub(in crate::client::conn::engine) fn close_entry<
@@ -79,15 +77,7 @@ pub(in crate::client::conn::engine) fn close_entry<
     mut recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
     reason: Reason,
     flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut egress::Storage<
-        'd,
-        ID,
-        N::Send,
-        (),
-        { client::IOV_CAP },
-        demand::Fallible,
-        Option<Lease<'d, { client::IOV_CAP }>>,
-    >,
+    egress: &mut engine::Egress<'d, ID, N::Send>,
     runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
@@ -101,7 +91,6 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
@@ -120,15 +109,9 @@ where
     let time;
     if FINALIZE {
         let ready = control.io().wake_target();
-        if let Some(rule) = state.app.take_close(id) {
-            ready.wake();
-            closing::Closing::apply(closing.state.get_mut(), rule);
-            if matches!(closing.take_urgency(), claim::Urgency::Immediate) {
-                control.discard();
-            }
-        }
+        let _ = gate::request(&state.app, control, closing);
         if reason == Reason::EndpointRetired
-            && closing.is_withdrawing()
+            && closing.is_withdrawn()
             && let Some(active) = &mut local.phase
             && matches!(
                 state.app.withdraw(id, &mut active.conn.conn_state),
@@ -144,8 +127,8 @@ where
             !control.io().is_discarded() && local.work.has_next()
         };
         owner = local.owner.attempt();
-        packed = closing::Closing::apply(closing.state.get_mut(), Directive::reconnect(reason));
-        let rule = packed.effective();
+        packed = conn::Closing::apply(closing.state.get_mut(), Directive::reconnect(reason));
+        let rule = packed.rule;
         time = Some(<S::Mode as Finalize<
             'w,
             'd,
@@ -197,9 +180,7 @@ where
                         && let Some(failure) = closing.transmit.take()
                     {
                         closing.transmit =
-                            state
-                                .app
-                                .transmit_failed(id, failure, context.regions_mut());
+                            state.app.send_failed(id, failure, context.regions_mut());
                     }
                     let done = <N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::close(
                         &mut state.app,
@@ -214,7 +195,7 @@ where
                         reason,
                         context,
                     );
-                    if !done {
+                    if done.is_pending() {
                         if matches!(packed.take_urgency(), claim::Urgency::Immediate) {
                             control.discard();
                         }
@@ -246,7 +227,7 @@ where
             }
         }
     } else {
-        packed = closing::Closing::apply(
+        packed = conn::Closing::apply(
             closing.state.get_mut(),
             Directive::cut_retry(Reason::Transport),
         );
@@ -268,7 +249,7 @@ where
     let result = 'retired: {
         'retained: {
             let retry = 'close: {
-                match close::prepare::<ID, E::Wire, Owned, publication::Receipt<E::Wire, N::Receipt>>(
+                match close::prepare::<ID, E::Wire, Owned, engine::Receipt<'w, 'd, ID, N, E::Wire>>(
                     control, tail, &mut recv, runtime, pending, driver,
                 ) {
                     Ok(Poll::Pending) => break 'retained,
@@ -310,7 +291,7 @@ where
                 match control.engine.lifecycle.close.owner {
                     Ownership::Held => {
                         if local.phase.is_some()
-                            && packed.preserved()
+                            && packed.is_preserved()
                             && !control.terminal.is_done()
                         {
                             state.liveness.ensure_after(
@@ -336,7 +317,7 @@ where
                                             break 'close Some(control.io().wake_target());
                                         }
                                         result::SubmitCause::IdentityExhausted => {
-                                            closing::Closing::record(
+                                            conn::Closing::record(
                                                 &mut closing.transmit,
                                                 &mut closing.transmit_pending,
                                                 conn::Transmit::Rejected(failure),
@@ -382,7 +363,7 @@ where
                     let backing =
                         unsafe { &mut *ptr::from_mut(payload).cast::<MaybeUninit<N::Send>>() };
                     let payload = unsafe { slot::raw::Vacant::new(backing).assume_init() };
-                    state.app.cancel(payload, app_id);
+                    app::cancel::<_, ID>(state.app.send_events(), payload, app_id);
                     control.io().wake_target().wake();
                     break 'retained;
                 }
@@ -395,8 +376,8 @@ where
                 if control.engine.recv.is_armed() {
                     break 'close None;
                 }
-                let active = <input::Ingress<E::Wire, Owned> as storage::raw::Mode>::credit::<
-                    publication::Receipt<E::Wire, N::Receipt>,
+                let active = <<<<E::Wire as wire::Spec>::Receive as receive::Policy<E::Wire>>::Reserve as Kind<E::Wire>>::Store<<Owned as input::Mode<E::Wire>>::Storage> as storage::raw::Mode>::credit::<
+                    engine::Receipt<'w, 'd, ID, N, E::Wire>,
                 >(&recv.storage)
                 .is_some_and(Slot::is_active);
                 if active || recv.storage.has_queued() {
@@ -421,20 +402,26 @@ where
                 handle.set_target(key.target().dispatch());
                 unsafe { native.consume(driver) };
                 let send = unsafe { change::raw::release::<true, _, _>(pointer) };
-                receive::Reserve::<E::Wire>::release::<ID>(send, runtime);
+                <<<E::Wire as wire::Spec>::Receive as receive::Policy<E::Wire>>::Reserve as Kind<
+                    E::Wire,
+                >>::release::<ID>(send, runtime);
                 drop(recv.storage);
                 pending.retire(key);
                 close::release_send::<ID, E::Wire>(pending, runtime);
                 let rule = unsafe { &*rule };
                 if let Some(app_conn) = app_conn {
+                    // SAFETY: native completion retired this connection's sole owner.
+                    let app_conn = unsafe {
+                        &mut *app_conn
+                            .cast::<MaybeUninit<session::Connection<'w, 'd, ID, N, E::Wire>>>()
+                    };
                     state.app.disconnect(
                         conn::Retired::new(id),
-                        unsafe { &mut (*app_conn).conn_state },
+                        unsafe { slot::raw::Vacant::new(app_conn).assume_init() },
                         &rule.reason,
                         unsafe { &mut *transmit },
                         driver.context(),
                     );
-                    unsafe { ptr::drop_in_place(app_conn) };
                 }
                 let result = match time {
                     Some(time) => match rule.policy() {
@@ -474,7 +461,7 @@ where
                 retry.wake();
             }
         }
-        if packed.restore() {
+        if packed.restore().is_ready() {
             control.io().wake_target().wake();
         }
         return Some((resident, recv));
@@ -483,7 +470,7 @@ where
         if let Err(cause) = result {
             <S::Error as attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>>::retire(
                 cause,
-                attempt::Completion::reported(owner, &state.controller),
+                state.controller.reported(owner),
                 &mut state.app,
                 driver.context(),
             );
@@ -493,36 +480,4 @@ where
         }
     }
     None
-}
-
-pub(in crate::client::conn::engine) fn ready<'w, 'd: 'w, ID, N, W>(
-    app: &N,
-    slot: &engine::Slot<'w, 'd, ID, N, W>,
-    driver: &mut driver::Local<'d>,
-) -> Option<Reason>
-where
-    ID: Identity + 'd,
-    W: wire::Spec + 'd,
-    N: app::Application<'w, 'd, W, ID>,
-    N::Continuation: resume::Mode<'w, 'd, W, N, ID>,
-{
-    if !slot.state.closing.is_withdrawing() {
-        if matches!(slot.close_due(CloseGate::Immediate), Readiness::Waiting) {
-            return None;
-        }
-        if slot.io().is_draining()
-            && let Some(active) = &slot.state.phase
-            && matches!(
-                app.fence(
-                    conn::Id::from_key(slot.key()),
-                    &active.conn.conn_state,
-                    driver.region_token(),
-                ),
-                app::Fence::Pending,
-            )
-        {
-            return None;
-        }
-    }
-    slot.state.closing.reason()
 }

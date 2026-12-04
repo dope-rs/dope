@@ -1,3 +1,4 @@
+use dope_core::io::transfer;
 use std::{mem::MaybeUninit, num};
 
 use o3::{alloc, base::cell::region, depot, depot::arena::linked::head, mem::slot};
@@ -5,12 +6,16 @@ use o3::{alloc, base::cell::region, depot, depot::arena::linked::head, mem::slot
 use crate::network::conn::egress::metadata::pool::store::index::Index;
 use crate::network::conn::egress::reserve::demand;
 use crate::network::conn::egress::{credit, metadata};
-use dope_net::link::egress::data;
+use dope_net::link::egress::{
+    Entries, Geometry,
+    data::{self, position},
+    lane::Lane,
+};
 
 pub(crate) mod index;
 
 #[repr(C)]
-pub(crate) struct Cell<'d, T, K: Copy, P: data::position::State> {
+pub(crate) struct Cell<'d, T, K: Copy, P: position::State> {
     pub(crate) value: MaybeUninit<(T, MaybeUninit<K>)>,
     pub(crate) entry: MaybeUninit<credit::Stored>,
     pub(crate) position: MaybeUninit<P>,
@@ -18,14 +23,10 @@ pub(crate) struct Cell<'d, T, K: Copy, P: data::position::State> {
     pub(crate) occupied: bool,
 }
 
-impl<T, K: Copy, P: data::position::State> Unpin for Cell<'_, T, K, P> {}
+impl<T, K: Copy, P: position::State> Unpin for Cell<'_, T, K, P> {}
 
-impl<'d, T, K: Copy, P: data::position::State> Cell<'d, T, K, P> {
-    pub(crate) unsafe fn initialize(
-        &mut self,
-        geometry: dope_net::link::egress::Geometry,
-        lane: dope_net::link::egress::lane::Lane,
-    ) {
+impl<'d, T, K: Copy, P: position::State> Cell<'d, T, K, P> {
+    pub(crate) unsafe fn initialize(&mut self, geometry: Geometry, lane: Lane) {
         self.position.write(P::default());
         self.entry.write(credit::Stored {
             total: geometry.wire(),
@@ -37,11 +38,11 @@ impl<'d, T, K: Copy, P: data::position::State> Cell<'d, T, K, P> {
     }
 }
 
-pub(crate) struct Node<'d, T, K: Copy, P: data::position::State> {
+pub(crate) struct Node<'d, T, K: Copy, P: position::State> {
     pub(crate) cell: region::Value<region::Identity<'d>, Cell<'d, T, K, P>>,
 }
 
-impl<'d, T, K: Copy, P: data::position::State> Node<'d, T, K, P> {
+impl<'d, T, K: Copy, P: position::State> Node<'d, T, K, P> {
     const fn vacant(token: &region::Token<region::Identity<'d>>, next: Option<Index<'d>>) -> Self {
         Self {
             cell: token.bind(Cell {
@@ -54,7 +55,7 @@ impl<'d, T, K: Copy, P: data::position::State> Node<'d, T, K, P> {
         }
     }
 
-    pub(crate) fn release_detached<M, D>(
+    pub(crate) fn release<M, D>(
         &self,
         queue: metadata::Queue<'_, 'd, T, K, M, D, P>,
         index: Index<'d>,
@@ -71,7 +72,7 @@ impl<'d, T, K: Copy, P: data::position::State> Node<'d, T, K, P> {
             token,
             credit::Lane::new(queue),
             account,
-            credit::Amount::new(dope_net::link::egress::Entries::new(1), resident),
+            credit::Amount::new(Entries::new(1), resident),
         );
     }
 
@@ -88,25 +89,25 @@ impl<'d, T, K: Copy, P: data::position::State> Node<'d, T, K, P> {
         let cell = token.borrow_mut(&self.cell);
         let next = cell.next;
         cell.occupied = false;
-        unsafe { o3::depot::raw::EndsPop::advance(&account.state().links, next) };
-        self.release_detached(queue, index, account, token);
+        unsafe { depot::raw::EndsPop::advance(&account.state().links, next) };
+        self.release(queue, index, account, token);
         let cell = token.borrow_mut(&self.cell);
         let body = unsafe { slot::raw::Vacant::new(&mut cell.value).assume_init() };
         (next, body)
     }
 }
 
-pub(crate) struct Slab<'d, T, K: Copy, P: data::position::State> {
+pub(crate) struct Slab<'d, T, K: Copy, P: position::State> {
     pub(crate) nodes: Box<[Node<'d, T, K, P>]>,
     pub(crate) free: head::Cell<Option<Index<'d>>>,
 }
 
-struct Free<'a, 'd, T, K: Copy, P: data::position::State> {
+struct Free<'a, 'd, T, K: Copy, P: position::State> {
     cell: &'a mut Cell<'d, T, K, P>,
     index: Index<'d>,
 }
 
-unsafe impl<'a, 'd, T, K: Copy, P: data::position::State>
+unsafe impl<'a, 'd, T, K: Copy, P: position::State>
     depot::raw::HeadPop<Option<Index<'d>>, &'a mut region::Token<region::Identity<'d>>>
     for &Slab<'d, T, K, P>
 {
@@ -121,7 +122,7 @@ unsafe impl<'a, 'd, T, K: Copy, P: data::position::State>
     }
 }
 
-unsafe impl<'a, 'd, T, K: Copy, P: data::position::State>
+unsafe impl<'a, 'd, T, K: Copy, P: position::State>
     depot::raw::HeadPop<Option<Index<'d>>, (&'a mut region::Token<region::Identity<'d>>, Index<'d>)>
     for &Slab<'d, T, K, P>
 {
@@ -136,7 +137,7 @@ unsafe impl<'a, 'd, T, K: Copy, P: data::position::State>
     }
 }
 
-unsafe impl<'d, T, K: Copy, P: data::position::State> depot::raw::HeadPush<Option<Index<'d>>>
+unsafe impl<'d, T, K: Copy, P: position::State> depot::raw::HeadPush<Option<Index<'d>>>
     for Free<'_, 'd, T, K, P>
 {
     unsafe fn push(self, (): (), head: Option<Index<'d>>) -> Index<'d> {
@@ -145,14 +146,14 @@ unsafe impl<'d, T, K: Copy, P: data::position::State> depot::raw::HeadPush<Optio
     }
 }
 
-impl<'d, T, K: Copy, P: data::position::State> Slab<'d, T, K, P> {
+impl<'d, T, K: Copy, P: position::State> Slab<'d, T, K, P> {
     pub(crate) fn node(&self, index: Index<'d>) -> &Node<'d, T, K, P> {
         unsafe { self.nodes.get_unchecked(index.offset()) }
     }
 
     pub(crate) fn try_new(
         token: &region::Token<region::Identity<'d>>,
-        len: dope_net::link::egress::Entries,
+        len: Entries,
     ) -> Result<Self, alloc::Error> {
         let raw = len.raw();
         Ok(Self {
@@ -181,15 +182,10 @@ impl<'d, T, K: Copy, P: data::position::State> Slab<'d, T, K, P> {
     pub(crate) fn take_pair(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(Index<'d>, Index<'d>), dope_net::link::egress::Entries> {
-        let front = self
-            .free
-            .front()
-            .ok_or(dope_net::link::egress::Entries::new(0))?;
+    ) -> Result<(Index<'d>, Index<'d>), Entries> {
+        let front = self.free.front().ok_or(Entries::new(0))?;
         let first = front.item();
-        let second = self
-            .next(token, first)
-            .ok_or(dope_net::link::egress::Entries::new(1))?;
+        let second = self.next(token, first).ok_or(Entries::new(1))?;
         Ok(unsafe { depot::raw::HeadPop::apply(self, front, (token, second)) })
     }
 
@@ -205,9 +201,9 @@ impl<'d, T, K: Copy, P: data::position::State> Slab<'d, T, K, P> {
         let source = &unsafe { cell.value.assume_init_ref() }.0;
         let stored = unsafe { cell.entry.assume_init_ref() };
         let position = unsafe { cell.position.assume_init_mut() };
-        let total = dope_core::io::transfer::Len::from_nonzero(stored.total);
-        let remaining = dope_core::io::transfer::Len::from_nonzero(stored.bytes);
-        let offset = data::Offset::from_len(total.abs_diff(remaining));
+        let total = transfer::Len::from_nonzero(stored.total);
+        let count = transfer::Len::from_nonzero(stored.bytes);
+        let offset = data::Offset::from_len(total.abs_diff(count));
         // SAFETY: this published cell retains the same owner, positive suffix
         // and checkpoint until its exclusive token loan ends.
         unsafe { source.resume(position, offset) }

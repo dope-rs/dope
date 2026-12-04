@@ -84,11 +84,11 @@ impl Pmtud {
     }
 
     pub(crate) fn next_probe(&self, current: u64, ceiling: num::NonZero<u16>) -> Option<Probe> {
-        let upper_bound = self.upper_bound.min(u64::from(ceiling.get()));
-        if upper_bound <= current + SEARCH_DONE_INTERVAL {
+        let upper = self.upper_bound.min(u64::from(ceiling.get()));
+        if upper <= current + SEARCH_DONE_INTERVAL {
             return None;
         }
-        let size = (current + upper_bound) / 2;
+        let size = (current + upper) / 2;
         let size = num::NonZero::<u16>::new(u16::try_from(size).ok()?)?;
         Some(Probe(size))
     }

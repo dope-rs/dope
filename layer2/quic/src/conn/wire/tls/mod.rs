@@ -1,17 +1,19 @@
+use crate::conn::output::control;
 use std::time;
 
 use o3::alloc;
-use rustls::{Error, HandshakeKind, quic};
+use rustls::{Error, HandshakeKind, pki_types::CertificateDer, quic};
 
+use crate::conn::life::options::capacity;
 use crate::conn::life::tls::clients;
-use crate::conn::machine::storage::capacity;
-use crate::conn::output::{self, control};
+use crate::conn::output;
 use crate::conn::wire::crypto::tx;
-use crate::conn::wire::{ingress, path};
-use crate::conn::{self, wire};
+use crate::conn::wire::{ingress::events, path};
+use crate::conn::{self, stream::state, wire};
 use crate::proto::param;
 use crate::security::{crypto, qkdf};
-use crate::stream;
+use crate::stream::Recv;
+use events::Certificate;
 use crate::wire::{packet::kind, stream::Initiator};
 use crypto::op;
 use qkdf::origin;
@@ -20,19 +22,19 @@ pub(in crate::conn) mod ciphers;
 mod finish;
 mod keys;
 pub(in crate::conn) mod packets;
-mod peers;
+pub mod peers;
 mod progress;
 use progress::{Early, Progress, State};
 
 /// Maximum retained CRYPTO output in one packet-number space.
 pub(in crate::conn) const MAX_CRYPTO_BYTES: usize = 64 * 1024;
 
-pub(in crate::conn) struct Handshake<const DOMAIN: u8, A = Option<clients::Authority>> {
+pub struct Handshake<const DOMAIN: u8, A = Option<clients::Authority>> {
     tls: quic::Connection,
     progress: Progress,
     pub(in crate::conn) keys: ciphers::State,
     pub(in crate::conn) crypto: tx::Tx,
-    pub(in crate::conn) peer: peers::State<A>,
+    pub peer: peers::State<A>,
 }
 
 #[derive(Default)]
@@ -55,9 +57,7 @@ impl<const DOMAIN: u8> Handshake<DOMAIN, ()> {
 }
 
 impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
-    pub(in crate::conn) fn peer_certificates(
-        &self,
-    ) -> Option<&[rustls::pki_types::CertificateDer<'static>]> {
+    pub fn certs(&self) -> Option<&[CertificateDer<'_>]> {
         (!self.tls.is_handshaking())
             .then(|| self.tls.peer_certificates())
             .flatten()
@@ -193,9 +193,9 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
         epoch: conn::Epoch,
         data: &[u8],
         egress: &mut output::Egress,
-        ctrl: &mut control::Pending,
+        ctrl: &mut control::State,
         path: &mut path::State,
-        streams: &mut conn::stream::State<'d, B>,
+        streams: &mut state::State<'d, B>,
         params: &mut Option<param::Set>,
         local: Initiator,
         pending: &mut conn::Effects<TRACKED>,
@@ -205,10 +205,10 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
         from: F,
     ) -> Result<(), conn::Error>
     where
-        B: stream::Recv,
+        B: Recv,
         J: Copy,
         F: Copy,
-        E: ingress::events::Sink<J, F>,
+        E: events::Sink<J, F>,
     {
         if matches!(self.progress.state, State::Failed) {
             return Err(conn::Error::ProtocolViolation);
@@ -225,8 +225,9 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
                     | Error::InvalidCertRevocationList(_)
                     | Error::NoCertificatesPresented
                     | Error::UnsupportedNameType
-            ) {
-                proof.certificate(identity, from, &error);
+            ) && let Some(sink) = proof.certificates()
+            {
+                sink.certificate(identity, from, &error);
             }
             return Err(conn::Error::Handshake(wire::Handshake {
                 error,
@@ -254,10 +255,10 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
         if change.done {
             let keys = self.keys.try_pending()?;
             let encoded = self.tls.quic_transport_parameters();
-            let accepted_early = self.peer.is_early();
+            let early = self.peer.is_early();
             let remote =
                 param::Codec::decode(encoded.ok_or(conn::Error::TransportParameterMismatch)?)?;
-            finish::try_check_peer(&remote, path, params.as_ref(), local, accepted_early)?;
+            finish::try_check_peer(&remote, path, params.as_ref(), local, early)?;
             let id = remote.identity();
             let flow = remote.flow();
             let timing = remote.timing();
@@ -269,7 +270,7 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
             }
             let mut counts = [flow.bidi_count(), flow.uni_count()];
             let transmit = &mut streams.transmit;
-            if accepted_early {
+            if early {
                 for (count, previous) in counts.iter_mut().zip(streams.local_initiated.peer_max) {
                     *count = (*count).max(previous);
                 }
@@ -277,7 +278,7 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
             } else {
                 transmit.peer.data_credit.replace(flow.initial_data(), ctrl);
             }
-            transmit.set_credit(&remote, local, accepted_early, ctrl);
+            transmit.set_credit(&remote, local, early, ctrl);
             streams.local_initiated.peer_max = counts;
             egress
                 .cc

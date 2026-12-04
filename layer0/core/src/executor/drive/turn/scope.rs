@@ -3,7 +3,7 @@ use std::{mem, ops::ControlFlow, time};
 use dope_sys::{engine, engine::Mode, engine::Pending as _, engine::register, io::reactor::event};
 
 use crate::{
-    Engine, Reported,
+    Engine, Reported, control,
     driver::{
         self, life,
         result::poll,
@@ -192,7 +192,7 @@ where
             let stored = self.mode.token.pin_mut(self.mode.stored).project();
             // SAFETY: this exact installed root retains its admitted plan.
             unsafe {
-                executor::raw::Plan::run::<D>(
+                executor::raw::Flat::run::<D>(
                     stored.park,
                     lending::raw::Project::exclusive(stored.app),
                     self.turn.turn(),
@@ -315,7 +315,7 @@ where
 {
     pub fn step(&mut self) -> Option<(D::View<'_>, crate::control::Step<'_, 'd>)>
     where
-        D: crate::control::Control<'d>,
+        D: control::raw::Project<'d>,
     {
         let step = self.turn.turn().next_step(self.driver.context())?;
         let owner = lending::raw::Project::exclusive(

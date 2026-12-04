@@ -1,3 +1,5 @@
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, num::NonZero, ops::ControlFlow, rc::Rc};
 
 use dope_core::{
@@ -9,13 +11,14 @@ use dope_manifold::{
     app::receive,
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
-        attempt, close, conn, open,
+        attempt, close,
+        conn::{self, open},
         session::{
             self,
-            response::{flow, work},
+            response::{self, work},
         },
     },
-    network::{conn::egress, wire},
+    network::wire,
 };
 use dope_test::harness::{
     observe::Trace,
@@ -83,82 +86,41 @@ pub struct Barrier<'d> {
     pub(crate) pending: bool,
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Barrier<'d> {
-    type ConnState = ();
-    type Continuation = resume::Retained;
-    type Receipt = u32;
-    type Connect = Full;
-    type Failure = Observed;
-    type Requests = request::Disabled;
-    type Send = Shared;
-
-    fn receipt(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &Self::ConnState,
-        _: &region::Token<region::Identity<'d>>,
-    ) -> u32 {
-        self.decode.prefix.hits()
-    }
-
-    fn received(
-        &mut self,
-        receipt: u32,
-        prefix: bool,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.gates.receipts.record((receipt, prefix));
-    }
-
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        close: &conn::Closing,
-        _: ready::Target<'d>,
-        sink: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-        input: session::Input,
-        _: &W::Connection<'w, KeyTag<0>>,
-    ) {
+impl<'d> app::Prepare<'d, (), Shared> for &mut Barrier<'d> {
+    fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
         let mut seen = self.gates.input.get();
-        seen[0] = Some(input);
+        seen[0] = Some(out.input);
         if self.pending && seen[1].is_none() {
-            seen[1] = Some(input);
+            seen[1] = Some(out.input);
         }
         self.gates.input.set(seen);
         if self.attempt.get().is_none() {
             self.audit.faults.record(Switch(Error::Unregistered));
         }
-        if !sink.is_empty() {
+        if !out.queue.is_empty() {
             self.audit.faults.record(Switch(Error::PendingOutput));
         }
         if self.pending && matches!(self.behavior, Mode::Yield | Mode::Blocked) {
-            close.request(close::Directive::cut_final(close::Reason::Protocol));
+            out.close
+                .request(close::Directive::cut_final(close::Reason::Protocol));
         }
     }
+}
 
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.record_sent();
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Barrier<'d> {
+    type ConnState = ();
+    type Continuation = resume::Retained;
+    type Connect = Full;
+    type Failure = Observed;
+    type Requests = request::Disabled;
+    type Send = Shared;
+
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
+        Some(self)
     }
 
-    fn cancel(
-        &mut self,
-        payload: slot::Occupied<'_, Self::Send>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        drop(payload);
-        self.audit.cancelled();
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self.audit.send_counts::<true>())
     }
 
     fn io_fail(
@@ -168,42 +130,16 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Barrier<'d>
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));
     }
 
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        let framed = self.mode.get() == Some(false);
-        let duplex = self.mode.get() == Some(true);
-        if match self.behavior {
-            Mode::Duplex => !duplex,
-            Mode::Yield | Mode::Blocked => !framed || !self.pending,
-        } {
-            self.audit.faults.record(Switch(Error::Mode {
-                actual: self.behavior,
-                framed,
-                duplex,
-                pending: self.pending,
-            }));
-        }
-        self.gates.quarantine.hit();
-    }
-
     fn disconnect(
         &mut self,
         _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         _: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -238,7 +174,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Barrier<'d> {
         active: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         let (attempt, _, _, ready) = active.into_parts();
@@ -278,7 +214,59 @@ pub struct Pending {
     settlements: Rc<Cell<usize>>,
 }
 
+impl<'d> session::Observation<'d, Self, ()> for Barrier<'d> {
+    type Receipt = u32;
+
+    fn receipt(
+        app: &Self,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &(),
+        _: &region::Token<region::Identity<'d>>,
+    ) -> u32 {
+        app.decode.prefix.hits()
+    }
+}
+
 impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Barrier<'d> {
+    fn received(
+        &mut self,
+        receipt: u32,
+        prefix: bool,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: &mut region::Token<region::Identity<'d>>,
+    ) {
+        self.gates.receipts.record((receipt, prefix));
+    }
+
+    fn quarantine(
+        &self,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: close::Reason,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        let framed = self.mode.get() == Some(false);
+        let duplex = self.mode.get() == Some(true);
+        if match self.behavior {
+            Mode::Duplex => !duplex,
+            Mode::Yield | Mode::Blocked => !framed || !self.pending,
+        } {
+            self.audit.faults.record(Switch(Error::Mode {
+                actual: self.behavior,
+                framed,
+                duplex,
+                pending: self.pending,
+            }));
+        }
+        self.gates.quarantine.hit();
+    }
+
+    type Observation = Self;
     type Codec = Decode;
     type Pending = Pending;
 
@@ -294,11 +282,11 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Barrier<'d> 
         work: &mut A,
         close: &conn::Closing,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         let Some(duplex) = self.mode.get() else {
-            *input.parts().3 = flow::Pending::InputBlocked;
+            *input.parts().3 = response::raw::Pending::InputBlocked;
             return Ok(false);
         };
         if !input.next(work, duplex)? {
@@ -316,7 +304,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Barrier<'d> 
             }
             let Some(count) = NonZero::new(source.as_ref().len()) else {
                 self.audit.faults.record(Switch(Error::EmptyDuplex));
-                *pending = flow::Pending::InputBlocked;
+                *pending = response::raw::Pending::InputBlocked;
                 return Ok(false);
             };
             let selected = buffer::raw::Input::from(source)
@@ -357,8 +345,8 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Barrier<'d> 
                     settlements: Rc::clone(&self.gates.settlements),
                 };
                 *target = match self.behavior {
-                    Mode::Duplex | Mode::Yield => flow::Pending::Ready(pending),
-                    Mode::Blocked => flow::Pending::Blocked(pending),
+                    Mode::Duplex | Mode::Yield => response::raw::Pending::Ready(pending),
+                    Mode::Blocked => response::raw::Pending::Blocked(pending),
                 };
                 Ok(true)
             }
@@ -373,10 +361,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Barrier<'d> 
         work: &mut A,
         close: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
+        if input.admit(work).is_pending() {
             return Ok(false);
         }
         if let Err(cause) = self.decode.finish(input.parts().1) {
@@ -388,45 +376,40 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Barrier<'d> 
         input.clear(&self.decode);
         Ok(true)
     }
+}
 
+impl<'d> response::Resume<'d, Barrier<'d>, (), KeyTag<0>> for Pending {
     fn resume<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        mut pending: response::raw::Ready<'_, Self>,
+        app: &mut Barrier<'d>,
+        _: &mut (),
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut A,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        let (_, _, _, target) = input.parts();
-        let pending = match target {
-            flow::Pending::Ready(pending) | flow::Pending::Blocked(pending) => pending,
-            flow::Pending::Idle(_) | flow::Pending::InputReady | flow::Pending::InputBlocked => {
-                return;
-            }
-        };
-        pending.settlements.set(pending.settlements.get() + 1);
-        match self.behavior {
+        let current = pending.get_mut();
+        current.settlements.set(current.settlements.get() + 1);
+        match app.behavior {
             Mode::Duplex => {}
             Mode::Yield | Mode::Blocked => {
                 let closing = matches!(close.status(), conn::CloseStatus::Closing(..));
-                let held = self.gates.quarantine.hits();
+                let held = app.gates.quarantine.hits();
                 if !closing || held != 1 {
-                    self.audit.faults.record(Switch(Error::Settlement {
+                    app.audit.faults.record(Switch(Error::Settlement {
                         closing,
                         quarantines: held,
                     }));
                 }
-                if pending.settlements.get() == 1 {
+                if current.settlements.get() == 1 {
                     return;
                 }
             }
         }
-        self.pending = false;
-        self.bytes.suffix.set(pending.head.suffix);
-        self.mode.set(None);
-        self.gates.head.hit();
-        *target = flow::Pending::InputBlocked;
+        app.pending = false;
+        app.bytes.suffix.set(current.head.suffix);
+        app.mode.set(None);
+        app.gates.head.hit();
+        pending.input();
     }
 }

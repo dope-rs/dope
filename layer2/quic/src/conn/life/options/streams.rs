@@ -1,18 +1,18 @@
 use std::num;
 
 use crate::conn;
-use crate::conn::life::options::builder;
+use crate::conn::life::options::Invalid;
 use crate::wire::ranges;
 use conn::stream::{self, event::queue};
 
-pub(super) struct Streams {
-    pub(super) events: usize,
-    pub(super) receive_segments: usize,
-    pub(super) max_send_bytes: usize,
-    pub(super) max_send_resident: usize,
-    pub(super) send_segments: usize,
-    pub(super) local_bidi: usize,
-    pub(super) local_uni: usize,
+pub struct Streams {
+    pub events: usize,
+    pub receive_segments: usize,
+    pub max_send_bytes: usize,
+    pub max_send_resident: usize,
+    pub send_segments: usize,
+    pub local_bidi: usize,
+    pub local_uni: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -42,51 +42,48 @@ impl Streams {
         local_uni: 1024,
     };
 
-    pub(super) const fn try_prove(
-        self,
-        peer: [stream::Count; 2],
-    ) -> Result<Limits, builder::Invalid> {
+    pub(super) const fn try_prove(self, peer: [stream::Count; 2]) -> Result<Limits, Invalid> {
         let events = match queue::Plan::try_new(self.events) {
             Ok(events) => events,
             Err(error) => return Err(error),
         };
         let Some(recv) = Parts::new(self.receive_segments) else {
-            return Err(builder::Invalid::ReceiveSegments {
+            return Err(Invalid::ReceiveSegments {
                 actual: self.receive_segments,
                 minimum: 1,
                 maximum: conn::MAX_QUEUE_CAPACITY,
             });
         };
         let Some(bytes) = num::NonZero::new(self.max_send_bytes) else {
-            return Err(builder::Invalid::SendBytes {
+            return Err(Invalid::SendBytes {
                 actual: self.max_send_bytes,
                 minimum: 1,
                 maximum: usize::MAX,
             });
         };
         let Some(resident) = num::NonZero::new(self.max_send_resident) else {
-            return Err(builder::Invalid::SendResident {
+            return Err(Invalid::SendResident {
                 actual: self.max_send_resident,
                 minimum: 1,
                 maximum: usize::MAX,
             });
         };
         let Some(send) = Parts::new(self.send_segments) else {
-            return Err(builder::Invalid::SendSegments {
+            return Err(Invalid::SendSegments {
                 actual: self.send_segments,
                 minimum: 1,
                 maximum: conn::MAX_QUEUE_CAPACITY,
             });
         };
         let Some(bidi) = stream::Count::from_usize(self.local_bidi) else {
-            return Err(builder::Invalid::LocalBidi {
+            return Err(Invalid::LocalBidi {
                 actual: self.local_bidi,
                 minimum: 0,
                 maximum: conn::MAX_STREAMS as usize,
             });
         };
         let Some(uni) = stream::Count::from_usize(self.local_uni) else {
-            return Err(builder::Invalid::LocalUni {
+            return Err(Invalid::LocalUni {
                 actual: self.local_uni,
                 minimum: 0,
                 maximum: conn::MAX_STREAMS as usize,

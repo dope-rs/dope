@@ -121,7 +121,7 @@ impl Oldest {
     fn eligible(
         nodes: &NodeView<'_>,
         index: Option<Index>,
-        resident: dope_net::link::egress::Resident,
+        resident: egress::Resident,
     ) -> Option<Self> {
         index.and_then(|index| {
             let current = nodes.get(index);
@@ -145,7 +145,7 @@ pub(in crate::network::conn::egress::credit) struct Node {
     left: Option<Index>,
     right: Option<Index>,
     parent: Option<Index>,
-    resident: dope_net::link::egress::Resident,
+    resident: egress::Resident,
     height: u8,
     entries: Entries,
 }
@@ -158,7 +158,7 @@ impl Node {
             left: None,
             right: None,
             parent: None,
-            resident: dope_net::link::egress::Resident::new(0),
+            resident: egress::Resident::new(0),
             height: 1,
             entries: Entries::Zero,
         }
@@ -166,7 +166,7 @@ impl Node {
 
     const fn waiting(
         lane: Index,
-        resident: dope_net::link::egress::Resident,
+        resident: egress::Resident,
         entries: Entries,
         ticket: Ticket,
     ) -> Self {
@@ -301,7 +301,7 @@ impl State {
         let entries = shared.entries();
         let oldest = if entries.is_empty() {
             zero
-        } else if entries == dope_net::link::egress::Entries::new(1) {
+        } else if entries == egress::Entries::new(1) {
             Oldest::best(zero, Oldest::eligible(nodes, self.one, resident))
         } else {
             let one = Oldest::eligible(nodes, self.one, resident);

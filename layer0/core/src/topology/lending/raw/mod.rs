@@ -2,11 +2,7 @@ use dope_sys::io::reactor::event::Report;
 use std::{marker, mem, ops::ControlFlow, pin};
 
 use crate::driver::{self, life, life::finish::Finish, schedule};
-use crate::{
-    client,
-    executor::{self, drive::clock},
-    topology::lending,
-};
+use crate::{client, executor, topology::lending};
 use o3::base::cell::region;
 
 mod project;
@@ -141,7 +137,7 @@ where
         unsafe { Project::release(tail) };
         let head = Project::shared(app.head.as_ref());
         // SAFETY: only the dependent was destroyed; the same pinned head is ready to resume.
-        unsafe { <H::ParkPlan as executor::raw::Plan>::resume::<H>(head, plan) }
+        unsafe { plan.resume(head) }
     }
 }
 
@@ -156,18 +152,17 @@ const _: () = {
 pub unsafe trait Head<'d>: Sized {
     type Joined<T: executor::raw::App<'d>>: executor::raw::App<'d>;
     type Retired;
-    type Time<C: clock::Time>;
-
-    fn retain<C: clock::Time>(source: C) -> Self::Time<C>;
+    type Time<C: Copy>;
 
     fn join<T: executor::raw::App<'d>>(self, tail: T) -> Self::Joined<T>;
 
-    unsafe fn retire<T>(
+    unsafe fn retire<T, C: Copy>(
         app: pin::Pin<&mut Self::Joined<T>>,
         install: life::Install<'_, 'd>,
         finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
         plan: &mut <Self::Joined<T> as executor::raw::Layout<'d>>::ParkPlan,
-    ) -> Self::Retired
+        source: C,
+    ) -> (Self::Retired, Self::Time<C>)
     where
         T: executor::raw::App<'d>;
 }
@@ -175,23 +170,24 @@ pub unsafe trait Head<'d>: Sized {
 unsafe impl<'d> Head<'d> for () {
     type Joined<T: executor::raw::App<'d>> = T;
     type Retired = ();
-    type Time<C: clock::Time> = ();
-
-    fn retain<C: clock::Time>(_: C) {}
+    type Time<C: Copy> = ();
 
     fn join<T: executor::raw::App<'d>>(self, tail: T) -> T {
         tail
     }
 
-    unsafe fn retire<T>(
+    unsafe fn retire<T, C: Copy>(
         app: pin::Pin<&mut T>,
         install: life::Install<'_, 'd>,
         finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
         _: &mut T::ParkPlan,
-    ) where
+        _: C,
+    ) -> ((), ())
+    where
         T: executor::raw::App<'d>,
     {
         T::finish(app, install, finish);
+        ((), ())
     }
 }
 
@@ -201,25 +197,25 @@ where
 {
     type Joined<T: executor::raw::App<'d>> = Bound<'parent, 'd, H, T>;
     type Retired = H::ParkPlan;
-    type Time<C: clock::Time> = C;
-
-    fn retain<C: clock::Time>(source: C) -> C {
-        source
-    }
+    type Time<C: Copy> = C;
 
     fn join<T: executor::raw::App<'d>>(self, tail: T) -> Self::Joined<T> {
         Bound::new(self, tail)
     }
 
-    unsafe fn retire<T>(
+    unsafe fn retire<T, C: Copy>(
         app: pin::Pin<&mut Self::Joined<T>>,
         install: life::Install<'_, 'd>,
         finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
         plan: &mut <Self::Joined<T> as executor::raw::Layout<'d>>::ParkPlan,
-    ) -> Self::Retired
+        source: C,
+    ) -> (Self::Retired, C)
     where
         T: executor::raw::App<'d>,
     {
-        unsafe { Bound::finish_tail(app, install, finish, plan) }
+        (
+            unsafe { Bound::finish_tail(app, install, finish, plan) },
+            source,
+        )
     }
 }

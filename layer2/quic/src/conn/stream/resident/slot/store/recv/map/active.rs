@@ -25,7 +25,7 @@ impl<B: Recv> Active<'_, B> {
     pub(in crate::conn) fn try_credit(
         &mut self,
         base: varint::VarInt,
-        ctrl: &mut control::Pending,
+        ctrl: &mut control::State,
     ) -> Result<(), control::Admission> {
         let id = self.id();
         let handle = map::Handle::from_storage(self.inner.handle());
@@ -40,7 +40,7 @@ impl<B: Recv> Active<'_, B> {
 
     pub(in crate::conn) fn try_stop(
         &mut self,
-        ctrl: &mut control::Pending,
+        ctrl: &mut control::State,
     ) -> Result<bool, control::Admission> {
         let id = self.id();
         let Some(stop) = self.inner.get_mut().state.stop_sending.deferred() else {

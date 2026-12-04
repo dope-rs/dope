@@ -4,11 +4,7 @@ use dope_sys::table::permit;
 use o3::{
     alloc,
     alloc::array,
-    depot::{
-        self, capacity,
-        queue::links,
-        raw::{StagedNode, StagedPhase},
-    },
+    depot::{self, capacity, queue::links},
 };
 pub(crate) use support::Support;
 
@@ -20,7 +16,8 @@ mod support;
 /// storage that owns it.
 #[repr(transparent)]
 pub struct Fifo<Key: permit::raw::Key, I: depot::raw::Compact> {
-    slots: array::raw::Block<StagedNode<Key, (), ()>, capacity::Count, links::raw::Chain>,
+    slots:
+        array::raw::Block<depot::raw::StagedNode<Key, (), ()>, capacity::Count, links::raw::Chain>,
     index: marker::PhantomData<fn(I) -> I>,
 }
 
@@ -34,8 +31,8 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> Fifo<Key, I> {
             return State::Stale;
         };
         match node.phase.get() {
-            StagedPhase::Vacant => State::Gone,
-            StagedPhase::Queued => {
+            depot::raw::StagedPhase::Vacant => State::Gone,
+            depot::raw::StagedPhase::Queued => {
                 // SAFETY: this phase owns the initialized key; Key cannot reenter.
                 let key = unsafe { node.key_ptr().read() };
                 if key.identity() != identity {
@@ -50,17 +47,17 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> Fifo<Key, I> {
                             .detach_hook::<false, 0, _>(self, index, &node.hook)
                             .0
                     };
-                    node.phase.set(StagedPhase::Vacant);
+                    node.phase.set(depot::raw::StagedPhase::Vacant);
                 }
                 State::Waiting
             }
-            StagedPhase::Parked => {
+            depot::raw::StagedPhase::Parked => {
                 // SAFETY: a granted slot retains its initialized Copy key.
                 let key = unsafe { node.key_ptr().read() };
                 if key.identity() != identity {
                     return State::Stale;
                 }
-                node.phase.set(StagedPhase::Vacant);
+                node.phase.set(depot::raw::StagedPhase::Vacant);
                 State::Granted(key)
             }
         }
@@ -84,7 +81,7 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Fifo<Key, 
     ) -> Result<(), Key> {
         let raw = index.into_raw();
         let node = self.slots.get(raw as usize).ok_or(key)?;
-        if !matches!(node.phase.get(), StagedPhase::Vacant) {
+        if !matches!(node.phase.get(), depot::raw::StagedPhase::Vacant) {
             return Err(key);
         }
         // SAFETY: this represented vacancy owns its key and detached hook.
@@ -95,7 +92,7 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Fifo<Key, 
                 .state()
                 .link_back::<0, _>(self, index, &node.hook);
         }
-        node.phase.set(StagedPhase::Queued);
+        node.phase.set(depot::raw::StagedPhase::Queued);
         Ok(())
     }
 
@@ -139,7 +136,7 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Create for Fifo<Key,
         if capacity > u32::MAX as usize || (capacity != 0 && capacity - 1 > I::MAX as usize) {
             return Err(alloc::Error::Overflow);
         }
-        let slots = StagedNode::init(array::raw::Block::try_new(
+        let slots = depot::raw::StagedNode::init(array::raw::Block::try_new(
             capacity::Count::new(capacity as u32),
             links::raw::Chain::new(),
         )?);

@@ -1,5 +1,5 @@
-use std::{array, num::NonZero};
-
+use std::array;
+use std::num::NonZero;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::reply) struct Plan<const N: usize> {
     pub(in crate::reply::retain) shared: [usize; N],

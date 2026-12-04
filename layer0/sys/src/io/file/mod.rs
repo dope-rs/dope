@@ -1,23 +1,24 @@
 use std::{
-    mem,
+    mem::{self, MaybeUninit},
     os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
+    slice,
 };
 
 use o3::{
     alloc,
     base::num::bounded::{self, U64},
-    buffer::bytes,
+    buffer::bytes::{self, bounded::MAX},
 };
 pub use sync::Sync;
 
 use crate::{
     Errno,
-    io::{fd, request::Request},
+    io::{self, fd, request::Request},
     kernel::{self, errno},
 };
 
 mod kind;
-mod metadata;
+pub mod metadata;
 mod mode;
 mod open;
 pub mod raw;
@@ -25,7 +26,7 @@ mod sync;
 pub mod watch;
 
 pub use kind::Kind;
-pub use metadata::{Error as MetadataError, Identity, Metadata, Value as MetadataValue};
+use metadata::Metadata;
 pub use mode::Mode;
 pub use open::Open;
 
@@ -58,9 +59,6 @@ impl Offset {
         }
     }
 }
-
-/// A decoded file completion retaining any descriptor it owns.
-pub type Opened = Result<OwnedFd, Errno>;
 
 /// A native directory stream whose descriptor and buffered entries have one owner.
 #[repr(transparent)]
@@ -117,7 +115,7 @@ pub trait File: errno::Source + raw::Directory {
             'a,
             Options = Self::Options,
             Metadata = Self::Metadata,
-            Buffer = bytes::Prefix<'a, { bytes::bounded::MAX }>,
+            Buffer = bytes::Prefix<'a, MAX>,
         >
     where
         Self: 'a;
@@ -218,7 +216,7 @@ pub trait File: errno::Source + raw::Directory {
         }
     }
 
-    fn remove_dir_at<E: From<Errno>>(
+    fn rmdir_at<E: From<Errno>>(
         dir: Option<BorrowedFd<'_>>,
         name: &std::ffi::CStr,
     ) -> Result<(), E> {
@@ -275,24 +273,15 @@ pub trait File: errno::Source + raw::Directory {
         offset: Offset,
     ) -> Result<&'a mut [u8], E> {
         // SAFETY: MaybeUninit preserves u8's layout; the exclusive loan is unchanged.
-        let output =
-            unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast(), output.len()) };
-        raw::read_at::<Self, E>(file, output, offset)
-    }
-
-    fn read_uninit_at<'a, E: From<Errno>>(
-        file: BorrowedFd<'_>,
-        output: &'a mut [mem::MaybeUninit<u8>],
-        offset: Offset,
-    ) -> Result<&'a mut [u8], E> {
-        raw::read_at::<Self, E>(file, output, offset)
+        let output = unsafe { slice::from_raw_parts_mut(output.as_mut_ptr().cast(), output.len()) };
+        offset.read::<Self, E>(file, output)
     }
 
     fn write_at<E: From<Errno>>(
         file: BorrowedFd<'_>,
-        input: bytes::Prefix<'_, { bytes::bounded::MAX }>,
+        input: bytes::Prefix<'_, MAX>,
         offset: Offset,
-    ) -> Result<bounded::raw::U32<0, { bytes::bounded::MAX as u32 }>, E> {
+    ) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
         use kernel::raw::Status;
 
         const { assert!(libc::off_t::MAX as u64 == i64::MAX as u64) };
@@ -309,5 +298,27 @@ pub trait File: errno::Source + raw::Directory {
         // SAFETY: pwrite returns -1 or a count within this Prefix's i32::MAX-bound
         // input; failure reads the unchanged errno on this thread.
         Ok(unsafe { Status::from_count(raw).try_count::<Self, E>() }?.bounded())
+    }
+}
+
+impl Offset {
+    pub fn read<'a, S: kernel::raw::Source + ?Sized, E: From<Errno>>(
+        self,
+        file: BorrowedFd<'_>,
+        output: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], E> {
+        const { assert!(libc::off_t::MAX as u64 == i64::MAX as u64) };
+        // SAFETY: the descriptor stays borrowed, output owns its writable extent,
+        // and the admitted nonnegative offset fits the ABI.
+        let raw = unsafe {
+            libc::pread(
+                file.as_raw_fd(),
+                output.as_mut_ptr().cast(),
+                output.len(),
+                self.get() as libc::off_t,
+            )
+        };
+        // SAFETY: pread returns -1 or initializes at most this exact extent.
+        Ok(unsafe { io::raw::Buffer::try_native::<S, E>(output, raw)?.assume_init_mut() })
     }
 }

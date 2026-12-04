@@ -1,3 +1,4 @@
+use crate::reactor::register::owned;
 type Invariant<T> = marker::PhantomData<(ThreadBound, fn(T) -> T)>;
 
 use std::{marker, mem, num};
@@ -13,12 +14,8 @@ use dope_sys::{
     table::token::{Codec, host::Context},
 };
 pub(crate) use enter::Enter;
-use map::setups::Mapped;
-pub(crate) use map::{
-    cleanup::Cleanup,
-    closing::Closing,
-    setups::{Axis, Complete, Offset, Submit},
-};
+use map::plan::Plan;
+pub(crate) use map::{cleanup::Cleanup, closing::Closing, plan::Axis};
 use o3::base::{marker::ThreadBound, num::bounded};
 pub(crate) use outcome::Outcome;
 pub(crate) use ready::Ready;
@@ -28,7 +25,7 @@ pub(crate) use wait::{Accepted, Range, Recover, Released, Waiting};
 
 use crate::{
     Admission, Observed, Primary, Register, error,
-    reactor::{cq, op, register, sq},
+    reactor::{Held, cq, op, register, sq},
 };
 
 mod wait;
@@ -62,9 +59,7 @@ where
     ) -> Result<(Self, Option<Range>), Failure<Self::Setup, Self::Map, P, Self::Resources, R>> {
         use create::Retain as _;
 
-        let submit = bounded::raw::U32::<1, { u32::MAX }>::clamp(submit.get() as usize);
-        let complete = bounded::raw::U32::<1, { u32::MAX }>::clamp(complete.get() as usize);
-        let ring = <Self as create::Create>::new(submit, complete, defer)?;
+        let ring: Self = Plan::open(submit, complete, defer)?;
         let (ring, error) = match ring.prepare(files, range) {
             Ok(ring) => return Ok((ring, range.map(Range::new))),
             Err(failure) => failure,
@@ -207,7 +202,7 @@ type Error = create::Error<kernel::Errno<error::Setup>, kernel::Errno<error::Map
 #[derive(Debug)]
 pub struct Ring<T> {
     pub(crate) fd: ffi::Fd,
-    mapped: Mapped,
+    mapped: map::Mapped,
     features: u32,
     local: Invariant<T>,
 }
@@ -228,7 +223,7 @@ impl<T> ring::Complete for Ring<T> {
         Self: 'a;
 
     fn completion(&mut self) -> Self::Queue<'_> {
-        cq::Queue::new(self.mapped.completion())
+        cq::Queue::new(&mut self.mapped.completion)
     }
 }
 
@@ -236,7 +231,7 @@ impl<T> Ring<T> {
     pub(crate) fn into_release(self, auth: register::Authority) -> Release<T> {
         Release {
             fd: self.fd,
-            maps: self.mapped.into_maps(),
+            maps: self.mapped.maps,
             auth,
             local: self.local,
         }
@@ -245,7 +240,7 @@ impl<T> Ring<T> {
     /// Publishes the current SQ tail, refreshes the kernel-consumed head, and
     /// returns a one-shot snapshot for exactly one enter operation.
     pub(crate) fn enter_for<'a>(&'a mut self, auth: &'a register::Authority) -> Enter<'a, T> {
-        Enter::new(self.mapped.sq(), ffi::Binding::registered(auth))
+        Enter::new(&mut self.mapped.sq, ffi::Binding::registered(auth))
     }
 }
 
@@ -263,7 +258,7 @@ impl<T: complete::raw::Token> create::Create for Ring<T> {
         const { assert!(MIN != 0) };
         let submit = num::NonZero::<u32>::MIN.saturating_add(submit.get() - 1);
         let complete = num::NonZero::<u32>::MIN.saturating_add(complete.get() - 1);
-        Self::try_new(submit, complete, defer)
+        Plan::open(submit, complete, defer)
     }
 }
 
@@ -353,18 +348,19 @@ impl<T> io::Close for Ring<T> {
     type State = Closing<T>;
 
     fn try_close(self) -> Result<(), Self::State> {
-        Closing::close(self.fd, self.mapped.into_maps(), self.local)
+        Closing::close(self.fd, self.mapped.maps, self.local)
     }
 }
 
 impl<T> io::Close for Release<T> {
-    type State = register::raw::Retained<T>;
+    type State = owned::Retained<T>;
 
     fn try_close(self) -> Result<(), Self::State> {
         match self.fd.try_release(&self.auth) {
-            Ok(()) => Closing::close(self.fd, self.maps, self.local)
-                .map_err(register::raw::Retained::mapping),
-            Err(error) => Err(register::raw::Retained::registered(self, error)),
+            Ok(()) => {
+                Closing::close(self.fd, self.maps, self.local).map_err(owned::Retained::mapping)
+            }
+            Err(error) => Err(owned::Retained::registered(self, error)),
         }
     }
 }
@@ -372,7 +368,7 @@ impl<T> io::Close for Release<T> {
 impl<T> ring::Access for Ring<T> {
     type Token = T;
     type Target = sq::Fixed;
-    type File = register::raw::Occupied;
+    type File = owned::Occupied;
     type Queue<'a>
         = sq::raw::Queue<'a, T>
     where
@@ -390,10 +386,10 @@ impl<T> ring::Access for Ring<T> {
     where
         T: complete::raw::Token,
     {
-        sq::raw::Queue::new(self.mapped.sq())
+        sq::raw::Queue::new(&mut self.mapped.sq)
     }
     fn enter(&mut self) -> Enter<'_, T> {
-        Enter::new(self.mapped.sq(), self.fd.target())
+        Enter::new(&mut self.mapped.sq, self.fd.target())
     }
     fn registry(&mut self) -> Register<'_, T> {
         Register::new(&self.fd)
@@ -401,21 +397,21 @@ impl<T> ring::Access for Ring<T> {
 }
 
 impl<T> ring::Owner for Ring<T> {
-    type Registered = register::raw::Registered<T>;
+    type Registered = owned::Registered<T>;
     type Registration = register::Attempt<T>;
-    type Closing = register::Closing<T>;
-    fn try_register(mut self) -> Result<register::raw::Registered<T>, register::Attempt<T>> {
+    type Closing = Held<Closing<T>, owned::Occupied>;
+    fn try_register(mut self) -> Result<owned::Registered<T>, register::Attempt<T>> {
         let auth = match self.registry().register() {
             Ok(auth) => auth,
             Err(error) => return Err(register::Attempt::new(self, error)),
         };
-        Ok(register::raw::Registered::new(self, auth))
+        Ok(owned::Registered::new(self, auth))
     }
     fn close_file(self, file: Self::File) -> Result<(), Self::Closing> {
         use io::Close as _;
         match self.try_close() {
             Ok(()) => Ok(()),
-            Err(ring) => Err(register::Closing::new(ring, file)),
+            Err(ring) => Err(crate::reactor::Held::new(ring, file)),
         }
     }
 }

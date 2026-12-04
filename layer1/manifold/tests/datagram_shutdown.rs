@@ -1,22 +1,21 @@
-use dope_core::executor::{Build as _, session::Session};
 use {
-    dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
+    crate::common::{
+        Sequence,
+        manifold::datagram::{budget::shutdown::*, handler, *},
+        scenario,
+    },
+    dope_core::{
+        dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
+        driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+        executor::{Build as _, drive, session::Session},
+    },
+    dope_manifold::network::datagram::plan::{self, Config},
+    dope_test::{fibers, harness::signals::Gate, reclaim::Reports},
     o3::base::num::Epoch,
+    std::{cell::Cell, net, num::NonZero, rc::Rc, time::Duration},
 };
+
 pub mod common;
-
-use std::{cell::Cell, net, num::NonZero, rc::Rc, time::Duration};
-
-use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts};
-use dope_core::executor::drive;
-use dope_manifold::network::datagram::{plan, plan::Config};
-use dope_test::{fibers, harness::signals::Gate, reclaim::Reports};
-
-use crate::common::{
-    Sequence,
-    manifold::datagram::{budget::shutdown::*, handler, *},
-    scenario,
-};
 
 #[test]
 fn settles_queue_and_flight() {
@@ -31,7 +30,7 @@ fn settles_queue_and_flight() {
         let audit = Rc::new(Sequence::new(
             NonZero::new(usize::from(PENDING)).expect("pending settlement capacity"),
         ));
-        let config = scenario::quic::<4096, 2048>();
+        let config = scenario::Runtime::quic::<4096, 2048>().config();
         let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
         ().run(

@@ -1,8 +1,9 @@
 use dope::core::driver::schedule::clock;
 use dope::core::{Errno, driver::result::SubmitError, io::datagram::ReceiveError};
 use dope::manifold::network::datagram::{RejectCause, send};
-use dope_quic::errors::detail;
 use dope_quic::runtime::endpoint;
+use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
+use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_test::harness::observe::VecCellExt as _;
 use dope_test::quic::net::{Completion, Oracle, Outcome, Violation};
 use std::cell::{Cell, RefCell};
@@ -26,7 +27,6 @@ use crate::common::runtime::loopback::load;
 pub struct Events<'d, const ID: u8> {
     pub certificates: Cell<bool>,
     pub packet: Cell<Option<(SocketAddr, usize, errors::Receive)>>,
-    pub detail: Cell<Option<(SocketAddr, usize, detail::Diagnostic)>>,
     pub established: Cell<Vec<id::Handle<id::Driver<'d>, ID>>>,
     pub closed: Cell<Vec<id::Handle<id::Driver<'d>, ID>>>,
     pub transmit: Cell<Vec<(errors::Transmit<id::Driver<'d>, ID>, usize)>>,
@@ -144,8 +144,6 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
     type Connection = ();
     type Writable = writable::Off;
     const ESTABLISHED: bool = true;
-    const DATAGRAMS: bool = true;
-    const SOCKET: bool = true;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
@@ -155,14 +153,20 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         Ok(())
     }
 
-    fn established<'scope>(
+    fn transition<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut (),
         _: Access<'scope, 'd, ID, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, ID>,
-        _: clock::Moment<'d>,
-    ) {
-        self.events.established.push(handle);
+        change: Change<clock::Moment<'d>>,
+    ) -> Disposition {
+        match change {
+            Change::Established(_) => {
+                self.events.established.push(handle);
+            }
+            _ => {}
+        }
+        Disposition::Accept
     }
 
     fn datagram<'scope>(
@@ -194,64 +198,6 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         }
     }
 
-    fn transmit(self: Pin<&mut Self>, error: errors::Transmit<id::Driver<'d>, ID>) {
-        let this = self.get_mut();
-        let mut ledger = this.network.0.borrow_mut();
-        if matches!(&*ledger, Ledger::Open(_)) {
-            *ledger = Ledger::Failed(Failure::Transmit(error.cause().clone()));
-        }
-        this.events.transmit.push((error, this.events.closed.len()));
-    }
-
-    fn receive_error(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, ID>, error: ReceiveError) {
-        let mut ledger = self.network.0.borrow_mut();
-        if matches!(&*ledger, Ledger::Open(_)) {
-            *ledger = Ledger::Failed(Failure::Receive(error));
-        }
-    }
-
-    fn rejected(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, ID>, error: RejectCause) {
-        let mut ledger = self.network.0.borrow_mut();
-        if matches!(&*ledger, Ledger::Open(_)) {
-            *ledger = Ledger::Failed(Failure::Rejected(error));
-        }
-    }
-
-    fn accepted(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, ID>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<ID>,
-        _: SocketAddr,
-        bytes: usize,
-        shape: handler::Shape,
-    ) {
-        let mut ledger = self.network.0.borrow_mut();
-        let Ledger::Open(oracle) = &mut *ledger else {
-            return;
-        };
-        let (packets, segments) = match shape {
-            handler::Shape::Plain => (NonZero::<usize>::MIN, false),
-            handler::Shape::Segmented {
-                datagrams: packets, ..
-            } => (packets, true),
-        };
-        if let Err(error) = oracle.accept(packets, bytes, segments) {
-            *ledger = Ledger::Failed(Failure::Contract(error));
-        }
-    }
-
-    fn settled(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, ID>,
-        _: <id::Driver<'d> as id::Temporal>::Owner<ID>,
-        _: SocketAddr,
-        outcome: &send::Outcome,
-        payload: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-        self.network.settle(outcome, payload);
-    }
-
     fn close(
         self: Pin<&mut Self>,
         _: handler::Close<'_>,
@@ -267,8 +213,66 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         }
     }
 
-    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
-        self.events.packet.set(Some((from, len, error)));
+    fn observer(
+        self: Pin<&mut Self>,
+        interest: handler::Interest,
+    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
+        matches!(
+            interest,
+            handler::Interest::Transport | handler::Interest::Socket | handler::Interest::Queued
+        )
+        .then_some(self)
+    }
+}
+
+impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
+    for Pin<&mut Capture<'d, ID>>
+{
+    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
+        match event {
+            SocketEvent::Packet(from, error, len) => {
+                self.events.packet.set(Some((from, len, error)));
+            }
+            SocketEvent::Transmit(error) => {
+                let this = self.get_mut();
+                let mut ledger = this.network.0.borrow_mut();
+                if matches!(&*ledger, Ledger::Open(_)) {
+                    *ledger = Ledger::Failed(Failure::Transmit(error.cause().clone()));
+                }
+                this.events.transmit.push((error, this.events.closed.len()));
+            }
+            SocketEvent::Receive(_, error) => {
+                let mut ledger = self.network.0.borrow_mut();
+                if matches!(&*ledger, Ledger::Open(_)) {
+                    *ledger = Ledger::Failed(Failure::Receive(error));
+                }
+            }
+            SocketEvent::Rejected(_, error) => {
+                let mut ledger = self.network.0.borrow_mut();
+                if matches!(&*ledger, Ledger::Open(_)) {
+                    *ledger = Ledger::Failed(Failure::Rejected(error));
+                }
+            }
+            SocketEvent::Accepted(_, _, _, bytes, shape) => {
+                let mut ledger = self.network.0.borrow_mut();
+                let Ledger::Open(oracle) = &mut *ledger else {
+                    return;
+                };
+                let (packets, segments) = match shape {
+                    handler::Shape::Plain => (NonZero::<usize>::MIN, false),
+                    handler::Shape::Segmented {
+                        datagrams: packets, ..
+                    } => (packets, true),
+                };
+                if let Err(error) = oracle.accept(packets, bytes, segments) {
+                    *ledger = Ledger::Failed(Failure::Contract(error));
+                }
+            }
+            SocketEvent::Settled(_, _, _, outcome, payload, _) => {
+                self.network.settle(outcome, payload);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -317,20 +321,9 @@ impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mu
     type Mode = evidence::Off;
 }
 
-impl<'d, 'peer, const ID: u8> events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
-    for Pin<&mut Capture<'d, ID>>
-{
-    fn certificate(
-        &mut self,
-        _: id::Handle<id::Driver<'d>, ID>,
-        _: &'peer SocketAddr,
-        _: &rustls::Error,
-    ) {
+impl<'d, I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut Capture<'d, ID>> {
+    fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.events.certificates.set(true);
-    }
-
-    fn diagnostic(&mut self, from: &'peer SocketAddr, len: usize, detail: &detail::Diagnostic) {
-        self.events.detail.set(Some((*from, len, detail.clone())));
     }
 }
 

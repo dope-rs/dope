@@ -1,12 +1,8 @@
 use std::mem;
 
-use dope_sys::io::file::Kind;
-pub use dope_sys::io::file::{Identity, MetadataError as Error};
+use dope_sys::io::file::{Kind, metadata};
 
 use crate::io::fs::Len;
-
-pub type Output = <crate::Backend as dope_sys::io::file::File>::Metadata;
-pub type Value = (Kind, Len, Option<Identity>);
 
 /// Exact signed file length rejected before entering the filesystem domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +33,7 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    pub(super) fn new(value: dope_sys::io::file::Metadata) -> Self {
+    pub(super) fn new(value: metadata::Metadata) -> Self {
         Self {
             kind: value.kind(),
             length: value.size(),

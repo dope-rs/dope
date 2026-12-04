@@ -1,3 +1,7 @@
+use dope::core::driver::settings::{Config, Schedule};
+use dope::core::executor::Build as _;
+use dope::manifold::timing::Throughput;
+use dope_test::reclaim::Events;
 use o3::base::num::Epoch;
 use std::{pin::pin, task::Poll, time::Duration};
 
@@ -6,32 +10,28 @@ use dope::core::driver::{
     schedule::{self, clock::Sample},
     settings::demands::slots::Slots,
 };
-use dope_fiber::{
-    abi::{PollFn, Task},
-    context::Context,
-    task::time::sleep::Sleep,
-};
+use dope::core::executor::task::{PollFn, Task, context::Context, time::sleep::Sleep};
 
 pub mod common;
-use common::runtime;
 
 #[test]
 fn sleep_admission() {
-    dope_test::scope::Driver::new({
-        let config = dope::core::driver::settings::Config::for_profile::<
-            dope::manifold::timing::Throughput,
-        >();
-        config.set_schedule(
-            dope::core::driver::settings::Schedule::fixed::<0, 0>().resolve(
-                dope::core::driver::settings::demands::Schedule::new(
-                    config.schedule().ready(),
-                    Slots::fixed::<1>(),
-                ),
-            ),
-        )
-    })
-    .with_turn(
-        |turn, driver| {
+    let mut reports = Events::default();
+    ().run(
+        {
+            let config = Config::for_profile::<Throughput>();
+            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+                config.schedule().ready(),
+                Slots::fixed::<1>(),
+            )))
+        },
+        (),
+        (),
+        &mut reports,
+        |(), _, scope| {
+            let (_, context, control) = scope.split();
+            let turn = control.begin();
+            let driver = context.context();
             let core = driver.driver_ref();
             let root = core
                 .ready()
@@ -54,28 +54,26 @@ fn sleep_admission() {
                 assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(()));
             }
         },
-        &mut (),
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
+    reports.assert_empty();
 }
 
 #[test]
 fn until_preserves_origin() {
-    dope_test::scope::Driver::new({
-        let config = dope::core::driver::settings::Config::for_profile::<
-            dope::manifold::timing::Throughput,
-        >();
-        config.set_schedule(
-            dope::core::driver::settings::Schedule::fixed::<0, 0>().resolve(
-                dope::core::driver::settings::demands::Schedule::new(
-                    config.schedule().ready(),
-                    Slots::fixed::<2>(),
-                ),
-            ),
-        )
-    })
-    .with_scope(
-        |scope| {
+    let mut reports = Events::default();
+    ().run(
+        {
+            let config = Config::for_profile::<Throughput>();
+            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+                config.schedule().ready(),
+                Slots::fixed::<2>(),
+            )))
+        },
+        (),
+        (),
+        &mut reports,
+        |(), _, scope| {
             let (_, driver, schedule) = scope.split();
             let driver = driver.context();
             let core = driver.driver_ref();
@@ -119,7 +117,7 @@ fn until_preserves_origin() {
                 }
             }
         },
-        &mut (),
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
+    reports.assert_empty();
 }

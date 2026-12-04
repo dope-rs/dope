@@ -12,7 +12,6 @@ use dope::manifold::timing::Throughput;
 use dope_test::harness::scenario;
 use dope_test::reclaim::Events;
 
-use crate::common::runtime::Empty;
 pub mod common;
 
 use std::{
@@ -73,7 +72,7 @@ fn reuses_timer_slot() {
         &mut reports,
         |(), _, session| {
             let timer = session.driver_ref().timer();
-            let done = Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
+            let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
                 app.drive(dope_fiber::fiber!('_ => async move {
                     let started = Clock::now().await;
                     {
@@ -136,7 +135,7 @@ fn checks_bound_first() {
         &mut reports,
         |(), _, session| {
             let timer = session.driver_ref().timer();
-            let done = Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
+            let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
                 app.drive(dope_fiber::fiber!('_ => async move {
                     let started = Clock::now().await;
                     {
@@ -209,7 +208,7 @@ fn checks_ready_child_time() {
         (),
         &mut reports,
         |(), _, session| {
-            let done = Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
+            let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
                 app.drive(PollFn::new(|context| {
                     let driver = context.driver();
                     let now = driver.driver_ref().clock().now();

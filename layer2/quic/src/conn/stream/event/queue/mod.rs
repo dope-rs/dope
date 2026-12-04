@@ -45,8 +45,7 @@ impl Permit<'_> {
 
     fn take(
         &mut self,
-    ) -> Option<slab::Vacant<'_, Popped, Domain, { u32::MAX }, links::Hook, 0, Plan>>
-    {
+    ) -> Option<slab::Vacant<'_, Popped, Domain, { u32::MAX }, links::Hook, 0, Plan>> {
         let left = self.remaining.checked_sub(1)?;
         let slot = self.events.pending.vacant()?;
         self.remaining = left;
@@ -245,13 +244,13 @@ impl Pending {
     }
 
     pub(in crate::conn) fn try_reserve(&mut self, count: usize) -> Result<Permit<'_>, Shortage> {
-        let available = self.available();
-        if let Some(requested) = NonZero::new(count)
-            && requested.get() > available
+        let free = self.available();
+        if let Some(needed) = NonZero::new(count)
+            && needed.get() > free
         {
             return Err(Shortage {
-                requested,
-                available,
+                requested: needed,
+                available: free,
             });
         }
         Ok(Permit {

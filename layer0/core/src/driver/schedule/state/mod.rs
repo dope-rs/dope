@@ -166,8 +166,10 @@ impl<'turn, 'd> Guard<'turn, 'd> {
         self.state.is_exhausted()
     }
 
-    pub(in crate::driver::schedule) fn ready_budget(&self) -> lanes::Budget<'_, 'd, ready::Lane> {
-        lanes::Budget::reserve_all(&self.state.lanes.ready)
+    pub(in crate::driver::schedule) fn ready_budget(
+        &self,
+    ) -> quota::Lease<'_, schedule::Domain<'d, ready::Lane>> {
+        quota::Lease::reserve_all(&self.state.lanes.ready)
     }
 }
 
@@ -199,8 +201,8 @@ impl<'turn, 'd> Reactor<'turn, 'd> {
     pub(crate) fn budget<'budget, Lane>(
         &'budget self,
         limit: usize,
-    ) -> lanes::Budget<'budget, 'd, Lane> {
-        lanes::Budget::lease(&self.quota, limit)
+    ) -> quota::Lease<'budget, schedule::Domain<'d, Lane>> {
+        self.quota.lease_up_to(limit)
     }
 }
 

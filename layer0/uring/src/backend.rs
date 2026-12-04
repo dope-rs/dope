@@ -158,7 +158,7 @@ impl kernel::Source for Backend {
 
 impl Thread for Backend {
     type Timer = Timer;
-    type Receiver = signal::raw::Receiver;
+    type Receiver = signal::Receiver;
     type Cpus = Cpus;
 
     fn is_main() -> bool {

@@ -1,10 +1,10 @@
+use dope_core::executor::Build as _;
+use dope_core::io::datagram::payload::Wire as _;
 use dope_core::{driver::route::KeyTag, io::socket::install::Install};
+use dope_test::reclaim::Events;
 use o3::buffer::storage::Zero;
 
-use crate::common::rt::{
-    Runtime,
-    profile::{Minimal, Receive, StreamOnly},
-};
+use crate::common::rt::profile::{self, Minimal, Receive, StreamOnly};
 pub mod common;
 
 use std::net::SocketAddr;
@@ -24,7 +24,7 @@ use dope_core::{
 };
 
 #[test]
-fn resolves_profile_and_file_demand() {
+fn resolves_file_demand() {
     let claim = Claim::new(settings::Routes::EMPTY)
         .files(Files::accept(Accept::from(Slots::fixed::<112>())));
     let result = Needs::new()
@@ -70,7 +70,7 @@ fn composes_demands() {
             ))
             .receive(demands::Receive::new(three, transfer::Len::fixed::<64>()))
             .domains(settings::Domain::fixed::<2>())
-            .schedule(demands::Schedule::fixed::<3, 5>()),
+            .schedule(settings::Schedule::fixed::<3, 5>()),
         Claim::new(settings::Routes::singleton::<KeyTag<2>>())
             .files(Files::new(
                 Accept::from(Slots::fixed::<4>()),
@@ -78,7 +78,7 @@ fn composes_demands() {
             ))
             .receive(demands::Receive::new(four, transfer::Len::fixed::<32>()))
             .domains(settings::Domain::fixed::<3>())
-            .schedule(demands::Schedule::fixed::<7, 11>()),
+            .schedule(settings::Schedule::fixed::<7, 11>()),
     );
     let result = Needs::new()
         .include(claims.0)
@@ -148,8 +148,7 @@ fn invalid_receive() {
                 minimum: 1,
             })
     );
-    let udp = Runtime::quic::<2, 8>()
-        .config()
+    let udp = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_domains(settings::Domain::ONE);
     assert!(
         (udp.receive().buffer_len())
@@ -159,7 +158,7 @@ fn invalid_receive() {
 }
 
 #[test]
-fn datagram_wire_extent_uses_physical_family() {
+fn physical_wire_extent() {
     use std::num::NonZero;
 
     for (address, bytes) in [
@@ -168,14 +167,14 @@ fn datagram_wire_extent_uses_physical_family() {
         ("[2001:db8::1]:443", 65_527),
         ("[::192.0.2.1]:443", 65_527),
     ] {
-        let peer = address.parse().expect("valid peer address");
+        let peer = address.parse::<SocketAddr>().expect("valid peer address");
         let maximum = NonZero::<u16>::new(bytes).expect("nonzero UDP maximum");
-        assert_eq!(payload::maximum(peer), maximum);
-        assert_eq!(payload::try_extent(peer, maximum.into(), 0), Ok(maximum));
+        assert_eq!(peer.maximum(), maximum);
+        assert_eq!(peer.try_extent(maximum.into(), 0), Ok(maximum));
         let inner = NonZero::<usize>::new(usize::from(bytes) - 31).expect("nonempty inner");
-        assert_eq!(payload::try_extent(peer, inner, 31), Ok(maximum));
+        assert_eq!(peer.try_extent(inner, 31), Ok(maximum));
         assert_eq!(
-            payload::try_extent(peer, inner, 32),
+            peer.try_extent(inner, 32),
             Err(payload::ExtentError::TooLarge {
                 actual: NonZero::<usize>::from(maximum).saturating_add(1),
                 maximum,
@@ -184,7 +183,7 @@ fn datagram_wire_extent_uses_physical_family() {
     }
     let peer = SocketAddr::from(([192, 0, 2, 1], 443));
     assert_eq!(
-        payload::try_extent(peer, NonZero::<usize>::MAX, 1),
+        peer.try_extent(NonZero::<usize>::MAX, 1),
         Err(payload::ExtentError::Overflow {
             payload: NonZero::<usize>::MAX,
             prefix: 1,
@@ -207,7 +206,7 @@ fn datagram_layout() {
                 - 1;
             let datagram = settings::Datagram::new(buffers, payload);
             let receive = datagram.receive();
-            let claim = demands::Receive::from(datagram);
+            let claim = demands::Receive::from(receive);
             assert!(settings::Receive::exact(claim) == Ok(receive));
             assert_eq!(receive.buffer_len().into_nonzero().get(), len,);
         }
@@ -230,25 +229,34 @@ fn stream_datagram() {
 
     use dope_core::io::socket::install;
 
-    Runtime::for_profile::<StreamOnly>().run(|scope| {
-        let mut driver = scope.context();
-        let address = SocketAddr::from(([127, 0, 0, 1], 0));
-        let first = (TcpListener::bind(address)).expect("first adoption input");
-        for result in [
-            Install::bind_udp(&mut *driver, address, common::DATAGRAM),
-            Install::adopt_udp(&mut *driver, first.into()),
-        ] {
-            assert!(
-                matches!(
-                    result,
-                    Err(install::Error::Receive(error))
-                        if error.actual() == transfer::NonZero::fixed::<1>()
-                            && error.required() == settings::Receive::MIN_DATAGRAM_SLOT
-                ),
-                "receive capacity must fail before socket validation"
-            );
-        }
-    });
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<StreamOnly>(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
+            let address = SocketAddr::from(([127, 0, 0, 1], 0));
+            let first = (TcpListener::bind(address)).expect("first adoption input");
+            for result in [
+                Install::bind_udp(&mut *driver, address, common::DATAGRAM),
+                Install::adopt_udp(&mut *driver, first.into()),
+            ] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(install::Error::Receive(error))
+                            if error.actual() == transfer::NonZero::fixed::<1>()
+                                && error.required() == settings::Receive::MIN_DATAGRAM_SLOT
+                    ),
+                    "receive capacity must fail before socket validation"
+                );
+            }
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
@@ -256,14 +264,14 @@ fn failed_merge_is_atomic() {
     let claims = Needs::new()
         .include(
             Claim::new(settings::Routes::singleton::<KeyTag<1>>())
-                .schedule(demands::Schedule::fixed::<1, 0>()),
+                .schedule(settings::Schedule::fixed::<1, 0>()),
         )
         .expect("initial claim");
 
     let result = claims.include(
         Claim::new(settings::Routes::singleton::<KeyTag<2>>())
             .files(Files::accept(Accept::from(Slots::fixed::<1>())))
-            .schedule(demands::Schedule::new(Slots::MAX, Slots::ZERO)),
+            .schedule(settings::Schedule::new(Slots::MAX, Slots::ZERO)),
     );
     let error = (result).err().expect("late scheduler overflow");
     let sum = Slots::fixed::<1>()

@@ -1,20 +1,27 @@
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
+use dope_manifold::network::wire::terminal;
+use o3::mem::slot;
+use std::ops::ControlFlow;
 use std::{cell::Cell, convert::Infallible, task::Poll};
 
 use dope_core::{
-    Errno, driver,
-    driver::{route::KeyTag, schedule::app::Work, schedule::ready},
+    Errno,
+    driver::{
+        self,
+        route::KeyTag,
+        schedule::{app::Work, ready},
+    },
 };
 use dope_manifold::{
     app::receive,
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
-        attempt, close, conn, open,
+        attempt, close,
+        conn::{self, open},
         session::{self, response::work},
     },
-    network::{
-        conn::egress,
-        wire,
-    },
+    network::{conn::egress, wire},
 };
 use dope_test::harness::{
     observe::Trace,
@@ -26,7 +33,7 @@ use o3::{
 };
 
 use crate::common::{
-    contract::{codec, codec::errors},
+    contract::codec::{self, errors},
     manifold::client::Error,
 };
 
@@ -51,7 +58,12 @@ pub enum Event<'d> {
     Offered(conn::Id<'d, KeyTag<0>>, conn::Transmit),
     Quarantine(conn::Id<'d, KeyTag<0>>, close::Reason),
     Cleared(conn::Id<'d, KeyTag<0>>, u32),
-    Closed(conn::Id<'d, KeyTag<0>>, close::Reason, Option<conn::Transmit>, u8),
+    Closed(
+        conn::Id<'d, KeyTag<0>>,
+        close::Reason,
+        Option<conn::Transmit>,
+        u8,
+    ),
 }
 
 impl Progress for Probe<'_> {
@@ -78,6 +90,38 @@ impl<'a, 'd, const TAKE: bool, const REPORT: bool> Logic<'a, 'd, TAKE, REPORT> {
     }
 }
 
+impl<'d, const TAKE: bool, const REPORT: bool> SendEvents<'d, Shared, KeyTag<0>>
+    for &mut Logic<'_, 'd, TAKE, REPORT>
+{
+    fn sent(
+        self,
+        _: conn::Id<'d, KeyTag<0>>,
+        pending: egress::Pending,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
+        if matches!(pending, egress::Pending::Present) {
+            self.probe.events.record(Event::Sent(pending));
+        }
+        self.sent = true;
+    }
+}
+
+impl<'d, const TAKE: bool, const REPORT: bool> app::Prepare<'d, Option<ready::Target<'d>>, Shared>
+    for &mut Logic<'_, 'd, TAKE, REPORT>
+{
+    fn prepare(self, out: app::Output<'_, 'd, Option<ready::Target<'d>>, Shared>) {
+        if self.probe.eof.hits() == 0 || self.probe.release.hits() == 0 {
+            return;
+        }
+        let Some(payload) = self.pending.take() else {
+            return;
+        };
+        if let Err(rejected) = out.queue.try_enqueue(out.driver.region_token(), payload) {
+            self.probe.errors.record(Error::Enqueue(rejected.discard()));
+        }
+    }
+}
+
 impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
     app::Application<'w, 'd, W> for Logic<'_, 'd, TAKE, REPORT>
 {
@@ -85,7 +129,6 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
     type ConnState = Option<ready::Target<'d>>;
     type Continuation = resume::Retained;
     type Failure = Observed;
-    type Receipt = ();
     type Requests = request::Disabled;
     type Send = Shared;
 
@@ -103,38 +146,12 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
         }
     }
 
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut Self::ConnState,
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        sink: egress::Queue<'_, 'd, Shared>,
-        driver: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &W::Connection<'w, KeyTag<0>>,
-    ) {
-        if self.probe.eof.hits() == 0 || self.probe.release.hits() == 0 {
-            return;
-        }
-        let Some(payload) = self.pending.take() else {
-            return;
-        };
-        if let Err(rejected) = sink.try_enqueue(driver.region_token(), payload) {
-            self.probe.errors.record(Error::Enqueue(rejected.discard()));
-        }
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
+        Some(self)
     }
 
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        pending: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        if matches!(pending, egress::Pending::Present) {
-            self.probe.events.record(Event::Sent(pending));
-        }
-        self.sent = true;
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self)
     }
 
     fn eof(
@@ -142,8 +159,8 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
         _: conn::Id<'d, KeyTag<0>>,
         state: &mut Self::ConnState,
         _: &conn::Closing,
-        _: receive::End,
-    ) -> bool {
+        _: terminal::End,
+    ) -> ControlFlow<()> {
         let target = self.probe.target.get();
         if target.is_none() {
             self.probe.events.record(Event::Eof(target));
@@ -153,10 +170,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
         if let Some(target) = target {
             target.wake();
         }
-        true
+        ControlFlow::Continue(())
     }
 
-    fn transmit_failed(
+    fn send_failed(
         &self,
         id: conn::Id<'d, KeyTag<0>>,
         failure: conn::Transmit,
@@ -179,23 +196,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
         _: &mut Self::ConnState,
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.probe.errors.record(Error::Receive(error));
-    }
-
-    fn quarantine(
-        &self,
-        id: conn::Id<'d, KeyTag<0>>,
-        _: &mut Self::ConnState,
-        reason: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        self.probe.events.record(Event::Quarantine(id, reason));
     }
 
     fn clear_recv(
@@ -248,7 +252,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
     fn disconnect(
         &mut self,
         proof: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut Self::ConnState,
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         reason: &close::Reason,
         transmit: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -272,7 +276,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool> app::
         active: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut Self::ConnState,
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         let (_, _, lifetime, ready) = active.into_parts();
@@ -312,6 +316,20 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool> app::
 impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
     session::Parser<'w, 'd, W> for Logic<'_, 'd, TAKE, REPORT>
 {
+    fn quarantine(
+        &self,
+        id: conn::Id<'d, KeyTag<0>>,
+        _: &mut Self::ConnState,
+        reason: close::Reason,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        self.probe.events.record(Event::Quarantine(id, reason));
+    }
+
+    type Observation = ();
     type Codec = codec::Pending;
     type Pending = Infallible;
 
@@ -327,7 +345,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
         work: &mut A,
         _: &conn::Closing,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !input.next(work, true)? {
@@ -346,10 +364,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
         work: &mut A,
         close: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
+        if input.admit(work).is_pending() {
             return Ok(false);
         }
         if !input.parts().0.as_ref().is_empty() {
@@ -362,4 +380,3 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
         Ok(true)
     }
 }
-

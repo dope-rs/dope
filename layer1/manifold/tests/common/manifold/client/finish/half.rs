@@ -1,11 +1,12 @@
+use dope_manifold::app::{Maintain, Park};
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
+use dope_manifold::network::wire::terminal;
+use std::ops::ControlFlow;
 use std::{cell::Cell, convert::Infallible, num::NonZero, rc::Rc};
 
 use dope_core::{
-    driver::{
-        self,
-        route::KeyTag,
-        schedule::{app::Work, ready},
-    },
+    driver::{self, route::KeyTag, schedule::ready},
     io::transfer,
 };
 use dope_manifold::client::close::Request as _;
@@ -15,11 +16,11 @@ use dope_manifold::{
         app::{self, connect::Full, failure::Observed, request, resume},
         attempt,
         close::{self, Directive, LocalOrigin, Policy, Reason},
-        conn, deadline,
-        open::Exhaustion,
+        conn::{self, open::Exhaustion},
+        deadline,
         session::{
             self,
-            response::{flow::Pending, work},
+            response::{self, work},
         },
     },
     network::{conn::egress, wire},
@@ -64,68 +65,9 @@ pub struct Progress {
     pub(crate) release: Gate,
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Half {
-    type ConnState = Option<ready::Target<'d>>;
-    type Continuation = resume::Retained;
-    type Receipt = ();
-    type Connect = Full;
-    type Failure = Observed;
-    type Requests = request::Disabled;
-    type Send = Shared;
-
-    fn eof(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        state: &mut Self::ConnState,
-        _: &conn::Closing,
-        _: receive::End,
-    ) -> bool {
-        self.progress.eof = true;
-        if let Some(target) = state {
-            target.wake();
-        }
-        true
-    }
-
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut Self::ConnState,
-        close: &conn::Closing,
-        _: ready::Target<'d>,
-        sink: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &W::Connection<'w, KeyTag<0>>,
-    ) {
-        let conn = self.conn.hits();
-        let closed = self.closed.hits();
-        if conn != 1 || closed != 0 {
-            self.audit.faults.record(Finish(Error::Flush {
-                connected: conn,
-                closed,
-                empty: sink.is_empty(),
-            }));
-        }
-        if !self.progress.eof || self.progress.issued || self.progress.release.hits() == 0 {
-            return;
-        }
-        self.progress.issued = true;
-        match self.response.take() {
-            Some(response) => match sink.try_enqueue(driver.region_token(), response) {
-                Ok(()) => {}
-                Err(error) => {
-                    self.audit
-                        .faults
-                        .record(client::Error::Enqueue(*error.error()));
-                }
-            },
-            None => close.request(Directive::reconnect(Reason::Local(LocalOrigin::ApiRequest))),
-        }
-    }
-
+impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Half {
     fn sent(
-        &mut self,
+        self,
         _: conn::Id<'d, KeyTag<0>>,
         pending: egress::Pending,
         _: &mut region::Token<region::Identity<'d, 1>>,
@@ -142,12 +84,85 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Half {
     }
 
     fn cancel(
-        &mut self,
-        payload: slot::Occupied<'_, Self::Send>,
+        self,
+        payload: slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
         self.audit.cancelled();
+    }
+}
+
+impl<'d> Maintain<'d> for &mut Half {
+    fn park(self, _: Park<'_, '_, 'd>) {
+        if matches!(self.action, Action::Send | Action::Close)
+            && self.progress.eof
+            && !self.progress.issued
+        {
+            self.progress.parked.hit();
+        }
+    }
+}
+
+impl<'d> app::Prepare<'d, Option<ready::Target<'d>>, Shared> for &mut Half {
+    fn prepare(self, out: app::Output<'_, 'd, Option<ready::Target<'d>>, Shared>) {
+        let conn = self.conn.hits();
+        let closed = self.closed.hits();
+        if conn != 1 || closed != 0 {
+            self.audit.faults.record(Finish(Error::Flush {
+                connected: conn,
+                closed,
+                empty: out.queue.is_empty(),
+            }));
+        }
+        if !self.progress.eof || self.progress.issued || self.progress.release.hits() == 0 {
+            return;
+        }
+        self.progress.issued = true;
+        match self.response.take() {
+            Some(response) => match out.queue.try_enqueue(out.driver.region_token(), response) {
+                Ok(()) => {}
+                Err(error) => {
+                    self.audit
+                        .faults
+                        .record(client::Error::Enqueue(*error.error()));
+                }
+            },
+            None => out
+                .close
+                .request(Directive::reconnect(Reason::Local(LocalOrigin::ApiRequest))),
+        }
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Half {
+    type ConnState = Option<ready::Target<'d>>;
+    type Continuation = resume::Retained;
+    type Connect = Full;
+    type Failure = Observed;
+    type Requests = request::Disabled;
+    type Send = Shared;
+
+    fn eof(
+        &mut self,
+        _: conn::Id<'d, KeyTag<0>>,
+        state: &mut Self::ConnState,
+        _: &conn::Closing,
+        _: terminal::End,
+    ) -> ControlFlow<()> {
+        self.progress.eof = true;
+        if let Some(target) = state {
+            target.wake();
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
+        Some(self)
+    }
+
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self)
     }
 
     fn io_fail(
@@ -157,12 +172,67 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Half {
         _: &mut Self::ConnState,
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));
     }
 
+    fn fence(
+        &self,
+        _: conn::Id<'d, KeyTag<0>>,
+        state: &Self::ConnState,
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> app::Fence {
+        if self.progress.eof
+            && !self.progress.sent
+            && let Some(target) = state
+        {
+            target.wake();
+            app::Fence::Pending
+        } else {
+            app::Fence::Ready
+        }
+    }
+
+    fn policy(
+        &self,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &Self::ConnState,
+        _: Reason,
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> Policy {
+        match self.action {
+            Action::Timeout => Policy::Permanent,
+            Action::Send | Action::Close => Policy::Reconnect,
+        }
+    }
+
+    fn disconnect(
+        &mut self,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
+        _: &Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.closed.hit();
+        let conn = self.conn.hits();
+        let closed = self.closed.hits();
+        if closed > conn {
+            self.audit.faults.record(Finish(Error::Epoch {
+                connected: conn,
+                closed,
+            }));
+        }
+    }
+
+    fn maintenance(&mut self) -> Option<impl Maintain<'d>> {
+        Some(self)
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Half {
     fn quarantine(
         &self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -202,73 +272,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Half {
         }
     }
 
-    fn fence(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        state: &Self::ConnState,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> app::Fence {
-        if self.progress.eof
-            && !self.progress.sent
-            && let Some(target) = state
-        {
-            target.wake();
-            app::Fence::Pending
-        } else {
-            app::Fence::Ready
-        }
-    }
-
-    fn policy(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &Self::ConnState,
-        _: Reason,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> Policy {
-        match self.action {
-            Action::Timeout => Policy::Permanent,
-            Action::Send | Action::Close => Policy::Reconnect,
-        }
-    }
-
-    fn disconnect(
-        &mut self,
-        _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut Self::ConnState,
-        _: &Reason,
-        _: &mut Option<conn::Transmit>,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.closed.hit();
-        let conn = self.conn.hits();
-        let closed = self.closed.hits();
-        if closed > conn {
-            self.audit.faults.record(Finish(Error::Epoch {
-                connected: conn,
-                closed,
-            }));
-        }
-    }
-
-    fn park(
-        &mut self,
-        _: Work<'_, 'd>,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        if matches!(self.action, Action::Send | Action::Close)
-            && self.progress.eof
-            && !self.progress.issued
-        {
-            self.progress.parked.hit();
-        }
-    }
-}
-
-impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Half {
+    type Observation = ();
     type Codec = codec::Pending;
     type Pending = Infallible;
 
@@ -284,7 +288,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Half {
         work: &mut A,
         _: &conn::Closing,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !input.next(work, true)? {
@@ -292,7 +296,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Half {
         }
         let (source, _, _, pending) = input.parts();
         let Some(count) = NonZero::new(source.as_ref().len()) else {
-            *pending = Pending::InputBlocked;
+            *pending = response::raw::Pending::InputBlocked;
             return Ok(false);
         };
         let selected = buffer::raw::Input::from(source)
@@ -307,7 +311,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Half {
         if matches!(self.action, Action::Timeout) {
             self.progress.parked.hit();
             drop(selected);
-            *pending = Pending::InputBlocked;
+            *pending = response::raw::Pending::InputBlocked;
             return Ok(false);
         }
         selected.commit();
@@ -323,17 +327,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Half {
         work: &mut A,
         close: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
-            return Ok(false);
-        }
-        if !input.parts().0.as_ref().is_empty() {
-            close.request(Directive::reconnect(Reason::Protocol));
-        }
-        input.clear(&codec::Pending);
-        Ok(true)
+        Ok(codec::Pending.poll_eof(input, work, close).is_ready())
     }
 }
 
@@ -343,7 +340,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Half {
         opened: conn::Activation<'_, 'd, KeyTag<0>>,
         state: &mut Self::ConnState,
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         let (_, _, _, ready) = opened.into_parts();

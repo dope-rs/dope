@@ -19,9 +19,9 @@ use crate::network::{
         Active, Inflight, Source,
         egress::{
             self, credit,
-            flight::{Entry, Lease},
             metadata::{self, pool::store::index::Index},
             reserve::{demand, error},
+            storage::{Entry, Lease},
         },
         event::{self, SendFailure},
         slot::{
@@ -68,18 +68,22 @@ where
     };
     let Some(head) = queue.state().links.head() else {
         drop(active);
-        return Break(
-            match graceful::flush(conn, flights, driver, target, Source::Queued) {
-                outcome::Progress::Submitted => Attempt::Waiting,
-                outcome::Progress::Rejected(error) => {
-                    conn.discard();
-                    Attempt::Rejected(SendFailure::Queued(error), reclaim::Advance::Idle)
-                }
-                outcome::Progress::Idle
-                | outcome::Progress::Ended
-                | outcome::Progress::Discarded => shutdown(conn, flights, driver, target),
-            },
-        );
+        let attempt = match graceful::flush(conn, flights, driver, target, Source::Queued) {
+            outcome::Progress::Submitted => Attempt::Waiting,
+            outcome::Progress::Rejected(error) => {
+                Attempt::Rejected(SendFailure::Queued(error), reclaim::Advance::Idle)
+            }
+            outcome::Progress::Idle | outcome::Progress::Ended | outcome::Progress::Discarded => {
+                shutdown(conn, flights, driver, target)
+            }
+        };
+        if let Attempt::Rejected(failure, _) = attempt {
+            if conn.engine.lifecycle.close.can_retry(failure.into_error()) {
+                return Break(Attempt::Runnable(reclaim::Advance::Idle));
+            }
+            conn.discard();
+        }
+        return Break(attempt);
     };
     if conn.engine.lifecycle.close.is_discarded() {
         return Break(Attempt::Waiting);
@@ -201,7 +205,6 @@ fn shutdown<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
     }
     let progress = graceful::submit_pending(slot, slots, driver, target, Source::Queued);
     if let outcome::Progress::Rejected(error) = progress {
-        slot.discard();
         return Attempt::Rejected(event::SendFailure::Queued(error), reclaim::Advance::Idle);
     }
     let Some(active) = slot.engine.active.vacant() else {
@@ -224,7 +227,6 @@ fn shutdown<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
     let flight = match slots.shutdown(&mut *driver, fd, target) {
         Ok(flight) => flight,
         Err(error) => {
-            slot.discard();
             return Attempt::Rejected(
                 event::SendFailure::WriteShutdown(error),
                 reclaim::Advance::Idle,

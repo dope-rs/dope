@@ -1,7 +1,6 @@
 use crate::conn::{
     self,
     machine::storage::compact,
-    output::delivery,
     wire::crypto::tx::{
         self, commit,
         stores::{self, table},
@@ -13,6 +12,12 @@ use o3::depot::{
     queue::{indexed::keyed, links},
 };
 use std::num::NonZero;
+
+/// Encoded CRYPTO selection retaining its unchanged transmission owner.
+pub(in crate::conn) struct Selection<'tx> {
+    pub(in crate::conn::wire::crypto::tx) tx: &'tx mut tx::Tx,
+    pub(in crate::conn::wire::crypto::tx) commit: tx::Commit,
+}
 
 #[must_use]
 pub(in crate::conn) struct Prepared<'tx> {
@@ -61,7 +66,7 @@ struct Slot<'tx, P> {
     operation: P,
 }
 
-impl<'tx> tx::Selection<'tx> {
+impl<'tx> Selection<'tx> {
     pub(in crate::conn) fn try_prepare(self) -> Result<Prepared<'tx>, Self> {
         let Self { tx, commit } = self;
         let insert = match commit.0 {
@@ -115,9 +120,12 @@ impl<'tx> tx::Selection<'tx> {
 }
 
 impl Prepared<'_> {
-    pub(in crate::conn) fn commit(self) -> delivery::CryptoKey {
-        let Self { tx, allocation } = self;
-        match allocation {
+    pub(in crate::conn) fn commit(self) -> stores::Key {
+        let Self {
+            tx,
+            allocation: alloc,
+        } = self;
+        match alloc {
             Allocation::Ready(selected) => Slot {
                 tx,
                 operation: selected,
@@ -128,8 +136,14 @@ impl Prepared<'_> {
                 operation: selected,
             }
             .probe(),
-            Allocation::Insert { operation, kind } => {
-                let root = Root { tx, operation };
+            Allocation::Insert {
+                operation: step,
+                kind,
+            } => {
+                let root = Root {
+                    tx,
+                    operation: step,
+                };
                 let context = match root.operation {
                     Insert::Fresh { epoch, record } => {
                         (epoch, record, stores::Status::flight(NonZero::<u16>::MIN))
@@ -139,7 +153,10 @@ impl Prepared<'_> {
                         let live = index::Access::into_live(source);
                         let (source, index) = live.into_inner();
                         let live = unsafe {
-                            depot::raw::Proof::<_, index::Initialized<Insert>>::new((&source.tx.deliveries.slots, index))
+                            depot::raw::Proof::<_, index::Initialized<Insert>>::new((
+                                &source.tx.deliveries.slots,
+                                index,
+                            ))
                         };
                         (
                             table::Slots::project(live).1.epoch,
@@ -174,7 +191,7 @@ unsafe impl depot::raw::Source<Insert> for Selected<'_> {
 
 // SAFETY: the insertion leaf supplies this original root and its newly initialized slot.
 unsafe impl depot::raw::Project<links::Index> for Root<'_> {
-    type Output = delivery::CryptoKey;
+    type Output = stores::Key;
 
     unsafe fn project(self, index: links::Index) -> Self::Output {
         let slot = Slot {
@@ -183,7 +200,11 @@ unsafe impl depot::raw::Project<links::Index> for Root<'_> {
         };
         let live = index::Access::into_live(slot);
         let (slot, index) = live.into_inner();
-        let stores::Set { slots, ready, flights } = &mut slot.tx.deliveries;
+        let table::Set {
+            slots,
+            ready,
+            flights,
+        } = &mut slot.tx.deliveries;
         let live = unsafe {
             depot::raw::Proof::<_, index::Initialized<Insert>>::new((
                 (
@@ -214,7 +235,12 @@ unsafe impl depot::raw::Project<links::Index> for Root<'_> {
                 };
                 let live = index::Access::into_live(source);
                 let (source, index) = live.into_inner();
-                let live = unsafe { depot::raw::Proof::<_, index::Initialized<Insert>>::new((&mut source.entry.0, index)) };
+                let live = unsafe {
+                    depot::raw::Proof::<_, index::Initialized<Insert>>::new((
+                        &mut source.entry.0,
+                        index,
+                    ))
+                };
                 let prior = compact::Occupied::update(live);
                 let next = prior.order_next;
                 prior.order_next = Some(added);
@@ -283,10 +309,14 @@ unsafe impl depot::raw::Source<Probe> for Slot<'_, Probe> {
 }
 
 impl Slot<'_, Ready> {
-    fn send(self) -> delivery::CryptoKey {
+    fn send(self) -> stores::Key {
         let live = index::Access::into_live(self);
         let (slot, index) = live.into_inner();
-        let stores::Set { slots, ready, flights } = &mut slot.tx.deliveries;
+        let table::Set {
+            slots,
+            ready,
+            flights,
+        } = &mut slot.tx.deliveries;
         let live = unsafe {
             depot::raw::Proof::<_, index::Initialized<Ready>>::new((
                 (&mut slots.entries, (ready, flights, slot.operation)),
@@ -305,7 +335,7 @@ impl Slot<'_, Ready> {
 }
 
 impl Slot<'_, Probe> {
-    fn probe(self) -> delivery::CryptoKey {
+    fn probe(self) -> stores::Key {
         let live = index::Access::into_live(self);
         let (slot, index) = live.into_inner();
         let live = unsafe {

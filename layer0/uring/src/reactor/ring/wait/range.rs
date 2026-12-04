@@ -3,7 +3,7 @@ use std::num;
 use dope_sys::{io::reactor::submit::Target as _, probe::accept};
 use o3::base::num::bounded;
 
-use crate::reactor::{cq, sq};
+use crate::reactor::sq;
 
 /// Created only after the ring admits this direct-accept allocation range.
 #[derive(Debug)]
@@ -18,7 +18,7 @@ impl Range {
 
 impl accept::Range for Range {
     type Target = sq::Fixed;
-    type Value = cq::Value;
+    type Value = bounded::raw::U32<0, { i32::MAX as u32 }>;
 
     fn fixed(&self) -> Self::Target {
         let bytes = (self.0.get() - 1).to_le_bytes();

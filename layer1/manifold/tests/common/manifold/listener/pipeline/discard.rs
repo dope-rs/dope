@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::storage;
 use o3::buffer::write::{Sink as _, consume};
@@ -21,7 +22,7 @@ use dope_manifold::{
     app::receive::{self, Outcome, limits},
     network::listener::{
         conn::{self, deadline, write, write::error},
-        handler::{self, Application, failures},
+        handler::{self, Application, events, failures},
     },
 };
 use dope_test::harness::signals::Gate;
@@ -71,16 +72,18 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Coupled;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(Vec::new())
     }
 
@@ -103,27 +106,6 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
         pending: egress::Pending,
     ) -> bool {
         matches!(pending, egress::Pending::Present) && state.is_empty()
-    }
-
-    fn discarded(
-        self: Pin<&mut Self>,
-        _: &mut Vec<u8>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
-        _: &mut driver::Local<'d>,
-    ) {
-        (self.observe)(Event::Discarded);
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Id<'d, ID>) {
-        let this = self.as_ref().get_ref();
-        if let Finish::Prefix(closed) | Finish::Eof(closed) = &this.finish {
-            closed.set(Some(Instant::now()));
-        }
-        this.gate.hit();
-    }
-
-    fn retired(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Retired<'_, 'd, ID>) {
-        self.as_ref().get_ref().retired.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -178,6 +160,41 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     }
 }
 
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Activity<'w, 'd, ID, Self>
+    for Discard<F>
+{
+    fn wake(
+        self: Pin<&mut Self>,
+        _: &mut Vec<u8>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Discarded = reason {
+            (self.observe)(Event::Discarded);
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Closing<'w, 'd, ID, Self>
+    for Discard<F>
+{
+    fn closing(self: Pin<&mut Self>, _: &mut Vec<u8>, end: events::End<'_, 'd, ID>) {
+        match end {
+            events::End::Closing(_) => {
+                let this = self.as_ref().get_ref();
+                if let Finish::Prefix(closed) | Finish::Eof(closed) = &this.finish {
+                    closed.set(Some(Instant::now()));
+                }
+                this.gate.hit();
+            }
+            events::End::Retired(_) => {
+                self.as_ref().get_ref().retired.hit();
+            }
+        }
+    }
+}
+
 impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 'd, ID>
     for Payload<receive::Borrowed, F>
 {
@@ -185,16 +202,18 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(Vec::new())
     }
 
@@ -214,14 +233,6 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     ) -> Outcome {
         (self.observe)(Event::Discard(conn.try_discard(PREFIX_LENGTH)));
         Outcome::Continue
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Id<'d, ID>) {
-        self.as_ref().get_ref().gate.hit();
-    }
-
-    fn retired(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Retired<'_, 'd, ID>) {
-        self.as_ref().get_ref().retired.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -248,6 +259,18 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     }
 }
 
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Closing<'w, 'd, ID, Self>
+    for Payload<receive::Borrowed, F>
+{
+    fn closing(self: Pin<&mut Self>, _: &mut Vec<u8>, end: events::End<'_, 'd, ID>) {
+        let gate = match end {
+            events::End::Closing(_) => &self.gate,
+            events::End::Retired(_) => &self.retired,
+        };
+        gate.hit();
+    }
+}
+
 impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 'd, ID>
     for Payload<receive::Owned, F>
 {
@@ -255,17 +278,19 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Owned;
     const RETENTION: limits::Retention = limits::Retention::new(1, 0);
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(Vec::new())
     }
 
@@ -285,14 +310,6 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     ) -> Outcome {
         (self.observe)(Event::Discard(conn.try_discard(PREFIX_LENGTH)));
         Outcome::Continue
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Id<'d, ID>) {
-        self.as_ref().get_ref().gate.hit();
-    }
-
-    fn retired(self: Pin<&mut Self>, _: &mut Vec<u8>, _: conn::Retired<'_, 'd, ID>) {
-        self.as_ref().get_ref().retired.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -316,6 +333,18 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     {
         let this = self.as_ref().get_ref();
         reply(&this.observe, state, conn, chunk.as_ref(), driver)
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Closing<'w, 'd, ID, Self>
+    for Payload<receive::Owned, F>
+{
+    fn closing(self: Pin<&mut Self>, _: &mut Vec<u8>, end: events::End<'_, 'd, ID>) {
+        let gate = match end {
+            events::End::Closing(_) => &self.gate,
+            events::End::Retired(_) => &self.retired,
+        };
+        gate.hit();
     }
 }
 

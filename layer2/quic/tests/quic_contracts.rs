@@ -1,0 +1,305 @@
+mod cases;
+pub mod common;
+
+use common::runtime::Error;
+use dope::core::{driver::life::creation::Cause, executor::session};
+use dope_test::alloc::Tracker;
+use std::{convert::Infallible, fmt::Debug};
+
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker::new();
+
+fn assert_session<'a, T: Debug>(
+    native: Result<Result<Result<T, session::Error<T>>, Error>, Cause<'a, &'a Infallible>>,
+) -> T {
+    native
+        .expect("QUIC driver creation and retirement")
+        .expect("QUIC endpoint setup")
+        .expect("QUIC session retirement")
+}
+
+#[test]
+fn probes_while_streaming() {
+    use common::{
+        peer, recovery, retry,
+        runtime::ice::{Discovery, Peers},
+        suite::peers::tls,
+    };
+    use dope::{
+        core::{
+            Errno,
+            driver::route,
+            executor::{
+                Build as _,
+                drive::clock::{Bound, Span},
+            },
+        },
+        manifold::network::datagram::{RejectCause, send::Outcome},
+    };
+    use dope_quic::runtime::endpoint::config::Config;
+    use dope_quic::{
+        conn::life::options::Options,
+        proto::{param, path::Peer},
+        runtime::{
+            endpoint::{client, server},
+            receive,
+        },
+    };
+    use dope_test::harness::scenario::TIMEOUT;
+    use o3::depot::{capacity::Count, queue::ring};
+    use std::time::Duration;
+
+    let params = param::Set::builder()
+        .initial_data(4096)
+        .stream_uni(2048)
+        .uni_count(2)
+        .try_build()
+        .expect("stream credits");
+    let identity = |seed| {
+        let (signer, pin) = peer::raw(seed).expect("peer identity");
+        (
+            signer.server().expect("TLS server"),
+            tls::client(pin).expect("peer trust"),
+        )
+    };
+    let (tls_a, auth_a) = identity(0x46);
+    let (tls_b, auth_b) = identity(0x47);
+    let options = || Options::try_from(params.clone()).expect("endpoint options");
+    let config = Config {
+        max_conns: 2,
+        outgoing_capacity: 8,
+        packet_buffer_bytes: 2048,
+        ..retry::ENDPOINT
+    };
+    let first = server::Plan::<0, receive::Copied>::new(retry::BIND, tls_a, options(), config)
+        .expect("first plan");
+    let second = server::Plan::<2, receive::Copied>::new(retry::BIND, tls_b, options(), config)
+        .expect("second plan");
+    let client = client::Plan::<1>::new(retry::BIND, config).expect("client plan");
+    let settings = retry::Events::settings(64, (client.as_ref(), first.as_ref(), second.as_ref()))
+        .expect("driver resources");
+    let results = ring::Pool::try_new(Count::new(32)).expect("completion storage");
+    let mut teardown = recovery::Teardown::new([
+        route::Id::fixed::<0>(),
+        route::Id::fixed::<1>(),
+        route::Id::fixed::<2>(),
+    ]);
+    ().run(
+        settings,
+        (),
+        (),
+        &mut teardown,
+        |(), _, core| {
+            let driver = core.driver();
+            let deadline = driver
+                .driver_ref()
+                .clock()
+                .now()
+                .try_add(TIMEOUT)
+                .expect("deadline");
+            let first = first
+                .bind(tls::Auth::default(), driver)
+                .expect("first server");
+            let second = second
+                .with_udp(Discovery::new(&results))
+                .bind(tls::Auth::default(), driver)
+                .expect("second server");
+            let client = client
+                .with_udp(Discovery::new(&results))
+                .bind(tls::Auth::default(), driver)
+                .expect("client");
+            let local = client.local_addr();
+            let serving = first.local_addr();
+            let other = second.local_addr();
+            let bound: Bound<Span> = TIMEOUT.into();
+            session::Session::run_for(
+                core,
+                Peers {
+                    first,
+                    second,
+                    client,
+                },
+                TIMEOUT,
+                |app| {
+                    let mut primary = None;
+                    let mut stream = None;
+                    let mut received = Vec::new();
+                    let mut started = false;
+                    let mut replied = false;
+                    let mut answered = false;
+                    let mut next_id = None;
+                    let mut admitted = 0u32;
+                    let mut settled = 0u32;
+                    loop {
+                        let mut turn = app.turn(bound).expect("driver turn");
+                        if let Some((mut peers, step)) = turn.step() {
+                            let now = step.now();
+                            assert!(
+                                !deadline.is_due(now),
+                                "stream {received:?}, admitted {admitted:x}, settled {settled:x}"
+                            );
+                            let client = &mut peers.client;
+                            let first = &mut peers.first;
+                            let second = &mut peers.second;
+                            let h = *primary.get_or_insert_with(|| {
+                                client
+                                    .connect(now, serving, &auth_a, params.clone(), vec![0x41; 8])
+                                    .expect("first connection")
+                            });
+                            if let Some(remote) = first.handler().ready
+                                && client.handler().ready.is_some()
+                            {
+                                let id = *stream.get_or_insert_with(|| {
+                                    client.connections(now).run(h, |access| {
+                                        let (_, mut conn) = access.expect("first connection");
+                                        let stream = conn.sender().open_uni().expect("open stream");
+                                        conn.sender().send(stream, b"a").expect("first byte");
+                                        stream.id()
+                                    })
+                                });
+                                first.connections(now).run(remote, |access| {
+                                    let (_, mut conn) = access.expect("first server connection");
+                                    assert_eq!(
+                                        conn.view().path().ingress().peer().map(Peer::addr),
+                                        Some(local)
+                                    );
+                                    if let Ok(read) = conn.registry().resolve_recv(id)
+                                        && let Some(bytes) = conn.receiver().recv(read, ())
+                                    {
+                                        received.extend(bytes);
+                                    }
+                                });
+                                let mut next = None;
+                                if received == b"a" && !started {
+                                    started = true;
+                                    for key in 0..=10u8 {
+                                        let buffer = if key == 0 {
+                                            vec![0; 65_508]
+                                        } else {
+                                            vec![0, 1]
+                                        };
+                                        let address = buffer.as_ptr();
+                                        let packet = client
+                                            .udp()
+                                            .packet(key, buffer)
+                                            .expect("completion slot");
+                                        match client.try_send_to(other, packet) {
+                                            Ok(()) => admitted |= 1 << key,
+                                            Err(rejected) => {
+                                                assert_eq!(
+                                                    rejected.cause(),
+                                                    RejectCause::QueueFull
+                                                );
+                                                let (packet, _) = rejected.into_parts();
+                                                assert_eq!(packet.buffer.as_ptr(), address);
+                                                assert_eq!(packet.receipt.key, key);
+                                                packet.receipt.slot.release();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    assert!((3..1 << 10).contains(&admitted));
+                                    assert!(
+                                        results.is_empty(),
+                                        "admission cannot complete an operation"
+                                    );
+                                    next = Some(b"b");
+                                }
+                                if second.udp().received[0] == Some(local) && !replied {
+                                    assert!(second.is_empty());
+                                    let packet = second
+                                        .udp()
+                                        .packet(12, vec![0, 2])
+                                        .expect("completion slot");
+                                    second
+                                        .try_send_to(local, packet)
+                                        .map_err(|err| err.cause())
+                                        .expect("reciprocal challenge");
+                                    admitted |= 1 << 12;
+                                    replied = true;
+                                }
+                                if client.udp().received[1] == Some(other) && !answered {
+                                    let packet = client
+                                        .udp()
+                                        .packet(13, vec![0, 3])
+                                        .expect("completion slot");
+                                    client
+                                        .try_send_to(other, packet)
+                                        .map_err(|err| err.cause())
+                                        .expect("confirm path");
+                                    admitted |= 1 << 13;
+                                    answered = true;
+                                }
+                                while let Some(((key, result), lease)) = results.take_front() {
+                                    lease.release();
+                                    assert_ne!(admitted & (1 << key), 0);
+                                    assert_eq!(settled & (1 << key), 0);
+                                    if key == 0 {
+                                        assert!(matches!(
+                                            result,
+                                            Outcome::Failed(Errno::MESSAGE_TOO_LONG)
+                                        ));
+                                    } else {
+                                        assert!(
+                                            matches!(result, Outcome::Sent(n) if n.into_raw() == 2)
+                                        );
+                                    }
+                                    settled |= 1 << key;
+                                }
+                                if next_id.is_none()
+                                    && second.udp().received[2] == Some(local)
+                                    && received == b"ab"
+                                    && settled == admitted
+                                {
+                                    assert!(second.udp().duplicates > 0);
+                                    assert_eq!(client.local_addr(), local);
+                                    next_id = Some(
+                                        client
+                                            .connect(
+                                                now,
+                                                other,
+                                                &auth_b,
+                                                params.clone(),
+                                                vec![0x42; 8],
+                                            )
+                                            .expect("checked second connection"),
+                                    );
+                                    next = Some(b"c");
+                                }
+                                if let Some(bytes) = next {
+                                    client.connections(now).run(h, |access| {
+                                        let (_, mut conn) =
+                                            access.expect("original stream connection");
+                                        let stream = conn
+                                            .registry()
+                                            .resolve_send(id)
+                                            .expect("original stream");
+                                        conn.sender().send(stream, bytes).expect("stream progress");
+                                    });
+                                }
+                                if let Some(remote) = second.handler().ready
+                                    && client.handler().ready == next_id
+                                    && received == b"abc"
+                                {
+                                    assert_eq!(client.len(), 2);
+                                    let (_, _, path) =
+                                        second.inspect(remote).expect("second QUIC connection");
+                                    assert_eq!(
+                                        path.path().ingress().peer().map(Peer::addr),
+                                        Some(local)
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(1))
+                            .expect("native I/O");
+                    }
+                },
+            )
+            .expect("native endpoint retirement");
+        },
+        |result| result.expect("driver retirement"),
+    );
+    teardown.verify().expect("all three native routes retired");
+}

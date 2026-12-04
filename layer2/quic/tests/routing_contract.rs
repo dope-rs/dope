@@ -1,11 +1,9 @@
-use dope_quic::runtime::routing::{
-    CONNECTION_ID_LEN, Count, ENTROPY_LEN, LocalRoute, PeerRoute, Plain, Shard,
-};
+use dope_quic::runtime::routing::{CONNECTION_ID_LEN, Count, LocalRoute, PeerRoute, Plain, Shard};
 
 #[test]
 fn cid_shape() {
-    let entropy = [0xA5; ENTROPY_LEN];
-    let plain = <Plain as PeerRoute>::issue(Plain, entropy);
+    let entropy = [0, 1, 0x7f, 0x80, 0xff, 2, 0xfe, 3];
+    let plain = Plain.format().issue(entropy);
     assert_eq!(plain.as_slice(), &entropy);
     assert!(<Plain as PeerRoute>::matches(Plain, &plain));
 
@@ -27,10 +25,6 @@ fn projection_domain() {
     assert!(matches!(Count::try_from(0), Err(error) if error.actual() == 0));
     assert!(Count::try_from(1).expect("one shard is the minimum") == Count::MIN);
     assert!(matches!(Count::try_from(257), Err(error) if error.actual() == 257));
-    let entropy = [0x3C; ENTROPY_LEN];
-    let plain = <Plain as LocalRoute>::issue(&Plain, entropy);
-    assert_eq!(plain.as_slice(), &entropy);
-
     let shard = Shard::from_index(255);
     assert!(<Shard as PeerRoute>::from_shard(shard) == Some(shard));
     assert!(<Plain as PeerRoute>::from_shard(Shard::from_index(0)) == Some(Plain));

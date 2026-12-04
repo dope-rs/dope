@@ -30,30 +30,41 @@ pub enum ExtentError {
     },
 }
 
-/// Maximum ordinary UDP payload for the physical destination's IP family.
-#[inline]
-pub const fn maximum(peer: net::SocketAddr) -> num::NonZero<u16> {
-    let bytes = match peer {
-        net::SocketAddr::V6(address) if address.ip().to_ipv4_mapped().is_none() => 65_527,
-        _ => 65_507,
-    };
-    num::NonZero::<u16>::MIN.saturating_add(bytes - 1)
+pub const IPV4: num::NonZero<u16> = num::NonZero::<u16>::MIN.saturating_add(65_506);
+pub const IPV6: num::NonZero<u16> = num::NonZero::<u16>::MIN.saturating_add(65_526);
+
+/// Physical UDP payload bounds for the destination address.
+pub trait Wire {
+    fn maximum(self) -> num::NonZero<u16>;
+    fn try_extent(
+        self,
+        payload: num::NonZero<usize>,
+        prefix: usize,
+    ) -> Result<num::NonZero<u16>, ExtentError>;
 }
 
-/// Admits a complete wire extent, including any prefix, for the actual peer.
-pub fn try_extent(
-    peer: net::SocketAddr,
-    payload: num::NonZero<usize>,
-    prefix: usize,
-) -> Result<num::NonZero<u16>, ExtentError> {
-    let actual = payload
-        .checked_add(prefix)
-        .ok_or(ExtentError::Overflow { payload, prefix })?;
-    let maximum = maximum(peer);
-    if actual.get() > usize::from(maximum.get()) {
-        return Err(ExtentError::TooLarge { actual, maximum });
+impl Wire for net::SocketAddr {
+    fn maximum(self) -> num::NonZero<u16> {
+        match self {
+            Self::V6(address) if address.ip().to_ipv4_mapped().is_none() => IPV6,
+            _ => IPV4,
+        }
     }
-    Ok(num::NonZero::<u16>::MIN.saturating_add(actual.get() as u16 - 1))
+
+    fn try_extent(
+        self,
+        payload: num::NonZero<usize>,
+        prefix: usize,
+    ) -> Result<num::NonZero<u16>, ExtentError> {
+        let actual = payload
+            .checked_add(prefix)
+            .ok_or(ExtentError::Overflow { payload, prefix })?;
+        let maximum = self.maximum();
+        if actual.get() > usize::from(maximum.get()) {
+            return Err(ExtentError::TooLarge { actual, maximum });
+        }
+        Ok(num::NonZero::<u16>::MIN.saturating_add(actual.get() as u16 - 1))
+    }
 }
 
 /// Slot length that guarantees one payload byte on every backend.

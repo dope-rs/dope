@@ -1,3 +1,4 @@
+use dope_core::executor::Build as _;
 pub mod common;
 
 use o3::base::num::Epoch;
@@ -10,14 +11,11 @@ use dope_core::{
     },
     executor::session,
 };
-use dope_test::{
-    reclaim::Events,
-    scope::{Driver, Run},
-};
+use dope_test::reclaim::Events;
 
 use common::{
     driver::support::Configure as _,
-    rt::{Runtime, finish},
+    rt::profile,
     wake::{Action, Ready, Seen},
 };
 
@@ -46,16 +44,18 @@ fn ready_turn_contracts() {
             (0..schedule::LIMIT + 3).collect(),
         ),
     ] {
-        let config = Runtime::quic::<2, 8>()
-            .config()
+        let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_domains(settings::Domain::ONE)
             .with_ready(size + 1)
             .expect("application and root slots");
         let mut reports = Events(Vec::new());
-        Driver::new(config).run(
+        ().run(
+            config,
             (),
-            Run::new(|_, mut session| {
-                let driver = session.driver().driver_ref();
+            (),
+            &mut reports,
+            |_, _, core| {
+                let driver = core.driver().driver_ref();
                 let slots = (0..size)
                     .map(|index| {
                         let target = driver
@@ -73,29 +73,28 @@ fn ready_turn_contracts() {
                 }
                 let mut seen = Vec::with_capacity(expected.len());
                 let count = Cell::new(0);
-                let mut place = session::Completion::new();
-                let first = session
-                    .with_app(
-                        &mut place,
-                        Ready {
-                            slots,
-                            action,
-                            seen: &mut seen,
-                            count: &count,
-                        },
-                        |mut app| {
-                            app.drive_on(
-                                Duration::from_secs(5),
-                                Seen {
-                                    count: &count,
-                                    expected: expected.len(),
-                                    first: None,
-                                },
-                            )
-                            .expect("ready owner drive")
-                        },
-                    )
-                    .expect("ready owner retirement");
+
+                let first = session::Session::run(
+                    core,
+                    Ready {
+                        slots,
+                        action,
+                        seen: &mut seen,
+                        count: &count,
+                    },
+                    |app| {
+                        app.drive_on(
+                            Duration::from_secs(5),
+                            Seen {
+                                count: &count,
+                                expected: expected.len(),
+                                first: None,
+                            },
+                        )
+                        .expect("ready owner drive")
+                    },
+                )
+                .expect("ready owner retirement");
                 assert_eq!(
                     seen,
                     expected
@@ -111,14 +110,9 @@ fn ready_turn_contracts() {
                     );
                 }
                 assert!(!driver.ready().has_ready());
-            }),
-            &mut reports,
-            finish,
+            },
+            |native| native.expect("native retirement"),
         );
-        let reports = reports.0;
-        assert!(
-            reports.is_empty(),
-            "unexpected reclaimed operations: {reports:?}"
-        );
+        reports.assert_empty();
     }
 }

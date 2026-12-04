@@ -1,5 +1,6 @@
 use crate::common::peer;
-use dope_quic::conn::life::options::Options;
+use dope_quic::conn::life::options::capacity::Capacity;
+use dope_quic::conn::life::options::{self, Options};
 use dope_quic::proto::param;
 use peer::{Config, Setup};
 use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
@@ -43,11 +44,10 @@ impl Parameters for Options {
             .datagram(Some(65535))
             .try_build()
             .map_err(Setup::Params)?;
-        Options::builder()
-            .params(params)
-            .max_pmtu(MTU)
-            .try_build()
-            .map_err(Setup::Options)
+        let mut draft: options::Config = Default::default();
+        draft.path.params = params;
+        draft.path.max_pmtu = MTU;
+        Options::try_from(draft).map_err(Setup::Options)
     }
 
     fn try_steady() -> Result<Self, Setup> {
@@ -73,13 +73,11 @@ impl Parameters for Options {
             .uni_count(8)
             .try_build()
             .map_err(Setup::Params)?;
-        options
-            .into_builder()
-            .params(params)
-            .local_bidi(0)
-            .local_uni(2)
-            .try_build()
-            .map_err(Setup::Options)
+        let mut draft: options::Config = options.into();
+        draft.path.params = params;
+        draft.streams.local_bidi = 0;
+        draft.streams.local_uni = 2;
+        Options::try_from(draft).map_err(Setup::Options)
     }
 
     fn try_recv() -> Result<Self, Setup> {
@@ -92,31 +90,24 @@ impl Parameters for Options {
             .uni_count(2)
             .try_build()
             .map_err(Setup::Params)?;
-        options
-            .into_builder()
-            .params(params)
-            .local_bidi(0)
-            .local_uni(2)
-            .try_build()
-            .map_err(Setup::Options)
+        let mut draft: options::Config = options.into();
+        draft.path.params = params;
+        draft.streams.local_bidi = 0;
+        draft.streams.local_uni = 2;
+        Options::try_from(draft).map_err(Setup::Options)
     }
 
     fn try_credit() -> Result<Self, Setup> {
-        Self::try_steady()?
-            .into_builder()
-            .send_bytes(1)
-            .resident(64)
-            .send_parts(4)
-            .try_build()
-            .map_err(Setup::Options)
+        let mut draft: options::Config = Self::try_steady()?.into();
+        draft.streams.max_send_bytes = 1;
+        draft.streams.max_send_resident = 64;
+        draft.streams.send_segments = 4;
+        Options::try_from(draft).map_err(Setup::Options)
     }
 
     fn try_journal() -> Result<Self, Setup> {
-        Config::default()
-            .try_build()?
-            .into_builder()
-            .packet::<2>()
-            .try_build()
-            .map_err(Setup::Options)
+        let mut options = Config::default().try_build()?;
+        options.journals.packet = Capacity::constant::<2>();
+        Ok(options)
     }
 }

@@ -1,15 +1,12 @@
-use std::{cell, mem};
-
+use crate::core::driver::schedule::ready::wake::store;
+use crate::net::error;
+use crate::net::error::read;
+use crate::net::port;
+use crate::net::port::entry;
+use crate::net::port::result;
 use dope::manifold::network::conn::event;
-
-use crate::{
-    core::driver::schedule::ready::wake::store,
-    net::{
-        error::{self, read},
-        port::{self, entry, result},
-    },
-};
-
+use std::cell;
+use std::mem;
 pub(in crate::net) struct State<'d, E> {
     pub(super) terminal: TerminalCell<E>,
     pub(super) input: cell::UnsafeCell<port::State>,

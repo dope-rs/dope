@@ -1,11 +1,10 @@
 //! Reply payload ownership.
 
-use std::{mem::size_of, num};
-
+use crate::reply::usage;
+use crate::reply::usage::amount::Amount;
 use o3::mem;
-
-use crate::reply::{usage, usage::amount::Amount};
-
+use std::mem::size_of;
+use std::num;
 pub(in crate::reply) mod raw;
 
 /// One payload data unit, with no value or byte component.
@@ -92,7 +91,7 @@ impl From<Failure> for Requested {
 unsafe impl<A: Amount> mem::raw::Amount<3, usize> for Value<A> {
     fn get(self) -> [usize; 3] {
         let usage = self.usage();
-        [1, usage.values().get(), usage.bytes().get()]
+        [1, usage.values(), usage.bytes().get()]
     }
 }
 
@@ -100,7 +99,7 @@ unsafe impl<A: Amount> mem::raw::Amount<3, usize> for Value<A> {
 unsafe impl<A: Amount> mem::raw::Amount<3, usize> for Failure<A> {
     fn get(self) -> [usize; 3] {
         let usage = self.0.usage();
-        [0, usage.values().get(), usage.bytes().get()]
+        [0, usage.values(), usage.bytes().get()]
     }
 }
 
@@ -154,7 +153,7 @@ impl Failure {
     }
 
     pub(in crate::reply::retain) fn split(self) -> Class {
-        let values = num::NonZero::<usize>::new(self.0.values().get());
+        let values = num::NonZero::<usize>::new(self.0.values());
         let bytes = num::NonZero::<usize>::new(self.0.bytes().get());
         match (values, bytes) {
             (None, None) => Class::Zero,

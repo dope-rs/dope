@@ -1,13 +1,14 @@
-use std::num::NonZero;
 use dope_core::io::transfer;
+use dope_net::link::egress;
 use o3::{
-    buffer,
     base::num::bounded::Overflow,
+    buffer,
     buffer::{Residency, bytes::bounded, hold, pool, storage},
 };
+use std::num::NonZero;
 
+use crate::network::conn::egress::NonEmpty;
 use dope_net::link::egress::data;
-use super::NonEmpty;
 
 /// Exact borrowed suffixes of a prefix/body payload.
 pub struct Cursor<'a, C> {
@@ -29,9 +30,9 @@ pub enum Error {
     Body(Overflow<{ bounded::MAX as u32 }>),
     Wire(Overflow<{ bounded::MAX as u32 }>),
     Empty(storage::Zero),
-    PrefixResident(dope_net::link::egress::ResidentOut),
-    BodyResident(dope_net::link::egress::ResidentOut),
-    Resident(dope_net::link::egress::Overflow<dope_net::link::egress::Resident>),
+    PrefixResident(egress::ResidentOut),
+    BodyResident(egress::ResidentOut),
+    Resident(egress::Overflow<egress::Resident>),
 }
 
 /// Initial validation retains both owners and the exact failing component.
@@ -49,23 +50,25 @@ impl<C> Rejected<C> {
 
 impl<C> Source<C> {
     fn geometry<'d>(
-        prefix: &pool::Cursor, body: &C,
-    ) -> Result<(transfer::NonZero, dope_net::link::egress::Resident), Error>
-    where C: data::raw::Payload<'d>,
+        prefix: &pool::Cursor,
+        body: &C,
+    ) -> Result<(transfer::NonZero, egress::Resident), Error>
+    where
+        C: data::raw::Payload<'d>,
     {
         let left = transfer::Len::try_new(prefix.len()).map_err(Error::Prefix)?;
         let right = transfer::Len::try_new(body.len()).map_err(Error::Body)?;
         let wire = left.checked_add(right).map_err(Error::Wire)?;
         let wire = transfer::NonZero::try_from(wire).map_err(Error::Empty)?;
-        let left =
-            dope_net::link::egress::Resident::try_from(prefix.resident()).map_err(Error::PrefixResident)?;
-        let right = dope_net::link::egress::Resident::try_from(body.resident_bytes()).map_err(Error::BodyResident)?;
+        let left = egress::Resident::try_from(prefix.resident()).map_err(Error::PrefixResident)?;
+        let right = egress::Resident::try_from(body.retained()).map_err(Error::BodyResident)?;
         let resident = left.checked_add(right).map_err(Error::Resident)?;
         Ok((wire, resident))
     }
 
     pub fn try_new<'d>(prefix: pool::Cursor, body: C) -> Result<NonEmpty<Self>, Rejected<C>>
-    where C: data::raw::Payload<'d>,
+    where
+        C: data::raw::Payload<'d>,
     {
         match Self::geometry(&prefix, &body) {
             Ok((wire, resident)) => Ok(NonEmpty::new(Self { prefix, body }, wire, resident)),
@@ -136,11 +139,15 @@ unsafe impl<'d, C: data::raw::Payload<'d>> data::raw::Payload<'d> for Source<C> 
         )
     }
 
-    fn resident_bytes(&self) -> usize {
-        self.prefix.resident() + self.body.resident_bytes()
+    fn retained(&self) -> usize {
+        self.prefix.resident() + self.body.retained()
     }
 
-    unsafe fn resume(&self, position: &mut Self::Position, offset: data::Offset) -> Self::Cursor<'_> {
+    unsafe fn resume(
+        &self,
+        position: &mut Self::Position,
+        offset: data::Offset,
+    ) -> Self::Cursor<'_> {
         // SAFETY: resume places this offset strictly below the validated total
         // length, so the selected prefix or body suffix is in range and nonempty.
         match offset.split_at(self.prefix.len()) {

@@ -1,3 +1,5 @@
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, rc::Rc};
 
 use dope_core::driver::{self, route::KeyTag, schedule::ready};
@@ -6,7 +8,9 @@ use dope_manifold::{
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
         attempt::{self, queue::mailbox},
-        close, conn, deadline, open, session,
+        close,
+        conn::{self, open},
+        deadline, session,
     },
     network::{
         conn::egress::{self, pair},
@@ -31,27 +35,13 @@ type Payload = pair::Source<storage::Shared>;
 impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for App {
     type ConnState = ();
     type Continuation = resume::Complete;
-    type Receipt = ();
     type Connect = Full;
     type Failure = Observed;
     type Send = Payload;
     type Requests = request::Enabled;
 
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.record_sent();
-    }
-
-    fn cancel(
-        &mut self,
-        _: slot::Occupied<'_, Payload>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.cancelled();
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self.audit.send_counts::<false>())
     }
 
     fn io_fail(
@@ -61,22 +51,10 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for App {
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Payload>,
+        _: Queue<'_, 'd, Payload>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(cause));
-    }
-
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
     }
 
     fn policy(
@@ -92,7 +70,7 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for App {
     fn disconnect(
         &mut self,
         _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         reason: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -112,7 +90,6 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for App {
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
         chunk: Chunk<'w, 'd, Identity>,
-        _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         drop(chunk);
@@ -158,7 +135,7 @@ impl<'source, 'w, 'd: 'w>
         opened: conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, (), ()>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Payload>,
+        _: Queue<'_, 'd, Payload>,
         _: &mut driver::Local<'d>,
     ) {
         let (key, _, _, _) = opened.into_parts();

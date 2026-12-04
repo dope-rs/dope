@@ -1,19 +1,18 @@
 //! Provided-buffer exhaustion contracts.
 
-use std::{marker, task::Poll};
+use std::{marker, num, task::Poll};
 
 pub use attempt::Attempt;
 use dope_sys::{
     engine::admit,
     table::{permit, permit::Queue},
 };
-use o3::base::num::bounded;
+use o3::{base::num::bounded, depot};
 
 use crate::{Backend, driver, driver::schedule::ready};
 
 mod attempt;
 pub mod credit;
-mod raw;
 
 /// Receive-message frame capacity retained by a failed driver probe.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,5 +227,20 @@ pub struct Index(ready::DynamicIndex);
 impl Index {
     const fn from_key(key: ready::Stored) -> Self {
         Self(key.dense())
+    }
+}
+
+// SAFETY: receive indices are the complete zero-based u32 ready domain;
+// scalar conversions are deterministic and cannot panic or reenter storage.
+unsafe impl depot::raw::Compact for Index {
+    const MAX: u32 = u32::MAX - 1;
+
+    fn into_raw(self) -> u32 {
+        self.0.raw()
+    }
+
+    unsafe fn from_raw(raw: u32) -> Self {
+        let code = unsafe { num::NonZero::<u32>::new_unchecked(raw + 1) };
+        Self(ready::DynamicIndex::from_code(code))
     }
 }

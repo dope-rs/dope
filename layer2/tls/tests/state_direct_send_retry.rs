@@ -1,4 +1,5 @@
 use dope::core::executor::{Build as _, session::Session};
+use rustls::ServerConnection;
 pub mod common;
 
 use std::{
@@ -35,20 +36,23 @@ use dope_test::{
     },
     reclaim::Reports,
 };
-use dope_tls::tls::{Tls, endpoint, roles::Server};
+use dope_tls::{
+    config::keys::Identity,
+    tls::{Tls, endpoint},
+};
 use o3::buffer::{resident, storage, write::Sink as _};
 
 use common::{
     reply::{CAPACITY_BODY, Capacity, Change, Event, Mode, PREFIX, Reply},
-    state::{QUEUES, signing_key},
+    state::{QUEUES, SEED},
 };
 
-type Wire = Tls<Server>;
+type Wire = Tls<ServerConnection>;
 
 #[test]
 fn released_direct() {
     for forced in [false, true] {
-        let key = signing_key().expect("signing key");
+        let key = Identity::from_seed(&SEED).expect("signing key");
         let pubkey = key.public_key();
         let body = CAPACITY_BODY;
         let ready = Gate::new();

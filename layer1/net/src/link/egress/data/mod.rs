@@ -40,10 +40,4 @@ impl Offset {
 
 const _: () = assert!(std::mem::size_of::<Offset>() == std::mem::size_of::<usize>());
 
-/// Fixed-capacity bytes for allocation-free control frames.
-pub type Inline<const N: usize> = inline::Bytes<N, u16>;
-
-const _: () = assert!(std::mem::size_of::<Inline<514>>() == 516);
-
-// SAFETY: a shared borrow fixes the initialized inline prefix and capacity.
-unsafe impl<'d, const N: usize> raw::Contiguous<'d> for Inline<N> {}
+const _: () = assert!(std::mem::size_of::<inline::Bytes<514, u16>>() == 516);

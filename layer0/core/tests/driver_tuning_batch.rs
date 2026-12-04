@@ -1,8 +1,9 @@
+use dope_core::driver::settings::Config;
 pub mod common;
 
 use common::{
     driver::{support::Targets as _, tuning::Tuned},
-    rt,
+    rt::profile,
     wake::Seen,
 };
 use dope_core::{
@@ -28,7 +29,8 @@ use std::{array, cell::Cell, mem::MaybeUninit, time::Duration};
 fn tracks_fixed_slots() {
     let setting = option::Buffer::try_from(4096_usize).expect("socket buffer size");
     let options = option::Set::new(Some(setting), None, None, None, None, None, None);
-    let config = rt::quic::<2, 8>().with_files(settings::FileSlots::fixed::<0, 2>());
+    let config = Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_files(settings::FileSlots::fixed::<0, 2>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     ().run(
         config,

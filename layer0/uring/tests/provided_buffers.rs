@@ -14,7 +14,7 @@ type Buffer = <Backend as provided::Source>::Index;
 fn completion_retains_slot() {
     use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
-    use crate::common::receive::Layout;
+    use crate::common::storage::Layout;
     type Len = bounded::raw::U32<0, { MAX as u32 }>;
     use dope_sys::{
         io::Close as _,
@@ -42,7 +42,8 @@ fn completion_retains_slot() {
     let pending = unsafe { buffer::raw::Select::select(&producer, zero) }.expect("selected slot");
     let (pending, actual, limit) = pending
         .try_complete(Len::exact::<17>())
-        .err().expect("oversized completion");
+        .err()
+        .expect("oversized completion");
     assert_eq!(actual.get(), 17);
     assert_eq!(limit.get(), 16);
     assert!(pending.index() == zero);
@@ -63,7 +64,7 @@ fn completion_retains_slot() {
 fn canary_retains_scalar() {
     use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
-    use crate::common::receive::Layout;
+    use crate::common::storage::Layout;
     type Len = bounded::raw::U32<0, { MAX as u32 }>;
     use dope_sys::{
         io::Close as _,
@@ -119,8 +120,8 @@ fn canary_retains_scalar() {
 
 #[test]
 fn metadata_population() {
-    use dope::{core::platform::thread, runtime::process};
-        use dope_sys::{
+    use dope::{core::platform::thread::Join, runtime::process};
+    use dope_sys::{
         io::{Close as _, Retry as _},
         memory::{
             Error,
@@ -128,36 +129,41 @@ fn metadata_population() {
         },
     };
 
-    use crate::common::{cleanup::schedule, receive::Layout, ring::seccomp};
+    use crate::common::{cleanup::schedule::Failure, ring::seccomp::Filter, storage::Layout};
 
     type Context = <Backend as provided::Source>::Context<Layout>;
     type Producer = <Backend as provided::Source>::Producer<Layout>;
 
-    thread::raw::scope(|| {
-        let context = Context::new(Layout::fixed::<2, 16>()).expect("payload population");
-        seccomp::deny_populate().expect("thread-local population filter");
-        let failures = schedule::try_run(|| {
-            let error = Producer::new(&context).err().expect("metadata population failure");
-            let (primary, cleanup) = error.close(context).into_parts();
-            assert!(matches!(primary, Error::Populate { bytes, cause }
+    Join::scope(
+        || {
+            let context = Context::new(Layout::fixed::<2, 16>()).expect("payload population");
+            Filter::Populate
+                .install()
+                .expect("thread-local population filter");
+            let failures = Failure::try_inject(|| {
+                let error = Producer::new(&context)
+                    .err()
+                    .expect("metadata population failure");
+                let (primary, cleanup) = error.close(context).into_parts();
+                assert!(matches!(primary, Error::Populate { bytes, cause }
                 if bytes.get() == 32 && cause.code().get() == libc::ENOMEM));
-            let state = cleanup.expect("metadata and context retained");
-            let (owner, first) = state.recover().into_parts();
-            assert!(matches!(first, Error::Unmap { cause, .. }
+                let state = cleanup.expect("metadata and context retained");
+                let (owner, first) = state.recover().into_parts();
+                assert!(matches!(first, Error::Unmap { cause, .. }
                 if cause.code().get() == libc::ENOMEM));
-            let state = owner.try_close().err().expect("second unmap failure");
-            let (owner, second) = state.recover().into_parts();
-            assert!(matches!(second, Error::Unmap { cause, .. }
+                let state = owner.try_close().err().expect("second unmap failure");
+                let (owner, second) = state.recover().into_parts();
+                assert!(matches!(second, Error::Unmap { cause, .. }
                 if cause.code().get() == libc::EAGAIN));
-            assert!(owner.try_close().is_ok());
-        })
-        .expect("two metadata cleanup failures");
-        assert_eq!(failures[0].address, failures[1].address);
-        assert_eq!(failures[0].length, 32);
-        assert_eq!(failures[0].length, failures[1].length);
-    }, process::STACK, |join| {
-        let result = (|| ())();
-        (result, join.finish())
-    })
+                assert!(owner.try_close().is_ok());
+            })
+            .expect("two metadata cleanup failures");
+            assert_eq!(failures[0].address, failures[1].address);
+            assert_eq!(failures[0].length, 32);
+            assert_eq!(failures[0].length, failures[1].length);
+        },
+        process::STACK,
+        |join| join.finish(),
+    )
     .expect("population cleanup remains on its owning thread");
 }

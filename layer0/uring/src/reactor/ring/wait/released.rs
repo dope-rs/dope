@@ -1,3 +1,4 @@
+use crate::reactor::register::owned;
 use dope_sys::{
     io::Close,
     kernel, memory,
@@ -6,7 +7,7 @@ use dope_sys::{
         session::{Closed as _, Occupied as _},
     },
     ring::{
-        Owner as _,
+        Owner,
         map::{Storage, Unmap as _},
         register::Occupied as _,
     },
@@ -15,7 +16,7 @@ use dope_sys::{
 
 use crate::{
     Ring, error,
-    reactor::{register, ring::Session, sq},
+    reactor::{ring::Session, sq},
 };
 
 type Occupied<T, L> = <Session<T, L> as session::Empty>::Occupied;
@@ -27,13 +28,13 @@ pub struct Released<T: token::Codec, L: memory::raw::Canary, P> {
 }
 
 enum State<T: token::Codec, L: memory::raw::Canary> {
-    Raw(register::Closing<T>),
+    Raw(<Ring<T> as Owner>::Closing),
     Session(Closed<T, L>),
 }
 
 impl<T: token::Codec, L: memory::raw::Canary, P: Copy> cleanup::Release<P> for Released<T, L, P> {
     type Ring = Ring<T>;
-    type File = register::raw::Occupied;
+    type File = owned::Occupied;
     type Session = Occupied<T, L>;
     type Target = sq::Fixed;
 

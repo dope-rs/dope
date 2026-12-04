@@ -1,3 +1,4 @@
+use crate::security::crypto::error;
 use o3::mem::Rejected;
 use rustls::Error;
 use std::{mem, time};
@@ -62,7 +63,7 @@ impl<'key> Read<'key> {
             Ok(opened) => opened,
             Err(rejected) => {
                 let (packet, error) = rejected.into_parts();
-                if matches!(error, crypto::Error::Decrypt(Error::DecryptError))
+                if matches!(error, error::Error::Decrypt(Error::DecryptError))
                     && let Err(limit) = self.fails.record()
                 {
                     return Err(Rejected::new(packet, limit));
@@ -124,7 +125,7 @@ impl<'key> Write<'key> {
         self.write.remaining().saturating_sub(1).min(packets as u64) as usize
     }
 
-    pub(in crate::conn) fn permit(self) -> Result<Permit<'key>, crypto::Error> {
+    pub(in crate::conn) fn permit(self) -> Result<Permit<'key>, error::Error> {
         self.write.begin()?;
         Ok(Permit { write: self.write })
     }

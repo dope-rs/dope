@@ -6,17 +6,16 @@ use dope_test::harness::peer::{
 };
 
 #[test]
-fn receive_after_stop_or_forgotten_view() {
-    for (forgotten, reads) in [(false, 2), (true, 1)] {
+fn receives_after_close() {
+    for (forgot, reads) in [(false, 2), (true, 1)] {
         Script::with(
             |socket| {
                 for _ in 0..reads {
-                    let error = socket.recv_from(&mut [0]).expect_err("cancelled receive");
-                    assert!(matches!(error, Error::Cancelled));
+                    assert!(matches!(socket.recv_from(&mut [0]), Err(Error::Cancelled)));
                 }
             },
             |peer| {
-                if forgotten {
+                if forgot {
                     mem::forget(peer);
                 } else {
                     peer.stop().expect("cancelled script completes");
@@ -28,7 +27,7 @@ fn receive_after_stop_or_forgotten_view() {
 }
 
 #[test]
-fn standalone_datagram_and_timeout() {
+fn datagram_timeout() {
     let sender = Socket::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("sender");
     let receiver = Socket::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("receiver");
     let address = receiver.local_addr().expect("destination");

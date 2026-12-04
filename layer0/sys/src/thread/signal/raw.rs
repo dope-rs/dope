@@ -17,8 +17,7 @@ impl<R> From<AcquireFault> for Acquire<R> {
 /// Retains prior signal policy, including partially acquired policy on failure.
 pub trait Receiver: fmt::Debug + fd::AsFd + Sized {
     /// # Safety
-    /// Hold exclusive process SIGTERM and SIGINT authority until restored and discarded,
-    /// including a receiver returned by failed acquisition.
+    /// Retain exclusive process SIGTERM/SIGINT authority through restoration, including failed acquisition.
     /// Start workers after acquisition and join them before restoration.
     unsafe fn try_new() -> Result<Self, Acquire<Self>>;
     fn source(&self) -> Source<'_, Self> {
@@ -28,7 +27,7 @@ pub trait Receiver: fmt::Debug + fd::AsFd + Sized {
         }
     }
 
-    fn wait(source: &Source<'_, Self>) -> Result<(), crate::Errno>;
+    fn try_wait(source: &Source<'_, Self>) -> Result<(), crate::Errno>;
 
     /// Restores the previous signal policy, retaining its owner on failure.
     fn restore(&self) -> Result<(), ReleaseFault>;

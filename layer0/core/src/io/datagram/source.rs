@@ -81,7 +81,7 @@ where
     }
 
     pub fn attach<'a>(&'a mut self, message: &mut msg::Builder<'a>) {
-        message.control(Backend::bytes(&mut self.0));
+        message.control(self.0.as_ref());
     }
 }
 

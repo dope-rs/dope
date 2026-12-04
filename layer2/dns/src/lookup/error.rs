@@ -8,10 +8,11 @@ use dope::core::Errno;
 use dope::core::driver::result;
 use dope::core::driver::schedule::clock;
 use dope::core::io::transfer;
-use dope::manifold::client::{close, open};
+use dope::manifold::client::{close, conn::open};
+use dope::manifold::network::conn::event;
 use dope::manifold::network::datagram::RejectCause;
 use dope::manifold::service;
-use dope::manifold::network::conn::event;
+use dope::net::link::egress::load;
 use dope::runtime::civil;
 use o3::{
     base::time::{Nanos, Positive, Unix},
@@ -128,7 +129,7 @@ pub enum Kind {
     Timeout,
     Transport { errno: Errno },
     Datagram(Datagram),
-    Egress(dope::net::link::egress::load::Error),
+    Egress(load::Error),
     Close { reason: close::Reason },
     Name,
     Refused,
@@ -179,10 +180,8 @@ pub enum Datagram {
     Shutdown,
 }
 
-pub type Error<const N: usize> = Failure<Completion<N>>;
-
 #[derive(Clone, Copy, Debug)]
-pub enum Failure<C> {
+pub enum Error<C> {
     Query {
         kind: Kind,
         started_unix_ns: Unix<Nanos>,
@@ -210,37 +209,37 @@ pub enum Failure<C> {
     },
 }
 
-impl<C> Failure<C> {
-    pub fn terminal(&self) -> Option<Failure<Infallible>> {
+impl<C> Error<C> {
+    pub fn terminal(&self) -> Option<Error<Infallible>> {
         Some(match *self {
             Self::Query {
                 kind,
-                started_unix_ns,
-                completed_unix_ns,
-            } if kind.is_terminal() => Failure::Query {
+                started_unix_ns: start,
+                completed_unix_ns: done,
+            } if kind.is_terminal() => Error::Query {
                 kind,
-                started_unix_ns,
-                completed_unix_ns,
+                started_unix_ns: start,
+                completed_unix_ns: done,
             },
             Self::QueryClock {
                 kind,
-                started_unix_ns,
+                started_unix_ns: start,
                 source,
-            } if kind.is_terminal() => Failure::QueryClock {
+            } if kind.is_terminal() => Error::QueryClock {
                 kind,
-                started_unix_ns,
+                started_unix_ns: start,
                 source,
             },
             Self::QueryRevision {
                 source,
-                started_unix_ns,
-                completed_unix_ns,
-            } => Failure::QueryRevision {
+                started_unix_ns: start,
+                completed_unix_ns: done,
+            } => Error::QueryRevision {
                 source,
-                started_unix_ns,
-                completed_unix_ns,
+                started_unix_ns: start,
+                completed_unix_ns: done,
             },
-            Self::Revision { source } => Failure::Revision { source },
+            Self::Revision { source } => Error::Revision { source },
             _ => return None,
         })
     }
@@ -298,4 +297,4 @@ impl<const N: usize> Completion<N> {
 }
 
 const _: () = assert!(mem::size_of::<Kind>() == mem::size_of::<close::Reason>());
-const _: () = assert!(mem::size_of::<Error<1>>() == 14 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Error<Completion<1>>>() == 14 * mem::size_of::<usize>());

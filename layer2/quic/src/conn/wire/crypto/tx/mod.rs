@@ -1,31 +1,24 @@
 use o3::{alloc, base::num::bounded};
 
 use crate::conn;
-use crate::conn::machine::storage::capacity;
-use crate::conn::output::delivery;
+use crate::conn::life::options::capacity;
 use crate::wire::{frame, varint};
 
 pub(in crate::conn::wire) mod bytes;
 mod commit;
 mod queues;
-mod stores;
+pub(in crate::conn) mod stores;
 use bytes::Crypto;
 use commit::Commit;
 pub(in crate::conn::wire::crypto::tx) use queues::{Flights, Ready};
-pub(in crate::conn) use stores::{Key, table::Prepared};
-
-/// Encoded CRYPTO selection retaining its unchanged transmission owner.
-pub(in crate::conn) struct Selection<'tx> {
-    tx: &'tx mut Tx,
-    commit: Commit,
-}
+use stores::table::{self, prepared::Selection};
 
 /// Coordinates outbound TLS bytes with their independent delivery journal.
 /// Selected packets borrow the byte owner; ACK/loss mutate only after that
 /// borrow ends, and no record can outlive its generation-checked identity.
 pub(in crate::conn) struct Tx {
     pub(in crate::conn::wire) bytes: bytes::Store,
-    deliveries: stores::Set,
+    pub(in crate::conn) deliveries: table::Set,
 }
 
 fn limit(room: usize, offset: u64) -> usize {
@@ -46,7 +39,7 @@ impl Tx {
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
             bytes: bytes::Store::new(),
-            deliveries: stores::Set::try_new(limit)?,
+            deliveries: table::Set::try_new(limit)?,
         })
     }
 
@@ -99,7 +92,7 @@ impl Tx {
         Ok(Some(Selection { tx: self, commit }))
     }
 
-    pub(in crate::conn) fn acknowledge(&mut self, handle: delivery::CryptoKey) {
+    pub(in crate::conn) fn acknowledge(&mut self, handle: stores::Key) {
         let Some(ack): Option<stores::Acknowledged> = self.deliveries.acknowledge(handle) else {
             return;
         };
@@ -132,5 +125,5 @@ impl Tx {
 /// Compile-time proof that the ownership boundary adds no runtime layout.
 const _: () = assert!(
     std::mem::size_of::<Tx>()
-        == std::mem::size_of::<bytes::Store>() + std::mem::size_of::<stores::Set>()
+        == std::mem::size_of::<bytes::Store>() + std::mem::size_of::<table::Set>()
 );

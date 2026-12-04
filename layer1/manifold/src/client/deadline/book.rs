@@ -1,4 +1,4 @@
-use std::{mem, ptr::NonNull};
+use std::{cmp::Ordering, mem, ptr::NonNull};
 
 use crate::network::{
     conn::{pool, slot::types},
@@ -9,14 +9,14 @@ use dope_core::driver::{
     schedule::clock,
 };
 use o3::{
-    alloc::raw::Block,
+    alloc,
     base::time::Positive,
     depot::{capacity, heap},
 };
 
 use crate::client::deadline;
 
-type Heap<'d, ID> = Block<
+type Heap<'d, ID> = alloc::raw::Block<
     heap::raw::Capacity<(pool::Key<'d, ID>, Entry<'d>), u32, Lane<'d>, capacity::Count, true>,
     u32,
     NonNull<Lane<'d>>,
@@ -67,12 +67,18 @@ impl<'d> Lane<'d> {
     }
 
     fn set(&mut self, kind: deadline::Fixed, at: clock::Deadline<'d>) -> Entry<'d> {
-        let armed = Entry {
+        self.fixed[kind.index()] = Some(at);
+        Entry {
             at,
             kind: kind.kind(),
-        };
-        self.fixed[kind.index()] = Some(at);
-        self.next().unwrap_or(armed)
+        }
+    }
+
+    fn reset(&mut self, kind: deadline::Fixed, at: clock::Deadline<'d>) -> Entry<'d> {
+        let mut lane = Self::EMPTY;
+        let armed = lane.set(kind, at);
+        *self = lane;
+        armed
     }
 
     fn cancel(&mut self, kind: deadline::Kind) {
@@ -126,52 +132,81 @@ pub(in crate::client) enum Rearm {
 }
 
 impl<'d, ID: Identity> Book<'d, ID> {
-    fn new_fixed(
+    fn current(&self, key: pool::Key<'d, ID>, position: u32) -> Option<Entry<'d>> {
+        if position == u32::MAX {
+            return None;
+        }
+        // SAFETY: the reverse plane names an initialized heap member at this index.
+        let &(member, first) = unsafe { self.entries.heap_value(position as usize) };
+        (member == key).then_some(first)
+    }
+
+    fn changed(
         &mut self,
         key: pool::Key<'d, ID>,
+        position: u32,
+        first: Entry<'d>,
+        armed: Entry<'d>,
+    ) {
+        let next = match armed.cmp(&first) {
+            Ordering::Less => armed,
+            Ordering::Greater if armed.kind == first.kind => {
+                // SAFETY: only this admitted member's armed deadline changed.
+                unsafe { self.entries.resident(key) }
+                    .next()
+                    .unwrap_or(armed)
+            }
+            _ => return,
+        };
+        // SAFETY: the reverse position still names this exact generation.
+        unsafe {
+            heap::raw::Source::replace::<true>(&mut self.entries, position as usize, (key, next))
+        };
+    }
+
+    fn insert_fixed(
+        &mut self,
+        key: pool::Key<'d, ID>,
+        position: u32,
         kind: deadline::Fixed,
         at: clock::Deadline<'d>,
-    ) -> Entry<'d> {
-        let mut lane = Lane::EMPTY;
-        lane.fixed[kind.index()] = Some(at);
-        *unsafe { self.entries.resident_mut(key) } = lane;
-        Entry {
-            at,
-            kind: kind.kind(),
+    ) {
+        let armed = unsafe { self.entries.resident_mut(key) }.reset(kind, at);
+        self.insert(key, position, armed);
+    }
+
+    fn insert(&mut self, key: pool::Key<'d, ID>, position: u32, first: Entry<'d>) {
+        // SAFETY: the admitted index either has a spare heap slot, or replaces the
+        // previous generation at this same physical index.
+        unsafe {
+            if position == u32::MAX {
+                heap::raw::Source::append(&mut self.entries, (key, first));
+            } else {
+                heap::raw::Source::replace::<false>(
+                    &mut self.entries,
+                    position as usize,
+                    (key, first),
+                );
+            }
         }
     }
 
-    fn arm(&mut self, key: pool::Key<'d, ID>, kind: deadline::Fixed, at: clock::Deadline<'d>) {
-        match unsafe { self.entries.position(key) } {
-            u32::MAX => {
-                let next = self.new_fixed(key, kind, at);
-                // SAFETY: this absent index leaves one spare slot in the identical domain.
-                unsafe {
-                    heap::raw::Source::append(&mut self.entries, (key, next));
-                }
-            }
-            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
-                let next = unsafe { self.entries.resident_mut(key) }.set(kind, at);
-                // SAFETY: this exact generation retains its reverse-map entry and resident.
-                unsafe {
-                    heap::raw::Source::replace::<true>(
-                        &mut self.entries,
-                        position as usize,
-                        (key, next),
-                    );
-                }
-            }
-            position => {
-                let next = self.new_fixed(key, kind, at);
-                // SAFETY: the replacement owns the same index; its new generation resets the lane.
-                unsafe {
-                    heap::raw::Source::replace::<false>(
-                        &mut self.entries,
-                        position as usize,
-                        (key, next),
-                    );
-                }
-            }
+    pub(in crate::client) fn arm_at<'w, W: wire::Spec + 'w + 'd>(
+        &mut self,
+        source: &types::Control<'w, 'd, ID, W>,
+        kind: deadline::Fixed,
+        at: clock::Deadline<'d>,
+    ) where
+        'd: 'w,
+        ID: 'w,
+    {
+        let key = source.key();
+        let position = unsafe { self.entries.position(key) };
+        if let Some(first) = self.current(key, position) {
+            let armed = unsafe { self.entries.resident_mut(key) }.set(kind, at);
+            self.changed(key, position, first, armed);
+        } else {
+            self.insert_fixed(key, position, kind, at);
         }
     }
 
@@ -185,7 +220,7 @@ impl<'d, ID: Identity> Book<'d, ID> {
         'd: 'w,
         ID: 'w,
     {
-        self.arm(source.key(), kind, now.clamp_add(window));
+        self.arm_at(source, kind, now.clamp_add(window));
     }
 
     pub(in crate::client) fn ensure_after<'w, W: wire::Spec + 'w + 'd>(
@@ -199,40 +234,16 @@ impl<'d, ID: Identity> Book<'d, ID> {
         ID: 'w,
     {
         let key = source.key();
-        match unsafe { self.entries.position(key) } {
-            u32::MAX => {
-                let next = self.new_fixed(key, kind, now.clamp_add(window));
-                // SAFETY: the absent source index supplies one spare position.
-                unsafe {
-                    heap::raw::Source::append(&mut self.entries, (key, next));
-                }
+        let position = unsafe { self.entries.position(key) };
+        if let Some(first) = self.current(key, position) {
+            let lane = unsafe { self.entries.resident_mut(key) };
+            if lane.is_armed(kind) {
+                return;
             }
-            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
-                let lane = unsafe { self.entries.resident_mut(key) };
-                if lane.is_armed(kind) {
-                    return;
-                }
-                let next = lane.set(kind, now.clamp_add(window));
-                // SAFETY: this exact generation remains in the admitted position.
-                unsafe {
-                    heap::raw::Source::replace::<true>(
-                        &mut self.entries,
-                        position as usize,
-                        (key, next),
-                    );
-                }
-            }
-            position => {
-                let next = self.new_fixed(key, kind, now.clamp_add(window));
-                // SAFETY: this is a replacement generation of the same physical index.
-                unsafe {
-                    heap::raw::Source::replace::<false>(
-                        &mut self.entries,
-                        position as usize,
-                        (key, next),
-                    );
-                }
-            }
+            let armed = lane.set(kind, now.clamp_add(window));
+            self.changed(key, position, first, armed);
+        } else {
+            self.insert_fixed(key, position, kind, now.clamp_add(window));
         }
     }
 
@@ -246,18 +257,12 @@ impl<'d, ID: Identity> Book<'d, ID> {
     {
         let key = source.key();
         let position = unsafe { self.entries.position(key) };
-        if position == u32::MAX {
+        let Some(first) = self.current(key, position) else {
             return;
-        }
-        // SAFETY: this non-vacant reverse position names one initialized entry.
-        let current = unsafe { self.entries.heap_value(position as usize) };
-        if current.0 != key {
-            return;
-        }
-        let first = current.1.kind;
+        };
         let lane = unsafe { self.entries.resident_mut(key) };
         lane.cancel(kind);
-        if first != kind {
+        if first.kind != kind {
             return;
         }
         match lane.next() {
@@ -280,22 +285,6 @@ impl<'d, ID: Identity> Book<'d, ID> {
         }
     }
 
-    fn new_recv(
-        &mut self,
-        key: pool::Key<'d, ID>,
-        now: clock::Moment<'d>,
-        window: Positive,
-    ) -> Entry<'d> {
-        let at = now.clamp_add(window);
-        let mut lane = Lane::EMPTY;
-        lane.arm_recv(now, at);
-        *unsafe { self.entries.resident_mut(key) } = lane;
-        Entry {
-            at,
-            kind: deadline::Kind::Inbound,
-        }
-    }
-
     pub(in crate::client) fn arm_inbound<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &types::Control<'w, 'd, ID, W>,
@@ -307,46 +296,37 @@ impl<'d, ID: Identity> Book<'d, ID> {
         ID: 'w,
     {
         let key = source.key();
-        match unsafe { self.entries.position(key) } {
-            u32::MAX => {
-                let next = self.new_recv(key, now, window);
-                // SAFETY: this absent admitted index supplies one spare heap position.
-                unsafe {
-                    heap::raw::Source::append(&mut self.entries, (key, next));
-                }
+        let position = unsafe { self.entries.position(key) };
+        if let Some(first) = self.current(key, position) {
+            let lane = unsafe { self.entries.resident_mut(key) };
+            let since = lane.recv_since(now, seen);
+            let at = since.clamp_add(window);
+            if lane.reception == Some(Reception { at, since }) {
+                return;
             }
-            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
-                let lane = unsafe { self.entries.resident_mut(key) };
-                let since = lane.recv_since(now, seen);
-                let at = since.clamp_add(window);
-                if lane.reception == Some(Reception { at, since }) {
-                    return;
-                }
-                lane.arm_recv(since, at);
-                let next = lane.next().unwrap_or(Entry {
+            lane.arm_recv(since, at);
+            self.changed(
+                key,
+                position,
+                first,
+                Entry {
                     at,
                     kind: deadline::Kind::Inbound,
-                });
-                // SAFETY: the same generation and resident remain initialized.
-                unsafe {
-                    heap::raw::Source::replace::<true>(
-                        &mut self.entries,
-                        position as usize,
-                        (key, next),
-                    );
-                }
-            }
-            position => {
-                let next = self.new_recv(key, now, window);
-                // SAFETY: the new generation owns this physical index and resets its resident.
-                unsafe {
-                    heap::raw::Source::replace::<false>(
-                        &mut self.entries,
-                        position as usize,
-                        (key, next),
-                    );
-                }
-            }
+                },
+            );
+        } else {
+            let at = now.clamp_add(window);
+            let mut lane = Lane::EMPTY;
+            lane.arm_recv(now, at);
+            *unsafe { self.entries.resident_mut(key) } = lane;
+            self.insert(
+                key,
+                position,
+                Entry {
+                    at,
+                    kind: deadline::Kind::Inbound,
+                },
+            );
         }
     }
 
@@ -360,7 +340,7 @@ impl<'d, ID: Identity> Book<'d, ID> {
         let key = source.key();
         match unsafe { self.entries.position(key) } {
             u32::MAX => *unsafe { self.entries.resident_mut(key) } = Lane::EMPTY,
-            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
+            position if self.current(key, position).is_some() => {
                 *unsafe { self.entries.resident_mut(key) } = Lane::EMPTY;
                 // SAFETY: clear retires only this exact initialized generation.
                 unsafe {
@@ -381,55 +361,28 @@ impl<'d, ID: Identity> Book<'d, ID> {
         ID: 'w,
     {
         let key = source.key();
-        match unsafe { self.entries.position(key) } {
-            u32::MAX => {
-                let next = self.new_fixed(key, deadline::Fixed::Send, now.clamp_add(window));
-                // SAFETY: the empty source lane reserves one position in the same domain.
-                unsafe {
-                    heap::raw::Source::append(&mut self.entries, (key, next));
-                }
-            }
-            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
-                let at = match unsafe { self.entries.resident(key) }.fixed
-                    [deadline::Fixed::Send.index()]
-                {
-                    Some(at) => at,
-                    None => now.clamp_add(window),
-                };
-                let next = self.new_fixed(key, deadline::Fixed::Send, at);
-                // SAFETY: closing keeps the current generation and its original send deadline.
+        let position = unsafe { self.entries.position(key) };
+        let kind = deadline::Fixed::Send;
+        if let Some(first) = self.current(key, position) {
+            let lane = unsafe { self.entries.resident_mut(key) };
+            let at = match lane.fixed[kind.index()] {
+                Some(at) => at,
+                None => now.clamp_add(window),
+            };
+            let next = lane.reset(kind, at);
+            if next != first {
+                // SAFETY: closing preserves this live generation and its original send deadline.
                 unsafe {
                     heap::raw::Source::replace::<true>(
                         &mut self.entries,
                         position as usize,
                         (key, next),
-                    );
-                }
+                    )
+                };
             }
-            position => {
-                let next = self.new_fixed(key, deadline::Fixed::Send, now.clamp_add(window));
-                // SAFETY: the source generation replaces the same physical lane.
-                unsafe {
-                    heap::raw::Source::replace::<false>(
-                        &mut self.entries,
-                        position as usize,
-                        (key, next),
-                    );
-                }
-            }
+        } else {
+            self.insert_fixed(key, position, kind, now.clamp_add(window));
         }
-    }
-
-    pub(in crate::client) fn arm_at<'w, W: wire::Spec + 'w + 'd>(
-        &mut self,
-        source: &types::Control<'w, 'd, ID, W>,
-        kind: deadline::Fixed,
-        at: clock::Deadline<'d>,
-    ) where
-        'd: 'w,
-        ID: 'w,
-    {
-        self.arm(source.key(), kind, at);
     }
 
     pub(in crate::client) fn try_new(capacity: table::Capacity) -> Result<Self, heap::Error> {

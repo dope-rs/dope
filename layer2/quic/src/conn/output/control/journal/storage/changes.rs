@@ -3,9 +3,11 @@ use crate::conn::output::control::journal::storage::{self, Set};
 use crate::conn::output::control::{kind, owner, revision};
 use crate::conn::output::{control, delivery};
 use crate::conn::wire::path::local;
+use crate::wire::varint::VarInt;
 use o3::depot;
 use o3::depot::arena::slab::key::Generation;
 use o3::depot::{capacity::Count, queue::links};
+use std::slice;
 
 struct Change<'a> {
     owner: &'a mut Option<owner::Key<kind::NewCid>>,
@@ -132,18 +134,15 @@ impl Action {
     }
 }
 
-pub(in crate::conn) fn needs_data(
-    pending: &control::Pending,
+pub(in crate::conn) fn has_change(
+    pending: &control::State,
     owner: Option<owner::Key<kind::MaxData>>,
-    limit: crate::wire::varint::VarInt,
+    limit: VarInt,
 ) -> bool {
     Action::classify(&pending.storage, owner, delivery::Control::MaxData(limit)).is_some()
 }
 
-pub(in crate::conn) fn admission(
-    pending: &control::Pending,
-    local: &local::State,
-) -> Option<Count> {
+pub(in crate::conn) fn admission(pending: &control::State, local: &local::State) -> Option<Count> {
     let mut carrier = Carrier::Empty;
     for (record, phase, owner) in local.iter() {
         let action = Action::classify(
@@ -157,7 +156,7 @@ pub(in crate::conn) fn admission(
 }
 
 pub(in crate::conn) fn queue_cids(
-    pending: &mut control::Pending,
+    pending: &mut control::State,
     local: &mut local::State,
 ) -> Result<(), control::Admission> {
     let mut changes = [const { None }; conn::MAX_ACTIVE_CONNECTION_IDS];
@@ -187,7 +186,7 @@ pub(in crate::conn) fn queue_cids(
     pending.storage.try_reserve(records)?;
     let selected = match carrier {
         Carrier::Covered(_) => &mut changes[..],
-        _ => std::slice::from_mut(&mut fallback),
+        _ => slice::from_mut(&mut fallback),
     };
     for Change {
         owner,

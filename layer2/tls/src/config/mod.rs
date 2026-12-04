@@ -10,7 +10,7 @@ use rustls::{ClientConfig, ConfigBuilder, ConfigSide, NamedGroup, ServerConfig, 
 
 use crate::Error;
 
-pub mod raw;
+pub mod keys;
 
 /// Explicit TLS 1.3 cryptography with stable feature-independent ordering.
 pub trait ProviderExt: Sized {

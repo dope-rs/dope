@@ -1,6 +1,6 @@
 use std::mem;
 
-use crate::conn;
+use crate::conn::life::status::View;
 use crate::stream;
 
 /// Live slot backing retained by the three delivery journals.
@@ -15,9 +15,10 @@ pub struct Backing {
 }
 
 impl Backing {
-    pub(super) fn new<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
-        conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
+    pub fn new<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+        view: View<'_, 'd, DOMAIN, B, TRACKED>,
     ) -> Self {
+        let conn = view.conn;
         Self {
             packet_bytes: conn.egress.recovery.packet_journals.resident(),
             control_bytes: conn.control.storage.bytes(),

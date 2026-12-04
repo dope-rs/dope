@@ -10,7 +10,7 @@ use crate::{
             ready::{self, wake::Waker},
         },
     },
-    executor::{root, task},
+    executor::task,
 };
 pub mod raw;
 pub mod wake;
@@ -19,47 +19,8 @@ mod pollcall;
 
 pub use pollcall::PollCall;
 
-/// One admitted child descent, retaining the original poll context.
-/// Consuming it transfers the parent's credit to a task that owns completion.
-pub struct Admission<'call, 'turn, 'd: 'turn> {
-    context: &'call mut Context<'turn, 'd>,
-}
-
-impl<'call, 'turn, 'd: 'turn> Admission<'call, 'turn, 'd> {
-    pub(crate) fn into_context(self) -> &'call mut Context<'turn, 'd> {
-        self.context
-    }
-
-    /// Borrows the context for setup before the admitted child descent.
-    pub fn context(&mut self) -> &mut Context<'turn, 'd> {
-        &mut *self.context
-    }
-
-    /// Transfers the existing credit exactly once and returns the context for
-    /// subsequent work. A completed task remains pending without repolling its
-    /// former fiber; additional child polls through the context pay a credit.
-    pub fn poll<F: task::Fiber<'d>>(
-        self,
-        fiber: pin::Pin<&mut task::Task<F>>,
-    ) -> (Poll<F::Output>, &'call mut Context<'turn, 'd>) {
-        let result = fiber.poll(&mut *self.context);
-        (result, self.context)
-    }
-
-    /// Transfers the existing credit to one child stream and returns the same
-    /// context. End drops the child; later admitted calls return `Ready(None)`
-    /// without polling it again.
-    pub fn poll_next<S: task::Stream<'d>>(
-        self,
-        stream: pin::Pin<&mut task::Task<S>>,
-    ) -> (Poll<Option<S::Item>>, &'call mut Context<'turn, 'd>) {
-        let result = stream.poll_next(&mut *self.context);
-        (result, self.context)
-    }
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Requeue {
+pub enum Requeue {
     Idle,
     Requested,
 }
@@ -100,17 +61,6 @@ pub struct Context<'poll, 'd: 'poll> {
 }
 
 impl<'poll, 'd: 'poll> Context<'poll, 'd> {
-    pub(in crate::executor) fn poll_root<F: task::Fiber<'d>>(
-        call: root::Context<'poll, 'd, F>,
-    ) -> Poll<F::Output> {
-        let (fiber, target, work, driver) = call.into_parts();
-        let mut context = Self::new(target, work, driver);
-        F::poll(PollCall {
-            fiber,
-            context: &mut context,
-        })
-    }
-
     pub(crate) fn from_waker(
         wake: wake::Waker<'d>,
         root: wake::RootWaker<'d>,
@@ -139,11 +89,11 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
     pub fn admitted<'call, 'turn>(
         &'call mut self,
         _permit: app::Permit<'turn, 'd>,
-    ) -> Admission<'call, 'poll, 'd>
+    ) -> raw::Admission<'call, 'poll, 'd>
     where
         'turn: 'poll,
     {
-        Admission { context: self }
+        raw::Admission { context: self }
     }
 
     pub const fn waker(&self) -> wake::Waker<'d> {
@@ -241,8 +191,8 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
         self.requeue.set(Requeue::Requested);
     }
 
-    pub fn take_requeue(&self) -> bool {
-        self.requeue.replace(Requeue::Idle) == Requeue::Requested
+    pub fn take_requeue(&self) -> Requeue {
+        self.requeue.replace(Requeue::Idle)
     }
 }
 

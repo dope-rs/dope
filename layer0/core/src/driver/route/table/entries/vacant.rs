@@ -1,6 +1,6 @@
 use o3::depot::arena::slab::{entries, external};
 
-use crate::driver::{route, route::table};
+use crate::driver::{route, route::table, route::table::entries::occupied};
 
 #[repr(transparent)]
 pub struct Entry<'a, T, Tag: route::Tag> {
@@ -35,8 +35,8 @@ impl<'a, T, Tag: route::Tag> Staged<'a, T, Tag> {
         self.inner.get_mut()
     }
 
-    pub fn publish(self) -> table::entries::occupied::Entry<'a, T, Tag> {
-        table::entries::occupied::Entry(self.inner.commit())
+    pub fn publish(self) -> occupied::Entry<'a, T, Tag> {
+        occupied::Entry(self.inner.commit())
     }
 
     pub fn reject(self) -> T {

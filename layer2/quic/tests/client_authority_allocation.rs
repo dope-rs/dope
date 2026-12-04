@@ -1,4 +1,4 @@
-use dope_quic::{config::raw::Identity, conn::life::tls::clients::Authority, errors::Connect};
+use dope_quic::{config::keys::Identity, conn::life::tls::clients::Authority, errors::Connect};
 use dope_test::alloc::Tracker;
 use rustls::pki_types::ServerName;
 
@@ -12,7 +12,7 @@ fn policy_alloc_fails() {
     let (result, activity) = Tracker::activity(|| {
         let config = Identity::client([17; 32]).expect("complete client config");
         let name = ServerName::try_from("example.com").expect("borrowed server name");
-        Tracker::fail_after(1, || Authority::try_new(config, name))
+        Tracker::fail_after(1, || Authority::try_new((config, name)))
             .map(drop)
             .map_err(Connect::from)
     });
@@ -25,5 +25,5 @@ fn policy_alloc_fails() {
 
     let config = Identity::client([17; 32]).expect("retry client config");
     let name = ServerName::try_from("example.com").expect("borrowed server name");
-    drop(Authority::try_new(config, name).expect("retry authority owner"));
+    drop(Authority::try_new((config, name)).expect("retry authority owner"));
 }

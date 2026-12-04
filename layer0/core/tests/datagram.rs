@@ -1,9 +1,9 @@
+use dope_core::executor::Build as _;
 pub mod common;
 
 use common::{
     driver::{Datagrams, Retired},
-    file::Flushed,
-    rt::{Runtime, finish},
+    rt::profile,
     wake::Seen,
 };
 use dope_core::{
@@ -16,11 +16,7 @@ use dope_core::{
     executor::session,
     io::{datagram, fd::handles::Descriptor, socket::install::Install},
 };
-use dope_test::{
-    alloc::Tracker,
-    reclaim::Reports,
-    scope::{Driver, Run},
-};
+use dope_test::{alloc::Tracker, reclaim::Reports};
 use std::{cell::Cell, net::UdpSocket, time::Duration};
 use {
     dope_core::{
@@ -39,12 +35,16 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn keeps_next_datagram() {
     type Route = KeyTag<7>;
-    let config = Runtime::quic::<3, 8>()
-        .config()
+    let config = settings::Config::for_profile::<profile::Datagram<3, 8>>()
         .with_domains(settings::Domain::ONE);
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Driver::new(config).run((), Run::new(|_, mut session| {
-        let mut driver = session.driver();
+    ().run(
+config,
+(),
+(),
+&mut reports,
+|_, _, core| {
+        let driver = core.driver();
         let (socket, address) = Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM).expect("datagram socket");
         let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
         let local = peer.local_addr().expect("bound peer address");
@@ -54,17 +54,16 @@ fn keeps_next_datagram() {
         let inputs = [b"123456789".as_slice(), b"12345678", b"last"];
         let mut retained = [None, None, None];
         let receives = usize::from(u16::MAX) + 1 + retained.len();
-        let mut keep = retained.iter_mut();
         let sequence = Cell::new(0);
         let decoded = Cell::new(None);
         let finished = Cell::new(false);
         let cancel = Cell::new(false);
         let events = Cell::new(0);
-        let mut place = session::Completion::new();
-        session.with_app(&mut place, Datagrams {
+
+        session::Session::run(core, Datagrams {
             socket: Descriptor::from(socket), flight, decoded: &decoded, sequence: &sequence,
-            receives, finished: &finished, cancel: &cancel, events: &events,
-        }, |mut app| {
+            receives, finished: &finished, cancel: &cancel, events: &events, }, |app| {
+            let mut keep = retained.iter_mut();
             for (index, input) in (0..=receives).zip(inputs.into_iter().cycle()) {
                 sequence.set(index);
                 let expected = events.get() + 1;
@@ -78,8 +77,7 @@ fn keeps_next_datagram() {
                 if index == receives { assert!(value.is_none()); break; }
                 let valid = match input {
                     b"123456789" => matches!(&value, Some(datagram::Decoded::Truncated(_))),
-                    _ => matches!(&value, Some(datagram::Decoded::Packet { source, payload }) if *source == local && payload.as_ref() == input),
-                };
+                    _ => matches!(&value, Some(datagram::Decoded::Packet { source, payload }) if *source == local && payload.as_ref() == input), };
                 assert!(valid, "unexpected datagram at receive {index}");
                 if index == 1 || index >= receives - 2 { *keep.next().expect("three retained slots") = value; }
                 else { drop(value); }
@@ -88,7 +86,10 @@ fn keeps_next_datagram() {
             assert!(finished.get());
             assert!(matches!(&retained[0], Some(datagram::Decoded::Packet { payload, .. }) if payload.as_ref() == b"12345678"));
         }).expect("datagram owner retirement");
-    }), &mut reports, finish);
+
+},
+|native| native.expect("native retirement"),
+);
     assert!(
         reports.events().expect("valid reclamation").is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -98,12 +99,15 @@ fn keeps_next_datagram() {
 #[test]
 fn retires_routed() {
     type Route = KeyTag<7>;
-    let config = Runtime::quic::<2, 8>().config();
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Driver::new(config).run(
+    ().run(
+        config,
         (),
-        Run::new(|_, mut session| {
-            let mut driver = session.driver();
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
             let (socket, _) = Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
                 .expect("bind receive socket");
             let target = driver
@@ -119,40 +123,42 @@ fn retires_routed() {
             let mut flight = slots
                 .recv_dgram(&mut *driver, &socket, target)
                 .expect("submit receive");
-            session
-                .drive(Flushed)
-                .expect("publish receive before cancellation");
+            {
+                let (_, life, schedule) = core.split();
+                let mut turn = schedule.begin();
+                let _commit = life
+                    .commit(turn.reactor())
+                    .expect("publish receive before cancellation");
+            }
             let canceled = flight
-                .try_cancel(&mut session.driver())
+                .try_cancel(core.driver())
                 .expect("submit exact receive cancellation");
             assert!(matches!(canceled, Cancelled::Submitted | Cancelled::Queued));
             let observed = Cell::new(0);
-            let mut place = session::Completion::new();
-            session
-                .with_app(
-                    &mut place,
-                    Retired {
-                        socket: Descriptor::from(socket),
-                        flight,
-                        observed: &observed,
-                    },
-                    |mut app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &observed,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("routed cancellation");
-                    },
-                )
-                .expect("routed owner retirement");
+
+            session::Session::run(
+                core,
+                Retired {
+                    socket: Descriptor::from(socket),
+                    flight,
+                    observed: &observed,
+                },
+                |app| {
+                    app.drive_on(
+                        Duration::from_secs(1),
+                        Seen {
+                            count: &observed,
+                            expected: 1,
+                            first: None,
+                        },
+                    )
+                    .expect("routed cancellation");
+                },
+            )
+            .expect("routed owner retirement");
             assert_eq!(observed.get(), 1);
-        }),
-        &mut reports,
-        finish,
+        },
+        |native| native.expect("native retirement"),
     );
     let reports = reports.events().expect("valid reclamation");
     assert_eq!(reports.len(), 1);

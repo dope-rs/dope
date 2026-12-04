@@ -286,7 +286,6 @@ name = "dope-test"
 version = "0.76.0"
 dependencies = [
  "dope-core",
- "dope-fiber",
  "dope-runtime",
  "libc",
  "o3",

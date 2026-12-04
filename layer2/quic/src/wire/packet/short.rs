@@ -1,5 +1,10 @@
 use crate::wire::packet::header::widths;
-use o3::{alloc, buffer::write, mem::Rejected};
+use o3::{
+    alloc,
+    buffer::{self, write},
+    mem::Rejected,
+};
+use std::mem::MaybeUninit;
 use write::{Init as _, Sink as _};
 
 use crate::wire::packet::{cid, header, kind, long};
@@ -82,10 +87,6 @@ impl<'wire> Ref<'wire> {
         }
     }
 
-    pub(crate) fn encoded_len(&self) -> usize {
-        1 + self.dcid.len() + usize::from(self.encoding.len())
-    }
-
     pub(crate) fn layout(&self) -> header::Layout<kind::OneRtt> {
         header::Layout::new(self.encoding, 1 + self.dcid.len())
     }
@@ -105,12 +106,12 @@ impl<'wire> Ref<'wire> {
 
 // SAFETY: Ref owns stable header fields and retains its DCID borrow. Its
 // encoded length is exactly the first byte, DCID and bounded packet number.
-unsafe impl o3::buffer::raw::Initializer for Ref<'_> {
+unsafe impl buffer::raw::Initializer for Ref<'_> {
     fn len(&self) -> usize {
-        self.encoded_len()
+        1 + self.dcid.len() + usize::from(self.encoding.len())
     }
 
-    unsafe fn initialize(self, target: &mut [std::mem::MaybeUninit<u8>]) {
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
         let width = self.encoding.len();
         let number = self.encoding.number().get().to_be_bytes();
         let dcid = self.dcid.into_slice();

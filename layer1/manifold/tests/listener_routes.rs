@@ -1,47 +1,50 @@
-use dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
-use dope_core::executor::Build as _;
-use dope_core::{
-    Backend,
-    dope_sys::io::socket::{Socket as _, option::Source as _},
-    executor::session::Session,
+use {
+    common::{
+        manifold::listener::trace::{self, App, Connect as _, One},
+        scenario::case::{Failure, Listener},
+    },
+    dope_core::{
+        Backend,
+        dope_sys::io::{
+            reactor::{complete::flags::Flow, event::Reclaimed},
+            socket::{Socket as _, option::Source as _},
+        },
+        driver::{
+            route::{self, FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
+            settings::{Resource as _, claim::Needs},
+        },
+        executor::{
+            Build as _,
+            session::{self, Session},
+        },
+        io::{event::net::accept, socket::Backlog},
+    },
+    dope_manifold::{
+        app::{
+            creation,
+            env::{Bundle, quota::PerIp},
+            receive::Borrowed,
+        },
+        network::{
+            listener::{self, config, topology::Layout},
+            wire::Identity,
+        },
+        timing::Throughput,
+    },
+    dope_net::tcp::Tcp,
+    dope_runtime::random,
+    dope_test::{
+        fibers,
+        harness::{
+            peer::{Error, Peer},
+            signals::{Gate, Progress as _},
+        },
+        reclaim::Reports,
+    },
+    std::{env::consts, rc::Rc, time::Duration},
 };
-use dope_test::harness::peer::Error;
+
 pub mod common;
-
-use std::{env::consts, rc::Rc, time::Duration};
-
-use common::{
-    manifold::listener::trace::{self, App, Connect as _, One},
-    scenario::case::{Failure, Listener},
-};
-use dope_core::executor::session;
-use dope_core::{
-    driver::{
-        route::{self, FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
-        settings::{Resource as _, claim::Needs},
-    },
-    io::{event::net::accept, socket::Backlog},
-};
-use dope_manifold::network::wire::Identity;
-use dope_manifold::{
-    app::{
-        creation,
-        env::{Bundle, quota::PerIp},
-        receive::Borrowed,
-    },
-    network::listener::{self, config, topology::Layout},
-    timing::Throughput,
-};
-use dope_net::tcp::Tcp;
-use dope_runtime::random;
-use dope_test::{
-    fibers,
-    harness::{
-        peer::Peer,
-        signals::{Gate, Progress as _},
-    },
-    reclaim::Reports,
-};
 
 #[test]
 fn local_slots_reuse() {
@@ -88,7 +91,7 @@ fn local_slots_reuse() {
                         App {
                             trace: first.clone(),
                             gate: accepted[0].clone(),
-                            observe: trace::check,
+                            observe: trace::Event::check,
                         },
                         &watch_a,
                         session.driver(),
@@ -102,7 +105,7 @@ fn local_slots_reuse() {
                 let app = App {
                     trace: second.clone(),
                     gate: accepted[1].clone(),
-                    observe: trace::check,
+                    observe: trace::Event::check,
                 };
                 let watch_b = listener::Watch::new();
                 let prepared =
@@ -238,7 +241,7 @@ fn control_keeps_failure() {
         let app = App {
             trace: Rc::new(trace::Trace::default()),
             gate: Gate::new(),
-            observe: trace::check,
+            observe: trace::Event::check,
         };
         let runtime = Needs::from_tree(&Layout::<KeyTag<0>, Borrowed>::new(config.connections()))
             .expect("listener resources")
@@ -341,7 +344,7 @@ fn burst_recovers() {
         App {
             trace: trace.clone(),
             gate: gate.clone(),
-            observe: trace::check,
+            observe: trace::Event::check,
         },
         Identity,
     );

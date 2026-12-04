@@ -1,5 +1,7 @@
+use crate::conn::output::control::revision;
 use crate::conn::output::journals::{self, pools::Pools, stack};
-use crate::conn::output::{control::revision, delivery};
+use crate::conn::stream::state::transmit::log::NodeTag;
+use o3::depot::arena::slab::key;
 use std::mem::MaybeUninit;
 
 /// # Safety
@@ -8,7 +10,7 @@ use std::mem::MaybeUninit;
 pub(in crate::conn) unsafe fn push_stream(
     pools: &mut Pools,
     packet: &mut journals::Packet,
-    key: delivery::StreamKey,
+    key: key::Handle<NodeTag>,
 ) {
     unsafe { push(&mut pools.streams, &mut packet.carriers.streams, key) };
 }

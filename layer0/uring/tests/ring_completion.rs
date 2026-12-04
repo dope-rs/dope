@@ -4,13 +4,14 @@ use std::{array, time::Duration};
 
 use dope_sys::{
     Errno,
+    engine::register,
     io::{
         Close as _,
         reactor::{
             Full,
             complete::{
-                Decode, Drain as _, Entry as _, Flags as _, Head as _, Inspect as _,
-                Outcome as _, flags, flags::Meta as _,
+                Decode, Drain as _, Entry as _, Flags as _, Head as _, Inspect as _, Outcome as _,
+                flags, flags::Meta as _,
             },
             submit::{self, Control as _, Poll as _, Queue as _, Ready as _},
         },
@@ -40,9 +41,9 @@ fn cancel_all_accepts_count() {
     let mut ring = Backend::try_ring::<2, 4>(false).expect("ring fixture");
     let (reader, _writer) = UnixStream::pair().expect("unix stream pair");
     let poll = Poll::new(
-        dope_sys::engine::register::Source {
+        register::Source {
             fd: reader.as_fd(),
-            interest: dope_sys::engine::register::Interest::Readable,
+            interest: register::Interest::Readable,
         },
         TOKEN,
     );
@@ -83,7 +84,8 @@ fn cancel_all_accepts_count() {
         let rejected = Checked::new(parts, 7)
             .expect("valid cancellation flags")
             .zero()
-            .expect_err("cancellation is not zero success");
+            .err()
+            .expect("cancellation is not zero success");
         let (probe, cause) = rejected.into_parts();
         assert_eq!(probe, 7);
         let expected =

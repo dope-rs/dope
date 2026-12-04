@@ -1,3 +1,4 @@
+use dope_core::driver::settings::Config;
 use std::{cell::Cell, io::Write as _, os::unix::net::UnixStream, time::Duration};
 
 use dope_core::{
@@ -16,7 +17,7 @@ use common::{
         support::Targets as _,
         tuning::{Bind, Notified},
     },
-    rt,
+    rt::profile,
 };
 
 pub mod common;
@@ -26,7 +27,7 @@ fn keeps_unrelated_event() {
     let (source, mut notify) = UnixStream::pair().expect("shutdown wake pair");
     source.set_nonblocking(true).expect("nonblocking source");
     notify.set_nonblocking(true).expect("nonblocking sender");
-    let config = rt::quic::<2, 8>();
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let observed = Cell::new(0);
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Notified {
@@ -81,7 +82,8 @@ fn dropped_tuning_reuses() {
 
     let setting = option::Buffer::try_from(4096_usize).expect("socket buffer size");
     let options = option::Set::new(Some(setting), Some(setting), None, None, None, None, None);
-    let config = rt::quic::<2, 8>().with_files(FileSlots::fixed::<0, 1>());
+    let config =
+        Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     ().run(
         config,

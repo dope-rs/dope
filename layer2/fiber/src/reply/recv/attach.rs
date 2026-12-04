@@ -1,11 +1,12 @@
 //! Reply attachment admission.
 
-use core::{mem, num::NonZero};
-
-use o3::{depot::capacity, mem::credit::fair};
-
-use crate::reply::{LaneIndex, layout, usage};
-
+use crate::reply;
+use crate::reply::layout;
+use crate::reply::usage;
+use core::mem;
+use core::num::NonZero;
+use o3::depot::capacity;
+use o3::mem::credit::fair;
 /// Exact reason a reply owner could not attach to an arena lane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
@@ -21,7 +22,7 @@ pub enum Error {
         capacity: layout::Entries,
     },
     Capacity {
-        lane: LaneIndex,
+        lane: reply::raw::LaneIndex,
         cause: fair::Cause<usize, 2>,
     },
 }

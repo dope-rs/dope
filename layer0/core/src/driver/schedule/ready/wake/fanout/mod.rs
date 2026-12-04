@@ -1,5 +1,4 @@
 pub mod storage;
-pub use storage::Reject as Error;
 
 use std::mem;
 
@@ -40,7 +39,7 @@ impl<'d> Set<'d> {
         &'target self,
         lease: &mut Registration<'target, 'd>,
         wake: &wake::Waker<'d>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), storage::Reject> {
         self.inner.try_keep(&mut lease.inner, *wake.key())
     }
 

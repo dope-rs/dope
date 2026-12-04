@@ -1,5 +1,5 @@
 use dope_sys::io::reactor::event::kind;
-use std::{fs, marker, mem, os::fd};
+use std::{fs, mem, os::fd};
 
 use dope_sys::io::{fd::Fd as _, file, request::Request};
 use file::File as _;
@@ -20,6 +20,7 @@ mod len;
 pub mod metadata;
 pub mod open;
 pub mod path;
+pub mod raw;
 
 pub use dir::Dir;
 pub use len::Len;
@@ -121,12 +122,6 @@ where
     target: route::Operation<'d, Tag, C>,
 }
 
-pub struct OpenRequest<T = File> {
-    path: path::Confined,
-    beneath: <Backend as file::File>::Options,
-    output: marker::PhantomData<fn() -> T>,
-}
-
 impl<'a, 'd, Tag, C> Submission<'a, 'd, Tag, C>
 where
     Tag: route::Tag,
@@ -216,7 +211,7 @@ where
 {
     pub fn metadata(
         fd: fd::BorrowedFd<'a>,
-        output: &'a mut metadata::Output,
+        output: &'a mut <Backend as file::File>::Metadata,
         target: route::Target<'d, Tag>,
     ) -> Self
     where
@@ -271,53 +266,6 @@ where
             Request::unlink(fd::AsFd::as_fd(entry.directory()), entry.name()),
             target.operation::<kind::Sync>(),
         )
-    }
-}
-
-impl OpenRequest {
-    /// Keeps the confined path non-following and close-on-exec for every opening policy.
-    pub fn new(path: path::Confined, options: open::Options) -> Self {
-        let (flags, mode) = options.nofollow().lower();
-        Self {
-            path,
-            beneath: <<Backend as file::File>::Request<'_> as Request>::options(flags, mode),
-            output: marker::PhantomData,
-        }
-    }
-
-    pub fn directory(path: path::Confined) -> OpenRequest<Dir> {
-        let (flags, mode) = open::Options::new(open::Access::Directory)
-            .nofollow()
-            .lower();
-        OpenRequest {
-            path,
-            beneath: <<Backend as file::File>::Request<'_> as Request>::options(flags, mode),
-            output: marker::PhantomData,
-        }
-    }
-}
-
-impl<T> OpenRequest<T> {
-    pub fn submission<'d, Tag>(
-        &self,
-        target: route::Target<'d, Tag>,
-    ) -> Submission<'_, 'd, Tag, kind::Open>
-    where
-        Tag: route::Tag + route::Select<kind::Open>,
-    {
-        let path = self.path.view();
-        Submission::bind(
-            Request::open(
-                fd::AsFd::as_fd(path.directory()),
-                path.name(),
-                &self.beneath,
-            ),
-            target.operation::<kind::Open>(),
-        )
-    }
-
-    pub fn into_path(self) -> path::Confined {
-        self.path
     }
 }
 

@@ -1,10 +1,5 @@
 use dope::{
-    core::driver::{
-        life::{
-            creation::Attempt,
-        },
-        settings,
-    },
+    core::driver::{life::creation::Attempt, settings},
     manifold::timing::Throughput,
     runtime::executor::{self, Build as _},
 };
@@ -25,13 +20,13 @@ fn rejects_foreign_extent() {
     let source = Plan::new(fixture::configure(servers, 1)).expect("source plan");
     let servers = config::Servers::try_new([fixture::SERVER]).expect("fixture servers");
     let target = Plan::new(fixture::configure(servers, 1)).expect("target plan");
-    let generation =
+    let driver =
         ().try_build(&mut create, settings::Config::for_profile::<Throughput>())
             .ok()
             .expect("executor construction");
     let mut teardown = domain::Teardown::default();
     let result = executor::try_enter(
-        generation,
+        driver,
         &mut teardown,
         Extent { source, target },
         Run::new(|_, _| ()),

@@ -1,9 +1,11 @@
 use o3::base::cell::region::Identity;
 
-use std::{net::SocketAddr, pin::Pin, time};
+use std::{convert::Infallible, net::SocketAddr, num::NonZero, pin::Pin, time};
 
-use dope::core::io::datagram::{ReceiveError, Residency};
-use dope::manifold::network::datagram::{RejectCause, send};
+use dope::{
+    core::io::datagram::{ReceiveError, Residency},
+    manifold::network::datagram::{RejectCause, send},
+};
 
 use crate::conn::{id, scope, stream::BoundEvent};
 use crate::runtime::mux;
@@ -35,9 +37,65 @@ impl<'scope> Close<'scope> {
 pub enum Shape {
     Plain,
     Segmented {
-        segment_size: std::num::NonZero<u16>,
-        datagrams: std::num::NonZero<usize>,
+        segment_size: NonZero<u16>,
+        datagrams: NonZero<usize>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    Push,
+    Pull,
+}
+
+pub enum Change<T> {
+    Established(T),
+    EarlyRejected,
+    Closing,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Interest {
+    Transport,
+    Socket,
+    Queued,
+    Flight,
+    Endpoint,
+}
+
+pub enum SocketEvent<'a, I: id::Temporal, const DOMAIN: u8> {
+    Packet(SocketAddr, errors::Receive, usize),
+    Transmit(errors::Transmit<I, DOMAIN>),
+    Receive(id::Domain<I, DOMAIN>, ReceiveError),
+    Rejected(id::Domain<I, DOMAIN>, RejectCause),
+    Accepted(
+        id::Domain<I, DOMAIN>,
+        I::Queued<DOMAIN>,
+        SocketAddr,
+        usize,
+        Shape,
+    ),
+    Transferred(id::Domain<I, DOMAIN>, I::Queued<DOMAIN>, I::Flight<DOMAIN>),
+    Settled(
+        id::Domain<I, DOMAIN>,
+        I::Owner<DOMAIN>,
+        SocketAddr,
+        &'a send::Outcome,
+        &'a [u8],
+        I::Observation,
+    ),
+    Opened(id::Domain<I, DOMAIN>),
+    Finalized(id::Domain<I, DOMAIN>, Option<Residency>),
+}
+
+pub trait Observe<T> {
+    fn observe(self, event: T);
+}
+
+impl<T> Observe<T> for Infallible {
+    fn observe(self, _: T) {
+        match self {}
+    }
 }
 
 #[derive(Debug)]
@@ -50,29 +108,25 @@ pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::D
     type Writable: writable::Interest;
 
     const ESTABLISHED: bool = false;
-    const DEFER_ESTABLISHED: bool = false;
-    const DATAGRAMS: bool = false;
-    const PULL_DATAGRAMS: bool = false;
-    const STREAMS: bool = false;
-    const PULL_STREAMS: bool = false;
+    const DATAGRAMS: Delivery = Delivery::Push;
+    const STREAMS: Delivery = Delivery::Push;
     const EARLY_REJECTED: bool = false;
     const CLOSING: bool = false;
-    const SOCKET: bool = false;
-    const ENDPOINT: bool = false;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
-        connection: scope::Access<'scope, 'd, DOMAIN, B>,
+        conn: scope::Access<'scope, 'd, DOMAIN, B>,
         handle: id::Handle<I, DOMAIN>,
     ) -> Result<Self::Connection, Rejected>;
 
-    fn established<'scope>(
+    fn transition<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut Self::Connection,
         _: scope::Access<'scope, 'd, DOMAIN, B>,
         _: id::Handle<I, DOMAIN>,
-        _: I::Observation,
-    ) {
+        _: Change<I::Observation>,
+    ) -> mux::Disposition {
+        mux::Disposition::Accept
     }
 
     fn datagram<'scope>(
@@ -80,12 +134,13 @@ pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::D
         _: &'scope mut Self::Connection,
         _: scope::Access<'scope, 'd, DOMAIN, B>,
         _: id::Handle<I, DOMAIN>,
-        _: B,
+        data: B,
         _: I::Observation,
     ) {
+        drop(data);
     }
 
-    fn stream<'scope>(
+    fn stream<'scope, const READY: bool>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut Self::Connection,
         _: scope::Access<'scope, 'd, DOMAIN, B>,
@@ -96,75 +151,29 @@ pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::D
         mux::Disposition::Accept
     }
 
-    fn early_stream<'scope>(
-        self: Pin<&'scope mut Self>,
-        application: &'scope mut Self::Connection,
-        connection: scope::Access<'scope, 'd, DOMAIN, B>,
-        handle: id::Handle<I, DOMAIN>,
-        event: BoundEvent<'scope>,
-        at: I::Observation,
-    ) -> mux::Disposition {
-        self.stream(application, connection, handle, event, at)
-    }
-
-    fn early_rejected(self: Pin<&mut Self>, _: &mut Self::Connection, _: id::Handle<I, DOMAIN>) {}
-
-    fn closing<'scope>(
-        self: Pin<&'scope mut Self>,
-        _: &'scope mut Self::Connection,
-        _: scope::Access<'scope, 'd, DOMAIN, B>,
+    fn close(
+        self: Pin<&mut Self>,
+        _: Close<'_>,
+        state: Self::Connection,
         _: id::Handle<I, DOMAIN>,
     ) {
+        drop(state);
     }
 
-    fn close(self: Pin<&mut Self>, _: Close<'_>, _: Self::Connection, _: id::Handle<I, DOMAIN>) {}
-
-    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, _: errors::Receive, _: usize) {}
-
-    fn transmit(self: Pin<&mut Self>, _: errors::Transmit<I, DOMAIN>) {}
-
-    fn receive_error(self: Pin<&mut Self>, _: id::Domain<I, DOMAIN>, _: ReceiveError) {}
-
-    fn rejected(self: Pin<&mut Self>, _: id::Domain<I, DOMAIN>, _: RejectCause) {}
-
-    fn accepted(
+    fn observer(
         self: Pin<&mut Self>,
-        _: id::Domain<I, DOMAIN>,
-        _: I::Queued<DOMAIN>,
-        _: SocketAddr,
-        _: usize,
-        _: Shape,
-    ) {
+        _: Interest,
+    ) -> Option<impl for<'event> Observe<SocketEvent<'event, I, DOMAIN>>> {
+        None::<Infallible>
     }
 
-    fn transferred(
+    fn writable(
         self: Pin<&mut Self>,
-        _: id::Domain<I, DOMAIN>,
-        _: I::Queued<DOMAIN>,
-        _: I::Flight<DOMAIN>,
-    ) {
+    ) -> Option<&mut <Self::Writable as writable::Interest>::State> {
+        None
     }
-
-    fn settled(
-        self: Pin<&mut Self>,
-        _: id::Domain<I, DOMAIN>,
-        _: I::Owner<DOMAIN>,
-        _: SocketAddr,
-        _: &send::Outcome,
-        _: &[u8],
-        _: I::Observation,
-    ) {
-    }
-
-    fn opened(self: Pin<&mut Self>, _: id::Domain<I, DOMAIN>) {}
-
-    fn finalized(self: Pin<&mut Self>, _: id::Domain<I, DOMAIN>, _: Option<Residency>) {}
-
-    fn writable(self: Pin<&mut Self>) {}
 
     fn has_writable(&self) -> bool {
         false
     }
-
-    fn clear(self: Pin<&mut Self>) {}
 }

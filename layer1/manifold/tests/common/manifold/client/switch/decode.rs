@@ -4,7 +4,7 @@ use dope_core::io::transfer;
 use dope_manifold::{
     app::receive,
     client::session::codec::{
-        self, Codec,
+        Codec,
         staging::{Buffered, Limit},
         storage,
     },
@@ -121,7 +121,7 @@ impl Decode {
                 };
                 self.prefix.hit();
                 self.growth.hit();
-                return ControlFlow::Break(codec::more(input, limit).map(|()| true));
+                return ControlFlow::Break(limit.more(input).map(|()| true));
             }
             self.prefix.hit();
             self.growth.hit();

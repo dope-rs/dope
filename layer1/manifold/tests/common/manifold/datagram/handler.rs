@@ -1,52 +1,52 @@
-use dope_core::dope_sys::io::reactor::event::Report;
-use dope_core::io::event::Dispatch;
-use std::{
-    cell::Cell, marker::PhantomData, mem, net::SocketAddr, num::NonZero, ops::ControlFlow, pin::Pin,
-};
-
-use dope_core::{
-    driver::{
-        self,
-        life::{self, finish},
-        route::{self, KeyTag, Tag, kind},
-        schedule::{self, app, clock},
-        settings,
+use {
+    crate::common::manifold::datagram::{
+        Error,
+        budget::{
+            self,
+            capacity::{Capacity, Stage},
+            shutdown,
+        },
+        expected,
+        owners::{Event, FailingSend, Reinstall},
     },
-    executor,
-    io::{
-        datagram::{self, ReceiveError},
-        event::Selected,
+    dope_core::{
+        dope_sys::io::reactor::event::Report,
+        driver::{
+            self,
+            life::{self, finish},
+            route::{self, KeyTag, Tag, kind},
+            schedule::{self, app, clock},
+            settings,
+        },
+        executor,
+        io::{
+            datagram::{self, ReceiveError},
+            event::{Dispatch, Selected},
+        },
+        topology::lending,
     },
-    topology::lending,
-};
-use dope_manifold::{
-    app::creation,
-    network::datagram::{
-        GSO_LIMITS, Prepared, RejectCause,
-        packet::{self, Packet},
-        plan::{Config, Plan},
-        send::{self, Outcome, Payload},
-        socket::{self, Complete as _, Step},
+    dope_manifold::{
+        app::creation,
+        network::datagram::{
+            GSO_LIMITS, Prepared, RejectCause,
+            packet::{self, Packet},
+            plan::{Config, Plan},
+            send::{self, Outcome, Payload},
+            socket::{self, Complete as _, Step},
+        },
     },
-};
-use dope_test::harness::{
-    observe::VecCellExt,
-    signals::{Gate, Progress as _},
-};
-use o3::{
-    buffer::{Residency as _, storage::provided::account},
-    mem::{Rejected, slot},
-};
-
-use crate::common::manifold::datagram::{
-    Error,
-    budget::{
-        self,
-        capacity::{Capacity, Stage},
-        shutdown,
+    dope_test::harness::{
+        observe::VecCellExt,
+        signals::{Gate, Progress as _},
     },
-    expected,
-    owners::{Event, FailingSend, Reinstallation},
+    o3::{
+        buffer::{Residency as _, storage::provided::account},
+        mem::{Rejected, slot},
+    },
+    std::{
+        cell::Cell, marker::PhantomData, mem, net::SocketAddr, num::NonZero, ops::ControlFlow,
+        pin::Pin,
+    },
 };
 
 pub struct Busy {
@@ -69,7 +69,7 @@ pub enum State<'a, 'd> {
     Backlog(budget::Backlog<'a, 'd>),
     Shutdown(shutdown::State),
     Failing(FailingSend<'d>),
-    Reinstallation(Reinstallation<'a, 'd>),
+    Reinstallation(Reinstall<'a, 'd>),
 }
 
 #[pin_project::pin_project]
@@ -312,6 +312,8 @@ impl<'d> State<'_, 'd> {
         received: Result<(SocketAddr, Packet<'turn, 'd>), ReceiveError>,
         socket: Pin<&mut socket::raw::State<'d, KeyTag<0>, Vec<u8>>>,
     ) -> Result<(), Error> {
+        use o3::buffer::raw::Freeze as _;
+
         let (source, packet) = match received {
             Ok(packet) => packet,
             Err(error) => {
@@ -527,7 +529,7 @@ impl<'d> State<'_, 'd> {
                     return Ok(());
                 };
                 let owner = if GSO_LIMITS.is_some() && this.prior.flight.is_some() {
-                    let payload = datagram::Payload::try_gso(
+                    let payload = datagram::raw::Payload::try_gso(
                         payload,
                         NonZero::<u16>::MIN.saturating_add(999),
                     )

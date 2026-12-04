@@ -46,13 +46,13 @@ fn retains_source_and_port() {
         let endpoint = sender.local_addr().expect("endpoint address");
         let peer = receiver.local_addr().expect("peer address");
         let (selected, source) = Backend::source(endpoint, peer).expect("select source");
-        let mut control = Backend::compose(source, None);
+        let control = Backend::compose(source, None);
         let target = addr::Internet::from_std::<Backend>(&peer);
         let input = [msg::Iovec::from_slice(b"source")];
         let mut header = msg::Header::new();
         header.name(target.as_addr());
         header.bind(&input);
-        header.control(Backend::bytes(&mut control));
+        header.control(control.as_ref());
         // SAFETY: input, target and immutable aligned control remain
         // owned at stable addresses until this synchronous send completes.
         unsafe { <Backend as socket::raw::Source>::sendmsg::<Errno>(sender.as_fd(), &header, 0) }

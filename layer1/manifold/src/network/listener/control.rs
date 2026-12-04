@@ -1,8 +1,8 @@
 use std::pin;
 
-use dope_core::driver::route::Identity;
 use crate::network::wire;
 use crate::network::wire::domain;
+use dope_core::driver::route::Identity;
 use o3::depot::capacity;
 
 use crate::{
@@ -53,9 +53,9 @@ where
 
     pub fn close_after(&mut self, id: conn::Id<'d, ID>) {
         let this = self.inner.as_mut().project();
-        if let Some(connection) = this.owner.pool.slab.access().get(id.key().parts()) {
-            connection.close_after();
-            connection.io().wake_target().wake();
+        if let Some(entry) = this.owner.pool.slab.access().get(id.key().parts()) {
+            entry.close_after();
+            entry.io().wake_target().wake();
         }
     }
 
@@ -65,20 +65,19 @@ where
 
     pub fn conn_mut(&mut self, id: conn::Id<'d, ID>) -> Option<&mut A::Conn> {
         let this = self.inner.as_mut().project();
-        let connection = this.owner.pool.slab.access().get(id.key().parts())?;
-        Some(&mut connection.state.conn)
+        let entry = this.owner.pool.slab.access().get(id.key().parts())?;
+        Some(&mut entry.state.conn)
     }
 
     pub fn wake(&mut self, id: conn::Id<'d, ID>) {
         let this = self.inner.as_mut().project();
-        let Some(connection) = this.owner.pool.slab.access().get(id.key().parts()) else {
+        let Some(entry) = this.owner.pool.slab.access().get(id.key().parts()) else {
             return;
         };
-        connection.io().wake_target().wake();
+        entry.io().wake_target().wake();
     }
 
     pub fn close(&self, id: conn::Id<'d, ID>) {
         self.inner.as_ref().get_ref().close(id);
     }
-
 }

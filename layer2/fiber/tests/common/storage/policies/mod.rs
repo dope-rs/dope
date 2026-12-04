@@ -16,14 +16,14 @@ pub(crate) fn poll<'plane, 'turn, 'd, F: Fiber<'d>, T: Copy, Source: 'plane>(
         let mut context = context;
         let admit = context.admitted(permit);
         // SAFETY: Ready discards this same selected task before another poll.
-        let (result, _) = unsafe { context::raw::poll(state.parts_mut().0.value(), admit) };
+        let (result, _) = unsafe { admit.invoke(state.parts_mut().0.value()) };
         let requeue = context.take_requeue();
         (result, requeue)
     };
     let state = state.into_parts().0;
     let target = match &result {
         Poll::Ready(_) => state.discard(),
-        Poll::Pending if requeue => *state.enqueue().target(),
+        Poll::Pending if requeue == context::Requeue::Requested => *state.enqueue().target(),
         Poll::Pending => *state.idle().target(),
     };
     (target, result)

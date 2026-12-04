@@ -57,18 +57,19 @@ impl State {
     }
 
     /// # Safety
-    /// The mapping and parameters must describe one live kernel-created ring
-    /// and outlive this state.
-    pub(crate) unsafe fn new(ring: &ring::ffi::Map, layout: ring::Complete) -> Self {
-        let head = ring.at(layout.head());
-        let tail = ring.at(layout.tail());
+    /// The aligned indices and `axis.entries()` CQEs must belong to one live ring.
+    /// The mapping must outlive this single consumer.
+    pub(crate) unsafe fn new(
+        axis: ring::Axis,
+        [head, tail]: [ptr::NonNull<atomic::AtomicU32>; 2],
+        entries: ptr::NonNull<cq::Entry<()>>,
+    ) -> Self {
         let head_at = unsafe { head.as_ref().load(atomic::Ordering::Relaxed) };
         let tail_at = unsafe { tail.as_ref().load(atomic::Ordering::Acquire) };
-        let axis: ring::Axis = layout.axis();
         Self {
             head,
             tail,
-            entries: ring.at(layout.entries()),
+            entries,
             mask: axis.mask(),
             local_head: head_at,
             available: tail_at.wrapping_sub(head_at),

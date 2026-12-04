@@ -27,7 +27,7 @@ impl Config {
     };
 
     /// Keeps the default reserves so any of these lanes can admit one frame in an empty arena.
-    pub fn for_frame(lanes: lane::LaneCount, frame: transfer::NonZero) -> Self {
+    pub fn for_frame(lanes: lane::Capacity, frame: transfer::NonZero) -> Self {
         let frame = frame.into_nonzero().get();
         let bank = BANK.resident().raw();
         if frame <= bank {
@@ -52,7 +52,6 @@ impl Config {
     }
 
     const fn available(self, reserve: Credit) -> Credit {
-        // A split frame fits the signed transfer bound; shared-only credit has zero reserve.
         Credit::new(
             Entries::new(self.shared.entries().raw() + reserve.entries().raw()),
             Resident::new(self.shared.resident().raw() + reserve.resident().raw()),
@@ -89,11 +88,11 @@ impl Config {
         capacity::Count::new(chunks).nonzero()
     }
 
-    pub fn flights(self, lanes: lane::LaneCount) -> capacity::Count {
+    pub fn flights(self, lanes: lane::Capacity) -> capacity::Count {
         capacity::Count::new(lanes.position().get().min(self.entries().raw()))
     }
 
-    pub fn fits_all(self, lanes: lane::LaneCount, req: Credit) -> bool {
+    pub fn fits_all(self, lanes: lane::Capacity, req: Credit) -> bool {
         let avail = self.available(self.reserved().floor(lanes));
         req.entries() <= avail.entries() && req.resident() <= avail.resident()
     }

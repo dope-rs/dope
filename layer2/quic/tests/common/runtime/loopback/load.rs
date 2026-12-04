@@ -13,7 +13,7 @@ use dope::core::driver::{
 use dope::runtime::shutdown;
 use dope_quic::conn::{id, scope};
 use dope_quic::errors::{self, SendFailure};
-use dope_quic::runtime::mux::{app::Driver, auth, router::Set};
+use dope_quic::runtime::mux::{app::Driver, auth, handler::Observe, router::Set};
 
 use crate::common::runtime::loopback::capture::Capture;
 use crate::common::runtime::loopback::{APPLICATION_PAYLOAD, SATURATED_DATAGRAMS, SERVER_ROUTE};
@@ -96,15 +96,21 @@ impl Load {
         if selected != handle {
             return Err(Failure::Handle);
         }
-        let result = conn.try_datagram(payload).map_err(Failure::Send);
-        conn.idle();
+        let result = conn.packets().try_datagram(payload).map_err(Failure::Send);
+        conn.set_ready(false);
         result
     }
 }
 
-impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
-    fn accepted(&mut self) {
+impl Observe<()> for &mut Load {
+    fn observe(self, (): ()) {
         self.credit = true;
+    }
+}
+
+impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
+    fn admission(&mut self) -> Option<impl Observe<()>> {
+        Some(self)
     }
 
     fn has_work(&self, handler: Pin<&Capture<'d, SERVER_ROUTE>>) -> bool {
@@ -141,9 +147,12 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
             let stale = handle
                 .domain()
                 .handle(handle.position(), handle.generation().wrapping_add(1));
-            match conns.select(stale) {
-                Ok(selected) => {
-                    selected.run(|_, mut conn| conn.idle());
+            match conns.run(stale, |selected| {
+                let (_, mut conn) = selected?;
+                conn.set_ready(false);
+                Ok(())
+            }) {
+                Ok(()) => {
                     self.fairness.stale.set(true);
                     return quota::Admission::Item(receipt.settle(step::Flow::Yield));
                 }
@@ -157,14 +166,14 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
             return quota::Admission::Item(receipt.settle(step::Flow::Batch));
         }
         if self.fairness.ready_stage.get() == 1 {
-            let selected = match conns.select(handle) {
-                Ok(selected) => selected,
-                Err(error) => {
-                    self.fairness.failures.push(Failure::Selection(error));
-                    return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-                }
-            };
-            selected.run(|_, mut conn| conn.ready());
+            if let Err(error) = conns.run(handle, |selected| {
+                let (_, mut conn) = selected?;
+                conn.set_ready(true);
+                Ok(())
+            }) {
+                self.fairness.failures.push(Failure::Selection(error));
+                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+            }
             self.fairness.ready_stage.set(2);
             return quota::Admission::Item(receipt.settle(step::Flow::Batch));
         }
@@ -178,7 +187,7 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
             }
             let Some(()) = conns.next(|chosen, _, mut conn| {
                 if chosen == handle {
-                    conn.ready();
+                    conn.set_ready(true);
                 } else {
                     self.fairness.failures.push(Failure::Handle);
                 }
@@ -197,9 +206,9 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
                 });
                 return quota::Admission::Item(receipt.settle(step::Flow::Yield));
             }
-            let Some(result) = conns.next(|chosen, _, conn| {
-                self.send(conn, chosen, handle, sequence)
-            }) else {
+            let Some(result) =
+                conns.next(|chosen, _, conn| self.send(conn, chosen, handle, sequence))
+            else {
                 self.fairness.failures.push(Failure::MissingReady);
                 return quota::Admission::Item(receipt.settle(step::Flow::Yield));
             };
@@ -212,14 +221,10 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
                 });
                 return quota::Admission::Item(receipt.settle(step::Flow::Yield));
             }
-            let selected = match conns.select(handle) {
-                Ok(selected) => selected,
-                Err(error) => {
-                    self.fairness.failures.push(Failure::Selection(error));
-                    return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-                }
-            };
-            selected.run(|_, conn| self.send(conn, handle, handle, sequence))
+            conns.run(handle, |selected| {
+                let (_, conn) = selected.map_err(Failure::Selection)?;
+                self.send(conn, handle, handle, sequence)
+            })
         };
         match result {
             Ok(()) => {

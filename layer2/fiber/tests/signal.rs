@@ -6,7 +6,7 @@ use dope::core::{
     executor::{
         self,
         session::Session,
-        task::{PollFn, Ready, batch, race::Race},
+        task::{PollFn, Race, Ready, batch},
     },
     platform::signal::Source,
     signal::{self, Signal},
@@ -14,7 +14,7 @@ use dope::core::{
 use dope_test::reclaim::Events;
 
 pub mod common;
-use common::runtime::{Empty, profile::Tasks};
+use common::runtime::profile::Tasks;
 
 fn terminate() {
     // SAFETY: this single-threaded executable owns its SIGTERM receiver.
@@ -37,7 +37,7 @@ fn main() {
                         (),
                         |(), _, scope| {
                             if round == 0 && phase != 0 {
-                                Session::run(scope, Empty, |app| {
+                                Session::run(scope, (), |app| {
                                     terminate();
                                     if phase == 1 {
                                         let _request = app.run(()).expect("ordinary shutdown");
@@ -47,7 +47,7 @@ fn main() {
                                 })
                                 .expect("earlier application");
                             }
-                            Session::run(scope, Empty, |app| {
+                            Session::run(scope, (), |app| {
                                 signal::App::with(app, |mut app, mut signal| {
                                     let root = dope_fiber::fiber!('_ => async move {
                                         if round == 0 && phase == 0 {

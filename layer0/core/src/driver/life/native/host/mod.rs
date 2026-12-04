@@ -48,7 +48,6 @@ use crate::{
             native::{
                 self, Receive,
                 host::poll::{events, files},
-                request,
             },
         },
         receive,
@@ -89,10 +88,10 @@ pub(crate) struct Host<N>(marker::PhantomData<fn() -> N>);
 
 impl<N> admit::Context for Host<N>
 where
-    N: File + Source<request::Context> + admit::Native,
+    N: File + Source<native::Context> + admit::Native,
 {
     type Native = N;
-    type Inputs = request::Context;
+    type Inputs = native::Context;
     type Key = flight::Echo;
     type Failure = Cause;
 }
@@ -120,7 +119,7 @@ where
         + entry::Source
         + complete::Source
         + permit::Source
-        + Source<request::Context>
+        + Source<native::Context>
         + Prepare
         + complete::Observe<fault::Echo<flight::Echo>, handles::PhysicalSlot, Flow>,
 {
@@ -242,7 +241,7 @@ where
         + entry::Source
         + complete::Source
         + permit::Source
-        + Source<request::Context>
+        + Source<native::Context>
         + Prepare
         + complete::Observe<fault::Echo<flight::Echo>, handles::PhysicalSlot, Flow>,
 {

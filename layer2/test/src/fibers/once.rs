@@ -1,9 +1,6 @@
 use std::task::Poll;
 
-use dope_core::executor::task::{
-    Fiber,
-    context::{PollCall, raw},
-};
+use dope_core::executor::task::{Fiber, context::PollCall};
 
 pub(in crate::fibers) struct Once<F> {
     fiber: Option<F>,
@@ -25,7 +22,7 @@ impl<'d, F: Fiber<'d>> Fiber<'d> for Once<F> {
             return Poll::Pending;
         };
         // SAFETY: this call transfers admission once and drops the child below.
-        let (result, _) = unsafe { raw::poll(fiber, admit) };
+        let (result, _) = unsafe { admit.invoke(fiber) };
         slot.set(None);
         Poll::Ready(match result {
             Poll::Ready(output) => Some(output),

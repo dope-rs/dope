@@ -4,7 +4,7 @@ use std::{ops::ControlFlow, pin::Pin};
 
 use dope_core::{
     driver::{
-        life::{self, finish::Finish},
+        life,
         route::{self, kind::Any},
         schedule,
         settings::{self, claim::Needs, errors::Claim},
@@ -39,25 +39,12 @@ unsafe impl<'d, M: executor::raw::App<'d, ParkPlan = ()>> executor::raw::App<'d>
         M::admit(app.project_ref().inner, needs)
     }
 
-    unsafe fn released(app: Pin<&mut Self>) {
-        // SAFETY: the projected owner has the same completed client lifetimes.
-        unsafe { M::released(app.project().inner) };
-    }
-
-    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
-        M::install(app.project().inner, install);
+    fn child(app: Pin<&mut Self>) -> Option<Pin<&mut impl executor::raw::App<'d>>> {
+        Some(app.project().inner)
     }
 
     fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
         M::has_receiver(app.project_ref().inner, route)
-    }
-
-    fn finish(
-        app: Pin<&mut Self>,
-        install: life::Install<'_, 'd>,
-        finish: &mut Finish<'_, 'd, impl Report<Event = Reported>>,
-    ) {
-        M::finish(app.project().inner, install, finish);
     }
 
     unsafe fn park<'app, 'driver, 'turn>(

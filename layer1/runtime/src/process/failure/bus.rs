@@ -1,6 +1,5 @@
 use std::mem;
 
-pub use dope_core::dope_sys::io::socket::record::Error as Create;
 use dope_core::platform::affinity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

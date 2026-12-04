@@ -1,39 +1,39 @@
-use dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
-use dope_core::executor::{Build as _, session::Session};
+use {
+    common::{
+        manifold::listener::{
+            Cancel, CancelAt, Exhaustion, Trace,
+            probes::{Allocation, Opening, Runtime, Wire},
+            trace::{self, Active, App, Connect, One, Turns},
+        },
+        scenario::case::Listener,
+    },
+    dope_core::{
+        dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
+        driver::route::{FrameworkTag, KeyTag, Tag, kind},
+        executor::{Build as _, session::Session},
+        io::socket::option,
+    },
+    dope_manifold::{
+        app::env::{Bundle, quota::PerIp},
+        network::{listener, wire::Identity},
+        timing::Throughput,
+    },
+    dope_net::tcp::{StreamConfig, Tcp},
+    dope_runtime::random,
+    dope_test::{
+        fibers,
+        harness::{
+            observe,
+            peer::Peer,
+            signals::{Gate, Progress as _},
+        },
+        reclaim::Reports,
+    },
+    o3::{alloc::Error, depot::capacity::Count},
+    std::{cell::Cell, env::consts, rc::Rc, time::Duration},
+};
+
 pub mod common;
-
-use std::{cell::Cell, env::consts, rc::Rc, time::Duration};
-
-use common::{
-    manifold::listener::{
-        Cancel, CancelAt, Exhaustion, Trace,
-        probes::{Allocation, Opening, Runtime, Wire},
-        trace::{self, Active, App, Connect, One, Turns},
-    },
-    scenario::case::Listener,
-};
-use dope_core::{
-    driver::route::{FrameworkTag, KeyTag, Tag, kind},
-    io::socket::option,
-};
-use dope_manifold::network::wire::Identity;
-use dope_manifold::{
-    app::env::{Bundle, quota::PerIp},
-    network::listener,
-    timing::Throughput,
-};
-use dope_net::tcp::{StreamConfig, Tcp};
-use dope_runtime::random;
-use dope_test::{
-    fibers,
-    harness::{
-        observe,
-        peer::Peer,
-        signals::{Gate, Progress as _},
-    },
-    reclaim::Reports,
-};
-use o3::{alloc::Error, depot::capacity::Count};
 
 fn observe(event: trace::Event<'_, '_, KeyTag<0>>) {
     match event {
@@ -204,7 +204,7 @@ fn shutdown_cancels_tuning() {
 
 #[test]
 fn recovers_exhaustion() {
-    use common::manifold::root::until_hits;
+    use common::manifold::root::Until;
     use dope_core::driver::{
         route::table::conn::Capacity,
         settings::{Resource as _, claim::Needs},
@@ -266,25 +266,37 @@ fn recovers_exhaustion() {
                 Duration::from_secs(2),
                 |host| {
                     let mut peers = vec![Peer::at(addr).try_connect().expect("retained peer")];
-                    host.drive_on((start, Duration::from_secs(1)), until_hits(&retained, 1))
-                        .expect("retain accepted slot");
+                    host.drive_on(
+                        (start, Duration::from_secs(1)),
+                        Until(|| retained.hits() >= 1),
+                    )
+                    .expect("retain accepted slot");
                     peers.push(Peer::at(addr).try_connect().expect("waiting peer"));
-                    host.drive_on((start, Duration::from_secs(1)), until_hits(&failures, 1))
-                        .expect("native resource failure");
+                    host.drive_on(
+                        (start, Duration::from_secs(1)),
+                        Until(|| failures.hits() >= 1),
+                    )
+                    .expect("native resource failure");
                     assert_eq!(accepted.hits(), 0);
                     assert_eq!(failures.hits(), 1);
                     peers.push(Peer::at(addr).try_connect().expect("retry peer"));
                     let before = start
                         .try_add(Duration::from_millis(9))
                         .expect("before retry");
-                    host.drive_on((before, Duration::from_secs(1)), until_hits(&failures, 1))
-                        .expect("cooldown fixed point");
+                    host.drive_on(
+                        (before, Duration::from_secs(1)),
+                        Until(|| failures.hits() >= 1),
+                    )
+                    .expect("cooldown fixed point");
                     assert_eq!(failures.hits(), 1, "no accept retry before deadline");
                     let due = start
                         .try_add(Duration::from_millis(10))
                         .expect("retry deadline");
-                    host.drive_on((due, Duration::from_secs(1)), until_hits(&failures, 2))
-                        .expect("bounded resource retry");
+                    host.drive_on(
+                        (due, Duration::from_secs(1)),
+                        Until(|| failures.hits() >= 2),
+                    )
+                    .expect("bounded resource retry");
                     assert_eq!(failures.hits(), 2);
                     {
                         let slot = match &host.inspect().get_ref().at {
@@ -299,8 +311,11 @@ fn recovers_exhaustion() {
                     let due = start
                         .try_add(Duration::from_millis(20))
                         .expect("recovery deadline");
-                    host.drive_on((due, Duration::from_secs(1)), until_hits(&accepted, 1))
-                        .expect("same listener recovers");
+                    host.drive_on(
+                        (due, Duration::from_secs(1)),
+                        Until(|| accepted.hits() >= 1),
+                    )
+                    .expect("same listener recovers");
                     assert_eq!(failures.hits(), 2);
                     assert_eq!(accepted.hits(), 1);
                 },

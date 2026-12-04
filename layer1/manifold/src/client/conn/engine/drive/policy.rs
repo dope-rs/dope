@@ -1,12 +1,11 @@
+use crate::client::conn::engine::ops::close::gate;
 use crate::{
     app::{env, receive},
     client::{
-        self,
-        app::{self, resume},
-        attempt,
+        app, attempt,
         close::{Directive, LocalOrigin, Reason},
         conn::{
-            self, ClosePhase, claim, closing,
+            self, ClosePhase, claim,
             engine::{
                 self, liveness,
                 ops::{close, fail},
@@ -16,11 +15,7 @@ use crate::{
         side::mode::Mode,
     },
     network::{
-        conn::{
-            egress::{self, flight::Lease, reserve::demand},
-            event,
-            pool::pending,
-        },
+        conn::{event, pool::pending},
         wire::{self, terminal},
     },
     service::bindings::failures::{self, end},
@@ -41,15 +36,7 @@ pub(in crate::client::conn::engine) fn finish<'a, 'w, 'd: 'w, ID, N, S, E, X, F>
     recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
     done: Result<receive::Outcome, event::Disposition>,
     flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut egress::Storage<
-        'd,
-        ID,
-        N::Send,
-        (),
-        { client::IOV_CAP },
-        demand::Fallible,
-        Option<Lease<'d, { client::IOV_CAP }>>,
-    >,
+    egress: &mut engine::Egress<'d, ID, N::Send>,
     runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
@@ -60,7 +47,6 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
     N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -90,7 +76,7 @@ where
                 Err(Disposition::Control(ControlRecv::Failed(error))) => {
                     let (_, queue) = egress.lanes.bind_mut(key);
                     let link = &mut **resident.get_mut();
-                    let packed = closing::Closing::apply(
+                    let packed = conn::Closing::apply(
                         link.state.closing.state.get_mut(),
                         Directive::reconnect(Reason::Transport),
                     );
@@ -118,7 +104,7 @@ where
                         }
                         None => claim::Urgency::Deferred,
                     };
-                    if retiring && packed.restore() {
+                    if retiring && packed.restore().is_ready() {
                         ready.wake();
                     }
                     if matches!(urgency, claim::Urgency::Immediate) {
@@ -128,7 +114,7 @@ where
                 }
                 Err(Disposition::Control(ControlRecv::Credit(cause))) => {
                     let rule = Directive::from_receive(event::ParkError::Credit(*cause));
-                    closing::Closing::apply(resident.get_mut().state.closing.state.get_mut(), rule);
+                    conn::Closing::apply(resident.get_mut().state.closing.state.get_mut(), rule);
                     break 'reason rule.reason();
                 }
                 Ok(Outcome::Continue | Outcome::CloseAfter) => {}
@@ -162,7 +148,7 @@ where
                             error => error,
                         };
                         let rule = Directive::from_receive(error);
-                        closing::Closing::apply(link.state.closing.state.get_mut(), rule);
+                        conn::Closing::apply(link.state.closing.state.get_mut(), rule);
                         break 'reason rule.reason();
                     }
                     _ => {}
@@ -192,7 +178,7 @@ where
                     } else {
                         claim::Urgency::Deferred
                     };
-                    if retiring && packed.restore() {
+                    if retiring && packed.restore().is_ready() {
                         ready.wake();
                     }
                     if matches!(urgency, claim::Urgency::Immediate) {
@@ -207,7 +193,7 @@ where
                 Receive::Pending => {
                     if matches!(done, Ok(Outcome::Continue | Outcome::CloseAfter))
                         && let Some(reason) =
-                            close::ready(&state.app, &**resident.get(), driver.context())
+                            gate::ready(&state.app, &**resident.get(), driver.context())
                     {
                         break 'reason reason;
                     }
@@ -227,7 +213,7 @@ where
                             if control.io().is_discarded() || control.terminal.is_done() {
                                 break 'reason Reason::Transport;
                             }
-                            break 'idle receive::End::Read;
+                            break 'idle terminal::End::Read;
                         }
                         Err(Disposition::Control(ControlRecv::Cancelled)) => {
                             break 'reason Reason::Local(LocalOrigin::OperationCancelled);
@@ -248,8 +234,7 @@ where
                             | Disposition::Stale(_),
                         ) => return ControlFlow::Break(()),
                     }
-                    let Some(reason) =
-                        close::ready(&state.app, &**resident.get(), driver.context())
+                    let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context())
                     else {
                         return ControlFlow::Break(());
                     };
@@ -260,11 +245,11 @@ where
                 break 'reason Reason::Transport;
             }
             let link = &mut **resident.get_mut();
-            let packed = closing::Closing::apply(
+            let packed = conn::Closing::apply(
                 link.state.closing.state.get_mut(),
                 Directive::reconnect(Reason::Remote),
             );
-            let reason = packed.effective().reason();
+            let reason = packed.rule.reason();
             link.control.close_after();
             if matches!(packed.phase, ClosePhase::Finalized | ClosePhase::Claimed) {
                 break 'reason reason;
@@ -275,34 +260,34 @@ where
                         .app
                         .eof(id, &mut active.conn.conn_state, &link.state.closing, end)
                 }
-                None => false,
+                None => ControlFlow::Break(()),
             };
-            if matches!(link.state.closing.take_urgency(), claim::Urgency::Immediate) {
-                link.control.discard();
+            if matches!(
+                gate::take_urgency(&mut link.control, &mut link.state.closing),
+                claim::Urgency::Immediate
+            ) {
                 break 'reason reason;
             }
-            if !keep {
+            if keep.is_break() {
                 break 'reason reason;
             }
         }
         let queued = recv.storage.has_queued();
         let (lane, queue) = egress.lanes.bind_mut(key);
-        <N::Requests as send::Policy<'w, 'd, E::Wire, ID, N>>::submit::<false, false, S, E, X>(
-            &mut state.app,
-            &mut state.controller,
-            &mut **resident.get_mut(),
+        send::submit(
+            state,
+            resident.get_mut(),
             pending.bound(key),
-            queue,
             lane,
+            queue,
             &egress.flights,
             flights,
-            &mut state.liveness,
             target,
             queued,
             turn,
             driver.context(),
         );
-        let Some(reason) = close::ready(&state.app, &**resident.get(), driver.context()) else {
+        let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) else {
             if flow.is_continue() && resident.get().control.terminal.has_send() {
                 pending.bound(key).wake();
             }

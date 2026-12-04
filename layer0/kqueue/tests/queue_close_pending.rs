@@ -58,8 +58,8 @@ fn close_clears_edits() {
         .expect("replacement read")
         .arm(libc::EV_ADD | libc::EV_DISPATCH, key);
     peer.write_all(b"x").expect("replacement peer write");
-    let source = quota::Ledger::new(1);
-    let mut budget = quota::Lease::reserve_all(&source);
+    let source = quota::Ledger::<()>::new(1);
+    let mut budget = quota::Lease::<()>::reserve_all(&source);
     let mut storage = Poll::storage();
     let mut events = poll
         .wait(

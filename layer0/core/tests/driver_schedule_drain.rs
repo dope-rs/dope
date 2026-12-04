@@ -1,3 +1,5 @@
+use dope_core::driver::settings;
+use dope_core::executor::Build as _;
 use std::pin;
 
 use dope_core::driver::schedule::{
@@ -11,7 +13,7 @@ use dope_core::driver::schedule::{
 use crate::common::{
     contract::reclaim::Reported,
     driver::{Scoped as _, support::Targets as _, task::Index},
-    rt::{Runtime, finish},
+    rt::profile,
 };
 
 pub mod common;
@@ -19,9 +21,13 @@ pub mod common;
 #[test]
 fn drain_carries_admission() {
     let mut reported = Reported(false);
-    Runtime::quic::<2, 8>().with_scope(
-        |scope| {
-            let driver = scope.context().driver_ref();
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
+        (),
+        (),
+        &mut reported,
+        |_, _, core| {
+            let driver = core.driver().driver_ref();
             let slot = driver
                 .ready()
                 .make_slot(driver.target())
@@ -36,7 +42,7 @@ fn drain_carries_admission() {
                 )
             };
             binding.poll().1.wake();
-            scope.run_turn(|_, turn| {
+            core.run_turn(|_, turn| {
                 let work = turn.turn().app();
                 let mut drain = ready.drain().expect("ready drain");
                 let _permit = match drain.next(work) {
@@ -54,7 +60,7 @@ fn drain_carries_admission() {
                 assert!(matches!(drain.next(work), app::Next::Exhausted(_)));
                 assert!(drain.peek().is_some());
             });
-            scope.run_turn(|_, turn| {
+            core.run_turn(|_, turn| {
                 let mut drain = ready.drain().expect("retained candidate");
                 let _permit = match drain.next(turn.turn().app()) {
                     app::Next::Item(_, permit) => Some(permit),
@@ -63,8 +69,7 @@ fn drain_carries_admission() {
                 .expect("retained admission");
             });
         },
-        &mut reported,
-        finish,
+        |native| native.expect("native retirement"),
     );
     assert!(!reported.0);
 }

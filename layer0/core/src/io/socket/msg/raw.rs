@@ -24,8 +24,7 @@ impl Iovec for &[u8] {
 pub trait Vectored<'a, const N: usize = { super::MAX_IOVECS }> {
     /// Constructs a retained descriptor graph.
     /// # Safety
-    /// The counted prefix is initialized and stays fixed, count fits `N` and
-    /// `MAX_IOVECS`, and `bytes` is the exact sum.
+    /// The initialized prefix stays fixed, fits `N`/`MAX_IOVECS`, and sums to `bytes`.
     unsafe fn retain(self) -> super::Vectored<'a, N>;
 }
 
@@ -57,19 +56,6 @@ impl<'a, const N: usize> Vectored<'a, N>
         // SAFETY: the caller retains this exact initialized prefix through completion.
         let iovecs = unsafe { count.prefix(iovecs).assume_init_ref() };
         super::Vectored::from_parts(header, iovecs, bytes)
-    }
-}
-
-impl<'a, const N: usize> super::Vectored<'a, N> {
-    /// Projects a sole descriptor with its admitted byte bound.
-    pub fn contiguous(&self) -> Option<transfer::View<'a>> {
-        let [iovec] = self.iovs else {
-            return None;
-        };
-        // SAFETY: the graph retains the sole descriptor's admitted bytes for 'a.
-        let bytes =
-            unsafe { buffer::bytes::bounded::raw::Input::new(socket::raw::Iovec::as_slice(iovec)) };
-        Some(transfer::View::from_prefix(bytes.into_prefix()))
     }
 }
 

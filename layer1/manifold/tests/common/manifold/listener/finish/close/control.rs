@@ -1,27 +1,31 @@
-use o3::buffer::storage;
-use dope_manifold::network::conn::egress::exec::Fallible;
-use std::{convert, mem, pin::Pin, rc::Rc};
-
-use dope_core::{
-    driver::{self, route::Identity, schedule::clock},
-    driver::Seed,
-};
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::mode;
-use dope_manifold::network::wire::send::reclaim;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
-use dope_manifold::{
-    app::receive::{Borrowed, Outcome},
-    network::listener::{
-        conn,
-        handler::{Application, failures},
+use std::net::IpAddr;
+use {
+    crate::common::{Buffer, contract::Pair},
+    dope_core::{
+        driver::{self, Seed, route::Identity, schedule::clock},
+        io::transfer,
     },
+    dope_manifold::{
+        app::receive::{Borrowed, Outcome},
+        network::{
+            conn::egress::exec::Fallible,
+            listener::{
+                conn,
+                handler::{Application, events, failures},
+            },
+            wire::{
+                self, failure, open,
+                receive::{self, mode, publish},
+                send::{self, progress, reclaim},
+                terminal,
+            },
+        },
+    },
+    dope_test::harness::{observe::Trace, signals::Gate},
+    o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _},
+    std::{convert, mem, pin::Pin, rc::Rc, task::Poll},
+    wire::receive::{eof, reserve},
 };
-use dope_test::harness::{observe::Trace, signals::Gate};
-use o3::buffer::{bytes::TryRetain, resident, write::Sink as _};
-use wire::receive::{eof, reserve};
-
-use crate::common::{Buffer, contract::batch::Pair, manifold::listener::finish::close::buffer};
 
 pub const OUTPUT: &[u8] = b"<<CONTROL>>";
 
@@ -32,7 +36,7 @@ pub struct Control {
 impl Control {
     fn flush(&mut self, store: &mut Buffer<64>) {
         if let Pending::Output = mem::take(&mut self.pending) {
-            store.bytes.write_slice(OUTPUT).expect("wire control bytes");
+            assert!(store.bytes.write_slice(OUTPUT).is_ok());
         }
     }
 }
@@ -65,10 +69,10 @@ impl receive::Policy<Control> for Recv {
     type Reserve = reserve::Borrowed;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
-    type Publication = receive::publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Control>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Control>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
     ) -> Self::Batch<'input>
@@ -77,7 +81,6 @@ impl receive::Policy<Control> for Recv {
         'd: 'w,
         'w: 'a + 'input,
     {
-        let wire = txn.into_wire();
         wire.pending = Pending::Output;
         let bytes = &*bytes;
         let (left, right) = bytes.split_at(bytes.len() / 2);
@@ -86,7 +89,7 @@ impl receive::Policy<Control> for Recv {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Control>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Control>>::Transaction<'a, 'w, 'd, ID>,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -95,7 +98,6 @@ impl receive::Policy<Control> for Recv {
         'd: 'w,
         'w: 'a,
     {
-        let wire = txn.into_wire();
         wire.pending = Pending::Output;
         {
             drop(end);
@@ -143,19 +145,19 @@ impl wire::Spec for Control {
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         _: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        input: &mut send::progress::Input<'input, I>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+        input: &mut progress::Input<'input, I>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
-        buffer::prepare(store, input);
-        std::task::Poll::Ready(Ok(()))
+        store.prepare(input);
+        Poll::Ready(Ok(()))
     }
 
     fn after_send<'w, ID: Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
@@ -167,37 +169,37 @@ impl wire::Spec for Control {
     fn settle_send<'w, ID: Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
         _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (std::task::Poll<()>, send::Availability)
+    ) -> (Poll<()>, send::Availability)
     where
         Self: 'w,
     {
         send::Consume::consume_max(store, sent);
-        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+        (Poll::Ready(()), send::Availability::Unchanged)
     }
 
     fn flush_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
         wire.flush(store);
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 
     fn drain_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
         _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> std::task::Poll<()>
+    ) -> Poll<()>
     where
         Self: 'w,
     {
         wire.flush(store);
-        std::task::Poll::Ready(())
+        Poll::Ready(())
     }
 }
 
@@ -217,24 +219,20 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Build = convert::Infallible;
     type Wire = Control;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Borrowed;
     const NOTIFY: bool = true;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(State::Fresh)
-    }
-
-    fn close(self: Pin<&mut Self>, state: &mut State<'d>, _: conn::Id<'d, ID>) {
-        let this = self.get_mut();
-        assert!(matches!(state, State::Seen(_)));
-        this.close.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -253,14 +251,40 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
         }
         Outcome::Continue
     }
+}
 
-    fn send(
+impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App {
+    fn wake(
         self: Pin<&mut Self>,
         state: &mut State<'d>,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Control, storage::Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Control,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         driver: &mut driver::Local<'d>,
+        reason: events::Wake,
     ) {
-        assert!(matches!(state, State::Seen(input) if *input <= driver.driver_ref().clock().now()));
-        conn.close_after();
+        if let events::Wake::Sent = reason {
+            assert!(
+                matches!(state, State::Seen(input) if *input <= driver.driver_ref().clock().now())
+            );
+            conn.close_after();
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App {
+    fn closing(self: Pin<&mut Self>, state: &mut State<'d>, end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            let this = self.get_mut();
+            assert!(matches!(state, State::Seen(_)));
+            this.close.hit();
+        }
     }
 }

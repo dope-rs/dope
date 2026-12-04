@@ -3,7 +3,7 @@ use std::{iter, mem, net::SocketAddr, os::fd::OwnedFd, thread::sleep, time::Dura
 use dope::core::platform::thread;
 use dope_test::harness::peer::{self, Stream, TcpAcceptor, udp};
 
-use crate::common::{cookies::Client, lookup::failure::Server};
+use crate::common::{cookies::Client, lookup::failure::Server, socket};
 
 const A: u16 = 1;
 const CNAME: u16 = 5;
@@ -253,7 +253,7 @@ pub struct Peer<'a> {
 
 impl<'a> Peer<'a> {
     pub fn new(mode: Mode<'a>, rounds: usize) -> Result<Self, peer::Error> {
-        let (addr, listen, udp) = crate::common::socket::bind()?;
+        let (addr, listen, udp) = socket::bind()?;
         Ok(Self {
             addr,
             listen,

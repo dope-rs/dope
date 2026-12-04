@@ -24,12 +24,14 @@ type Setup = create::Error<
     <Ring as create::Create>::Cleanup,
 >;
 
-pub fn try_ring() -> Result<Ring, Setup> {
-    try_create::<Token, 2, 4>(false)
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Host;
+
+impl Host {
+    pub fn try_ring() -> Result<Ring, Setup> {
+        try_create::<Token, 2, 4>(false)
+    }
+}
 
 #[derive(Debug)]
 pub struct Echo(pub u64);

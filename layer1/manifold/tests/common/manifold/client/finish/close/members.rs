@@ -1,41 +1,45 @@
-use std::{
-    cell::Cell, convert::Infallible, net::SocketAddr, num::NonZero, pin::Pin, rc::Rc, task::Poll,
-};
-
-use dope_core::{
-    control,
-    driver::{route::KeyTag, schedule::clock},
-    executor::root,
-    io::socket::{self, option, option::Set},
-};
-use dope_manifold::{
-    app::env::Bundle,
-    client::conn::engine::Machine,
-    network::wire::Identity,
-    service::{
-        self, Endpoint, Revision, Snapshot, discover,
-        discover::{Action, Reason},
-        observe, sync,
-    },
-    timing::Balanced,
-};
-use dope_net::Transport;
-use dope_net::tcp::Tcp;
-use dope_test::harness::{
-    observe::{Error, Trace},
-    signals::{Gate, Progress as _},
-};
-use o3::base::cell::region;
-
-use crate::common::{
-    contract::codec,
-    manifold::client::{
-        Error::Finish,
-        finish::{
-            Error::Membership,
-            close::observe::{Events, Session},
+use dope_manifold::service::sync::State as _;
+use {
+    crate::common::{
+        contract::codec,
+        manifold::client::{
+            Error::Finish,
+            finish::{
+                Error::Membership,
+                close::observe::{Events, Session},
+            },
+            side::Limited,
         },
-        side::Limited,
+    },
+    dope_core::{
+        control,
+        driver::{route::KeyTag, schedule::clock},
+        executor::root,
+        io::socket::{
+            self,
+            option::{self, Set},
+        },
+    },
+    dope_manifold::{
+        app::env::Bundle,
+        client::conn::engine::Machine,
+        network::wire::Identity,
+        service::{
+            self, Endpoint, Revision, Snapshot,
+            discover::{self, Action, Reason},
+            observe, sync,
+        },
+        timing::Balanced,
+    },
+    dope_net::{Transport, tcp::Tcp},
+    dope_test::harness::{
+        observe::{Error, Trace},
+        signals::{Gate, Progress as _},
+    },
+    o3::base::cell::region,
+    std::{
+        cell::Cell, convert::Infallible, net::SocketAddr, num::NonZero, pin::Pin, rc::Rc,
+        task::Poll,
     },
 };
 
@@ -149,7 +153,7 @@ pub enum Failure {
 pub struct Check<'step, 'd: 'step, R: sync::Policy>(Pin<&'step mut Limited<Connection<'d, R>>>);
 
 // SAFETY: the view keeps installed storage private and only checks admission.
-unsafe impl<'d, R: sync::Policy> control::Control<'d> for Limited<Connection<'d, R>> {
+unsafe impl<'d, R: sync::Policy> control::raw::Project<'d> for Limited<Connection<'d, R>> {
     type View<'step>
         = Check<'step, 'd, R>
     where
@@ -194,8 +198,8 @@ impl<R: sync::Policy> Check<'_, '_, R> {
                     return Ok(());
                 }
             }
-            1 if R::AUTHORITATIVE => {}
-            2 if !R::AUTHORITATIVE => {
+            1 if <R::State>::AUTHORITATIVE => {}
+            2 if !<R::State>::AUTHORITATIVE => {
                 let held = {
                     let session = self.0.as_ref().project_ref().inner.get_ref().session();
                     let observed = Events::snapshot(&session.events);

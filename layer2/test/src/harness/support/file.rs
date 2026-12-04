@@ -124,7 +124,7 @@ fn remove(parent: Option<BorrowedFd<'_>>, name: &std::ffi::CStr) -> Result<(), E
             Err(error) => return Err(error),
         }
     }
-    match Backend::remove_dir_at(parent, name) {
+    match Backend::rmdir_at(parent, name) {
         Ok(()) | Err(Errno::NOT_FOUND) => Ok(()),
         Err(error) => Err(Error::Syscall(error)),
     }

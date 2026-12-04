@@ -2,22 +2,23 @@ use dope::core::driver::{receive::credit, route};
 use std::{cell, convert, marker, num, sync::Arc};
 
 use dope::manifold::network::wire;
-use dope::net;
 use o3::{base::marker::ThreadBound, buffer::pool, depot::capacity, mem::quota};
-use wire::{domain, open};
+use wire::{domain, open, receive::reserve::Resource};
 
 use crate::error;
 use crate::state::buffers;
 use crate::tls::receive::waiters;
-use crate::tls::{self, client, roles};
-use rustls::pki_types::ServerName;
+use crate::tls::{self, client, output, roles};
 
 pub mod layout;
 
 /// Worker-owned connection admission and reusable transport buffers.
-pub struct Sessions<R: roles::Protocol = roles::Server, ID: route::Identity = route::KeyTag<0>> {
-    capacity: capacity::Count,
-    buffers: cell::OnceCell<Pools>,
+pub struct Sessions<
+    R: roles::Protocol = rustls::ServerConnection,
+    ID: route::Identity = route::KeyTag<0>,
+> {
+    pub(super) capacity: capacity::Count,
+    pub(super) buffers: cell::OnceCell<Pools>,
     role: marker::PhantomData<fn() -> (R, ID)>,
     _bound: ThreadBound,
 }
@@ -38,83 +39,23 @@ impl<R: roles::Protocol, ID: route::Identity> Sessions<R, ID> {
     }
 }
 
-impl<R: roles::Protocol> domain::Allocate<tls::Tls<R>> for tls::Tls<R> {
-    fn try_storage<ID: route::Identity>(
-        cap: route::table::conn::Capacity,
-    ) -> Result<Sessions<R, ID>, net::Resource> {
-        Ok(Sessions::from_count(cap.entries()))
-    }
-}
-
-impl<R: roles::Protocol> domain::Bootstrap<tls::Tls<R>> for tls::Tls<R> {
-    fn try_runtime<'w, 'd, ID: route::Identity + 'w>(
-        limits: domain::Limits,
-        bound: Bound<'w, R, ID>,
-    ) -> Result<Runtime<'w, 'd, R, ID>, net::Resource>
-    where
-        tls::Tls<R>: 'w,
-        'd: 'w,
-    {
-        let layout = bound.plan.layout(limits)?;
-        let Bound {
-            role,
-            storage: store,
-            ..
-        } = bound;
-        if store.buffers.get().is_some() {
-            return Err(net::Resource::Binding(net::BindingError::AlreadyBound));
-        }
-        let init = Pools {
-            sessions: quota::Ledger::new(store.capacity.get()),
-            recv: match layout.growing {
-                Some(warm) => buffers::Receive::Growing(
-                    pool::Growing::try_warm(layout.recv, warm).map_err(net::Resource::Pool)?,
-                ),
-                None => buffers::Receive::Fixed(
-                    pool::Pool::try_from(layout.recv).map_err(net::Resource::Exhausted)?,
-                ),
-            },
-            send: pool::Pool::try_from(layout.send).map_err(net::Resource::Exhausted)?,
-        };
-        // Reverse binding order drops rejected pools before the completed state.
-        let (waiters, init) = (
-            waiters::Queue::try_new(limits.connections()).map_err(net::Resource::Queue)?,
-            init,
-        );
-        if store.buffers.get().is_some() {
-            return Err(net::Resource::Binding(net::BindingError::AlreadyBound));
-        }
-        let pools = store.buffers.get_or_init(|| init);
-        Ok(Runtime {
-            pending: None,
-            buffers: pools,
-            waiters,
-            role,
-        })
-    }
-}
-
-pub struct Bound<'d, R: roles::Protocol = roles::Server, ID: route::Identity = route::KeyTag<0>> {
+pub struct Bound<
+    'd,
+    R: roles::Protocol = rustls::ServerConnection,
+    ID: route::Identity = route::KeyTag<0>,
+> {
     pub(super) plan: layout::Plan,
     pub(super) role: R::Config,
     pub(super) storage: &'d Sessions<R, ID>,
 }
 
-pub struct Config<R: roles::Protocol = roles::Server> {
+pub struct Config<R: roles::Protocol = rustls::ServerConnection> {
     pub(super) role: R::Config,
     plan: layout::Plan,
     _bound: ThreadBound,
 }
 
 impl<R: roles::Protocol> Config<R> {
-    pub(super) fn from_role(role: R::Config) -> Self {
-        Self {
-            role,
-            plan: layout::Plan::new(),
-            _bound: ThreadBound::NEW,
-        }
-    }
-
     #[doc(hidden)]
     pub fn bind<'d, ID: route::Identity>(self, store: &'d Sessions<R, ID>) -> Bound<'d, R, ID> {
         let Self { role, plan, .. } = self;
@@ -164,27 +105,28 @@ impl<R: roles::Protocol, ID: route::Identity> domain::Plan<tls::Tls<R>, ID> for 
     }
 }
 
-impl From<client::Plan> for Config<roles::Client> {
-    fn from(plan: client::Plan) -> Self {
-        Self::from_role(plan)
+impl<T: Into<client::Plan>> From<T> for Config<rustls::ClientConnection> {
+    fn from(target: T) -> Self {
+        Self {
+            role: target.into(),
+            plan: layout::Plan::new(),
+            _bound: ThreadBound::NEW,
+        }
     }
 }
 
-impl Config<roles::Client> {
-    pub fn client(config: Arc<rustls::ClientConfig>, name: ServerName<'static>) -> Self {
-        Self::from_role(client::Plan::new(config, name))
-    }
-}
-
-impl From<Arc<rustls::ServerConfig>> for Config<roles::Server> {
-    /// Uses the native server policy with 0-RTT rejected by this transport.
-    fn from(config: Arc<rustls::ServerConfig>) -> Self {
-        Self::from_role(config)
+impl From<Arc<rustls::ServerConfig>> for Config<rustls::ServerConnection> {
+    fn from(role: Arc<rustls::ServerConfig>) -> Self {
+        Self {
+            role,
+            plan: layout::Plan::new(),
+            _bound: ThreadBound::NEW,
+        }
     }
 }
 
 pub(super) struct Pools {
-    sessions: quota::Ledger,
+    pub(super) sessions: quota::Ledger,
     pub(super) recv: buffers::Receive,
     pub(super) send: pool::Pool,
 }
@@ -193,13 +135,13 @@ pub struct Runtime<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w>
 where
     'd: 'w,
 {
-    pub(super) pending: Option<(tls::Connection<'w, R, ID>, tls::SendState<'w>)>,
+    pub(super) pending: Option<(tls::Connection<'w, R, ID>, output::Storage<'w>)>,
     pub(super) buffers: &'w Pools,
     pub(super) waiters: waiters::Queue<'d, ID>,
     pub(super) role: R::Config,
 }
 
-impl<ID: route::Identity> domain::Reconfigure for Runtime<'_, '_, roles::Server, ID> {
+impl<ID: route::Identity> domain::Reconfigure for Runtime<'_, '_, rustls::ServerConnection, ID> {
     type Config = Arc<rustls::ServerConfig>;
 
     /// Replaces future server policy and discards the cached opening.
@@ -211,13 +153,11 @@ impl<ID: route::Identity> domain::Reconfigure for Runtime<'_, '_, roles::Server,
 }
 
 impl<R: roles::Protocol, ID: route::Identity> Runtime<'_, '_, R, ID> {
-    fn ready(&self) -> Option<waiters::Resource> {
-        let resource = if self.waiters.has_waiters(waiters::Resource::Recv) {
-            waiters::Resource::Recv
-        } else if self.waiters.has_waiters(waiters::Resource::HandshakeEgress)
-            && self.buffers.send.available() != 0
-        {
-            waiters::Resource::HandshakeEgress
+    fn ready(&self) -> Option<Resource> {
+        let resource = if self.waiters.has_waiters(Resource::Recv) {
+            Resource::Recv
+        } else if self.waiters.has_waiters(Resource::Send) && self.buffers.send.available() != 0 {
+            Resource::Send
         } else {
             return None;
         };
@@ -245,7 +185,7 @@ where
     fn try_open(
         &mut self,
     ) -> Result<
-        Option<(tls::Connection<'w, R, ID>, tls::SendState<'w>)>,
+        Option<(tls::Connection<'w, R, ID>, output::Storage<'w>)>,
         open::Error<'w, tls::Tls<R>>,
     > {
         if let Some(parts) = self.pending.take() {
@@ -267,7 +207,7 @@ where
                 conn,
                 self.buffers,
                 lease,
-                tls::SendState { buffer: pending },
+                output::Storage { buffer: pending },
             )
         });
         match opened {
@@ -277,7 +217,7 @@ where
         }
     }
 
-    fn retry(&mut self, wire: tls::Connection<'w, R, ID>, send: tls::SendState<'w>) {
+    fn retry(&mut self, wire: tls::Connection<'w, R, ID>, send: output::Storage<'w>) {
         self.pending = Some((wire, send));
     }
 }

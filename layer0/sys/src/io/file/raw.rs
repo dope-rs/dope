@@ -1,32 +1,10 @@
-use std::{mem::MaybeUninit, os::fd};
+use std::os::fd;
 
 use crate::{
     Errno,
-    io::file::{self, Opened, watch},
+    io::file::{self, watch},
     kernel,
 };
-
-pub(super) fn read_at<'a, S: kernel::raw::Source + ?Sized, E: From<Errno>>(
-    file: fd::BorrowedFd<'_>,
-    output: &'a mut [MaybeUninit<u8>],
-    offset: file::Offset,
-) -> Result<&'a mut [u8], E> {
-    use fd::AsRawFd as _;
-
-    const { assert!(libc::off_t::MAX as u64 == i64::MAX as u64) };
-    // SAFETY: the descriptor stays borrowed, output owns its writable extent,
-    // and the admitted nonnegative offset fits the ABI.
-    let raw = unsafe {
-        libc::pread(
-            file.as_raw_fd(),
-            output.as_mut_ptr().cast(),
-            output.len(),
-            offset.get() as libc::off_t,
-        )
-    };
-    // SAFETY: pread returns -1 or initializes at most this exact extent.
-    Ok(unsafe { crate::io::raw::Buffer::try_native::<S, E>(output, raw)?.assume_init_mut() })
-}
 
 /// # Safety
 /// Descriptors stay fixed until owner drop; names retain exclusive storage through borrowing.
@@ -69,5 +47,5 @@ pub unsafe trait Completion {
     /// # Safety
     /// A successful outcome transfers one live descriptor from a completed
     /// open operation. Its descriptor has not been decoded or reclaimed before.
-    unsafe fn open(outcome: Self::Outcome) -> Result<Opened, Self::Invalid>;
+    unsafe fn open(outcome: Self::Outcome) -> Result<Result<fd::OwnedFd, Errno>, Self::Invalid>;
 }

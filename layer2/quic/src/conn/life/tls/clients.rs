@@ -1,12 +1,22 @@
-use std::{num::NonZero, ptr, sync::Arc};
+use dope_tls::tls::client;
+use o3::mem::{Lease, lease};
+use std::{num::NonZero, ptr};
 
 use o3::{
     alloc,
     mem::{self, quota, rc},
 };
-use rustls::{ClientConfig, pki_types::ServerName};
 
-use crate::errors;
+use crate::{
+    conn::{
+        self,
+        life::{initial::Client, options::Options},
+    },
+    errors,
+    runtime::routing::Plain,
+    stream,
+    wire::packet::cid,
+};
 
 /// One worker's native authentication policy and session cache.
 pub struct Authority {
@@ -15,8 +25,7 @@ pub struct Authority {
 
 struct Policy {
     count: mem::raw::Count<usize>,
-    config: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    target: client::Plan,
 }
 
 impl Policy {
@@ -43,15 +52,10 @@ unsafe impl mem::raw::Target<usize> for Policy {
 }
 
 impl Authority {
-    pub fn try_new(
-        config: ClientConfig,
-        name: ServerName<'static>,
-    ) -> Result<Self, alloc::Exhausted> {
-        let config = Arc::new(config);
+    pub fn try_new(target: impl Into<client::Plan>) -> Result<Self, alloc::Exhausted> {
         let policy = Policy {
             count: mem::raw::Count::one(),
-            config,
-            name,
+            target: target.into(),
         };
         Ok(Self {
             policy: Policy::try_new(policy)?,
@@ -68,12 +72,8 @@ impl Authority {
         self.policy.as_ptr() == other.policy.as_ptr()
     }
 
-    pub(in crate::conn) fn config(&self) -> &Arc<ClientConfig> {
-        &self.policy.get().config
-    }
-
-    pub(in crate::conn) fn name(&self) -> ServerName<'static> {
-        self.policy.get().name.clone()
+    pub(in crate::conn) fn target(&self) -> &client::Plan {
+        &self.policy.get().target
     }
 }
 
@@ -95,22 +95,20 @@ impl Pool {
         &self.auth
     }
 
-    pub(crate) fn reserve(&self) -> Result<super::Permit<'_>, errors::Preflight> {
+    pub(crate) fn reserve(
+        &self,
+    ) -> Result<Lease<quota::Return<'_>, lease::Open>, errors::Preflight> {
         self.permits.open().ok_or(errors::Preflight::Capacity)
     }
 }
 
 impl Authority {
-    pub fn connect<'d, const DOMAIN: u8, B: crate::stream::Recv>(
+    pub fn connect<'d, const DOMAIN: u8, B: stream::Recv>(
         self,
-        dcid: crate::wire::packet::cid::Id,
-        local: crate::wire::packet::cid::Id,
-        options: crate::conn::life::options::Options,
-    ) -> Result<crate::conn::Machine<'d, DOMAIN, B, 0>, crate::errors::Connect> {
-        crate::conn::life::initial::Client::new(dcid, local, options).try_direct::<DOMAIN, B, 0>(
-            self,
-            crate::runtime::routing::Plain,
-            None,
-        )
+        dcid: cid::Id,
+        local: cid::Id,
+        mut options: Options,
+    ) -> Result<conn::Machine<'d, DOMAIN, B, 0>, errors::Connect> {
+        Client::new(dcid, local, &mut options).try_direct::<DOMAIN, B, 0>(self, Plain, None)
     }
 }

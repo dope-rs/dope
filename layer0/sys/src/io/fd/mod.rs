@@ -1,4 +1,7 @@
-use std::os::fd::{AsRawFd as _, BorrowedFd, IntoRawFd as _, OwnedFd};
+use std::{
+    mem,
+    os::fd::{AsRawFd as _, BorrowedFd, IntoRawFd as _, OwnedFd},
+};
 
 use crate::{
     Errno,
@@ -23,7 +26,7 @@ pub trait Flags: From<Failure> + Sized {
 /// Native descriptor operations using the calling thread's exact error slot.
 pub trait Fd: errno::Source {
     fn try_limit() -> Result<(u64, u64), Errno> {
-        let mut limit = std::mem::MaybeUninit::uninit();
+        let mut limit = mem::MaybeUninit::uninit();
         // SAFETY: the output holds one complete resource limit.
         let result = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) };
         // SAFETY: getrlimit returns zero or -1 with this thread's errno.

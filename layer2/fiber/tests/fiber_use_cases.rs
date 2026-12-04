@@ -1,4 +1,3 @@
-use o3::base::num::Epoch;
 use dope::core::driver::schedule::ready::wake::store::Slot;
 use dope::core::executor::Build as _;
 use dope::core::executor::task::{
@@ -7,10 +6,11 @@ use dope::core::executor::task::{
 };
 use dope::core::{driver::schedule::clock::Sample, executor::session::Session};
 use dope_test::{harness::scenario, reclaim::Events};
+use o3::base::num::Epoch;
 use o3::{base::cell::region, depot::capacity::Count};
 use std::task::Poll;
 
-use crate::common::runtime::{Empty, profile::Tasks};
+use crate::common::runtime::profile::Tasks;
 pub mod common;
 
 use std::{cell::Cell, num, pin, rc::Rc, time::Instant};
@@ -51,7 +51,7 @@ fn preserves_batch_child() {
             (),
             &mut reports,
             |(), _, session| {
-                let count = (((Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
+                let count = (((Session::run_for(session, (), scenario::TIMEOUT, |app| {
                     app.drive(dope_fiber::fiber!('_ => async move {
                         const N: usize = LIMIT;
                         let mut domain = Pool::<N>::acquire().await?;

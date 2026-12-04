@@ -125,8 +125,6 @@ impl<'d> Native<'d> for driver::Local<'d> {
     }
 }
 
-pub mod polling;
-
 pub struct Rebind;
 
 impl<'d> root::Root<'d> for Rebind {

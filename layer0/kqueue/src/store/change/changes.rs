@@ -1,15 +1,13 @@
 use std::{cell::Cell, marker, ptr};
 
-use dope_sys::{
-    Budget,
-    table::change::{self, Filter, Id as _},
-};
+use dope_sys::table::change::{self, Filter, Id as _};
 use o3::{
     alloc,
     depot::{
         capacity,
         index::{self, bitmap, set},
     },
+    mem::quota,
 };
 
 use crate::store::change::{Delete, Entry, Id, Interest, Tail, event};
@@ -113,13 +111,15 @@ impl<S: change::raw::Slots> change::Changes for Changes<S> {
         self.count.get()
     }
 
-    fn batch(&mut self, budget: &mut impl Budget) -> Self::Tail<'_> {
+    fn batch<Tag>(&mut self, budget: &mut quota::Lease<'_, Tag>) -> Self::Tail<'_> {
         self.staged_len = 0;
         self.staged_delete = false;
         let mut cursor = 0;
         for _ in 0..self.count.get() {
             let Some(take) = budget.take() else { break };
-            let Some((next, entry)) = self.next(cursor) else { break };
+            let Some((next, entry)) = self.next(cursor) else {
+                break;
+            };
             cursor = next;
             let Some(event) = entry.get() else { break };
             take.commit();

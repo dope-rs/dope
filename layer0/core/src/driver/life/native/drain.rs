@@ -1,15 +1,12 @@
 use dope_sys::{io::reactor::event, table::Slots as _};
 use std::task::Poll;
 
-use dope_sys::{
-    Budget as _,
-    table::{self, reclaim::Queue as _},
-};
-use state::lanes;
+use dope_sys::table::{self, reclaim::Queue as _};
+use o3::mem::quota;
 
 use crate::{
     Reported, driver,
-    driver::{life::Lifecycle, route::queues, schedule::state},
+    driver::{life::Lifecycle, route::queues, schedule::Domain},
     io::fd::domain::retire,
 };
 
@@ -34,7 +31,7 @@ pub(in crate::driver) struct Drain<'a, 'd, Report> {
 impl<'a, 'd, Report: event::Report<Event = Reported>> Drain<'a, 'd, Report> {
     pub(in crate::driver) fn reclaim(
         ctx: &'a mut Lifecycle<'d, Report>,
-        budget: &mut lanes::Budget<'_, 'd, Lane>,
+        budget: &mut quota::Lease<'_, Domain<'d, Lane>>,
     ) {
         let mut drain = Self {
             context: ctx,

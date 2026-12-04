@@ -10,8 +10,9 @@ use dope_sys::{
     Errno, Nonblock,
     io::{
         fd::Fd as _, reactor::ready::Poll as _, socket, socket::Prepare as _, socket::Socket as _,
+        socket::record,
     },
-    kernel::raw::Status,
+    kernel,
     table::{self, Files as _, change},
 };
 use o3::base::{marker::ThreadBound, num::bounded};
@@ -27,7 +28,7 @@ type Pair = (Option<Peer>, Peer);
 
 #[derive(Debug)]
 pub enum Error {
-    Pair(socket::record::Error),
+    Pair(record::Error),
     Timeout(Errno),
     Nonblock(Nonblock),
     Write(Errno),
@@ -55,11 +56,30 @@ impl Peer {
         }
     }
 
+    pub fn try_exchange(&mut self, files: &Files, slot: Physical) -> Result<[u8; 1], Error> {
+        let stream = files.borrow(slot).ok_or(Error::Missing(slot))?;
+        self.write_all(b"x")?;
+        let mut byte = [0];
+        match read(stream, &mut byte).map_err(Error::Read)? {
+            0 => Err(Error::UnexpectedEof),
+            _ => Ok(byte),
+        }
+    }
+
+    pub fn try_pairs(poll: &mut Poll, files: &mut Files) -> Result<[Pair; 3], Error> {
+        let key = NonZeroUsize::MIN;
+        Ok([
+            try_arm(poll, files, key)?,
+            try_arm(poll, files, key.saturating_add(1))?,
+            try_arm(poll, files, key.saturating_add(2))?,
+        ])
+    }
+
     pub fn read(&mut self, output: &mut [u8]) -> Result<usize, Errno> {
         read(self.as_fd(), output)
     }
 
-    pub fn write_all(&mut self, mut input: &[u8]) -> Result<(), Error> {
+    pub(crate) fn write_all(&mut self, mut input: &[u8]) -> Result<(), Error> {
         while !input.is_empty() {
             match Backend::send_quiet::<Errno>(self.as_fd(), input) {
                 Ok([]) => return Err(Error::WriteZero),
@@ -84,7 +104,7 @@ impl fd::AsRawFd for Peer {
     }
 }
 
-pub fn try_pair() -> Result<(Handle, Peer), Error> {
+pub(crate) fn try_pair() -> Result<(Handle, Peer), Error> {
     let (stream, peer) = Backend::pair().map_err(Error::Pair)?;
     let timeout = libc::timeval {
         tv_sec: 5,
@@ -93,7 +113,7 @@ pub fn try_pair() -> Result<(Handle, Peer), Error> {
     // SAFETY: the live socket and complete timeval stay borrowed through setsockopt;
     // its result is zero or -1, with the failing errno captured immediately.
     unsafe {
-        Status::new(libc::setsockopt(
+        kernel::raw::Status::new(libc::setsockopt(
             peer.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_RCVTIMEO,
@@ -107,16 +127,6 @@ pub fn try_pair() -> Result<(Handle, Peer), Error> {
     Ok((handle, Peer::new(peer)))
 }
 
-pub fn try_exchange(files: &Files, slot: Physical, peer: &mut Peer) -> Result<[u8; 1], Error> {
-    let stream = files.borrow(slot).ok_or(Error::Missing(slot))?;
-    peer.write_all(b"x")?;
-    let mut byte = [0];
-    match read(stream, &mut byte).map_err(Error::Read)? {
-        0 => Err(Error::UnexpectedEof),
-        _ => Ok(byte),
-    }
-}
-
 fn read(file: fd::BorrowedFd<'_>, output: &mut [u8]) -> Result<usize, Errno> {
     loop {
         match Backend::read::<Errno>(file, output) {
@@ -124,15 +134,6 @@ fn read(file: fd::BorrowedFd<'_>, output: &mut [u8]) -> Result<usize, Errno> {
             result => return result.map(|bytes| bytes.len()),
         }
     }
-}
-
-pub fn try_pairs(poll: &mut Poll, files: &mut Files) -> Result<[Pair; 3], Error> {
-    let key = NonZeroUsize::MIN;
-    Ok([
-        try_arm(poll, files, key)?,
-        try_arm(poll, files, key.saturating_add(1))?,
-        try_arm(poll, files, key.saturating_add(2))?,
-    ])
 }
 
 fn try_arm(poll: &mut Poll, files: &mut Files, token: NonZeroUsize) -> Result<Pair, Error> {
@@ -151,7 +152,7 @@ fn try_arm(poll: &mut Poll, files: &mut Files, token: NonZeroUsize) -> Result<Pa
     Ok((read, Peer::new(write)))
 }
 
-pub fn try_blocked() -> Result<(Handle, Peer, NonZeroUsize), Error> {
+pub(crate) fn try_blocked() -> Result<(Handle, Peer, NonZeroUsize), Error> {
     let (socket, peer) = try_pair()?;
     Backend::update::<Nonblock>(peer.as_fd()).map_err(Error::Nonblock)?;
     let mut buffered = bounded::Usize::<{ usize::MAX }>::ZERO;

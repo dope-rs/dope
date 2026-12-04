@@ -1,3 +1,4 @@
+use dope_core::driver::settings::Config;
 use std::{cell::Cell, time::Duration};
 use {
     dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::kind},
@@ -6,7 +7,7 @@ use {
 
 use crate::common::{
     driver::accept::{Capture, Eof, Next},
-    rt,
+    rt::profile,
 };
 use dope_core::{
     driver::{
@@ -25,7 +26,8 @@ pub mod common;
 /// Reuses the native slot before host close dispatch and rejects stale readiness.
 #[test]
 fn multishot_slot_reuse() {
-    let config = rt::quic::<2, 8>().with_files(settings::FileSlots::fixed::<1, 2>());
+    let config = Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_files(settings::FileSlots::fixed::<1, 2>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
     ().run(
         config,

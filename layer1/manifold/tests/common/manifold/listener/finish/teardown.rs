@@ -1,35 +1,38 @@
 //! Listener teardown and retained-credit integration coverage.
 
-use o3::buffer::storage;
-use std::{cell::Cell, convert, pin::Pin};
-
-use dope_core::{
-    driver::{
-        self, route,
-        route::table::conn::Capacity,
-        settings,
+use std::net::IpAddr;
+use {
+    dope_core::driver::{
+        self, Seed,
+        route::{self, table::conn::Capacity},
         settings::{
+            self,
             claim::{Claim, Needs},
             demands::{Accept, Files},
             errors,
         },
     },
-    driver::Seed,
-};
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::{Chunk, eof, mode, reserve};
-use dope_manifold::network::wire::{Identity, failure, open, receive, terminal};
-use dope_manifold::{
-    app::receive::{Outcome, Owned, limits},
-    network::listener::{
-        conn,
-        handler::{Application, failures},
+    dope_manifold::{
+        app::receive::{Outcome, Owned, limits},
+        network::{
+            conn::egress::exec,
+            listener::{
+                conn,
+                handler::{Application, failures},
+            },
+            wire::{
+                self, Identity, failure, open,
+                receive::{self, Chunk, eof, mode, publish, reserve},
+                send::reclaim,
+                terminal,
+            },
+        },
+        timing::Throughput,
     },
-    timing::Throughput,
+    dope_test::harness::signals::LocalGateRef,
+    o3::buffer::{bytes::TryRetain, resident, storage},
+    std::{cell::Cell, convert, option, pin::Pin},
 };
-use dope_test::harness::signals::LocalGateRef;
-use o3::buffer::resident;
-use wire::receive::reserve::Completion as _;
 
 pub struct Teardown;
 
@@ -37,7 +40,7 @@ pub struct Recv;
 
 impl receive::Policy<Teardown> for Recv {
     type Batch<'a>
-        = std::option::IntoIter<&'a [u8]>
+        = option::IntoIter<&'a [u8]>
     where
         Teardown: 'a;
     type Cursor<'w, 'd>
@@ -54,10 +57,10 @@ impl receive::Policy<Teardown> for Recv {
     type Reserve = reserve::Direct;
     type Credit = mode::Enabled;
     type Discard = mode::Enabled;
-    type Publication = receive::publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
-        txn: reserve::Guard<ID, Teardown>,
+        (): (),
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
     ) -> Self::Batch<'input>
@@ -67,13 +70,12 @@ impl receive::Policy<Teardown> for Recv {
         'w: 'a + 'input,
     {
         let output = Some(&*bytes).into_iter();
-        txn.complete();
         drop(end);
         output
     }
 
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
-        txn: reserve::Guard<ID, Teardown>,
+        (): (),
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -83,7 +85,6 @@ impl receive::Policy<Teardown> for Recv {
         'w: 'a,
     {
         let output = Some(Chunk::from_raw(bytes.into()));
-        txn.complete();
         drop(end);
         output
     }
@@ -119,7 +120,7 @@ impl wire::Spec for Teardown {
 
     type Bootstrap = Teardown;
     type Receive = Recv;
-    type Reclaim = wire::send::reclaim::OnComplete;
+    type Reclaim = reclaim::OnComplete;
 }
 
 pub struct App<'w, 'd: 'w, W: wire::Spec + 'w = Teardown> {
@@ -139,16 +140,18 @@ impl<
     type Build = convert::Infallible;
     type Wire = W;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = ();
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
-    type EgressMode = dope_manifold::network::conn::egress::exec::Fallible;
+    type EgressMode = exec::Fallible;
     type Input = Owned;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 
@@ -163,7 +166,7 @@ impl<
 
     const RETENTION: limits::Retention = limits::Retention::new(1, 0);
 
-    fn receive<'call, R: o3::buffer::bytes::TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
         _: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Self::EgressMode>,
@@ -175,19 +178,26 @@ impl<
     {
         let this = self.as_ref().get_ref();
         let mut held = this.held.take();
-        let vacant = held
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .expect("two receive owners");
-        *vacant = Some(chunk);
+        assert!(
+            match held.iter_mut().find(|slot| slot.is_none()) {
+                Some(slot) => {
+                    *slot = Some(chunk);
+                    true
+                }
+                None => false,
+            },
+            "two receive owners"
+        );
         this.held.set(held);
         this.observed.hit();
         Outcome::Continue
     }
 }
 
-pub fn try_config(capacity: Capacity) -> Result<settings::Config, errors::Claim> {
-    let accept = Accept::from(capacity);
-    let claim = Claim::new(settings::Routes::EMPTY).files(Files::accept(accept));
-    Needs::new().include(claim)?.resolve::<Throughput>()
+impl Teardown {
+    pub fn try_config(capacity: Capacity) -> Result<settings::Config, errors::Claim> {
+        let accept = Accept::from(capacity);
+        let claim = Claim::new(settings::Routes::EMPTY).files(Files::accept(accept));
+        Needs::new().include(claim)?.resolve::<Throughput>()
+    }
 }

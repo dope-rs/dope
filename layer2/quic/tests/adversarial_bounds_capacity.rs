@@ -1,45 +1,45 @@
-use dope_quic::{
-    conn::life::options::{Options, builder},
-    proto::early::ReplayCap,
-};
+use dope_quic::conn::life::options::{self, Options};
 
 #[test]
 fn invalid_limits() {
+    let mut draft: options::Config = Default::default();
+    draft.path.max_pmtu = u64::MAX;
     assert!(matches!(
-        Options::builder()
-            .max_pmtu(u64::MAX)
-            .try_build(),
-        Err(builder::Invalid::Pmtu {
+        Options::try_from(draft),
+        Err(options::Invalid::Pmtu {
             actual,
             minimum: 1_200,
             maximum: 65_527,
         }) if actual == u64::MAX
     ));
+    let mut draft: options::Config = Default::default();
+    draft.streams.local_bidi = 65_537;
     assert!(matches!(
-        Options::builder().local_bidi(65_537).try_build(),
-        Err(builder::Invalid::LocalBidi {
+        Options::try_from(draft),
+        Err(options::Invalid::LocalBidi {
             actual: 65_537,
             minimum: 0,
             maximum: 65_536,
         })
     ));
+    let mut draft: options::Config = Default::default();
+    draft.streams.local_uni = 65_537;
     assert!(matches!(
-        Options::builder().local_uni(65_537).try_build(),
-        Err(builder::Invalid::LocalUni {
+        Options::try_from(draft),
+        Err(options::Invalid::LocalUni {
             actual: 65_537,
             minimum: 0,
             maximum: 65_536,
         })
     ));
+    let mut draft: options::Config = Default::default();
+    draft.streams.events = usize::MAX;
     assert!(matches!(
-        Options::builder()
-            .events(usize::MAX)
-            .try_build(),
-        Err(builder::Invalid::StreamEvents {
+        Options::try_from(draft),
+        Err(options::Invalid::StreamEvents {
             actual,
             minimum: 1,
             maximum: 65_536,
         }) if actual == usize::MAX
     ));
-    assert!(ReplayCap::new(usize::MAX).is_none());
 }

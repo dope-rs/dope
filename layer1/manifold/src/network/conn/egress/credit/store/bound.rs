@@ -3,9 +3,9 @@ use std::{marker, mem, num};
 use dope_core::driver::schedule::ready;
 use o3::alloc;
 
-use dope_net::link::egress::{create, lane};
 use crate::network::conn::egress::credit::store::Record;
 use crate::network::conn::egress::credit::tree;
+use dope_net::link::egress::{create, lane};
 
 #[repr(transparent)]
 pub(in crate::network::conn::egress::credit) struct Bound<'d, R> {
@@ -15,7 +15,7 @@ pub(in crate::network::conn::egress::credit) struct Bound<'d, R> {
 
 impl<'d, R> Bound<'d, R> {
     pub(in crate::network::conn::egress::credit::store) fn try_new(
-        lanes: lane::LaneCount,
+        lanes: lane::Capacity,
     ) -> Result<Self, create::WaitLayout> {
         let stride = Self::stride();
         let Some(bytes) = stride.checked_mul(lanes.count().get()) else {

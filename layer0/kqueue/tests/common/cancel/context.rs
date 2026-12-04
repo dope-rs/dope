@@ -1,3 +1,4 @@
+use o3::buffer::bytes::bounded::MAX;
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use dope_sys::{
@@ -43,7 +44,7 @@ impl retry::Context for Context {
     }
 }
 
-type Length = bounded::raw::U32<0, { buffer::bytes::bounded::MAX as u32 }>;
+type Length = bounded::raw::U32<0, { MAX as u32 }>;
 
 // SAFETY: Length retains the original admitted count and Capacity is unchanged.
 unsafe impl memory::raw::Extent for Context {

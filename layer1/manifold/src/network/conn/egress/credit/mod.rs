@@ -1,10 +1,14 @@
 use std::mem::{ManuallyDrop, align_of, size_of};
+use std::{cell, task};
 
 use dope_core::driver::{
     self,
-    schedule::{maint, ready::{Retained, Stale}},
+    schedule::{
+        maint,
+        ready::{self, Retained, Stale},
+    },
 };
-use dope_net::link::egress::{self, create, data::position, lane::LaneCount};
+use dope_net::link::egress::{self, create, data::position, lane::Capacity};
 use o3::base::cell::region;
 
 use crate::network::conn::egress::{
@@ -12,21 +16,19 @@ use crate::network::conn::egress::{
     reserve::{Entries, demand::Mode},
 };
 
-pub(in crate) use account::Account;
-pub(in crate) use amount::Amount;
+pub(crate) use account::Account;
+pub(crate) use amount::Amount;
 use demand::Demand;
-pub(in crate) use lane::Lane;
-pub(in crate) use ready::Ready;
-pub(in crate) use stored::{Prefix, Stored};
+pub(crate) use lane::Lane;
 use store::{Core, Granted, Idle, Kind, Nodes, Records, State, Waiting};
+pub(crate) use stored::{Prefix, Stored};
 
 mod account;
 mod amount;
 mod demand;
 mod lane;
-mod ready;
-mod stored;
 mod store;
+mod stored;
 mod tree;
 
 pub trait Access<'d>: Sized {
@@ -51,15 +53,15 @@ impl<'d> Access<'d> for metadata::Local {
         _: &mut region::Token<region::Identity<'d>>,
         queue: metadata::Queue<'_, 'd, T, K, Self, D, P>,
         amount: Amount,
-    ) -> Result<(), egress::Admission>
-    {
-        Lane::new(queue).account().try_acquire(amount).map_err(|cause| {
-            egress::Admission::Credit {
+    ) -> Result<(), egress::Admission> {
+        Lane::new(queue)
+            .account()
+            .try_acquire(amount)
+            .map_err(|cause| egress::Admission::Credit {
                 lane: queue.lane,
                 requested: egress::Credit::new(amount.entries(), amount.resident()),
                 cause,
-            }
-        })
+            })
     }
 
     fn refund(
@@ -72,35 +74,40 @@ impl<'d> Access<'d> for metadata::Local {
     }
 }
 
-pub(in crate) struct Pool<'d, M = metadata::Local> {
-    pub(in crate) store: arena::Store<'d>,
-    pub(in crate) mode: M,
+pub(crate) struct Pool<'d, M = metadata::Local> {
+    pub(crate) store: arena::Store<'d>,
+    pub(crate) mode: M,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate) struct Queued {
+pub(crate) struct Queued {
     entries: Entries,
     resident: egress::Resident,
 }
 
 impl Queued {
-    pub(in crate) const fn new(entries: Entries, resident: egress::Resident) -> Self {
+    pub(crate) const fn new(entries: Entries, resident: egress::Resident) -> Self {
         Self { entries, resident }
     }
 
-    pub(in crate) const fn one(resident: egress::Resident) -> Self {
-        Self { entries: Entries::One, resident }
+    pub(crate) const fn one(resident: egress::Resident) -> Self {
+        Self {
+            entries: Entries::One,
+            resident,
+        }
     }
 
-    pub(in crate) const fn amount(self) -> Amount {
+    pub(crate) const fn amount(self) -> Amount {
         Amount::new(self.entries.into_credit(), self.resident)
     }
 }
 
 impl<'d> Pool<'d, Ready<'d>> {
-    pub(in crate) fn has_work(&self) -> bool { self.mode.pending.get() }
+    pub(crate) fn has_work(&self) -> bool {
+        self.mode.pending.get()
+    }
 
-    pub(in crate) fn try_driver(
+    pub(crate) fn try_driver(
         token: &region::Token<region::Identity<'d>>,
         store: arena::Store<'d>,
         owner: driver::Reference<'d>,
@@ -143,9 +150,18 @@ impl<'d> Vacant<'_, '_, 'd> {
             unsafe { account.acquire(charge) };
             return Ok(Resume::Granted);
         }
-        if self.tree.is_empty() { *self.ticket = tree::Ticket::FIRST; }
+        if self.tree.is_empty() {
+            *self.ticket = tree::Ticket::FIRST;
+        }
         let ticket = self.ticket.issue()?;
-        let record = self.record.wait(self.index, Waiting { key, amount, bypasses: 0 });
+        let record = self.record.wait(
+            self.index,
+            Waiting {
+                key,
+                amount,
+                bypasses: 0,
+            },
+        );
         self.tree.insert(self.nodes, record.proof(), demand, ticket);
         Ok(Resume::Queued)
     }
@@ -158,9 +174,7 @@ struct Queue<'d> {
 }
 
 impl<'d> Queue<'d> {
-    fn try_new(
-        lanes: LaneCount,
-    ) -> Result<Self, create::Error> {
+    fn try_new(lanes: Capacity) -> Result<Self, create::Error> {
         const {
             let store = size_of::<Core<'d>>();
             let roots = size_of::<tree::State>();
@@ -182,9 +196,7 @@ impl<'d> Queue<'d> {
         })
     }
 
-    fn is_busy(
-        &self, lane: Lane<'_, 'd, Ready<'d>>,
-    ) -> bool {
+    fn is_busy(&self, lane: Lane<'_, 'd, Ready<'d>>) -> bool {
         self.store.is_busy(lane)
     }
 
@@ -192,14 +204,12 @@ impl<'d> Queue<'d> {
         !self.tree.is_empty()
     }
 
-    fn refresh(
-        &mut self,
-        lane: Lane<'_, 'd, Ready<'d>>,
-        account: Account<'_, 'd>,
-    ) {
+    fn refresh(&mut self, lane: Lane<'_, 'd, Ready<'d>>, account: Account<'_, 'd>) {
         let index = tree::Index::from(lane);
         let (mut records, mut nodes) = self.store.parts();
-        let State::Waiting(record) = Records::state(&mut records, index) else { return; };
+        let State::Waiting(record) = Records::state(&mut records, index) else {
+            return;
+        };
         let waiting = store::Queued::value(&record);
         let demand = Demand::queued(account, waiting.amount);
         self.tree.refresh(&mut nodes, record.proof(), demand);
@@ -217,9 +227,15 @@ impl<'d> Queue<'d> {
             State::Idle(record) => record,
             State::Waiting(record) => {
                 let waiting = store::Queued::value(&record);
-                if waiting.key == key && waiting.amount == amount { return Ok(Resume::Waiting); }
+                if waiting.key == key && waiting.amount == amount {
+                    return Ok(Resume::Waiting);
+                }
                 let demand = Demand::queued(lane.account(), amount);
-                let change = record.replace(Waiting { key, amount, bypasses: waiting.bypasses });
+                let change = record.replace(Waiting {
+                    key,
+                    amount,
+                    bypasses: waiting.bypasses,
+                });
                 self.tree.refresh(&mut nodes, change, demand);
                 return Ok(Resume::Queued);
             }
@@ -229,14 +245,16 @@ impl<'d> Queue<'d> {
             State::Granted(record) => store::Ready::cancel(record, lane.account()),
         };
         Vacant {
-            record, tree: &mut self.tree, nodes: &mut nodes,
-            ticket: &mut self.ticket, index,
-        }.poll(lane, key, amount)
+            record,
+            tree: &mut self.tree,
+            nodes: &mut nodes,
+            ticket: &mut self.ticket,
+            index,
+        }
+        .poll(lane, key, amount)
     }
 
-    fn cancel(
-        &mut self, lane: Lane<'_, 'd, Ready<'d>>,
-    ) -> Cancelled {
+    fn cancel(&mut self, lane: Lane<'_, 'd, Ready<'d>>) -> Cancelled {
         let index = tree::Index::from(lane);
         let (mut records, mut nodes) = self.store.parts();
         match Records::state(&mut records, index) {
@@ -254,23 +272,32 @@ impl<'d> Queue<'d> {
 }
 
 impl<'d> Pool<'d, Ready<'d>> {
-    pub(in crate) fn maintain(
+    pub(crate) fn maintain(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         work: maint::Work<'_, 'd>,
     ) {
         while self.has_work() {
-            let Some(_permit) = work.permit() else { return; };
+            let Some(_permit) = work.permit() else {
+                return;
+            };
             self.mode.pending.set(false);
             let wait = token.borrow_mut(&self.mode.wait);
             let shared = Amount::from_raw(self.store.shared.get());
             let nodes = wait.store.nodes();
-            let Some(oldest) = wait.tree.oldest(&nodes) else { return; };
-            let Some(selected) = wait.tree.eligible(&nodes, shared) else { return; };
-            if selected != oldest && !wait.store.try_bypass(oldest) { return; }
+            let Some(oldest) = wait.tree.oldest(&nodes) else {
+                return;
+            };
+            let Some(selected) = wait.tree.eligible(&nodes, shared) else {
+                return;
+            };
+            if selected != oldest && wait.store.try_bypass(oldest).is_break() {
+                return;
+            }
             let (records, mut nodes) = wait.store.parts();
             let record = unsafe { &mut *records.pointer.as_ptr().add(selected.offset()) };
-            wait.tree.remove(&mut nodes, tree::Waiting::new(selected.index()));
+            wait.tree
+                .remove(&mut nodes, tree::Waiting::new(selected.index()));
             let waiting = unsafe { &*record.payload.waiting };
             match self.mode.owner.ready().try_activate(waiting.key) {
                 Ok(()) => {
@@ -281,7 +308,8 @@ impl<'d> Pool<'d, Ready<'d>> {
                     let amount = waiting.amount.amount();
                     unsafe { lane.account().acquire(amount) };
                     record.payload.granted = ManuallyDrop::new(Granted {
-                        key: waiting.key, amount,
+                        key: waiting.key,
+                        amount,
                     });
                     record.kind = Kind::Granted;
                 }
@@ -290,18 +318,103 @@ impl<'d> Pool<'d, Ready<'d>> {
             self.mode.pending.set(wait.has_waiting());
         }
     }
+}
 
-    pub(in crate) fn drop_grants(&mut self) {
-        let accounting = &self.store;
-        let wait = self.mode.wait.get_mut();
-        let (_, records, _) = wait.store.memory.parts_mut();
-        for (state, record) in accounting.lanes.iter().zip(records.iter_mut()) {
-            if let Kind::Granted = record.kind {
-                let amount = unsafe { (&*record.payload.granted).amount };
-                record.kind = Kind::Idle;
-                let account = Account { store: accounting, state };
-                unsafe { account.release(amount) };
-            }
+pub struct Ready<'d> {
+    owner: driver::Reference<'d>,
+    wait: region::Value<region::Identity<'d>, Queue<'d>>,
+    pending: cell::Cell<bool>,
+}
+
+impl<'d> Ready<'d> {
+    fn try_new(
+        token: &region::Token<region::Identity<'d>>,
+        owner: driver::Reference<'d>,
+        lanes: Capacity,
+    ) -> Result<Self, create::Error> {
+        Ok(Self {
+            owner,
+            wait: token.bind(Queue::try_new(lanes)?),
+            pending: cell::Cell::new(false),
+        })
+    }
+
+    fn cancel(&self, token: &mut region::Token<region::Identity<'d>>, lane: Lane<'_, 'd, Self>) {
+        let wait = token.borrow_mut(&self.wait);
+        if let Cancelled::Busy = wait.cancel(lane) {
+            self.pending.set(wait.has_waiting());
         }
+    }
+
+    pub(crate) fn poll<T, K: Copy, D: Mode, P: position::State>(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        queue: metadata::Queue<'_, 'd, T, K, Self, D, P>,
+        queued: Queued,
+        target: ready::Target<'d>,
+    ) -> task::Poll<Result<(), egress::Tickets>> {
+        let lane = Lane::new(queue);
+        let key = target.key();
+        let wait = token.borrow_mut(&self.wait);
+        let state = wait.resume(lane, key, queued);
+        if !matches!(state, Ok(Resume::Waiting)) {
+            self.pending.set(wait.has_waiting());
+        }
+        match state? {
+            Resume::Waiting | Resume::Queued => task::Poll::Pending,
+            Resume::Granted => task::Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl<'d> Access<'d> for Ready<'d> {
+    fn try_acquire<T, K: Copy, D: Mode, P: position::State>(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        queue: metadata::Queue<'_, 'd, T, K, Self, D, P>,
+        amount: Amount,
+    ) -> Result<(), egress::Admission> {
+        let lane = Lane::new(queue);
+        let index = lane.index;
+        let wait = token.borrow(&self.wait);
+        if wait.is_busy(lane) {
+            return Err(egress::Admission::Busy {
+                lane: index,
+                requested: egress::Credit::new(amount.entries(), amount.resident()),
+            });
+        }
+        let account = lane.account();
+        if wait.has_waiting() {
+            let demand = account.demand(amount);
+            if demand != Demand::ZERO {
+                return Err(egress::Admission::Queued {
+                    lane: index,
+                    requested: egress::Credit::new(amount.entries(), amount.resident()),
+                    demand: egress::Credit::new(demand.entries(), demand.resident()),
+                });
+            }
+            unsafe { account.acquire(amount) };
+            return Ok(());
+        }
+        account
+            .try_acquire(amount)
+            .map_err(|cause| egress::Admission::Credit {
+                lane: index,
+                requested: egress::Credit::new(amount.entries(), amount.resident()),
+                cause,
+            })
+    }
+
+    fn refund(
+        token: &mut region::Token<region::Identity<'d>>,
+        lane: Lane<'_, 'd, Self>,
+        account: Account<'_, 'd>,
+        amount: Amount,
+    ) {
+        unsafe { account.release(amount) };
+        let mode = &lane.pool.mode;
+        let wait = token.borrow_mut(&mode.wait);
+        wait.refresh(lane, account);
+        mode.pending.set(wait.has_waiting());
     }
 }

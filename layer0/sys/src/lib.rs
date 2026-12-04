@@ -1,6 +1,6 @@
 use std::{convert, mem, num};
 
-use o3::{base::time::Positive, buffer, mem::quota};
+use o3::{base::time::Positive, buffer};
 
 use crate::{io::fd, thread::timer};
 
@@ -76,7 +76,7 @@ impl Errno {
         self.0.get() == libc::ECONNABORTED
     }
 
-    pub const fn is_not_connected(self) -> bool {
+    pub const fn is_not_conn(self) -> bool {
         self.0.get() == libc::ENOTCONN
     }
 
@@ -205,21 +205,5 @@ pub trait Buffer: Sized {
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-}
-
-/// A borrowed scheduler budget; unsuccessful acquisition spends no quota.
-pub trait Budget {
-    fn remaining(&self) -> usize;
-    fn take(&mut self) -> Option<quota::Take<'_>>;
-}
-
-impl<Tag> Budget for quota::Lease<'_, Tag> {
-    fn remaining(&self) -> usize {
-        self.remaining()
-    }
-
-    fn take(&mut self) -> Option<quota::Take<'_>> {
-        quota::Lease::take(self)
     }
 }

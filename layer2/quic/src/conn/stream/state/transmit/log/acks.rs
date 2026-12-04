@@ -1,21 +1,22 @@
+use crate::conn::output::control;
+use crate::conn::stream::state::resident::sides;
+use crate::conn::stream::state::transmit::log::NodeTag;
 use crate::conn::stream::{
     event::queue,
-    state::transmit::{log, queue::recycle::Recycle},
+    state::transmit::{
+        log,
+        queue::{Phase, recycle::Recycle},
+    },
 };
-use crate::conn::{
-    self,
-    machine::storage::compact,
-    output::{control, delivery},
-    stream,
-};
+use crate::conn::{self, machine::storage::compact, stream::state::State};
 use crate::stream::{
     Recv,
-    outbound::{self, chunk},
-    release::{self, Batch},
+    release::{self, Batch, Observer},
     send::{self, admit},
 };
 use crate::wire::stream::Id;
 use log::journal::Journal;
+use o3::depot::arena::slab::key;
 use o3::depot::{self, queue::pool};
 use std::num::NonZero;
 
@@ -27,15 +28,15 @@ pub(in crate::conn) fn acknowledge<
     E: release::Sink<J, Mode = M>,
     const TRACKED: usize,
 >(
-    state: &mut stream::State<'d, B>,
+    state: &mut State<'d, B>,
     events: &mut queue::Pending,
     effects: &mut conn::Effects<TRACKED>,
-    handle: delivery::StreamKey,
-    ctrl: &mut control::Pending,
+    handle: key::Handle<NodeTag>,
+    ctrl: &mut control::State,
     evidence: &mut E,
     identity: J,
 ) {
-    let stream::State {
+    let State {
         resident: registry,
         transmit,
         ..
@@ -110,7 +111,7 @@ pub(in crate::conn) fn acknowledge<
                 let free = front.get_mut().len() - *offset;
                 if left.get() < free {
                     *offset += left.get();
-                    if let chunk::Node::Retained(source) = front.get_mut() {
+                    if let send::Buffer::Retained(source) = front.get_mut() {
                         let (resident, segments) =
                             unsafe { M::pop(source, offset, &mut released.proof) };
                         released.budget.resident_bytes += resident;
@@ -126,14 +127,14 @@ pub(in crate::conn) fn acknowledge<
         let buffered = entry.buffered_len() - bytes;
         entry.base_offset = last.end_offset();
         if matches!(last.boundary(), send::Boundary::End) {
-            entry.finish = outbound::Finish::Acked;
+            entry.phase = Phase::Acked;
         }
         let start = entry.head_offset();
         if entry.cursor.index.is_some()
             && let Some(removed) = NonZero::new(start.saturating_sub(entry.cursor.start) as usize)
         {
             match pool::View::from(&chunks).iter().next_entry() {
-                Some((index, chunk::Node::Retained(_))) if entry.cursor.index == Some(index) => {
+                Some((index, send::Buffer::Retained(_))) if entry.cursor.index == Some(index) => {
                     // SAFETY: this uninterrupted lane loan removed only a
                     // prefix of the same live head's retained chain suffix.
                     unsafe {
@@ -144,17 +145,19 @@ pub(in crate::conn) fn acknowledge<
                 _ => entry.cursor.clear(),
             }
         }
-        let closed = matches!(entry.finish, outbound::Finish::Acked) && buffered == 0;
+        let closed = matches!(entry.phase(), Phase::Acked) && buffered == 0;
         if closed {
             entry.delivery_group = None;
         }
         budget.release(released.budget, events, effects);
-        evidence.release(
-            identity,
-            released.proof,
-            admit::Source::new(id),
-            release::Cause::Acked,
-        );
+        if let Some(observer) = evidence.receipts() {
+            observer.release(
+                identity,
+                released.proof,
+                admit::Source::new(id),
+                release::Cause::Acked,
+            );
+        }
         closed
     };
     if !closed {
@@ -164,7 +167,10 @@ pub(in crate::conn) fn acknowledge<
         return;
     };
     let slot = sender.entry.handle().index();
-    if registry.side::<true>().remove(key, id, slot).is_none() {
+    if sides::State::<true>::new(registry)
+        .remove(key, id, slot)
+        .is_none()
+    {
         return;
     }
     sender
@@ -174,14 +180,14 @@ pub(in crate::conn) fn acknowledge<
 }
 
 pub(in crate::conn) fn retire_reset<'d, B: Recv, J: Copy, E: release::Sink<J>>(
-    state: &mut stream::State<'d, B>,
+    state: &mut State<'d, B>,
     events: &mut queue::Pending,
     id: Id,
-    ctrl: &mut control::Pending,
+    ctrl: &mut control::State,
     evidence: &mut E,
     identity: J,
 ) -> Result<(), conn::Error> {
-    let stream::State {
+    let State {
         resident: registry,
         transmit,
         ..
@@ -193,18 +199,23 @@ pub(in crate::conn) fn retire_reset<'d, B: Recv, J: Copy, E: release::Sink<J>>(
         return Err(crate::conn::Error::Internal);
     }
     let slot = sender.entry.handle().index();
-    if registry.side::<true>().remove(key, id, slot).is_none() {
+    if sides::State::<true>::new(registry)
+        .remove(key, id, slot)
+        .is_none()
+    {
         return Ok(());
     }
     sender
         .entry
         .retire(Recycle::new(ctrl, &mut transmit.deliveries));
     state.retire_send(events, id, ctrl);
-    evidence.release(
-        identity,
-        Default::default(),
-        admit::Source::new(id),
-        release::Cause::ResetAcked,
-    );
+    if let Some(observer) = evidence.receipts() {
+        observer.release(
+            identity,
+            Default::default(),
+            admit::Source::new(id),
+            release::Cause::ResetAcked,
+        );
+    }
     Ok(())
 }

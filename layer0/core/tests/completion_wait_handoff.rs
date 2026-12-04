@@ -1,7 +1,9 @@
+use dope_core::driver::settings;
+use dope_core::executor::Build as _;
 use o3::base::num::Epoch;
 use o3::depot::queue::resident::{
-    self,
-    handoff::{Cancel, Grant, Reject},
+    self, Reject,
+    handoff::{Cancel, Grant},
 };
 
 pub mod common;
@@ -18,14 +20,18 @@ use dope_core::driver::{
 };
 use dope_test::{alloc::Tracker, reclaim::Events};
 
-use crate::common::rt::{Runtime, finish};
-
 #[test]
 fn fifo_cancel_and_alloc() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |_, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
+
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -75,22 +81,23 @@ fn fifo_cancel_and_alloc() {
             assert!(matches!(slot_c.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
 fn foreign_keeps_owner() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |_, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
+
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let old = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -139,22 +146,25 @@ fn foreign_keeps_owner() {
             assert!(matches!(new_slot.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
 fn drain_keeps_grants() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |turn, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let (_, life, schedule) = core.split();
+            let turn = schedule.begin();
+            let driver = life.context();
+
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -191,12 +201,7 @@ fn drain_keeps_grants() {
             assert!(matches!(slot_b.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }

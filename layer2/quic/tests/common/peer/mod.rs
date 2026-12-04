@@ -1,10 +1,16 @@
 pub mod sealer;
+pub(crate) mod udp;
 
+use dope_quic::conn::Packets;
 use dope_quic::{
-    config,
+    config::keys,
     conn::{
         self,
-        life::{accept, options, tls::clients},
+        life::{
+            accept,
+            options::{self, Options},
+            tls::clients,
+        },
         output::transmit,
         stream,
     },
@@ -19,16 +25,15 @@ use o3::{
     alloc,
     buffer::write::{Sink, consume},
 };
-use options::builder;
+
 use packet::cid;
-use rustls::pki_types::ServerName;
 use std::{
     net::Ipv4Addr,
     time::{Duration, Instant},
 };
 
-pub(crate) fn raw(seed: u8) -> Result<(config::raw::Identity, [u8; 32]), dope_tls::Error> {
-    let identity = config::raw::Identity::from_seed(&[seed; 32])?;
+pub(crate) fn raw(seed: u8) -> Result<(keys::Identity, [u8; 32]), dope_tls::Error> {
+    let identity = keys::Identity::from_seed(&[seed; 32])?;
     let pin = identity.public_key();
     Ok((identity, pin))
 }
@@ -67,13 +72,13 @@ impl Config {
             .uni_count(self.uni)
             .try_build()
             .map_err(Setup::Params)?;
-        let draft = options::Options::builder().params(params);
-        match self.local {
-            Some([bidi, uni]) => draft.local_bidi(bidi).local_uni(uni),
-            None => draft,
+        let mut draft: options::Config = Default::default();
+        draft.path.params = params;
+        if let Some([bidi, uni]) = self.local {
+            draft.streams.local_bidi = bidi;
+            draft.streams.local_uni = uni;
         }
-        .try_build()
-        .map_err(Setup::Options)
+        Options::try_from(draft).map_err(Setup::Options)
     }
 }
 
@@ -97,38 +102,37 @@ impl<'d> Connections<'d> {
     ) -> Result<Self, Setup> {
         let (signing, key) = raw(0x39).map_err(Setup::Identity)?;
         let config = signing.server().map_err(Setup::Tls)?;
-        let peer = config::raw::Identity::client(key).map_err(Setup::Tls)?;
+        let peer = keys::Identity::client(key).map_err(Setup::Tls)?;
         let mut server = accept::Authority::<0>::new(config, server)
             .map_err(Setup::Authority)?
             .accept::<Vec<u8>>(accept::Ids::initial(cid, cid, cid))
             .map_err(Setup::Accept)?;
-        let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
-        let mut client = clients::Authority::try_new(peer, name)
+        let mut client = clients::Authority::try_new((peer, Ipv4Addr::LOCALHOST))
             .map_err(|cause| Setup::Authority(cause.into()))?
             .connect::<0, Vec<u8>>(cid, cid, client)
             .map_err(Setup::Connect)?;
         let mut work = conn::Workspace::try_new().map_err(Setup::Workspace)?;
         let now = Instant::now();
         for _ in 0..6 {
-            let (packets, result) = client.send(now);
+            let (packets, result) = Packets::new(&mut client).send(now);
             result.map_err(Setup::ClientOutput)?;
             for mut packet in packets {
-                server
-                    .recv(&mut work, packet.as_mut(), now)
+                Packets::new(&mut server).recv(&mut work, packet.as_mut(), now)
                     .map_err(Setup::ServerInput)?;
             }
-            let (packets, result) = server.send(now);
+            let (packets, result) = Packets::new(&mut server).send(now);
             result.map_err(Setup::ServerOutput)?;
             for mut packet in packets {
-                client
-                    .recv(&mut work, packet.as_mut(), now)
+                Packets::new(&mut client).recv(&mut work, packet.as_mut(), now)
                     .map_err(Setup::ClientInput)?;
             }
         }
-        if !client.view().is_ready() || !server.view().is_ready() {
+        if !client.view().output().lifecycle.state.is_ready()
+            || !server.view().output().lifecycle.state.is_ready()
+        {
             return Err(Setup::Handshake {
-                client: client.view().state(),
-                server: server.view().state(),
+                client: client.view().output().lifecycle.state,
+                server: server.view().output().lifecycle.state,
             });
         }
         Ok(Self(server, client, work))
@@ -139,7 +143,7 @@ impl<'d> Connections<'d> {
 pub enum Setup {
     Deadline(Instant, Duration),
     Params(param::Error),
-    Options(builder::Invalid),
+    Options(options::Invalid),
     Workspace(alloc::Error),
     Identity(dope_tls::Error),
     Tls(dope_tls::Error),

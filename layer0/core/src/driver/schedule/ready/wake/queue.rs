@@ -1,12 +1,11 @@
 use std::{mem, num};
 
 use o3::depot::{
-    capacity,
+    self, capacity,
     queue::resident::{
         self,
         fifo::{Index, Scope},
     },
-    raw::Proof,
 };
 
 use crate::{
@@ -78,23 +77,12 @@ impl<'d, L> Queue<'d, L> {
 }
 
 impl<'d> Queue<'d> {
-    /// Registers in the lane retained by this exact queue's physical proof.
-    pub fn try_keep<'target>(
-        source: Proof<(&'target Self, usize), capacity::Physical>,
-        slot: &mut Registration<'target, 'd>,
-        wake: &Waker<'d>,
-    ) -> Result<(), resident::Reject> {
-        let (queue, index) = source.into_inner();
-        // SAFETY: Queue retains this same FIFO and its unchanged lane extent.
-        let lane = resident::Lanes::<_>::lane(unsafe { Proof::new((&queue.inner, index)) });
-        lane.try_keep(&mut slot.inner, *wake.key())
-    }
-
     /// Wakes one entry in the lane retained by this exact queue's physical proof.
-    pub fn wake_one(source: Proof<(&Self, usize), capacity::Physical>) -> Once {
+    pub fn wake_one(source: depot::raw::Proof<(&Self, usize), capacity::Physical>) -> Once {
         let (queue, index) = source.into_inner();
         // SAFETY: Queue retains this same FIFO and its unchanged lane extent.
-        let lane = resident::Lanes::<_>::lane(unsafe { Proof::new((&queue.inner, index)) });
+        let lane =
+            resident::Lanes::<_>::lane(unsafe { depot::raw::Proof::new((&queue.inner, index)) });
         one(queue.driver, lane.take_one())
     }
 
@@ -109,18 +97,6 @@ impl<'d> Queue<'d> {
         resident::Lanes::try_with(capacity, lanes, source, |source, inner| {
             run(source, Queue { driver, inner })
         })
-    }
-
-    pub fn try_register<'target>(
-        &'target self,
-        position: usize,
-        slot: &mut Registration<'target, 'd>,
-        wake: &Waker<'d>,
-    ) -> Result<(), Error> {
-        let inner = self.inner.try_lane(position).map_err(Error::Lane)?;
-        inner
-            .try_keep(&mut slot.inner, *wake.key())
-            .map_err(Error::from)
     }
 
     pub fn try_wake_one(
@@ -140,33 +116,12 @@ impl<'scope, 'd> Queue<'d, Scope<'scope>> {
         self.inner.try_index(position)
     }
 
-    pub fn try_register<'target>(
-        &'target self,
-        index: Index<'scope>,
-        slot: &mut Registration<'target, 'd, Scope<'scope>>,
-        wake: &Waker<'d>,
-    ) -> Result<(), resident::Reject> {
-        self.inner
-            .lane(index)
-            .try_keep(&mut slot.inner, *wake.key())
-    }
-
     pub fn wake_one(&self, index: Index<'scope>) -> Once {
         one(self.driver, self.inner.lane(index).take_one())
     }
 }
 
 impl<'d, const N: usize> Queue<'d, resident::Fixed<N>> {
-    pub fn try_register<'target, const I: usize>(
-        &'target self,
-        slot: &mut Registration<'target, 'd, resident::Fixed<N>>,
-        wake: &Waker<'d>,
-    ) -> Result<(), resident::Reject> {
-        self.inner
-            .lane::<I>()
-            .try_keep(&mut slot.inner, *wake.key())
-    }
-
     pub fn wake_one<const I: usize>(&self) -> Once {
         one(self.driver, self.inner.lane::<I>().take_one())
     }
@@ -177,15 +132,6 @@ impl<'d, L> Queue<'d, L> {
     /// Active drains retain their work; successful admission uses `clear`.
     pub fn cancel(&self, slot: &mut Registration<'_, 'd, L>) -> Once {
         one(self.driver, slot.inner.cancel())
-    }
-
-    /// Registers one wake in the constructor-proved first lane.
-    pub fn try_first<'target>(
-        &'target self,
-        slot: &mut Registration<'target, 'd, L>,
-        wake: &Waker<'d>,
-    ) -> Result<(), resident::Reject> {
-        self.inner.first().try_keep(&mut slot.inner, *wake.key())
     }
 
     /// Wakes one registration from lane zero.
@@ -216,6 +162,70 @@ impl<'d, L> Queue<'d, L> {
             || self.inner.is_draining() && self.inner.has_waiters(),
             || self.inner.drain_next().map(Step::Item),
         )
+    }
+}
+
+impl<'target, 'd> Registration<'target, 'd> {
+    /// Registers in the lane retained by this exact queue's physical proof.
+    pub fn try_keep(
+        &mut self,
+        source: depot::raw::Proof<(&'target Queue<'d>, usize), capacity::Physical>,
+        wake: &Waker<'d>,
+    ) -> Result<(), resident::Reject> {
+        let (queue, index) = source.into_inner();
+        // SAFETY: Queue retains this same FIFO and its unchanged lane extent.
+        let lane =
+            resident::Lanes::<_>::lane(unsafe { depot::raw::Proof::new((&queue.inner, index)) });
+        lane.try_keep(&mut self.inner, *wake.key())
+    }
+
+    pub fn try_register(
+        &mut self,
+        queue: &'target Queue<'d>,
+        position: usize,
+        wake: &Waker<'d>,
+    ) -> Result<(), Error> {
+        let lane = queue.inner.try_lane(position).map_err(Error::Lane)?;
+        lane.try_keep(&mut self.inner, *wake.key())
+            .map_err(Error::from)
+    }
+}
+
+impl<'target, 'scope, 'd> Registration<'target, 'd, Scope<'scope>> {
+    pub fn try_register(
+        &mut self,
+        queue: &'target Queue<'d, Scope<'scope>>,
+        index: Index<'scope>,
+        wake: &Waker<'d>,
+    ) -> Result<(), resident::Reject> {
+        queue
+            .inner
+            .lane(index)
+            .try_keep(&mut self.inner, *wake.key())
+    }
+}
+
+impl<'target, 'd, const N: usize> Registration<'target, 'd, resident::Fixed<N>> {
+    pub fn try_register<const I: usize>(
+        &mut self,
+        queue: &'target Queue<'d, resident::Fixed<N>>,
+        wake: &Waker<'d>,
+    ) -> Result<(), resident::Reject> {
+        queue
+            .inner
+            .lane::<I>()
+            .try_keep(&mut self.inner, *wake.key())
+    }
+}
+
+impl<'target, 'd, L> Registration<'target, 'd, L> {
+    /// Registers one wake in the constructor-proved first lane.
+    pub fn try_first(
+        &mut self,
+        queue: &'target Queue<'d, L>,
+        wake: &Waker<'d>,
+    ) -> Result<(), resident::Reject> {
+        queue.inner.first().try_keep(&mut self.inner, *wake.key())
     }
 }
 

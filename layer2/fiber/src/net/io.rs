@@ -1,21 +1,17 @@
 //! Connection-scoped stream I/O.
 
-use std::task;
-
+use crate::Fiber;
+use crate::context;
+use crate::manifold::network::conn::identity;
+use crate::net::error;
+use crate::net::error::read::Read;
+use crate::net::port::result;
+use crate::net::port::table::Table;
+use crate::net::read;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::Chunk;
 use dope::manifold::network::wire::terminal;
-
-use crate::{
-    abi, context,
-    manifold::network::conn::identity,
-    net::{
-        error::{self, read::Read},
-        port::{result, table::Table},
-        read,
-    },
-};
-
+use std::task;
 type Received<'a, 'w, 'd, W> =
     Result<Option<read::Lease<'a, 'w, 'd, W>>, Read<terminal::Error<'w, W>>>;
 
@@ -45,14 +41,12 @@ impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> Io<'scope, '
     pub fn write_all(
         &mut self,
         data: &'d [u8],
-    ) -> impl abi::Fiber<'d, Output = Result<(), error::Write<'d>>> + '_ {
+    ) -> impl Fiber<'d, Output = Result<(), error::Write<'d>>> {
         WriteAll::new(self, data)
     }
 
     /// Returns one retained wire cursor, or `None` after queued data drains at EOF.
-    pub fn read<'io>(
-        &'io mut self,
-    ) -> impl abi::Fiber<'d, Output = Received<'io, 'w, 'd, W>> + 'io {
+    pub fn read<'io>(&'io mut self) -> impl Fiber<'d, Output = Received<'io, 'w, 'd, W>> + 'io {
         Registration::new(self)
     }
 }
@@ -65,23 +59,20 @@ impl<W: wire::Spec, I: identity::Identity> Drop for Io<'_, '_, '_, W, I> {
 
 struct Registration<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> {
     io: &'a mut Io<'scope, 'w, 'd, W, I>,
-    registered: bool,
+    bound: bool,
 }
 
 impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity>
     Registration<'a, 'scope, 'w, 'd, W, I>
 {
     fn new(io: &'a mut Io<'scope, 'w, 'd, W, I>) -> Self {
-        Self {
-            io,
-            registered: false,
-        }
+        Self { io, bound: false }
     }
 }
 
 impl<W: wire::Spec, I: identity::Identity> Drop for Registration<'_, '_, '_, '_, W, I> {
     fn drop(&mut self) {
-        if self.registered {
+        if self.bound {
             self.io.port.channel().clear_recv(self.io.id);
         }
     }
@@ -114,14 +105,18 @@ impl<W: wire::Spec, I: identity::Identity> Drop for WriteAll<'_, '_, '_, '_, W, 
     fn drop(&mut self) {
         let (port, id) = self.io.handle();
         match self.state {
-            WriteState::Waiting(_) => port.channel().clear_send(id),
+            WriteState::Waiting(_) => {
+                if let Some(entry) = port.requests(id) {
+                    entry.state.send.clear();
+                }
+            }
             WriteState::Committed => port.channel().cancel_send(id),
             WriteState::Init(_) | WriteState::Settled => {}
         }
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> abi::Fiber<'d>
+impl<'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
     for WriteAll<'_, '_, 'w, 'd, W, I>
 {
     type Output = Result<(), error::Write<'d>>;
@@ -168,7 +163,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> abi::Fiber<'d>
     }
 }
 
-impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> abi::Fiber<'d>
+impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
     for Registration<'a, 'scope, 'w, 'd, W, I>
 {
     type Output = Received<'a, 'w, 'd, W>;
@@ -184,11 +179,11 @@ impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> abi::Fib
             Recv::Closed => Ok(None),
             Recv::Failed(error) => Err(error),
             Recv::Pending => {
-                this.registered = true;
+                this.bound = true;
                 return task::Poll::Pending;
             }
         };
-        this.registered = false;
+        this.bound = false;
         task::Poll::Ready(result)
     }
 }

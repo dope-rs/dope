@@ -1,13 +1,15 @@
-use std::{marker, mem, ops, ptr, sync::atomic};
+use std::{array, marker, mem, ops, ptr, sync::atomic};
 
 use dope_sys::{
     engine::admit::{self, Context},
     io::{
         self,
         reactor::{Full, complete, submit},
-        socket::{addr, option, option::tuning},
+        request,
+        socket::{self, addr, option, option::tuning},
     },
     kernel,
+    memory::buffer::provided,
     table::token::{Codec, host},
 };
 use o3::{base::num::bounded, buffer::bytes, depot::capacity};
@@ -34,9 +36,7 @@ pub struct Reservation<'queue, T, const N: usize> {
 #[must_use = "prepared submission entries must be pushed or released"]
 pub struct Prepared<'queue, 'entries, E, const N: usize> {
     state: &'queue mut State,
-    entries: ptr::NonNull<E>,
-    count: capacity::Limit<N>,
-    lifetime: marker::PhantomData<&'entries [E]>,
+    entries: &'entries [E; N],
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -176,9 +176,7 @@ impl<'queue, T: complete::raw::Token> submit::Queue<'queue, T> for Queue<'queue,
         }
         Ok(Prepared {
             state: self.0,
-            entries: ptr::NonNull::from(entries).cast(),
-            count,
-            lifetime: marker::PhantomData,
+            entries,
         })
     }
 }
@@ -225,7 +223,7 @@ where
     }
 
     unsafe fn accept(self, listener: sq::Fixed, peer: &mut addr::Storage, key: C::Key) {
-        let (address, length) = peer.prepare_output();
+        let (address, length) = peer.prepare();
         let mut entry = sockets::accept(listener);
         let fields = entry.fields();
         fields.command.address = ptr::from_mut(address) as u64;
@@ -285,16 +283,14 @@ impl<'queue, 'entries, E> Prepared<'queue, 'entries, E, 1> {
     fn one(state: &'queue mut State, entry: &'entries E) -> Self {
         Self {
             state,
-            entries: ptr::NonNull::from(entry),
-            count: capacity::Limit::fixed::<1>(),
-            lifetime: marker::PhantomData,
+            entries: array::from_ref(entry),
         }
     }
 }
 
 impl<E, const N: usize> submit::Ready for Prepared<'_, '_, E, N> {
     fn push(self) {
-        self.state.push(self.entries, self.count);
+        self.state.push(self.entries);
     }
 }
 
@@ -308,30 +304,28 @@ const _: () = {
     );
     assert!(
         mem::size_of::<Prepared<'static, 'static, sq::Owned<()>, 7>>()
-            == 3 * mem::size_of::<usize>()
+            == 2 * mem::size_of::<usize>()
     );
 };
 
 impl State {
     /// # Safety
-    /// Both mappings and parameters must describe one live kernel-created
-    /// ring and outlive this state.
+    /// The control fields and `axis.entries()` SQEs must belong to the same live ring.
+    /// Both mappings must outlive this issuer and its outstanding operations.
     pub(crate) unsafe fn new(
-        ring: &ring::ffi::Map,
-        entries: &ring::ffi::Map,
-        layout: ring::Submit,
+        axis: ring::Axis,
+        [head, tail]: [ptr::NonNull<atomic::AtomicU32>; 2],
+        flags: ptr::NonNull<atomic::AtomicU32>,
+        entries: ptr::NonNull<sq::Entry>,
     ) -> Self {
-        let head = ring.at(layout.head());
-        let tail = ring.at(layout.tail());
-        let flags = ring.at(layout.flags());
         let head_at = unsafe { head.as_ref().load(atomic::Ordering::Acquire) };
         let tail_at = unsafe { tail.as_ref().load(atomic::Ordering::Relaxed) };
         Self {
             head,
             tail,
             flags,
-            entries: entries.at(layout.entries()),
-            axis: layout.axis(),
+            entries,
+            axis,
             cursor: Cursor {
                 head: head_at,
                 tail: tail_at,
@@ -363,16 +357,15 @@ impl State {
         self.axis.entries().get() - pending.get() >= required.count().get()
     }
 
-    fn push<E, const N: usize>(&mut self, entries: ptr::NonNull<E>, count: capacity::Limit<N>) {
+    fn push<E, const N: usize>(&mut self, entries: &[E; N]) {
         const { assert!(mem::size_of::<E>() == mem::size_of::<sq::Entry>()) };
         const { assert!(mem::align_of::<E>() == mem::align_of::<sq::Entry>()) };
-        if N == 1 {
-            self.push_one(entries);
-            return;
-        }
         let start = (self.cursor.tail & self.axis.mask()) as usize;
-        let len = count.get();
-        let first = len.min(self.axis.entries().get() as usize - start);
+        let first = if N == 1 {
+            1
+        } else {
+            N.min(self.axis.entries().get() as usize - start)
+        };
         // SAFETY: the aggregate capacity check reserves both destination
         // spans, mapped SQEs cannot alias the caller-owned source slice, and
         // `first` bounds both regions. copy_nonoverlapping lets the compiler
@@ -384,7 +377,7 @@ impl State {
                 first,
             );
         }
-        let rest = len - first;
+        let rest = N - first;
         if rest != 0 {
             // SAFETY: the remaining reserved slots wrap exactly once to the
             // start of the power-of-two SQ mapping and do not overlap source.
@@ -396,17 +389,10 @@ impl State {
                 );
             }
         }
-        self.cursor.tail = self.cursor.tail.wrapping_add(count.count().get());
-    }
-
-    fn push_one<E>(&mut self, entry: ptr::NonNull<E>) {
-        const { assert!(mem::size_of::<E>() == mem::size_of::<sq::Entry>()) };
-        const { assert!(mem::align_of::<E>() == mem::align_of::<sq::Entry>()) };
-        // SAFETY: the admitted destination cannot overlap the caller-owned SQE.
-        unsafe {
-            ptr::copy_nonoverlapping(entry.as_ptr().cast::<sq::Entry>(), self.entry(), 1);
-        }
-        self.advance();
+        self.cursor.tail = self
+            .cursor
+            .tail
+            .wrapping_add(capacity::Limit::<N>::fixed::<N>().count().get());
     }
 
     fn entry(&mut self) -> &mut sq::Entry {
@@ -440,7 +426,7 @@ impl<T: complete::raw::Token, const N: usize> tuning::raw::Chain<T, N> for Reser
         let Self { queue, count } = self;
         for value in values.iter_mut().take(count.get()) {
             let entry = Self::option(slot, options.pop(), value, token);
-            queue.0.push_one(ptr::NonNull::from(&entry));
+            queue.0.push(array::from_ref(&entry));
         }
     }
 }
@@ -463,5 +449,50 @@ impl<T: complete::raw::Token, const N: usize> Reservation<'_, T, N> {
         } else {
             entry
         }
+    }
+}
+
+const GROUP: u16 = <Backend as provided::Source>::PROVIDED;
+type Slot<C> = <<C as Context>::Inputs as request::Context>::Target;
+
+impl<C, T> admit::Guard<C> for Vacancy<'_, T>
+where
+    C: admit::Context<Native = Backend>,
+    T: Codec,
+    T::Context: host::Context<Key = C::Key>,
+{
+    fn socket(
+        self,
+        slot: <C::Inputs as request::Context>::Outbound,
+        domain: socket::Domain,
+        key: C::Key,
+    ) {
+        let entry = sq::Entry::socket(sq::Fixed::new(slot.into()), domain);
+        submit::raw::Vacancy::push_owned(self, entry, T::flight(key));
+    }
+
+    fn accept_multi(self, listener: <C::Inputs as request::Context>::Target, key: C::Key) {
+        let listener = <Backend as request::Source<C::Inputs>>::target(listener);
+        submit::raw::Vacancy::push_owned(self, sq::Entry::accept_multi(listener), T::flight(key));
+    }
+
+    fn recv(self, slot: Slot<C>, key: C::Key) {
+        let slot = <Backend as request::Source<C::Inputs>>::target(slot);
+        submit::raw::Vacancy::push_owned(self, sq::Entry::recv::<GROUP>(slot), T::flight(key));
+    }
+
+    fn recv_msg(self, fd: &<C::Inputs as request::Context>::Datagram<'_>, key: C::Key) {
+        let slot = Slot::<C>::from(fd);
+        let slot = <Backend as request::Source<C::Inputs>>::target(slot);
+        submit::raw::Vacancy::push_owned(self, sq::Entry::recv_msg::<GROUP>(slot), T::flight(key));
+    }
+
+    fn shutdown(self, slot: Slot<C>, key: C::Key) {
+        let slot = <Backend as request::Source<C::Inputs>>::target(slot);
+        submit::raw::Vacancy::push_owned(
+            self,
+            sockets::shutdown(slot, socket::How::WRITE),
+            T::flight(key),
+        );
     }
 }

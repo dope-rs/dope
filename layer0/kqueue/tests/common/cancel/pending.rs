@@ -57,7 +57,7 @@ pub struct Pending {
     pub peer: socket::Peer,
 }
 
-pub fn insert(
+pub(crate) fn insert(
     reads: &mut Registry,
     entry: Entry,
 ) -> Result<NonZeroUsize, (Entry, registry::Failure)> {

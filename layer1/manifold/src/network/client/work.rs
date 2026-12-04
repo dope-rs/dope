@@ -1,4 +1,7 @@
+use crate::service::sync::State as _;
+use crate::service::{self, discover, sync};
 use dope_core::driver::route::indices;
+use dope_core::driver::{route::Identity, schedule::maint};
 
 #[derive(Clone, Copy, Eq, PartialEq, dope_gen::WorkGraph)]
 #[work(core = ::dope_core)]
@@ -16,21 +19,21 @@ pub(super) enum Task {
 impl Work {
     pub(super) fn next<'d, ID, T, R, I, const N: usize, D>(
         graph: &mut WorkGraph,
-        controller: &mut crate::service::Pool<'d, ID, T, R, I, N, D>,
-        work: dope_core::driver::schedule::maint::Work<'_, 'd>,
+        pool: &mut service::Pool<'d, ID, T, R, I, N, D>,
+        work: maint::Work<'_, 'd>,
         due: bool,
     ) -> Option<Task>
     where
-        ID: dope_core::driver::route::Identity,
+        ID: Identity,
         T: dope_net::Transport,
-        R: crate::service::sync::Policy,
+        R: sync::Policy,
         I: Eq,
-        D: crate::service::discover::Driver<'d>,
+        D: discover::Driver<'d>,
     {
         let reserved = work.lease()?;
-        let mut candidates = *graph;
+        let mut next = *graph;
         for _ in 0..WorkGraph::SLOTS {
-            let task = match candidates.take() {
+            let task = match next.take() {
                 Work::Discovery => {
                     if due {
                         Some(Task::Discovery)
@@ -38,11 +41,11 @@ impl Work {
                         None
                     }
                 }
-                Work::Retirement => controller.next_retirement().map(Task::Retirement),
+                Work::Retirement => pool.retirements.next().map(Task::Retirement),
             };
             if let Some(task) = task {
                 let _ = reserved.into_parts();
-                *graph = candidates;
+                *graph = next;
                 return Some(task);
             }
         }

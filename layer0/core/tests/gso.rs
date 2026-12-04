@@ -1,6 +1,9 @@
 use std::{mem, num::NonZero};
 
-use dope_core::io::datagram::{GSO_LIMITS, GsoBatch, GsoError, Payload, Shape};
+use dope_core::io::datagram::{
+    GSO_LIMITS, GsoError, Shape,
+    raw::{GsoBatch, Payload},
+};
 use o3::buffer::write::{self, Sink as _};
 
 #[test]

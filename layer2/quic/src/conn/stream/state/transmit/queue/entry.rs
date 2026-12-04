@@ -1,8 +1,5 @@
-use crate::conn::machine::storage;
-use crate::stream::{
-    outbound,
-    send::{self, admit},
-};
+use crate::stream::send::{self, admit};
+use o3::depot::arena::slab::key;
 
 use crate::conn::output::control::{self, kind};
 use crate::conn::stream::resident::slot;
@@ -15,37 +12,28 @@ use crate::errors;
 use crate::proto::param;
 use crate::wire::stream::Direction;
 use crate::wire::varint;
-use control::owner;
 
 /// Mutable state for one live stream send queue.
 pub(in crate::conn) struct Entry {
-    pub(in crate::conn::stream::state::transmit) front: usize,
-    pub(in crate::conn::stream::state::transmit) base_offset: varint::VarInt,
-    pub(in crate::conn::stream::state::transmit) pending: varint::Span,
-    pub(in crate::conn::stream::state::transmit) finish: outbound::Finish,
-    pub(in crate::conn::stream::state::transmit) stop_error: Option<varint::Stored>,
-    pub(in crate::conn::stream::state::transmit) reset_error: Option<varint::Stored>,
-    pub(in crate::conn::stream::state::transmit) cursor: queue::occupied::Cursor,
+    pub(in crate::conn::stream) front: usize,
+    pub(in crate::conn::stream) base_offset: varint::VarInt,
+    pub(in crate::conn::stream) pending: varint::Span,
+    pub(in crate::conn::stream) phase: Phase,
+    pub(in crate::conn::stream) stop_error: Option<varint::Stored>,
+    pub(in crate::conn::stream) cursor: queue::Cursor,
     pub(super) credit: queue::Credit<kind::StreamBlock>,
-    pub(in crate::conn::stream::state::transmit) delivery_group:
-        Option<storage::Key<log::GroupTag>>,
-    pub(super) reset_stream: owner::Signal<kind::ResetStream>,
+    pub(in crate::conn::stream) delivery_group: Option<key::Handle<log::GroupTag>>,
 }
 
 impl Entry {
-    pub(super) fn defer(&mut self, code: errors::Code) {
-        self.reset_stream = owner::Signal::pending(code);
-        self.reset_error = Some((*code.as_varint()).into());
-    }
-
     pub(super) fn work(
         &self,
         peer: &peer::Peer,
-        control: &control::Pending,
-        can_control: bool,
+        control: &control::State,
+        permit: bool,
     ) -> queue::Work {
         if self.is_deferred() {
-            return if !can_control {
+            return if !permit {
                 queue::Work::Blocked(0)
             } else if control.storage.available().raw() != 0 {
                 queue::Work::Ready
@@ -73,7 +61,7 @@ impl Entry {
         } else {
             0
         };
-        if !can_control {
+        if !permit {
             return queue::Work::Blocked(global);
         }
         if (budget == 0 && control.storage.can_queue(peer.data_credit.blocked))
@@ -110,40 +98,30 @@ impl Entry {
     }
 
     pub(in crate::conn) fn is_deferred(&self) -> bool {
-        self.reset_stream.is_deferred()
+        matches!(self.phase, Phase::Deferred(_))
     }
 
-    pub(super) fn deferred(
-        &mut self,
-    ) -> Option<(owner::Deferred<'_, kind::ResetStream>, varint::VarInt)> {
-        Some((self.reset_stream.deferred()?, self.pending.start()))
+    pub(super) fn deferred(&mut self) -> Option<(&mut Phase, errors::Code, varint::VarInt)> {
+        let Phase::Deferred(code) = &self.phase else {
+            return None;
+        };
+        let code = *code;
+        Some((&mut self.phase, code, self.pending.start()))
     }
 
     pub(in crate::conn) fn is_reset(&self) -> bool {
-        !self.reset_stream.is_empty()
+        matches!(self.phase, Phase::Deferred(_) | Phase::Reset { .. })
     }
 
-    pub(in crate::conn) fn phase(&self) -> Phase {
-        if self.is_reset() {
-            return Phase::Reset;
-        }
-        match self.finish {
-            outbound::Finish::More => Phase::Open,
-            outbound::Finish::Marked => Phase::Marked,
-            outbound::Finish::Sent => Phase::Sent,
-            outbound::Finish::Acked => Phase::Acked,
-        }
+    pub(in crate::conn) fn phase(&self) -> &Phase {
+        &self.phase
     }
 
-    pub(super) fn open(&self) -> Result<(), admit::Cause> {
-        if self.is_reset() {
-            return Err(admit::Cause::Reset);
-        }
-        match self.finish {
-            outbound::Finish::More => Ok(()),
-            outbound::Finish::Marked | outbound::Finish::Sent | outbound::Finish::Acked => {
-                Err(admit::Cause::Finished)
-            }
+    pub(in crate::conn::stream) fn open(&self) -> Result<(), admit::Cause> {
+        match self.phase {
+            Phase::Open => Ok(()),
+            Phase::Deferred(_) | Phase::Reset { .. } => Err(admit::Cause::Reset),
+            Phase::Marked | Phase::Sent | Phase::Acked => Err(admit::Cause::Finished),
         }
     }
 
@@ -156,11 +134,11 @@ impl Entry {
     }
 
     pub(in crate::conn) fn has_pending(&self) -> bool {
-        self.pending.len() != 0 || matches!(self.finish, outbound::Finish::Marked)
+        self.pending.len() != 0 || matches!(self.phase, Phase::Marked)
     }
 
     pub(in crate::conn) fn boundary(&self, take: usize) -> send::Boundary {
-        if take >= self.pending.len() as usize && matches!(self.finish, outbound::Finish::Marked) {
+        if take >= self.pending.len() as usize && matches!(self.phase, Phase::Marked) {
             send::Boundary::End
         } else {
             send::Boundary::More
@@ -172,15 +150,14 @@ impl Entry {
             .map(|value| errors::Code::from_varint(value.get()))
     }
 
-    pub(in crate::conn) fn reset_error(&self) -> Option<errors::Code> {
-        self.reset_error
-            .map(|value| errors::Code::from_varint(value.get()))
-    }
-
-    pub(super) fn append(&mut self, pending: varint::Span, boundary: send::Boundary) {
+    pub(in crate::conn::stream) fn append(
+        &mut self,
+        pending: varint::Span,
+        boundary: send::Boundary,
+    ) {
         self.pending = pending;
         if matches!(boundary, send::Boundary::End) {
-            self.finish = outbound::Finish::Marked;
+            self.phase = Phase::Marked;
         }
     }
 }
@@ -193,13 +170,11 @@ impl slot::Reusable for Entry {
             front: 0,
             base_offset: varint::VarInt::ZERO,
             pending: varint::Span::ZERO,
-            finish: outbound::Finish::More,
+            phase: Phase::Open,
             stop_error: None,
-            reset_error: None,
-            cursor: queue::occupied::Cursor::default(),
+            cursor: queue::Cursor::default(),
             credit: queue::Credit::new(init),
             delivery_group: None,
-            reset_stream: owner::Signal::new(),
         }
     }
 

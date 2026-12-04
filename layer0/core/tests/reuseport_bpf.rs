@@ -1,3 +1,4 @@
+use dope_core::driver::settings::Config;
 use o3::base::num::Epoch;
 use std::{
     cell::Cell,
@@ -29,7 +30,7 @@ pub mod common;
 use common::{
     contract::reclaim::Canceled,
     rt::{
-        self,
+        profile,
         route::{Packet, Received, SELECTOR, Window},
     },
 };
@@ -46,7 +47,8 @@ fn routes_packets() {
             packets,
             retire,
         );
-        let config = rt::quic::<4, 512>().with_files(FileSlots::fixed::<0, 4>());
+        let config = Config::for_profile::<profile::Datagram<4, 512>>()
+            .with_files(FileSlots::fixed::<0, 4>());
         let mut reports = Reports::new(config, [<KeyTag<7> as Tag>::ROUTE]);
         ().run(
             config,

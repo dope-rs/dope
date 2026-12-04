@@ -1,5 +1,7 @@
 use std::mem;
 
+use dope_sys::io::socket::Create;
+
 use crate::io::socket;
 
 #[derive(Clone, Copy, Debug)]
@@ -8,8 +10,8 @@ pub enum Failure {
     Retired,
 }
 
-impl From<dope_sys::io::socket::Create> for Failure {
-    fn from(error: dope_sys::io::socket::Create) -> Self {
+impl From<Create> for Failure {
+    fn from(error: Create) -> Self {
         Self::Create(error.into())
     }
 }

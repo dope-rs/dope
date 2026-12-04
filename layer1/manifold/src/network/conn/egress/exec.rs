@@ -3,7 +3,7 @@ use std::{marker, num};
 use dope_net::link::egress::ResidentSize;
 use o3::buffer::resident::bound;
 
-use super::reserve::demand;
+use crate::network::conn::egress::reserve::demand;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Execution {

@@ -5,13 +5,43 @@ use crate::{
     wire::{
         frame,
         ranges::{self, inserts, plan},
+        varint::VarInt,
     },
 };
-use map::ready;
+use o3::alloc;
 use o3::depot;
 use o3::depot::arena::linked;
 use o3::depot::capacity;
 use std::{mem, ops};
+
+pub trait Destination<B: stream::Recv> {
+    type Output;
+    const EMPTY: Self::Output;
+    fn transfer(self, buffer: Write<'_, '_, B>) -> (Self::Output, u64);
+}
+
+impl<B: stream::Recv> Destination<B> for &mut Vec<u8> {
+    type Output = Result<usize, stream::Capacity>;
+    const EMPTY: Self::Output = Ok(0);
+
+    fn transfer(self, mut buffer: Write<'_, '_, B>) -> (Self::Output, u64) {
+        let value = buffer.read(self);
+        let free = value.as_ref().copied().unwrap_or(0) as u64;
+        (value, free)
+    }
+}
+
+impl<B: stream::Recv> Destination<B> for () {
+    type Output = Option<B>;
+    const EMPTY: Self::Output = None;
+
+    fn transfer(self, mut buffer: Write<'_, '_, B>) -> (Self::Output, u64) {
+        match buffer.read_buffer() {
+            Some((buffer, count)) => (Some(buffer), count as u64),
+            None => (None, 0),
+        }
+    }
+}
 
 pub struct Write<'a, 'b, B: stream::Recv> {
     pub(in crate::conn::stream::resident::slot::store::recv::map) entry: &'b mut recv::Entry<B>,
@@ -41,17 +71,17 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
     pub(in crate::conn::stream::resident::slot::store::recv::map) fn clear(&mut self) {
         while unsafe { self.arena.pop_front(&mut self.entry.buffer.head) }.is_some() {}
         self.entry.buffer.ranges = 0;
-        <B::Ready as ready::raw::Queue<B>>::clear(self);
+        <B::Ready as map::raw::Queue<B>>::clear(self);
     }
 
     pub(in crate::conn) fn read(&mut self, dst: &mut Vec<u8>) -> Result<usize, stream::Capacity> {
-        let count = <B::Ready as ready::raw::Queue<B>>::read_into(self, dst)?;
+        let count = <B::Ready as map::raw::Queue<B>>::read_into(self, dst)?;
         self.entry.state.deliver(count);
         Ok(count)
     }
 
     pub(in crate::conn) fn read_buffer(&mut self) -> Option<(B, usize)> {
-        let bytes = <B::Ready as ready::raw::Queue<B>>::pop_front(self)?;
+        let bytes = <B::Ready as map::raw::Queue<B>>::pop_front(self)?;
         let count = bytes.as_ref().len();
         self.entry.state.deliver(count);
         Some((bytes, count))
@@ -93,7 +123,7 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
         match piece {
             plan::Piece::Ready { part, bytes } => {
                 let end = part.end();
-                <B::Ready as ready::raw::Queue<B>>::append(self, bytes, reserve);
+                <B::Ready as map::raw::Queue<B>>::append(self, bytes, reserve);
                 self.entry.buffer.next = end;
                 self.drain(reserve);
             }
@@ -101,7 +131,7 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
                 let start = part.start();
                 let buffer = &mut self.entry.buffer;
                 let mut cursor = unsafe { self.arena.cursor(&mut buffer.head) };
-                while cursor.current().is_some_and(|node| node.start() < start) {
+                while cursor.current().is_some_and(|node| node.start < start) {
                     cursor.advance();
                 }
                 unsafe {
@@ -129,7 +159,7 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
         B: 'a,
     {
         while let Some(entry) = unsafe { self.arena.front_entry(&mut self.entry.buffer.head) } {
-            let start = entry.get().start();
+            let start = entry.get().start;
             if start > self.entry.buffer.next {
                 break;
             }
@@ -137,8 +167,8 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
             let (node, slot) = entry.take();
             if end > self.entry.buffer.next {
                 let skip = (self.entry.buffer.next - start) as usize;
-                let bytes = node.into_bytes().into_suffix(skip);
-                <B::Ready as ready::raw::Queue<B>>::push_back(self, bytes, slot, reserve);
+                let bytes = node.bytes.into_suffix(skip);
+                <B::Ready as map::raw::Queue<B>>::push_back(self, bytes, slot, reserve);
                 self.entry.buffer.next = end;
             } else {
                 unsafe {
@@ -189,7 +219,7 @@ impl<'a, 'b, 'c, 'body, B: stream::Recv> Input<'a, 'b, 'c, 'body, B> {
 
     pub(in crate::conn) fn try_push(
         &mut self,
-        offset: crate::wire::varint::VarInt,
+        offset: VarInt,
         record: plan::Record,
         data: stream::Payload<'body, B>,
         boundary: frame::Boundary,
@@ -197,7 +227,7 @@ impl<'a, 'b, 'c, 'body, B: stream::Recv> Input<'a, 'b, 'c, 'body, B> {
         let end = record.end(offset);
         self.readable |= record.len() != 0 || matches!(boundary, frame::Boundary::End);
         record.prepare(&mut self.plan, offset, data, &mut self.ranges)?;
-        if !<B::Ready as ready::raw::Queue<B>>::SEGMENTED {
+        if !<B::Ready as map::raw::Queue<B>>::SEGMENTED {
             self.peak = self.peak.max(self.plan.len());
         }
         self.end = self.end.max(end);
@@ -208,16 +238,14 @@ impl<'a, 'b, 'c, 'body, B: stream::Recv> Input<'a, 'b, 'c, 'body, B> {
     }
 
     pub(in crate::conn) fn try_finish(self) -> Result<recv::Prepared<'body, B>, ranges::Error> {
-        let slots = capacity::Count::try_from(if <B::Ready as ready::raw::Queue<B>>::SEGMENTED {
+        let slots = capacity::Count::try_from(if <B::Ready as map::raw::Queue<B>>::SEGMENTED {
             self.ranges.slots()
         } else {
             self.peak - self.old
         })
         .map_err(stream::Capacity::Count)?;
-        // Replay advances this same contiguous prefix; admitted frame and gap
-        // widths bound its growth by the usize proof below.
         let bytes = (self.plan.next() - self.target.entry.buffer.next) as usize;
-        <B::Ready as ready::raw::Queue<B>>::try_reserve(
+        <B::Ready as map::raw::Queue<B>>::try_reserve(
             &mut self.target.entry.buffer.assembled,
             bytes,
         )?;
@@ -259,7 +287,7 @@ impl<'a, B: stream::Recv> Read<'a, B> {
                 });
             }
             // SAFETY: the current exclusive owner admitted this exact next slot.
-            unsafe { o3::alloc::raw::Vacant::new(segs) }.insert(node.start()..node.end());
+            unsafe { alloc::raw::Vacant::new(segs) }.insert(node.start..node.end());
         }
         parts.clear();
         Ok(plan::Plan::new(self.buffer.next, segs, parts))
@@ -268,6 +296,5 @@ impl<'a, B: stream::Recv> Read<'a, B> {
 
 const _: () = assert!(mem::size_of::<Read<'static, Vec<u8>>>() == 2 * mem::size_of::<usize>());
 
-// Each old gap and each admitted frame contributes at most u16::MAX bytes.
 const _: () =
     assert!(ranges::MAX + crate::conn::MAX_FRAMES_PER_PACKET <= usize::MAX / u16::MAX as usize);

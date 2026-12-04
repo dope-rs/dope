@@ -1,28 +1,22 @@
-use std::marker;
-
-use dope::core::driver::route::{Identity, KeyTag};
-use dope::net;
+use crate::core::driver::route::table::conn::Capacity;
+use crate::core::driver::settings;
+use crate::core::driver::settings::claim::Claim;
+use crate::core::driver::settings::claim::Needs;
+use crate::core::driver::settings::demands;
+use crate::core::driver::settings::errors;
+use crate::core::driver::storage;
+use crate::manifold::app::creation;
+use crate::manifold::client::attempt::queue::mailbox;
+use crate::net::client;
+use crate::net::port;
+use crate::net::port::table::Table;
+use crate::net::read;
+use dope::core::driver::route::Identity;
+use dope::core::driver::route::KeyTag;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
-
-use crate::{
-    core::driver::{
-        route::table::conn::Capacity,
-        settings::{
-            self,
-            claim::{Claim, Needs},
-            demands, errors,
-        },
-        storage,
-    },
-    manifold::{app::creation, client::attempt::queue::mailbox},
-    net::{
-        client,
-        port::{self, table::Table},
-        read,
-    },
-};
-
+use dope::net;
+use std::marker;
 pub struct Plan<T: net::Transport, W: wire::Spec, ID: Identity = KeyTag<0>> {
     layout: port::Plan,
     domain: domain::Owner<W, ID>,
@@ -59,7 +53,7 @@ impl<T: net::Transport, W: wire::Spec, ID: Identity> Plan<T, W, ID> {
         let conns = Table::try_new(self.layout, false, ctx.region())
             .map_err(creation::Error::Allocation)?;
         let pending = mailbox::Domain::try_new(slots, &mut ctx)?;
-        Ok(client::Port::from_parts(conns, pending))
+        Ok(client::Port { conns, pending })
     }
 
     fn finish(layout: port::Plan, domain: domain::Owner<W, ID>) -> Self {

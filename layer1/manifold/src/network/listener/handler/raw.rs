@@ -1,3 +1,4 @@
+use crate::network::listener::handler::events;
 use crate::network::conn::slot::types::Readiness;
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::{ops::ControlFlow, pin};
@@ -9,13 +10,13 @@ use dope_core::driver::{
 };
 
 use crate::{
-    app::{env, receive::ingress::Consumer},
+    app::env,
     network::{
-        conn::{pool, pool::recv::input, slot::types},
+        conn::{pool, slot::types},
         listener::{
             self, conn,
             handler::Application,
-            runtime::{control, policies},
+            runtime::{control, ingress, policies},
             writer::{self, phase},
         },
     },
@@ -33,11 +34,7 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
     A::Input: policies::Input<A::Wire>,
     E: env::Spec<Wire = A::Wire>,
 {
-    <listener::Listener<'_, 'w, 'd, ID, A, E> as Consumer<
-        'd,
-        ID,
-        (<A::Input as input::Mode<A::Wire>>::Kind, ()),
-    >>::resume(listener.as_mut(), target, turn.reborrow(), driver);
+    ingress::resume(listener.as_mut(), target, turn.reborrow(), driver);
     if let Some(now) = control::due(listener.as_ref(), driver.context())
         && let ControlFlow::Break(wake) = control::admit_deadline(
             listener.as_mut(),
@@ -91,7 +88,12 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
                     queue,
                     work: turn.reborrow().app(),
                 };
-                A::activate(fields.app.as_mut(), app_conn, scope, driver.context());
+                events::Wake::Activate.dispatch::<ID, A>(
+                    fields.app.as_mut(),
+                    app_conn,
+                    scope,
+                    driver.context(),
+                );
             }
             phase::current::<ID, A>(
                 &mut resident,

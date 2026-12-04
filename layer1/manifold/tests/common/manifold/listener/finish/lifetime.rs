@@ -1,4 +1,5 @@
 use dope_manifold::network::conn::egress::exec::Fallible;
+use std::net::IpAddr;
 use std::{cell::Cell, convert, mem::MaybeUninit, num::NonZero, pin::Pin, rc::Rc, time};
 
 use dope_core::{
@@ -9,7 +10,7 @@ use dope_core::{
     driver::Seed,
 };
 use dope_manifold::network::conn::slot::types::CloseGate;
-use dope_manifold::network::wire::Identity;
+use dope_manifold::network::wire::{Identity, terminal};
 use dope_manifold::network::wire::receive::Chunk;
 use dope_manifold::network::wire::receive::mode::Disabled;
 use dope_manifold::{
@@ -19,7 +20,7 @@ use dope_manifold::{
     },
     network::listener::{
         conn::{self, Ctx, deadline::Error, write, write::error::Admission},
-        handler::{self, failures},
+        handler::{self, events, failures},
     },
 };
 use dope_test::harness::{observe::Trace, signals::Gate};
@@ -44,6 +45,7 @@ pub struct Lifetime<F> {
 
 pub enum Observation<'a> {
     Deadline(Result<(), Error>),
+    PeerEof,
     Write(Result<(), Either<Admission, consume::Error>>),
     Rearm(Option<time::Instant>),
     Rejected(Result<(), Error>, Option<&'a conn::Failure>),
@@ -99,16 +101,18 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = Shared<State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(Connection {
             deadline: None,
             remaining: match &self.expiry {
@@ -199,65 +203,12 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         Outcome::Continue
     }
 
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        mut conn: Ctx<'e, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
-        driver: &mut Local<'d>,
-    ) {
-        let this = self.as_ref().get_ref();
-        if matches!(this.expiry, Expiry::Clear) {
-            let now = driver.driver_ref().clock().now();
-            (this.observe)(Observation::Deadline(conn.try_ensure(now)));
-            let at = now.clamp_add(time::Duration::from_millis(10));
-            for _ in 0..2 {
-                (this.observe)(Observation::Deadline(conn.try_arm(at)));
-            }
-            this.accept.hit();
-        } else if matches!(this.expiry, Expiry::Overflow | Expiry::Disabled) {
-            let at = driver.driver_ref().clock().now().into();
-            (this.observe)(Observation::Deadline(conn.try_arm(at)));
-            this.accept.hit();
-        } else if let Expiry::Rearm { slot, .. } = &this.expiry
-            && state.deadline.is_none()
-        {
-            let at = driver.driver_ref().clock().now().into();
-            state.deadline = Some(at);
-            if conn.id().index().into_usize() == *slot {
-                (this.observe)(Observation::Deadline(conn.try_arm(at)));
-            }
-            this.accept.hit();
-        }
-    }
-
     fn close_gate(
         self: Pin<&Self>,
         _: &Self::Conn,
         _: conn::Ref<'_, 'w, 'd, ID, Identity>,
     ) -> CloseGate {
         self.gate
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut Self::Conn, id: conn::Id<'d, ID>) {
-        let this = self.as_ref().get_ref();
-        if let Expiry::Rearm { events, .. } = &this.expiry {
-            events.record(Event::Close(id.index().into_usize()));
-        }
-        this.closed.hit();
-    }
-
-    fn retired(self: Pin<&mut Self>, state: &mut Connection<'d>, conn: conn::Retired<'_, 'd, ID>) {
-        let this = self.as_ref().get_ref();
-        if matches!(
-            this.expiry,
-            Expiry::Overflow | Expiry::Disabled | Expiry::Reject
-        ) {
-            (this.observe)(Observation::Retired(
-                &this.expiry,
-                state.deadline.map(|at| at.into_raw()),
-                conn.failure(),
-            ));
-        }
     }
 
     fn receive<'call, R: TryRetain>(
@@ -271,6 +222,78 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         'w: 'call,
     {
         Outcome::Continue
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
+    events::Activity<'w, 'd, ID, Self> for Lifetime<F>
+{
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut Connection<'d>,
+        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        driver: &mut Local<'d>,
+        reason: events::Wake,
+    ) {
+        let this = self.as_ref().get_ref();
+        if let events::Wake::Activate = reason {
+            if matches!(this.expiry, Expiry::Clear) {
+                let now = driver.driver_ref().clock().now();
+                (this.observe)(Observation::Deadline(conn.try_ensure(now)));
+                let at = now.clamp_add(time::Duration::from_millis(10));
+                for _ in 0..2 {
+                    (this.observe)(Observation::Deadline(conn.try_arm(at)));
+                }
+                this.accept.hit();
+            } else if matches!(this.expiry, Expiry::Overflow | Expiry::Disabled) {
+                let at = driver.driver_ref().clock().now().into();
+                (this.observe)(Observation::Deadline(conn.try_arm(at)));
+                this.accept.hit();
+            } else if let Expiry::Rearm { slot, .. } = &this.expiry
+                && state.deadline.is_none()
+            {
+                let at = driver.driver_ref().clock().now().into();
+                state.deadline = Some(at);
+                if conn.id().index().into_usize() == *slot {
+                    (this.observe)(Observation::Deadline(conn.try_arm(at)));
+                }
+                this.accept.hit();
+            }
+        } else if let events::Wake::Eof(terminal::End::Read) = reason
+            && let Expiry::Rearm { slot, .. } = &this.expiry
+            && conn.id().index().into_usize() != *slot
+        {
+            (this.observe)(Observation::PeerEof);
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
+    events::Closing<'w, 'd, ID, Self> for Lifetime<F>
+{
+    fn closing(self: Pin<&mut Self>, state: &mut Connection<'d>, end: events::End<'_, 'd, ID>) {
+        match end {
+            events::End::Closing(id) => {
+                let this = self.as_ref().get_ref();
+                if let Expiry::Rearm { events, .. } = &this.expiry {
+                    events.record(Event::Close(id.index().into_usize()));
+                }
+                this.closed.hit();
+            }
+            events::End::Retired(conn) => {
+                let this = self.as_ref().get_ref();
+                if matches!(
+                    this.expiry,
+                    Expiry::Overflow | Expiry::Disabled | Expiry::Reject
+                ) {
+                    (this.observe)(Observation::Retired(
+                        &this.expiry,
+                        state.deadline.map(|at| at.into_raw()),
+                        conn.failure(),
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -290,18 +313,16 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = ();
     type Egress = Shared<State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Owned;
     const TIMING: handler::Timing = handler::Timing::Timeout(time::Duration::from_millis(10));
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<(), Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<(), Self::Build> {
         Ok(())
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
     }
 
     fn accept(
@@ -331,17 +352,6 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         handler::Timeout::Discard
     }
 
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        _: &mut (),
-        mut conn: Ctx<'e, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
-        _: &mut Local<'d>,
-    ) {
-        if self.activate.get() {
-            conn.cancel();
-            self.completed.hit();
-        }
-    }
 
     const RETENTION: Retention = Retention::new(1, 0);
 
@@ -361,6 +371,25 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     }
 }
 
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
+    events::Activity<'w, 'd, ID, Self> for Deadline<'d, F>
+{
+    fn wake(
+        self: Pin<&mut Self>,
+        _: &mut (),
+        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        _: &mut Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Activate = reason {
+            if self.activate.get() {
+                conn.cancel();
+                self.completed.hit();
+            }
+        }
+    }
+}
+
 pub struct Released<F> {
     pub(crate) activated: Gate,
     pub(crate) retired: Gate,
@@ -374,42 +403,16 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = Shared<State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
     const TIMING: handler::Timing = handler::Timing::Managed;
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<bool, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<bool, Self::Build> {
         Ok(false)
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn close(self: Pin<&mut Self>, state: &mut bool, _: conn::Id<'d, ID>) {
-        (self.observe)(Observation::Closed(*state));
-        *state = true;
-    }
-
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        state: &mut bool,
-        mut conn: Ctx<'e, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
-        driver: &mut Local<'d>,
-    ) {
-        if *state {
-            let at = driver.driver_ref().clock().now().into();
-            let armed = conn.try_arm(at);
-            let mut output = MaybeUninit::uninit();
-            let written = match write::raw::Output::try_prefix(&mut conn, driver, &mut output) {
-                Ok(_) => Ok(()),
-                Err(cause) => Err(cause),
-            };
-            (self.observe)(Observation::Sealed(armed, written));
-            self.activated.hit();
-        }
     }
 
     fn receive<'call, R: TryRetain>(
@@ -434,8 +437,47 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         Outcome::Failed(receive::Failure::Contract)
     }
 
-    fn retired(self: Pin<&mut Self>, _: &mut bool, conn: conn::Retired<'_, 'd, ID>) {
-        (self.observe)(Observation::Failure(conn.failure()));
-        self.retired.hit();
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
+    events::Activity<'w, 'd, ID, Self> for Released<F>
+{
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut bool,
+        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        driver: &mut Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Activate = reason {
+            if *state {
+                let at = driver.driver_ref().clock().now().into();
+                let armed = conn.try_arm(at);
+                let mut output = MaybeUninit::uninit();
+                let written = match write::raw::Output::try_prefix(&mut conn, driver, &mut output) {
+                    Ok(_) => Ok(()),
+                    Err(cause) => Err(cause),
+                };
+                (self.observe)(Observation::Sealed(armed, written));
+                self.activated.hit();
+            }
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
+    events::Closing<'w, 'd, ID, Self> for Released<F>
+{
+    fn closing(self: Pin<&mut Self>, state: &mut bool, end: events::End<'_, 'd, ID>) {
+        match end {
+            events::End::Closing(_) => {
+                (self.observe)(Observation::Closed(*state));
+                *state = true;
+            }
+            events::End::Retired(conn) => {
+                (self.observe)(Observation::Failure(conn.failure()));
+                self.retired.hit();
+            }
+        }
     }
 }

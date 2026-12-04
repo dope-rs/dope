@@ -1,11 +1,13 @@
+use dope_core::executor::Build as _;
 use dope_core::{
     driver,
     driver::route::{Identity, KeyTag},
     io::fd::outbound::{Error, Reserved},
 };
+use dope_test::reclaim::Events;
 use o3::depot::arena::slab::Vacancy;
 
-use crate::common::driver::{Scoped as _, support::Targets as _};
+use crate::common::driver::support::Targets as _;
 
 pub mod common;
 
@@ -15,7 +17,7 @@ use dope_core::driver::{
     settings,
 };
 
-use crate::common::{driver::support::ROUTE, rt::Runtime};
+use crate::common::{driver::support::ROUTE, rt::profile};
 
 const EMPTY: Capacity = settings::FileSlots::fixed::<0, 1>().accept();
 const ONE: Capacity = settings::FileSlots::fixed::<0, 1>().outbound();
@@ -41,21 +43,35 @@ fn assert_capacity<'d, ID: Identity>(
 
 #[test]
 fn rejects_empty_slots() {
-    Runtime::quic::<2, 8>().run(|scope| {
-        let access = scope.context();
-        assert!(matches!(
-            Reserved::<KeyTag<ROUTE>>::try_new(&access, EMPTY),
-            Err(Error::Empty)
-        ));
-    });
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let access = core.driver();
+            assert!(matches!(
+                Reserved::<KeyTag<ROUTE>>::try_new(&access, EMPTY),
+                Err(Error::Empty)
+            ));
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn reports_capacity() {
-    Runtime::quic::<2, 8>()
-        .file_slots(settings::FileSlots::fixed::<2, 1>())
-        .run(|scope| {
-            let access = scope.context();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_files(settings::FileSlots::fixed::<2, 1>()),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let access = core.driver();
             assert!(matches!(
                 Reserved::<KeyTag<ROUTE>>::try_new(&access, TWO),
                 Err(Error::Capacity {
@@ -63,33 +79,50 @@ fn reports_capacity() {
                     available: 1,
                 })
             ));
-        });
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn issues_owned_slots() {
-    Runtime::quic::<2, 8>().run(|scope| {
-        let access = scope.context();
-        let held =
-            (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE)).expect("outbound reservation");
-        let driver = access.driver_ref();
-        assert!(
-            held.bind(driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO))
-                .is_ok()
-        );
-        assert!(matches!(
-            held.bind(driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(1_u16))),
-            Err(Vacancy::Full)
-        ));
-    });
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let access = core.driver();
+            let held =
+                (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE)).expect("outbound reservation");
+            let driver = access.driver_ref();
+            assert!(
+                held.bind(driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO))
+                    .is_ok()
+            );
+            assert!(matches!(
+                held.bind(driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(1_u16))),
+                Err(Vacancy::Full)
+            ));
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn reclaims_unused() {
-    Runtime::quic::<2, 8>()
-        .file_slots(settings::FileSlots::fixed::<2, 1>())
-        .run(|scope| {
-            let (_, driver, mut control) = scope.split();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_files(settings::FileSlots::fixed::<2, 1>()),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let (_, driver, control) = core.split();
             let mut turn = control.begin();
             {
                 let access = driver.context();
@@ -109,15 +142,23 @@ fn reclaims_unused() {
             let second = (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE))
                 .expect("reactor turn must reclaim the dropped reservation");
             assert_capacity(&second, access.driver_ref(), ONE);
-        });
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn waits_for_last_fd() {
-    Runtime::quic::<2, 8>()
-        .file_slots(settings::FileSlots::fixed::<2, 3>())
-        .run(|scope| {
-            let (_, driver, mut control) = scope.split();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_files(settings::FileSlots::fixed::<2, 3>()),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let (_, driver, control) = core.split();
             let mut turn = control.begin();
             let access = driver.context();
             let [first, middle, last] = {
@@ -155,15 +196,23 @@ fn waits_for_last_fd() {
             let next = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE))
                 .expect("reactor turn must reclaim the last descriptor's slots");
             assert_capacity(&next, access.driver_ref(), THREE);
-        });
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn releases_unsubmitted() {
-    Runtime::quic::<2, 8>()
-        .file_slots(settings::FileSlots::fixed::<2, 300>())
-        .run(|scope| {
-            let access = scope.context();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_files(settings::FileSlots::fixed::<2, 300>()),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let access = core.driver();
             let held = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE_HUNDRED))
                 .expect("outbound reservation");
             for local in 0_u16..300 {
@@ -188,15 +237,23 @@ fn releases_unsubmitted() {
                 ),
                 Err(Vacancy::Full)
             ));
-        });
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn enforces_slot_authority() {
-    Runtime::quic::<2, 8>()
-        .file_slots(settings::FileSlots::fixed::<2, 1>())
-        .run(|scope| {
-            let access = scope.context();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_files(settings::FileSlots::fixed::<2, 1>()),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let access = core.driver();
             let held =
                 (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE)).expect("outbound reservation");
             let owner = access
@@ -213,15 +270,23 @@ fn enforces_slot_authority() {
                 "slot must be reusable after authority release"
             );
             assert!(matches!(held.bind(owner), Err(Vacancy::Full)));
-        });
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn enforces_route_domain() {
-    Runtime::quic::<2, 8>()
-        .file_slots(settings::FileSlots::fixed::<2, 2>())
-        .run(|scope| {
-            let access = scope.context();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_files(settings::FileSlots::fixed::<2, 2>()),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let access = core.driver();
             {
                 let first =
                     (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE)).expect("first domain");
@@ -236,15 +301,23 @@ fn enforces_route_domain() {
             }
             let reused = (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE)).expect("reused domain");
             assert_capacity(&reused, access.driver_ref(), ONE);
-        });
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn reuses_released_groups() {
-    Runtime::quic::<2, 8>()
-        .file_slots(settings::FileSlots::fixed::<2, 8>())
-        .run(|scope| {
-            let access = scope.context();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_files(settings::FileSlots::fixed::<2, 8>()),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let access = core.driver();
             let (first, third) = {
                 let first = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE)).expect("first");
                 let second =
@@ -263,15 +336,23 @@ fn reuses_released_groups() {
             assert_capacity(&low, access.driver_ref(), ONE);
             assert_capacity(&first, access.driver_ref(), THREE);
             assert_capacity(&third, access.driver_ref(), ONE);
-        });
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn reuses_fragmented_groups() {
-    Runtime::quic::<2, 8>()
-        .file_slots(settings::FileSlots::fixed::<2, 10>())
-        .run(|scope| {
-            let access = scope.context();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_files(settings::FileSlots::fixed::<2, 10>()),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let access = core.driver();
             let (upper, lowest, lower) = {
                 let highest = (Reserved::<KeyTag<ROUTE>>::try_new(&access, TWO)).expect("highest");
                 let upper =
@@ -300,15 +381,23 @@ fn reuses_fragmented_groups() {
             assert_capacity(&hole, access.driver_ref(), TWO);
             assert_capacity(&upper, access.driver_ref(), TWO);
             assert_capacity(&lower, access.driver_ref(), TWO);
-        });
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn collects_free_slots() {
-    Runtime::quic::<2, 8>()
-        .file_slots(settings::FileSlots::fixed::<2, 8>())
-        .run(|scope| {
-            let access = scope.context();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_files(settings::FileSlots::fixed::<2, 8>()),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let access = core.driver();
             let (second, third) = {
                 let first = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE)).expect("first");
                 let second =
@@ -327,28 +416,42 @@ fn collects_free_slots() {
                 (Reserved::<KeyTag<ROUTE>>::try_new(&access, EIGHT)).expect("fully reclaimed");
             assert_capacity(&held, access.driver_ref(), EIGHT);
             assert_capacity(&held, access.driver_ref(), EIGHT);
-        });
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn rolls_back_route() {
-    Runtime::quic::<2, 8>().run(|scope| {
-        let mut access = scope.context();
-        assert!(
-            Owner::<KeyTag<ROUTE>>::try_reserve(&mut access).is_ok(),
-            "route transaction"
-        );
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let mut access = core.driver();
+            assert!(
+                Owner::<KeyTag<ROUTE>>::try_reserve(&mut access).is_ok(),
+                "route transaction"
+            );
 
-        let vacant = (Owner::<KeyTag<ROUTE>>::try_reserve(&mut access)).expect("rolled-back route");
-        let route = vacant.commit();
-        assert!(matches!(
-            Owner::<KeyTag<ROUTE>>::try_reserve(&mut access),
-            Err(lease::Error::Occupied)
-        ));
+            let vacant =
+                (Owner::<KeyTag<ROUTE>>::try_reserve(&mut access)).expect("rolled-back route");
+            let route = vacant.commit();
+            assert!(matches!(
+                Owner::<KeyTag<ROUTE>>::try_reserve(&mut access),
+                Err(lease::Error::Occupied)
+            ));
 
-        route.release(&mut access);
-        let vacant = (Owner::<KeyTag<ROUTE>>::try_reserve(&mut access)).expect("released route");
-        let route = vacant.commit();
-        route.release(&mut access);
-    });
+            route.release(&mut access);
+            let vacant =
+                (Owner::<KeyTag<ROUTE>>::try_reserve(&mut access)).expect("released route");
+            let route = vacant.commit();
+            route.release(&mut access);
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }

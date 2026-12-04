@@ -1,8 +1,8 @@
-use std::{cell::Cell, pin::Pin, ptr, ptr::NonNull, rc::Rc, task::Poll};
+use std::{cell::Cell, convert::Infallible, mem, pin::Pin, ptr, ptr::NonNull, rc::Rc, task::Poll};
 
 use dope::core::executor::task::{
     Fiber, Stream,
-    context::{PollCall, raw},
+    context::PollCall,
 };
 
 pub struct Domain;
@@ -14,9 +14,9 @@ pub struct Pinned {
 }
 
 impl Stream<'_> for Pinned {
-    type Item = ();
+    type Item = Infallible;
 
-    fn poll_next(call: PollCall<'_, '_, '_, Self>) -> Poll<Option<()>> {
+    fn poll_next(call: PollCall<'_, '_, '_, Self>) -> Poll<Option<Self::Item>> {
         let fiber = call.into_fiber();
         let address = NonNull::from(fiber.as_ref().get_ref());
         let this = fiber.project();
@@ -62,13 +62,13 @@ impl Fiber<'_> for Complete {
 
     fn poll(call: PollCall<'_, '_, '_, Self>) -> Poll<DropOutput> {
         let this = call.into_fiber().project();
-        if std::mem::replace(this.pending, false) {
+        if mem::replace(this.pending, false) {
             this.pinned
                 .address
                 .set(Some(NonNull::from(this.pinned.as_ref().get_ref())));
             Poll::Pending
         } else {
-            Poll::Ready(this.output.take().expect("one completion"))
+            this.output.take().map_or(Poll::Pending, Poll::Ready)
         }
     }
 }
@@ -88,7 +88,7 @@ impl Stream<'_> for Deferred {
             return Poll::Ready(Some(Err(())));
         };
         // SAFETY: the Live arm retains the pinned child and replaces it on completion.
-        match unsafe { raw::poll(fiber, admit) }.0 {
+        match unsafe { admit.invoke(fiber) }.0 {
             Poll::Pending => Poll::Pending,
             Poll::Ready(output) => {
                 this.set(Self::Head(Some(output)));

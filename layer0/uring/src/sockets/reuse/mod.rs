@@ -5,18 +5,20 @@ use std::{
 };
 
 use dope_sys::io::socket::route::{
-    Attach, Plan, Source,
+    Attach, Plan,
     count::Index,
     install::{Error, Operation},
 };
 
 use crate::Backend;
+use dope_sys::{Errno, kernel};
 
 mod program;
+mod source;
 
 pub struct Installer<'a> {
-    plan: Plan,
-    filter: &'a mut [libc::sock_filter],
+    pub(super) plan: Plan,
+    pub(super) filter: &'a mut [libc::sock_filter],
 }
 
 impl Attach for Installer<'_> {
@@ -25,54 +27,25 @@ impl Attach for Installer<'_> {
         attach(
             socket,
             program::build(&mut code, self.plan, None),
-            Operation::ProgramAttach,
+            Operation::Program,
         )
     }
 
     fn try_filter(&mut self, key: Index, socket: BorrowedFd<'_>) -> Result<(), Error> {
         let index = self.filter.len() - 3;
         self.filter[index].k = key.into_raw() as u32;
-        attach(socket, self.filter, Operation::FilterAttach)
+        attach(socket, self.filter, Operation::Filter)
     }
 }
 
-impl Source for Backend {
-    type Storage = [libc::sock_filter; program::MAX];
-    type Install<'a> = Installer<'a>;
-    type Ready = ();
-    type Lease<'a> = BorrowedFd<'a>;
-
-    const STORAGE: Self::Storage = [program::EMPTY; program::MAX];
-
-    #[inline]
-    fn try_prepare(
-        filter: &mut Self::Storage,
-        plan: Plan,
-    ) -> Result<(Self::Install<'_>, Self::Ready), Plan> {
-        let installer = Installer {
-            plan,
-            filter: program::build(filter, plan, Some(Index::ZERO)),
-        };
-        Ok((installer, ()))
-    }
-
-    fn lease<'a>((): &(), socket: BorrowedFd<'a>) -> Self::Lease<'a> {
-        socket
-    }
-}
-
-fn attach(
-    socket: BorrowedFd<'_>,
-    code: &[libc::sock_filter],
-    operation: Operation,
-) -> Result<(), Error> {
+fn attach(socket: BorrowedFd<'_>, code: &[libc::sock_filter], op: Operation) -> Result<(), Error> {
     let program = libc::sock_fprog {
         len: code.len() as u16,
         filter: code.as_ptr().cast_mut(),
     };
-    let option = match operation {
-        Operation::ProgramAttach => libc::SO_ATTACH_REUSEPORT_CBPF,
-        Operation::FilterAttach => libc::SO_ATTACH_FILTER,
+    let option = match op {
+        Operation::Program => libc::SO_ATTACH_REUSEPORT_CBPF,
+        Operation::Filter => libc::SO_ATTACH_FILTER,
     };
     // SAFETY: the program and its complete instruction array outlive setsockopt.
     let result = unsafe {
@@ -85,6 +58,10 @@ fn attach(
         )
     };
     // SAFETY: setsockopt returned zero or -1; errno has not been changed.
-    unsafe { dope_sys::kernel::raw::Status::new(result).try_zero::<Backend, dope_sys::Errno>() }
-        .map_err(|errno| Error { operation, errno })
+    unsafe { kernel::raw::Status::new(result).try_zero::<Backend, Errno>() }.map_err(|errno| {
+        Error {
+            operation: op,
+            errno,
+        }
+    })
 }

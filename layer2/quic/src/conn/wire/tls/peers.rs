@@ -12,7 +12,7 @@ use crate::{
 
 const MAX_ADDRESS_TOKEN_BYTES: usize = 4096;
 
-pub(in crate::conn) struct State<A = Option<clients::Authority>> {
+pub struct State<A = Option<clients::Authority>> {
     early_data_accepted: bool,
     address_token_authority: A,
     address_token: Option<(life::Token, net::SocketAddr)>,
@@ -31,7 +31,7 @@ impl<A> State<A> {
         self.early_data_accepted = true;
     }
 
-    pub(in crate::conn) fn is_early(&self) -> bool {
+    pub fn is_early(&self) -> bool {
         self.early_data_accepted
     }
 }

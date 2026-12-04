@@ -1,4 +1,4 @@
-use std::{mem, os::fd};
+use std::{convert::Infallible, mem, os::fd};
 
 use dope_sys::io::{
     file::{self, File as _, Mode, Open},
@@ -6,20 +6,20 @@ use dope_sys::io::{
 };
 use o3::{
     base::marker::ThreadBound,
-    buffer::bytes::{self, bounded::MAX},
+    buffer::bytes::{
+        self,
+        bounded::{self, MAX},
+    },
 };
 
-use crate::{Backend, file::Options, raw};
+use crate::{Backend, file::Options};
 
 /// A file request retaining its exact descriptor and buffer borrows.
 #[repr(transparent)]
 pub struct Request<'a>(State<'a>, ThreadBound);
 
 impl<'a> Request<'a> {
-    pub fn watch(
-        watch: &'a std::convert::Infallible,
-        _: bytes::bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
-    ) -> Self {
+    pub fn watch(watch: &'a Infallible, _: bounded::Value<&'a mut [mem::MaybeUninit<u8>]>) -> Self {
         match *watch {}
     }
 }
@@ -32,11 +32,11 @@ enum State<'a> {
     },
     Metadata {
         file: fd::BorrowedFd<'a>,
-        output: &'a mut raw::Metadata,
+        output: &'a mut crate::raw::Metadata,
     },
     Read {
         file: fd::BorrowedFd<'a>,
-        output: bytes::bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
+        output: bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
         offset: file::Offset,
     },
     Write {
@@ -62,7 +62,7 @@ enum State<'a> {
 impl<'a> request::Request<'a> for Request<'a> {
     type Buffer = bytes::Prefix<'a, MAX>;
     type Options = Options;
-    type Metadata = raw::Metadata;
+    type Metadata = crate::raw::Metadata;
 
     fn options(flags: Open, mode: Mode) -> Self::Options {
         Options { flags, mode }
@@ -89,7 +89,7 @@ impl<'a> request::Request<'a> for Request<'a> {
 
     fn read(
         file: fd::BorrowedFd<'a>,
-        output: bytes::bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
+        output: bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
         offset: file::Offset,
     ) -> Self {
         Self(
@@ -129,7 +129,8 @@ impl Request<'_> {
                 output,
                 offset,
             } => {
-                let result = Backend::read_uninit_at(file, output.into_inner(), offset)
+                let result = offset
+                    .read::<Backend, dope_sys::Errno>(file, output.into_inner())
                     .map(|read| bytes::Prefix::<MAX>::new(read).len());
                 return done.read(result);
             }

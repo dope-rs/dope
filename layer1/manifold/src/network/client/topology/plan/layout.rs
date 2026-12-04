@@ -33,7 +33,7 @@ impl<ID: Identity, const MAX: usize, M, A: Input> Layout<ID, MAX, M, A> {
         Ok(claim::Claim::new(settings::Routes::singleton::<ID>())
             .files(demands::Files::only_out(files))
             .domains(A::DOMAINS.map_err(errors::Claim::ResidentDomainsOverflow)?)
-            .schedule(demands::Schedule::fixed::<1, 3>()))
+            .schedule(settings::Schedule::fixed::<1, 3>()))
     }
 
     pub const fn connections(&self) -> conn::Capacity {

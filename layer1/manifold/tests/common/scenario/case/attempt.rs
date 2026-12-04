@@ -1,3 +1,5 @@
+use dope_manifold::network::conn::egress::metadata::Queue;
+use o3::mem::slot;
 use std::{marker, net};
 
 use crate::common::manifold::client::{self, Report, connect::dial::empty::Trace};
@@ -19,11 +21,11 @@ use dope_manifold::{
         app::{self, connect, failure, request, resume},
         attempt::{self, queue::mailbox},
         close,
-        conn::{self, engine},
-        open, side,
+        conn::{self, engine, open},
+        side,
     },
     network::{
-        conn::{egress, pool::change},
+        conn::pool::change,
         wire::{self, receive::Chunk},
     },
     service::bindings::failures,
@@ -199,7 +201,6 @@ impl<'test, F> Observe<'test, F> {
 impl<'w, 'd: 'w, F> app::Application<'w, 'd, wire::Identity> for Observe<'_, F> {
     type ConnState = ();
     type Continuation = resume::Complete;
-    type Receipt = ();
     type Connect = connect::Full;
     type Failure = failure::Observed;
     type Send = Shared;
@@ -212,29 +213,16 @@ impl<'w, 'd: 'w, F> app::Application<'w, 'd, wire::Identity> for Observe<'_, F> 
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(cause));
     }
 
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        reason: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        self.trace.reason.set(Some(reason));
-    }
-
     fn disconnect(
         &mut self,
         _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         _: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -250,7 +238,6 @@ impl<'w, 'd: 'w, F> app::Owned<'w, 'd, wire::Identity> for Observe<'_, F> {
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
         chunk: Chunk<'w, 'd, wire::Identity>,
-        _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         drop(chunk);
@@ -267,7 +254,7 @@ impl<'source, 'w, 'd: 'w, C, O, F>
         _: conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, tcp::Tcp, C, O>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.trace.connected.set(self.trace.connected.get() + 1);

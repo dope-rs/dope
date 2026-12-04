@@ -32,18 +32,18 @@ impl<'ledger, 's, const N: usize> State<'ledger, 's, N> {
         let owner = ptr::from_mut(slot);
         let state::Branch::Waiting {
             attempt: probe,
-            transaction,
+            transaction: lease,
         } = &mut slot.value
         else {
             return None;
         };
-        if !filter.matches(probe, transaction) {
+        if !filter.matches(probe, lease) {
             return None;
         }
         Some(Self {
             slot: owner,
             probe,
-            transaction,
+            transaction: lease,
             reg,
             hard,
         })
@@ -99,12 +99,17 @@ impl<'ledger, 's, const N: usize> State<'ledger, 's, N> {
         let hard = self.hard;
         let Active { slot, reg, probe } = self.take();
         match data {
-            response::Datagram::Authenticated { reply, server_cookie } => {
-                reg.ids.cache(cookie, server, server_cookie);
+            response::Datagram::Authenticated {
+                reply,
+                server_cookie: value,
+            } => {
+                let _ = reg.ids.cookies.cache(cookie, server, value);
                 probe.apply(reply, retry, hard, now, &mut reg.live, slot);
             }
-            response::Datagram::BadCookie { server_cookie } => {
-                if reg.ids.cache(cookie, server, server_cookie) {
+            response::Datagram::BadCookie {
+                server_cookie: value,
+            } => {
+                if reg.ids.cookies.cache(cookie, server, value).is_continue() {
                     probe.cookie(&mut reg.live, slot);
                 } else {
                     probe.stream(&mut reg.live, slot);
@@ -115,17 +120,23 @@ impl<'ledger, 's, const N: usize> State<'ledger, 's, N> {
     }
 
     fn take(self) -> Active<'ledger, 's, N> {
-        let Self { slot, probe, transaction, reg, .. } = self;
+        let Self {
+            slot,
+            probe,
+            transaction: lease,
+            reg,
+            ..
+        } = self;
         // SAFETY: the private constructor retains the exact two Waiting fields
         // and their exclusive Row loan. Move both once, end those field loans,
         // and overwrite the parent before any user code or release can run.
-        let (slot, probe, transaction) = unsafe {
+        let (slot, probe, lease) = unsafe {
             let probe = ptr::read(probe);
-            let transaction = ptr::read(transaction);
+            let lease = ptr::read(lease);
             ptr::write(&raw mut (*slot).value, state::Branch::Empty);
-            (&mut *slot, probe, transaction)
+            (&mut *slot, probe, lease)
         };
-        reg.ids.release(transaction);
+        reg.ids.release(lease);
         Active { slot, reg, probe }
     }
 }

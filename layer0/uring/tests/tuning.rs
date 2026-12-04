@@ -1,3 +1,4 @@
+use dope::{core::platform::thread::Join, runtime::process};
 pub mod common;
 
 use std::{
@@ -32,10 +33,10 @@ use o3::base::num::bounded;
 use crate::common::{
     cleanup::{
         Host,
-        backend::{self, occupy, queued, try_retire},
+        backend::{Inputs, State as _},
     },
     options::Options,
-    ring::{Ring as _, Token, prefix},
+    ring::{Prefix as _, Ring as _, Token},
 };
 
 type HostToken = <Backend as token::Source>::Token<Host>;
@@ -43,121 +44,146 @@ type Timeout<'a> = <<Backend as Source>::Enter<'a, Token> as Enter>::Timeout;
 
 #[test]
 fn retire_waits_terminal() {
-    backend::with(|backend| {
-        let mut observed = Vec::new();
-        occupy(backend, num::NonZero::<u64>::MIN).expect("gate state");
-        assert_eq!(queued(backend), 0);
-        assert!(
-            try_retire(backend, &mut observed)
-                .expect("retirement observation")
-                .is_pending()
-        );
-        assert_eq!(queued(backend), 1);
-        assert!(
-            try_retire(backend, &mut observed)
-                .expect("retirement observation")
-                .is_pending()
-        );
-        assert_eq!(queued(backend), 1, "waiting retirement queues no duplicate");
-        assert_eq!(
-            observed.as_slice(),
-            [],
-            "cancel does not commit close authority"
-        );
-        backend.tuning().retry_cancel(1);
-        assert!(
-            try_retire(backend, &mut observed)
-                .expect("retirement observation")
-                .is_pending()
-        );
-        assert_eq!(queued(backend), 2, "failed cancel permits another attempt");
-        assert_eq!(observed.as_slice(), []);
-        backend
-            .tuning()
-            .bind(1)
-            .expect("terminal owns target")
-            .clear();
-        assert!(
-            try_retire(backend, &mut observed)
-                .expect("retirement observation")
-                .is_ready()
-        );
-        assert_eq!(queued(backend), 4, "terminal releases shutdown and close");
-        assert_eq!(
-            observed.as_slice(),
-            [Some(1)],
-            "only close consumes host authority"
-        );
+    assert!(matches!(
+        &Inputs::with(|backend| {
+            let mut observed = Vec::new();
+            backend
+                .occupy(num::NonZero::<u64>::MIN)
+                .expect("gate state");
+            assert_eq!(backend.queued(), 0);
+            assert!(
+                backend
+                    .try_retire(&mut observed)
+                    .expect("retirement observation")
+                    .is_pending()
+            );
+            assert_eq!(backend.queued(), 1);
+            assert!(
+                backend
+                    .try_retire(&mut observed)
+                    .expect("retirement observation")
+                    .is_pending()
+            );
+            assert_eq!(
+                backend.queued(),
+                1,
+                "waiting retirement queues no duplicate"
+            );
+            assert_eq!(
+                observed.as_slice(),
+                [],
+                "cancel does not commit close authority"
+            );
+            backend.tuning().retry_cancel(1);
+            assert!(
+                backend
+                    .try_retire(&mut observed)
+                    .expect("retirement observation")
+                    .is_pending()
+            );
+            assert_eq!(backend.queued(), 2, "failed cancel permits another attempt");
+            assert_eq!(observed.as_slice(), []);
+            backend
+                .tuning()
+                .bind(1)
+                .expect("terminal owns target")
+                .clear();
+            assert!(
+                backend
+                    .try_retire(&mut observed)
+                    .expect("retirement observation")
+                    .is_ready()
+            );
+            assert_eq!(backend.queued(), 4, "terminal releases shutdown and close");
+            assert_eq!(
+                observed.as_slice(),
+                [Some(1)],
+                "only close consumes host authority"
+            );
 
-        let fresh = num::NonZero::new(2).expect("fresh tuning target");
-        occupy(backend, fresh).expect("gate state");
-        assert!(
-            try_retire(backend, &mut observed)
-                .expect("retirement observation")
-                .is_pending()
-        );
-        assert_eq!(queued(backend), 5);
-        backend.tuning().retry_cancel(1);
-        assert_eq!(
-            backend.tuning().bind(1).expect("fresh terminal").target(),
-            fresh
-        );
-        assert!(
-            try_retire(backend, &mut observed)
-                .expect("retirement observation")
-                .is_pending()
-        );
-        assert_eq!(
-            queued(backend),
-            6,
-            "late reply permits retry without clearing"
-        );
-        assert_eq!(
-            observed.as_slice(),
-            [Some(1)],
-            "late reply grants no close authority"
-        );
-        backend.tuning().bind(1).expect("fresh terminal").clear();
-    });
+            let fresh = num::NonZero::new(2).expect("fresh tuning target");
+            backend.occupy(fresh).expect("gate state");
+            assert!(
+                backend
+                    .try_retire(&mut observed)
+                    .expect("retirement observation")
+                    .is_pending()
+            );
+            assert_eq!(backend.queued(), 5);
+            backend.tuning().retry_cancel(1);
+            assert_eq!(
+                backend.tuning().bind(1).expect("fresh terminal").target(),
+                fresh
+            );
+            assert!(
+                backend
+                    .try_retire(&mut observed)
+                    .expect("retirement observation")
+                    .is_pending()
+            );
+            assert_eq!(
+                backend.queued(),
+                6,
+                "late reply permits retry without clearing"
+            );
+            assert_eq!(
+                observed.as_slice(),
+                [Some(1)],
+                "late reply grants no close authority"
+            );
+            backend.tuning().bind(1).expect("fresh terminal").clear();
+        }),
+        Ok(())
+    ));
 }
 
 #[test]
 fn cancellation_keeps_owner() {
-    backend::with(|first| {
-        backend::with(|second| {
-            let mut observed = Vec::new();
-            occupy(first, num::NonZero::<u64>::MIN).expect("gate state");
-            occupy(second, num::NonZero::<u64>::MIN).expect("gate state");
-            assert!(
-                try_retire(first, &mut observed)
-                    .expect("retirement observation")
-                    .is_pending()
-            );
-            assert_eq!(queued(first), 1);
-            second.tuning().bind(1).expect("second terminal").clear();
-            assert!(
-                try_retire(second, &mut observed)
-                    .expect("retirement observation")
-                    .is_ready()
-            );
-            assert_eq!(queued(second), 2);
-            assert!(
-                try_retire(first, &mut observed)
-                    .expect("retirement observation")
-                    .is_pending()
-            );
-            assert_eq!(queued(first), 1, "other owner cannot clear first target");
-            assert_eq!(observed.as_slice(), [Some(1)]);
-            first.tuning().bind(1).expect("first terminal").clear();
-            assert!(
-                try_retire(first, &mut observed)
-                    .expect("retirement observation")
-                    .is_ready()
-            );
-            assert_eq!(queued(first), 3);
-            assert_eq!(observed.as_slice(), [Some(1), Some(1)]);
-        });
-    });
+    assert!(matches!(
+        &Inputs::with(|first| {
+            assert!(matches!(
+                &Inputs::with(|second| {
+                    let mut observed = Vec::new();
+                    first.occupy(num::NonZero::<u64>::MIN).expect("gate state");
+                    second.occupy(num::NonZero::<u64>::MIN).expect("gate state");
+                    assert!(
+                        first
+                            .try_retire(&mut observed)
+                            .expect("retirement observation")
+                            .is_pending()
+                    );
+                    assert_eq!(first.queued(), 1);
+                    second.tuning().bind(1).expect("second terminal").clear();
+                    assert!(
+                        second
+                            .try_retire(&mut observed)
+                            .expect("retirement observation")
+                            .is_ready()
+                    );
+                    assert_eq!(second.queued(), 2);
+                    assert!(
+                        first
+                            .try_retire(&mut observed)
+                            .expect("retirement observation")
+                            .is_pending()
+                    );
+                    assert_eq!(first.queued(), 1, "other owner cannot clear first target");
+                    assert_eq!(observed.as_slice(), [Some(1)]);
+                    first.tuning().bind(1).expect("first terminal").clear();
+                    assert!(
+                        first
+                            .try_retire(&mut observed)
+                            .expect("retirement observation")
+                            .is_ready()
+                    );
+                    assert_eq!(first.queued(), 3);
+                    assert_eq!(observed.as_slice(), [Some(1), Some(1)]);
+                }),
+                Ok(())
+            ));
+        }),
+        Ok(())
+    ));
 }
 
 #[test]
@@ -165,47 +191,54 @@ fn full_cancel_can_retry() {
     use dope_sys::io::reactor::submit::{Control as _, Ready as _, raw::Vacancy as _};
     use token::Codec as _;
 
-    backend::with(|backend| {
-        let mut observed = Vec::new();
-        occupy(backend, num::NonZero::<u64>::MIN).expect("gate state");
-        let nop = Backend::nop(HostToken::prepare());
-        for _ in 0..16 {
+    assert!(matches!(
+        &Inputs::with(|backend| {
+            let mut observed = Vec::new();
+            backend
+                .occupy(num::NonZero::<u64>::MIN)
+                .expect("gate state");
+            let nop = Backend::nop(HostToken::prepare());
+            for _ in 0..16 {
+                backend
+                    .ring()
+                    .submission()
+                    .try_one()
+                    .expect("fixture has sixteen slots")
+                    .prepare(&nop)
+                    .push();
+            }
+            assert_eq!(backend.queued(), 16);
+            assert!(
+                backend
+                    .try_retire(&mut observed)
+                    .expect("retirement observation")
+                    .is_pending()
+            );
+            assert_eq!(backend.queued(), 16, "full queue publishes no cancellation");
+            assert_eq!(observed.as_slice(), []);
             backend
                 .ring()
-                .submission()
-                .try_one()
-                .expect("fixture has sixteen slots")
-                .prepare(&nop)
-                .push();
-        }
-        assert_eq!(queued(backend), 16);
-        assert!(
-            try_retire(backend, &mut observed)
-                .expect("retirement observation")
-                .is_pending()
-        );
-        assert_eq!(queued(backend), 16, "full queue publishes no cancellation");
-        assert_eq!(observed.as_slice(), []);
-        backend
-            .ring()
-            .enter()
-            .try_submit()
-            .expect("submit fixture nops");
-        backend.ring().submission().refresh();
-        assert_eq!(queued(backend), 0);
-        assert!(
-            try_retire(backend, &mut observed)
-                .expect("retirement observation")
-                .is_pending()
-        );
-        assert_eq!(queued(backend), 1, "failed reservation remains retryable");
-        assert_eq!(observed.as_slice(), []);
-        backend
-            .tuning()
-            .bind(1)
-            .expect("terminal owns target")
-            .clear();
-    });
+                .enter()
+                .try_submit()
+                .expect("submit fixture nops");
+            backend.ring().submission().refresh();
+            assert_eq!(backend.queued(), 0);
+            assert!(
+                backend
+                    .try_retire(&mut observed)
+                    .expect("retirement observation")
+                    .is_pending()
+            );
+            assert_eq!(backend.queued(), 1, "failed reservation remains retryable");
+            assert_eq!(observed.as_slice(), []);
+            backend
+                .tuning()
+                .bind(1)
+                .expect("terminal owns target")
+                .clear();
+        }),
+        Ok(())
+    ));
 }
 
 #[test]
@@ -344,76 +377,79 @@ fn split_options_complete() {
     use dope_sys::io::socket::option::tuning::raw::Chain as _;
     use o3::depot::capacity;
 
-    dope::core::platform::thread::raw::scope(|| {
-        type Target = <Backend as submit::Control>::Target;
+    Join::scope(
+        || {
+            type Target = <Backend as submit::Control>::Target;
 
-        let mut ring = Backend::try_ring::<4, 8>(false).expect("ring fixture");
-        let slot = <Target as submit::Target>::ZERO;
-        assert!(
-            ring.registry()
-                .sparse_files(bounded::raw::U32::<1, { u32::MAX }>::exact::<1>())
-                .is_ok()
-        );
-        let mut ring = ring.try_register().expect("registered ring");
-        let calls = Cell::new(0);
-        let mut values = [-1; 3];
-        let ready = ring
-            .sq()
-            .try_reserve(capacity::Limit::<3>::fixed::<3>())
-            .expect("option capacity");
-        // SAFETY: the exact cursor and scalar storage remain live until all
-        // three completions; the registered empty fixed slot remains unchanged.
-        unsafe {
-            ready.submit(
-                &mut values,
-                Options {
-                    calls: &calls,
-                    count: NonZero::<usize>::MIN.saturating_add(2),
-                },
-                slot,
-                Token(3),
-            )
-        };
-        ring.sq().refresh();
-        // SAFETY: this thread owns registered ring zero and has published three
-        // requests whose scalar storage remains live through the drain below.
-        assert_eq!(
-            unsafe { prefix::submit(NonZero::<u32>::MIN) }.expect("prefix enter"),
-            1
-        );
-        ring.sq().refresh();
-        assert_eq!(ring.sq().len().get(), 2);
+            let mut ring = Backend::try_ring::<4, 8>(false).expect("ring fixture");
+            let slot = <Target as submit::Target>::ZERO;
+            assert!(
+                ring.registry()
+                    .sparse_files(bounded::raw::U32::<1, { u32::MAX }>::exact::<1>())
+                    .is_ok()
+            );
+            let mut ring = ring.try_register().expect("registered ring");
+            let calls = Cell::new(0);
+            let mut values = [-1; 3];
+            let ready = ring
+                .sq()
+                .try_reserve(capacity::Limit::<3>::fixed::<3>())
+                .expect("option capacity");
+            // SAFETY: the exact cursor and scalar storage remain live until all
+            // three completions; the registered empty fixed slot remains unchanged.
+            unsafe {
+                ready.submit(
+                    &mut values,
+                    Options {
+                        calls: &calls,
+                        count: NonZero::<usize>::MIN.saturating_add(2),
+                    },
+                    slot,
+                    Token(3),
+                )
+            };
+            ring.sq().refresh();
+            // SAFETY: this thread owns registered ring zero and has published three
+            // requests whose scalar storage remains live through the drain below.
+            assert_eq!(
+                unsafe { ring.submit_part(NonZero::<u32>::MIN) }.expect("prefix enter"),
+                1
+            );
+            ring.sq().refresh();
+            assert_eq!(ring.sq().len().get(), 2);
 
-        let mut failed = 0;
-        let mut canceled = 0;
-        while failed + canceled != 3 {
-            let timeout = Timeout::try_from(Duration::from_secs(1)).expect("completion timeout");
-            assert!(ring.enter().try_wait(Some(timeout)).is_ok());
-            ring.acquire();
-            while let Some(entry) = ring.pop() {
-                let parts = entry.into_parts();
-                assert_eq!(parts.token, Token(3));
-                let code = parts
-                    .outcome
-                    .bytes()
-                    .expect("native outcome")
-                    .expect_err("empty fixed slot");
-                if code == Errno::CANCELED {
-                    canceled += 1;
-                } else {
-                    assert_eq!(code, Errno::BAD_DESCRIPTOR);
-                    failed += 1;
+            let mut failed = 0;
+            let mut canceled = 0;
+            while failed + canceled != 3 {
+                let timeout =
+                    Timeout::try_from(Duration::from_secs(1)).expect("completion timeout");
+                assert!(ring.enter().try_wait(Some(timeout)).is_ok());
+                ring.acquire();
+                while let Some(entry) = ring.pop() {
+                    let parts = entry.into_parts();
+                    assert_eq!(parts.token, Token(3));
+                    let code = parts
+                        .outcome
+                        .bytes()
+                        .expect("native outcome")
+                        .err()
+                        .expect("empty fixed slot");
+                    if code == Errno::CANCELED {
+                        canceled += 1;
+                    } else {
+                        assert_eq!(code, Errno::BAD_DESCRIPTOR);
+                        failed += 1;
+                    }
+                    assert!(failed + canceled <= 3, "duplicate completion");
                 }
-                assert!(failed + canceled <= 3, "duplicate completion");
+                ring.publish();
             }
-            ring.publish();
-        }
-        assert_eq!((failed, canceled), (2, 1));
-        assert_eq!(calls.get(), 3, "each option consumed once");
-        assert!(ring.try_close().is_ok());
-    }, dope::runtime::process::STACK, |join| {
-        let result = (|| ())();
-        (result, join.finish())
-    })
+            assert_eq!((failed, canceled), (2, 1));
+            assert_eq!(calls.get(), 3, "each option consumed once");
+            assert!(ring.try_close().is_ok());
+        },
+        process::STACK,
+        |join| join.finish(),
+    )
     .expect("split submission thread");
 }

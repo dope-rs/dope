@@ -1,14 +1,15 @@
-use std::{cell, marker, mem, ops};
-
+use crate::core::driver::route::indices;
+use crate::manifold::client::conn;
+use crate::manifold::network::conn::identity;
+use crate::net::port::entry;
+use crate::net::port::table;
 use dope::core::driver::route::KeyTag;
-use o3::{depot, depot::arena::linked::fifo::ends};
-
-use crate::{
-    core::driver::route::indices,
-    manifold::{client::conn, network::conn::identity},
-    net::port::{entry, table},
-};
-
+use o3::depot;
+use o3::depot::arena::linked::fifo::ends;
+use std::cell;
+use std::marker;
+use std::mem;
+use std::ops;
 pub(in crate::net::port) struct Cleanup;
 pub(in crate::net::port) struct Deferred;
 
@@ -69,7 +70,7 @@ impl<I: identity::Identity, K> Live<I, K> {
     /// This bound token's slot must name one live entry of the same table.
     unsafe fn bind<'a, 'd, E>(
         self,
-        entries: &'a table::raw::Entries<'d, E, I>,
+        entries: &'a table::Entries<'d, E, I>,
     ) -> &'a entry::Entry<'d, E, I> {
         unsafe { entries.bind(self.index()) }
     }
@@ -77,7 +78,7 @@ impl<I: identity::Identity, K> Live<I, K> {
 
 impl<'a, 'd, E, I: identity::Identity> Bound<'a, 'd, E, I> {
     pub(in crate::net::port::table) fn get(
-        entries: &'a table::raw::Entries<'d, E, I>,
+        entries: &'a table::Entries<'d, E, I>,
         token: I,
     ) -> Option<Self> {
         let index = token.slot();
@@ -109,7 +110,7 @@ impl<I: identity::Identity, K> Fifo<I, K> {
 
     pub(in crate::net::port::table) fn push<'a, 'd, E>(
         &self,
-        entries: &'a table::raw::Entries<'d, E, I>,
+        entries: &'a table::Entries<'d, E, I>,
         bound: &Bound<'a, 'd, E, I>,
         select: impl Fn(&'a entry::Entry<'d, E, I>) -> &'a Link<I, K>,
     ) where
@@ -136,7 +137,7 @@ impl<I: identity::Identity, K> Fifo<I, K> {
 
     pub(in crate::net::port::table) fn front<'a, 'd, E>(
         &'a self,
-        entries: &'a table::raw::Entries<'d, E, I>,
+        entries: &'a table::Entries<'d, E, I>,
         select: impl Fn(&'a entry::Entry<'d, E, I>) -> &'a Link<I, K>,
     ) -> Option<Front<'a, 'd, E, I, K>>
     where
@@ -197,11 +198,11 @@ impl<'a, 'd, E, I: identity::Identity, K> Front<'a, 'd, E, I, K> {
 
 const _: () = {
     assert!(
-        mem::size_of::<Resident<conn::Id<'static, KeyTag<0>>, Cleanup>>()
-            == mem::size_of::<Option<conn::Id<'static, KeyTag<0>>>>()
+        mem::size_of::<Resident<conn::Id<'_, KeyTag<0>>, Cleanup>>()
+            == mem::size_of::<Option<conn::Id<'_, KeyTag<0>>>>()
     );
     assert!(
-        mem::align_of::<Resident<conn::Id<'static, KeyTag<0>>, Cleanup>>()
-            == mem::align_of::<Option<conn::Id<'static, KeyTag<0>>>>()
+        mem::align_of::<Resident<conn::Id<'_, KeyTag<0>>, Cleanup>>()
+            == mem::align_of::<Option<conn::Id<'_, KeyTag<0>>>>()
     );
 };

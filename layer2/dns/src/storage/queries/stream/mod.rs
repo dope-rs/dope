@@ -1,7 +1,7 @@
 use std::mem;
 
 use dope::net::link::egress::data;
-use o3::buffer;
+use o3::buffer::{self, storage::inline};
 
 use crate::wire::{frames, tx::Id};
 
@@ -20,13 +20,13 @@ pub(crate) enum Submission {
 const _: () = assert!(mem::size_of::<Submission>() == 1);
 
 pub(crate) struct Frame {
-    output: data::Inline<{ frames::MAX_STREAM_FRAME_BYTES }>,
+    output: inline::Bytes<{ frames::MAX_STREAM_FRAME_BYTES }, u16>,
     id: Id,
 }
 
 impl Frame {
     pub(in crate::storage::queries) const fn new(
-        output: data::Inline<{ frames::MAX_STREAM_FRAME_BYTES }>,
+        output: inline::Bytes<{ frames::MAX_STREAM_FRAME_BYTES }, u16>,
         id: Id,
     ) -> Self {
         Self { output, id }
@@ -55,6 +55,6 @@ unsafe impl<'d> data::raw::Contiguous<'d> for Frame {}
 
 const _: () = assert!(
     mem::size_of::<Frame>()
-        == mem::size_of::<data::Inline<{ frames::MAX_STREAM_FRAME_BYTES }>>()
+        == mem::size_of::<inline::Bytes<{ frames::MAX_STREAM_FRAME_BYTES }, u16>>()
             + mem::size_of::<Id>()
 );

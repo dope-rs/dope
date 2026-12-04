@@ -9,7 +9,7 @@ use o3::base::time::Positive;
 
 pub mod common;
 
-use common::ring::seccomp;
+use common::ring::seccomp::Filter;
 
 #[test]
 fn rejects_range() {
@@ -50,13 +50,17 @@ fn expiry_kills_owner() {
 
 #[test]
 fn rejects_arming() {
-    let ((), result) = dope::core::platform::thread::raw::scope(|| {
-        seccomp::deny_timer_settime().expect("thread-local timer-settime filter");
-        <Backend as Thread>::Timer::try_new(Positive::from_secs::<3600>()).map(drop)
-    }, dope::runtime::process::STACK, |join| {
-        let result = (|| ())();
-        (result, join.finish())
-    })
+    use dope::{core::platform::thread::Join, runtime::process};
+    let result = Join::scope(
+        || {
+            Filter::Timer
+                .install()
+                .expect("thread-local timer-settime filter");
+            <Backend as Thread>::Timer::try_new(Positive::from_secs::<3600>()).map(drop)
+        },
+        process::STACK,
+        |join| join.finish(),
+    )
     .expect("watchdog rejection on the filtered thread");
     assert!(matches!(result, Err(Error::Arm(code)) if code.code().get() == libc::EPERM));
 }

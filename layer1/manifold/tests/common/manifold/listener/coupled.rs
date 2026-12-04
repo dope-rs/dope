@@ -1,4 +1,5 @@
 use dope_manifold::network::conn::egress::exec::Fallible;
+use std::net::IpAddr;
 use std::{
     convert::{self, Infallible},
     mem::{self, MaybeUninit},
@@ -7,23 +8,16 @@ use std::{
     rc::Rc,
 };
 
-use dope_core::{
-    driver::{self, route},
-    driver::Seed,
-};
-use dope_manifold::network::conn::{
-    egress, event,
-    pool::recv::{Rearm, storage},
-    Duplex,
-};
+use dope_core::driver::{self, Seed, route};
+use dope_manifold::network::conn::{egress, pool::recv::storage};
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::{self, eof, mode, publication, reserve, scoped};
+use dope_manifold::network::wire::receive::{self, eof, mode, publish, reserve, scoped};
 use dope_manifold::network::wire::{Identity, failure, open, send::reclaim, terminal};
 use dope_manifold::{
     app::receive::{Borrowed, Coupled, Failure, Outcome, Scoped, limits::Budget},
     network::listener::{
         conn,
-        handler::{self, Application, failures},
+        handler::{self, Application, events, failures},
     },
 };
 use dope_test::harness::{observe::Trace, signals::Gate};
@@ -31,8 +25,8 @@ use o3::{
     buffer::{
         bytes::TryRetain,
         hold::limits,
-        resident, segments,
-        segments::assembly,
+        resident,
+        segments::{self, assembly},
         storage::{AllocError, Shared},
         write::consume::scope,
     },
@@ -62,22 +56,20 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for A
     type Conn = ();
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = segments::raw::Data<'source>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Coupled;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         self.opened.hit();
         Ok(())
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
-        self.get_mut().closed.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -110,6 +102,16 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for A
     }
 }
 
+impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self>
+    for App<'source>
+{
+    fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            self.get_mut().closed.hit();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum BuildError {
     Owner(AllocError),
@@ -121,8 +123,7 @@ impl<'source> State<'source> {
         let mut source = None;
         for _ in 0..BODY_LEN / 4096 {
             let owner = Shared::try_copy(&[0x5a; 4096]).map_err(BuildError::Owner)?;
-            if let Some(data) =
-                segments::raw::Data::new(Shared::<resident::State<'_>>::from(owner))
+            if let Some(data) = segments::raw::Data::new(Shared::<resident::State<'_>>::from(owner))
             {
                 segments::raw::Data::try_extend(&mut source, data)
                     .map_err(|error| BuildError::Segments(error.into_parts().1))?;
@@ -155,17 +156,19 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
     type Conn = (DynamicState, bool);
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Scoped<true>;
     const NOTIFY: bool = true;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok((DynamicState::default(), self.gated))
     }
 
@@ -176,53 +179,6 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
         pending: egress::Pending,
     ) -> bool {
         state.1 && (state.0.phase == 1 || matches!(pending, egress::Pending::Present))
-    }
-
-    fn close(self: Pin<&mut Self>, state: &mut Self::Conn, _: conn::Id<'d, ID>) {
-        assert_eq!(state.0.phase, 4);
-    }
-
-    fn retired(
-        self: Pin<&mut Self>,
-        state: &mut (DynamicState, bool),
-        conn: conn::Retired<'_, 'd, ID>,
-    ) {
-        assert_eq!(state.0.phase, 4);
-        assert!(conn.failure().is_none() && conn.transmit().is_none());
-        assert_eq!(conn.response_len(), 0);
-        self.closed.hit();
-    }
-
-    fn send(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Shared<resident::State<'d>>, (), Fallible>,
-        _: &mut driver::Local<'d>,
-    ) {
-        conn = if state.1 && DRAIN {
-            match conn.try_drain() {
-                Ok(_) => {
-                    state.1 = false;
-                    self.get_mut().drained(&mut state.0);
-                    return;
-                }
-                Err(conn) => conn,
-            }
-        } else {
-            conn
-        };
-        let this = self.get_mut();
-        let state = &mut state.0;
-        state.prefix_completions += 1;
-        this.prefix.hit();
-        if matches!(conn.pending(), egress::Pending::Absent) {
-            assert!(!this.gated || !DRAIN);
-            this.drained(state);
-            if !this.gated {
-                state.phase = 4;
-                conn.close_after();
-            }
-        }
     }
 
     fn retention(&self) -> Budget {
@@ -281,6 +237,67 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
     }
 }
 
+impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> events::Activity<'w, 'd, ID, Self>
+    for DynamicApp<DRAIN>
+{
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut (DynamicState, bool),
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Shared<resident::State<'d>>, (), Fallible>,
+        _: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Sent = reason {
+            conn = if state.1 && DRAIN {
+                match conn.try_drain() {
+                    Ok(_) => {
+                        state.1 = false;
+                        self.get_mut().drained(&mut state.0);
+                        return;
+                    }
+                    Err(conn) => conn,
+                }
+            } else {
+                conn
+            };
+            let this = self.get_mut();
+            let state = &mut state.0;
+            state.prefix_completions += 1;
+            this.prefix.hit();
+            if matches!(conn.pending(), egress::Pending::Absent) {
+                assert!(!this.gated || !DRAIN);
+                this.drained(state);
+                if !this.gated {
+                    state.phase = 4;
+                    conn.close_after();
+                }
+            }
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> events::Closing<'w, 'd, ID, Self>
+    for DynamicApp<DRAIN>
+{
+    fn closing(
+        self: Pin<&mut Self>,
+        state: &mut (DynamicState, bool),
+        end: events::End<'_, 'd, ID>,
+    ) {
+        match end {
+            events::End::Closing(_) => {
+                assert_eq!(state.0.phase, 4);
+            }
+            events::End::Retired(conn) => {
+                assert_eq!(state.0.phase, 4);
+                assert!(conn.failure().is_none() && conn.transmit().is_none());
+                assert_eq!(conn.response_len(), 0);
+                self.closed.hit();
+            }
+        }
+    }
+}
+
 impl<const DRAIN: bool> DynamicApp<DRAIN> {
     fn drained(&mut self, state: &mut DynamicState) {
         assert_eq!(state.phase, 1);
@@ -292,50 +309,29 @@ impl<const DRAIN: bool> DynamicApp<DRAIN> {
 pub struct BorrowedWire(pub Rc<Trace<bool, 16>>);
 impl reserve::Kind<BorrowedWire> for BorrowedWire {
     type Store<M: storage::raw::Mode> = M;
-    type Block<'a, 'w, 'd, ID: route::Identity + 'w>
+    type Block<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::raw::Mode>
         = Infallible
     where
         'd: 'w,
         'w: 'a;
     type Transaction<'a, 'w, 'd, ID: route::Identity + 'w>
-        = reserve::Guard<ID, Self>
+        = ()
     where
         'd: 'w,
         'w: 'a;
     type Failure<'w> = Infallible;
 
-    fn reserve<'a, 'w, 'd, ID: route::Identity + 'w>(
-        wire: &'a mut Identity,
+    fn reserve<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::raw::Mode>(
+        _: &'a mut Identity,
         send: Option<&'a mut ()>,
         run: &'a mut BorrowedWire,
-    ) -> reserve::Outcome<reserve::Guard<ID, Self>, Infallible, Infallible>
+    ) -> reserve::Outcome<(), Infallible, Infallible>
     where
         'd: 'w,
         'w: 'a,
     {
         run.0.record(send.is_some());
-        <reserve::Direct as reserve::Kind<Self>>::reserve::<ID>(wire, send, run)
-    }
-
-    fn wait<
-        'a,
-        'storage,
-        'w,
-        'd: 'w + 'storage,
-        ID: route::Identity + 'w,
-        C: 'storage,
-        M: storage::raw::Mode,
-    >(
-        block: Infallible,
-        _: &mut M::Bound<'storage, 'd, C>,
-        _: &mut Rearm<'_, 'd, ID>,
-        _: &mut Duplex<'d, mode::Disabled>,
-        _: event::Data<'d, C>,
-    ) -> event::ParkRecv
-    where
-        'w: 'a,
-    {
-        match block {}
+        reserve::Outcome::Ready(())
     }
 }
 
@@ -353,10 +349,10 @@ impl receive::Policy<BorrowedWire> for BorrowedWire {
     type Reserve = Self;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
-    type Publication = publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
-        txn: reserve::Guard<ID, Self>,
+        (): (),
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
     ) -> Self::Batch<'input>
@@ -364,14 +360,13 @@ impl receive::Policy<BorrowedWire> for BorrowedWire {
         'd: 'w,
         'w: 'a + 'input,
     {
-        reserve::Completion::complete(txn);
         let output = Some(&*bytes).into_iter();
         drop(end);
         output
     }
 
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
-        txn: reserve::Guard<ID, Self>,
+        (): (),
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -379,7 +374,6 @@ impl receive::Policy<BorrowedWire> for BorrowedWire {
         'd: 'w,
         'w: 'a,
     {
-        reserve::Completion::complete(txn);
         let output = Some(receive::Chunk::from_raw(bytes.into()));
         drop(end);
         output
@@ -425,6 +419,8 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
     type Conn = ();
     type Wire = BorrowedWire;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
@@ -442,16 +438,12 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
         self.sent.hit();
     }
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(())
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
-        self.closed.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -489,5 +481,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
             _ => return Outcome::CloseAfter,
         }
         Outcome::Continue
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for BorrowedApp {
+    fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            self.closed.hit();
+        }
     }
 }

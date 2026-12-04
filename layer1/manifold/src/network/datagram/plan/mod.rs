@@ -121,7 +121,7 @@ impl<ID: Identity, M: send::Mode> Plan<ID, M> {
         claim::Claim::new(settings::Routes::singleton::<ID>())
             .files(demands::Files::only_out(demands::Outbound::fixed::<1>()))
             .domains(self.config.domains())
-            .schedule(demands::Schedule::fixed::<1, 1>())
+            .schedule(settings::Schedule::fixed::<1, 1>())
     }
 
     pub fn prepare<'d, B: buffer::raw::Source>(

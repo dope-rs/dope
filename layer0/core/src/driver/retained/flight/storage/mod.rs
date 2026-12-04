@@ -19,6 +19,7 @@ use dope_sys::io::reactor::complete::flags::Flow;
 
 mod builder;
 mod echo;
+mod pool;
 mod prepared;
 pub mod state;
 
@@ -83,7 +84,7 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Return
     type Item = ();
 
     fn return_item(self, (): Self::Item) {
-        self.0.detach();
+        self.0.release::<true>();
     }
 }
 
@@ -106,7 +107,7 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Return
     type Item = ();
 
     fn return_item(self, (): Self::Item) {
-        self.0.release();
+        self.0.release::<false>();
     }
 }
 
@@ -254,7 +255,7 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
 
 /// Reusable externally completed flights with packed index/generation echoes.
 pub struct Flights<T: Copy, const INDEX_BITS: u32 = 32, const GENERATION_BITS: u32 = 32> {
-    groups: cell::UnsafeCell<Option<state::Allocation<T, INDEX_BITS, GENERATION_BITS>>>,
+    groups: pool::Pool<T, INDEX_BITS, GENERATION_BITS>,
     /// Topology changes only under the sole preparation capability.
     directory: cell::UnsafeCell<Vec<ptr::NonNull<state::Entry<T, INDEX_BITS, GENERATION_BITS>>>>,
 }
@@ -264,7 +265,7 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
 {
     pub const fn new() -> Self {
         Self {
-            groups: cell::UnsafeCell::new(None),
+            groups: pool::Pool::new(),
             directory: cell::UnsafeCell::new(Vec::new()),
         }
     }
@@ -316,10 +317,7 @@ impl<'arena, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
 
 enum Preparation<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> {
     Reuse(state::Slots<'owner, T, INDEX_BITS, GENERATION_BITS>),
-    New {
-        allocation: state::Allocation<T, INDEX_BITS, GENERATION_BITS>,
-        capacity: usize,
-    },
+    New(pool::Allocation<T, INDEX_BITS, GENERATION_BITS>),
 }
 
 impl<'arena, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
@@ -338,14 +336,6 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Default
 {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Drop
-    for Flights<T, INDEX_BITS, GENERATION_BITS>
-{
-    fn drop(&mut self) {
-        state::drop_groups(self.groups.get_mut());
     }
 }
 
@@ -391,31 +381,10 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
             let capacity = *vacant.get(&caps);
             let last = vacant.as_slice().len() + 1 == GROUPS;
             rest = rest.map(|rest| rest - capacity);
-            let selected = if last {
-                state::Group::select::<B>(&self.groups, capacity)
+            let state = if last {
+                self.groups.prepare::<B>(&mut end, capacity, rest)?
             } else {
-                state::Group::select::<()>(&self.groups, capacity)
-            };
-            let state = match selected {
-                Some(slots) => Preparation::Reuse(slots),
-                None => {
-                    let room = if last && size_of::<B>() != 0 {
-                        None
-                    } else {
-                        rest
-                    };
-                    let (seed, extent, next) = Self::seed(end, capacity, room)?;
-                    let owned = if last {
-                        state::Group::try_new::<B>(seed as usize, extent)?
-                    } else {
-                        state::Group::try_new::<()>(seed as usize, extent)?
-                    };
-                    end = next;
-                    Preparation::New {
-                        allocation: owned,
-                        capacity,
-                    }
-                }
+                self.groups.prepare::<()>(&mut end, capacity, rest)?
             };
             guard = vacant.insert(state);
         };
@@ -450,26 +419,5 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
             next.set_len(source.len());
         }
         Ok(next)
-    }
-
-    /// Admits exact capacity and rounds only within room left for the batch.
-    fn seed(
-        len: usize,
-        capacity: usize,
-        rest: Option<usize>,
-    ) -> Result<(u32, usize, usize), alloc::Overflow> {
-        let required = len.checked_add(capacity).ok_or(alloc::Overflow)?;
-        let limit = index_limit::<INDEX_BITS>();
-        if required > limit {
-            return Err(alloc::Overflow);
-        }
-        let extent = match rest {
-            Some(rest) if capacity != 0 => capacity
-                .checked_next_power_of_two()
-                .filter(|extent| *extent <= (limit - len).saturating_sub(rest))
-                .unwrap_or(capacity),
-            Some(_) | None => capacity,
-        };
-        Ok((len as u32, extent, len + extent))
     }
 }

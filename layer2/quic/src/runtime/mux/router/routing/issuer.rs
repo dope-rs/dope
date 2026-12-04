@@ -43,9 +43,8 @@ pub enum Exhausted {
 #[doc(hidden)]
 pub trait Source {
     fn hash_seed<const LANE: u64>(&self) -> random::HashSeed;
-    fn entropy(&mut self) -> Option<[u8; routing::ENTROPY_LEN]>;
+    fn cid<T: routing::PeerRoute>(&mut self, route: T) -> Option<cid::Id>;
     fn challenge(&mut self) -> Option<[u8; 8]>;
-    fn initial<R: routing::PeerRoute>(&mut self, route: R) -> Option<cid::Id>;
     fn reset(&mut self, output: &mut [u8]) -> Result<(), Exhausted>;
 }
 
@@ -93,18 +92,15 @@ impl<R: random::Entropy<Quic>> Source for Issuer<R> {
         self.root.hash_seed::<LANE>()
     }
 
-    fn entropy(&mut self) -> Option<[u8; routing::ENTROPY_LEN]> {
+    fn cid<T: routing::PeerRoute>(&mut self, route: T) -> Option<cid::Id> {
         let input = self.take()?;
-        Some(self.root.permute::<CID_LANE>(input).into_bytes())
+        let entropy = self.root.permute::<CID_LANE>(input).into_bytes();
+        Some(route.issue(entropy))
     }
 
     fn challenge(&mut self) -> Option<[u8; 8]> {
         let input = self.take()?;
         Some(self.root.permute::<PATH_LANE>(input).into_bytes())
-    }
-
-    fn initial<T: routing::PeerRoute>(&mut self, route: T) -> Option<cid::Id> {
-        Some(route.issue(self.entropy()?))
     }
 
     fn reset(&mut self, output: &mut [u8]) -> Result<(), Exhausted> {

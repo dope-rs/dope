@@ -53,7 +53,7 @@ where
     }
 
     unsafe fn accept(self, listener: Slot<C>, peer: &mut addr::Storage, key: Key<C>) {
-        peer.prepare_output();
+        peer.prepare();
         self.state
             .read()
             .accept_one(key, listener, peer, self.vacant);

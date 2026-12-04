@@ -70,7 +70,6 @@ impl<T: Copy, S: Copy, C> Owner<T, S, C> {
                 (raw, entries)
             }
             None => {
-                // Geometric backing bounds history retained by old keys until owner drop.
                 let extent = count.checked_next_power_of_two().ok_or(alloc::Overflow)?;
                 let memory = tail::Plan::try_new(extent)?.try_allocate()?;
                 let block = memory.fill(

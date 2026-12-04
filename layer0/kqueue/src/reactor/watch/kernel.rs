@@ -20,7 +20,7 @@ impl delivery::Event for Kernel<'_> {
         self.0.udata.addr()
     }
 
-    fn eof(&self) -> bool {
+    fn is_eof(&self) -> bool {
         self.0.flags & libc::EV_EOF != 0
     }
 }

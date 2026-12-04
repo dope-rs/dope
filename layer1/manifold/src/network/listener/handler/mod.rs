@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::{pin, time};
 
 use crate::network::conn::pool::recv::input;
@@ -12,6 +13,7 @@ use crate::network::{
 };
 use crate::{app::receive, network::listener::conn};
 
+pub mod events;
 pub mod failures;
 pub(in crate::network::listener) mod raw;
 
@@ -117,7 +119,9 @@ pub enum Drain {
 
 pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type Conn;
-    type Build;
+    type Build: failures::Build<Self>;
+    type Activity: events::Select<Self, Target: events::Activity<'w, 'd, ID, Self>>;
+    type Closing: events::Select<Self, Target: events::Closing<'w, 'd, ID, Self>>;
     type Wire: wire::Spec + 'd;
     type WireFailure: failures::Policy<'w, 'd, Self, ID>;
     /// The single egress representation owned by this application for the
@@ -128,6 +132,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type Input: receive::Mode<Self::Wire>;
     const RETENTION: <Self::Input as receive::Mode<Self::Wire>>::Limit =
         <Self::Input as receive::Mode<Self::Wire>>::NONE;
+    const PEER_ADDRESS: bool = false;
     const NOTIFY: bool = false;
     const TIMING: Timing = Timing::Disabled;
 
@@ -161,16 +166,6 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     where
         'w: 'call;
 
-    fn send(
-        self: pin::Pin<&mut Self>,
-        _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        _: &mut driver::Local<'d>,
-    ) {
-    }
-
-    fn retired(self: pin::Pin<&mut Self>, _: &mut Self::Conn, _: conn::Retired<'_, 'd, ID>) {}
-
     fn released(
         self: pin::Pin<&mut Self>,
         _: conn::Id<'d, ID>,
@@ -190,10 +185,11 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     /// Constructs runnable state for one admitted connection.
     /// Capacity-dependent protocols cannot substitute a fake `Default`.
     /// The driver seed supplies connection-local keyed state without new entropy I/O.
-    fn connection(self: pin::Pin<&Self>, seed: &Seed) -> Result<Self::Conn, Self::Build>;
-
-    /// Consumes the exact construction failure after admission is rolled back.
-    fn build_failed(self: pin::Pin<&mut Self>, cause: Self::Build);
+    fn connection(
+        self: pin::Pin<&Self>,
+        seed: &Seed,
+        peer: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build>;
 
     fn deadline(self: pin::Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
         None
@@ -227,36 +223,6 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
         <Self::Input as receive::Policy>::EGRESS_COUPLED
             && matches!(pending, egress::Pending::Present)
     }
-
-    /// Activates application work that became ready without socket progress.
-    fn activate(
-        self: pin::Pin<&mut Self>,
-        _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        _: &mut driver::Local<'d>,
-    ) {
-    }
-
-    /// Observes exact raw-prefix discard completion with no following input.
-    fn discarded(
-        self: pin::Pin<&mut Self>,
-        _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        _: &mut driver::Local<'d>,
-    ) {
-    }
-
-    /// Observes orderly input end before teardown.
-    fn eof(
-        self: pin::Pin<&mut Self>,
-        _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        _: receive::End,
-        _: &mut driver::Local<'d>,
-    ) {
-    }
-
-    fn close(self: pin::Pin<&mut Self>, _: &mut Self::Conn, _: conn::Id<'d, ID>) {}
 
     fn close_gate(
         self: pin::Pin<&Self>,

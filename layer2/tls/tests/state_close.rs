@@ -1,4 +1,5 @@
 use dope::core::executor::{Build as _, session::Session};
+use rustls::ServerConnection;
 pub mod common;
 
 use std::{
@@ -28,14 +29,17 @@ use dope_test::{
     },
     reclaim::Reports,
 };
-use dope_tls::tls::{Tls, endpoint, roles::Server};
+use dope_tls::{
+    config::keys::Identity,
+    tls::{Tls, endpoint},
+};
 
 use common::{
     reply::{App, Event, LEN, Mode, PREFIX, Records, Reply},
-    state::{QUEUES, signing_key},
+    state::{QUEUES, SEED},
 };
 
-type Wire = Tls<Server>;
+type Wire = Tls<ServerConnection>;
 
 #[test]
 fn vectored_reply_drains() {
@@ -72,7 +76,7 @@ fn peer_close_keeps_writing() {
 }
 
 fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
-    let key = signing_key().expect("signing key");
+    let key = Identity::from_seed(&SEED).expect("signing key");
     let pubkey = key.public_key();
     let closes = Gate::new();
     let fault = RefCell::new(None);

@@ -13,7 +13,7 @@ use common::{
         AwaitWork, COORD_TARGET, COORD_WINDOWS, Child, Deferred, Eager, IDLE_WINDOW, Limited,
         Nested, Pair, Parent, Rounds, SPARSE_WINDOWS,
         native::{Count, Mixed},
-        tree::{self, Absent, Branch, Head, Idle, Owned, Unselected},
+        tree::{Absent, Branch, Head, Idle, Owned, Tree, Unselected},
     },
     native,
     owners::Guard,
@@ -149,7 +149,7 @@ fn idle_tree() {
             let nodes = array::from_fn(|index| Rc::clone(&counts[index]));
             let app = Branch {
                 first: Head {
-                    tree: tree::new(&active, &nodes),
+                    tree: Tree::new(&active, &nodes),
                     active: Rc::clone(&active),
                     count: Rc::clone(&counts[128]),
                 },
@@ -186,7 +186,7 @@ fn absent_tree() {
             let nodes = array::from_fn(|index| Rc::clone(&counts[index]));
             let app = Absent {
                 first: Head {
-                    tree: tree::new(&active, &nodes),
+                    tree: Tree::new(&active, &nodes),
                     active: Rc::clone(&active),
                     count: Rc::clone(&counts[128]),
                 },
@@ -224,8 +224,8 @@ fn reject_live_limit() {
                 app: Head {
                     tree: Head {
                         tree: Branch {
-                            first: tree::new(&active, &nodes),
-                            second: tree::new(&active, &nodes),
+                            first: Tree::new(&active, &nodes),
+                            second: Tree::new(&active, &nodes),
                         },
                         active: Rc::clone(&active),
                         count: Rc::clone(&count),
@@ -272,8 +272,8 @@ fn unselected_tree() {
             let second = array::from_fn(|index| Rc::clone(&counts[index + 128]));
             let app = Branch {
                 first: Branch {
-                    first: tree::new(&active, &first),
-                    second: tree::new(&active, &second),
+                    first: Tree::new(&active, &first),
+                    second: Tree::new(&active, &second),
                 },
                 second: Unselected,
             };
@@ -284,10 +284,7 @@ fn unselected_tree() {
                         Rounds::new(&IDLE_WINDOW, &active, &counts),
                     )
                     .expect("idle selected coordinators reach a fixed point");
-                assert_eq!(
-                    fixed.expect("remaining application credit"),
-                    [[1; 256]]
-                );
+                assert_eq!(fixed.expect("remaining application credit"), [[1; 256]]);
             })
             .expect("application teardown");
         },

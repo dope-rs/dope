@@ -1,0 +1,305 @@
+use crate::{
+    client::{self, protocol},
+    conn::{self, id, output::transmit, scope, stream::BoundEvent, wire::path::local},
+    errors,
+    proto::{datagram::Size, path::Peer},
+    runtime::mux::{self, handler},
+    stream::{self, release},
+    wire::{
+        packet::{self, version::Negotiation},
+        stream::Initiator,
+    },
+};
+use o3::{base::cell::region::Identity, mem};
+use std::{num::NonZero, pin, time};
+
+pub(crate) struct Slot<'d, C, const DOMAIN: u8, B: stream::Recv, T> {
+    pub(crate) conn: conn::Machine<'d, DOMAIN, B>,
+    pub(crate) alias: mem::raw::Storage<local::Assigned>,
+    pub(crate) tls: Option<T>,
+    pub(crate) connection: Option<C>,
+    pub(crate) peer_addr: Peer,
+    pub(crate) max_packet_bytes: Size,
+    pub(crate) flags: Flags,
+}
+
+pub(crate) struct Flags {
+    pub(crate) notification: Notification,
+    pub(crate) first_flush: bool,
+    pub(crate) stream_first: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Notification {
+    Pending,
+    Ready,
+    Retained,
+}
+
+impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
+    pub(crate) fn rotate(&mut self) -> local::Rotation {
+        let conn = &mut self.conn;
+        if conn.egress.lifecycle.state == conn::State::Established
+            && matches!(
+                conn.path
+                    .local
+                    .rotate(&conn.control, &mut conn.egress.derived),
+                local::Rotation::Queued
+            )
+        {
+            conn.peer
+                .reconcile
+                .insert(conn::Effects::TRANSMIT | conn::Effects::ROUTING);
+            local::Rotation::Queued
+        } else {
+            local::Rotation::Unavailable
+        }
+    }
+
+    pub(crate) fn reject_gso(&mut self, path: NonZero<u64>) {
+        if self.conn.path.gso == Some(path) {
+            self.conn.path.gso = None;
+        }
+    }
+
+    pub(super) fn take_app<I, H>(
+        &mut self,
+        mut handler: pin::Pin<&mut H>,
+        brand: Identity<'_>,
+        handle: id::Handle<I, DOMAIN>,
+    ) -> Option<C>
+    where
+        I: id::Temporal,
+        H: handler::Handler<'d, DOMAIN, B, I, Connection = C>,
+        for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<I, DOMAIN>>,
+    {
+        let mut app = self.connection.take()?;
+        let conn = &mut self.conn;
+        if H::CLOSING {
+            H::transition(
+                handler.as_mut(),
+                &mut app,
+                scope::Access::new(conn, brand.reborrow()),
+                handle,
+                handler::Change::Closing,
+            );
+        }
+        conn.streams
+            .cancel(&mut conn.peer.reconcile, &mut handler, handle);
+        Some(app)
+    }
+
+    pub(super) fn notify<I, H>(
+        &mut self,
+        mut handler: pin::Pin<&mut H>,
+        brand: Identity<'_>,
+        handle: id::Handle<I, DOMAIN>,
+        at: I::Observation,
+    ) where
+        I: id::Temporal,
+        H: handler::Handler<'d, DOMAIN, B, I, Connection = C>,
+        for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<I, DOMAIN>>,
+    {
+        if self.conn.egress.lifecycle.state.is_closing() {
+            if let Some(app) = self.take_app(handler.as_mut(), brand.reborrow(), handle) {
+                H::close(handler, handler::Close::new(brand, at.into()), app, handle);
+            }
+            return;
+        }
+        let Self {
+            conn,
+            connection: stored,
+            flags,
+            ..
+        } = self;
+        // SAFETY: only closing and retirement take the installed application.
+        let app = unsafe { &mut *stored.as_mut_slice().as_mut_ptr() };
+        if conn
+            .peer
+            .reconcile
+            .contains(conn::Effects::EARLY_DATA_REJECTED)
+        {
+            conn.peer
+                .reconcile
+                .remove(conn::Effects::EARLY_DATA_REJECTED);
+            if H::EARLY_REJECTED {
+                H::transition(
+                    handler.as_mut(),
+                    app,
+                    scope::Access::new(&mut *conn, brand.reborrow()),
+                    handle,
+                    handler::Change::EarlyRejected,
+                );
+            }
+            conn.peer.reconcile.insert(conn::Effects::NOTIFY);
+            return;
+        }
+        if conn.egress.lifecycle.state == conn::State::Established
+            && flags.notification != Notification::Ready
+        {
+            flags.notification = if H::ESTABLISHED
+                && H::transition(
+                    handler.as_mut(),
+                    app,
+                    scope::Access::new(&mut *conn, brand.reborrow()),
+                    handle,
+                    handler::Change::Established(at),
+                ) == mux::Disposition::Defer
+            {
+                Notification::Pending
+            } else {
+                Notification::Ready
+            };
+            if flags.notification == Notification::Ready {
+                conn.peer.reconcile.insert(conn::Effects::NOTIFY);
+            }
+            return;
+        }
+        if H::DATAGRAMS == handler::Delivery::Pull && H::STREAMS == handler::Delivery::Pull {
+            if !conn.receive.datagrams.is_empty() || !conn.streams.events.is_empty() {
+                conn.peer.reconcile.set_ready(true);
+            }
+            return;
+        }
+        let ready = flags.notification == Notification::Ready;
+        let first = ready && flags.stream_first;
+        for stream in [first, !first] {
+            if stream {
+                if H::STREAMS == handler::Delivery::Pull {
+                    if !conn.streams.events.is_empty() {
+                        conn.peer.reconcile.set_ready(true);
+                    }
+                    continue;
+                }
+                let Some(event) = conn.streams.events.poll_mux() else {
+                    continue;
+                };
+                flags.stream_first = false;
+                let access = scope::Access::new(&mut *conn, brand.reborrow());
+                let event = BoundEvent::new(access.brand(), event.event(), event.stream_key());
+                let action = if ready {
+                    H::stream::<true>(handler.as_mut(), app, access, handle, event, at)
+                } else {
+                    H::stream::<false>(handler.as_mut(), app, access, handle, event, at)
+                };
+                let accept = action == mux::Disposition::Accept;
+                conn.streams.finish_mux(accept);
+                if ready || accept {
+                    conn.peer.reconcile.insert(conn::Effects::NOTIFY);
+                    return;
+                }
+            } else {
+                if H::DATAGRAMS == handler::Delivery::Pull {
+                    if !conn.receive.datagrams.is_empty() {
+                        conn.peer.reconcile.set_ready(true);
+                    }
+                    continue;
+                }
+                let Some(data) = conn.receive.datagrams.pop_front() else {
+                    continue;
+                };
+                flags.stream_first = true;
+                H::datagram(
+                    handler.as_mut(),
+                    app,
+                    scope::Access::new(&mut *conn, brand.reborrow()),
+                    handle,
+                    data,
+                    at,
+                );
+                conn.peer.reconcile.insert(conn::Effects::NOTIFY);
+                return;
+            }
+        }
+    }
+
+    pub(super) fn service(
+        &mut self,
+        now: time::Instant,
+        token: Option<[u8; 8]>,
+    ) -> Result<(), transmit::Error> {
+        let conn = &mut self.conn;
+        conn.peer.reconcile.insert(conn::Effects::SCHEDULER);
+        if conn
+            .peer
+            .application_deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            conn.peer.application_deadline = None;
+            conn.peer.application_timeout = true;
+            conn.peer.reconcile.set_ready(true);
+        }
+        if !conn.egress.lifecycle.state.is_closing() {
+            let (_, pto) = conn.try_pto().map_err(transmit::Error::Timing)?;
+            let effects = conn
+                .path
+                .try_service(now, pto, token, &mut conn.control)
+                .map_err(transmit::Error::Path)?;
+            conn.peer.reconcile.merge(effects);
+        }
+        conn.try_loss(now).map_err(transmit::Error::Timing)
+    }
+
+    pub(super) fn negotiate(&mut self, vn: Negotiation<'_>) {
+        let conn = &mut self.conn;
+        if matches!(conn.peer.local, Initiator::Client)
+            && conn.egress.lifecycle.state == conn::State::Handshaking
+            && conn.path.origin.peer_first_scid.is_none()
+            && !conn.control.probe.is_retry()
+            && vn.dcid().as_ref() == conn.path.local.cid().as_ref()
+            && vn.scid().as_ref() == conn.path.origin.original_dcid.as_slice()
+            && !vn.contains(packet::QUIC_V1)
+        {
+            conn.close_now();
+            conn.peer.reconcile.insert(conn::Effects::LIFECYCLE);
+        }
+    }
+}
+
+impl<'d, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, (), DOMAIN, B, T> {
+    pub(super) fn datagram<P, K>(
+        &mut self,
+        bridge: pin::Pin<&mut client::Bridge<'d, DOMAIN, P, K>>,
+        brand: Identity<'_>,
+        handle: id::Handle<id::Driver<'d>, DOMAIN>,
+    ) -> Result<Option<(client::AttemptId, B)>, errors::Access>
+    where
+        P: protocol::Protocol<'d, Receive = B>,
+        K: client::Backoff,
+    {
+        let mut conn = scope::Access::new(&mut self.conn, brand.reborrow());
+        let Some(bound) = bridge.bind_input(handle, &mut conn)? else {
+            return Ok(None);
+        };
+        let data = conn.machine.receive.datagrams.pop_front();
+        let pending = bridge.has_input(&mut conn);
+        conn.set_ready(pending);
+        Ok(data.map(|data| (bound.attempt_id(), data)))
+    }
+
+    pub(super) fn pull_stream<P, K>(
+        &mut self,
+        mut bridge: pin::Pin<&mut client::Bridge<'d, DOMAIN, P, K>>,
+        brand: Identity<'_>,
+        handle: id::Handle<id::Driver<'d>, DOMAIN>,
+    ) -> Result<Option<(client::AttemptId, protocol::Stream<B>)>, errors::Access>
+    where
+        P: protocol::Protocol<'d, Receive = B>,
+        K: client::Backoff,
+    {
+        let mut conn = scope::Access::new(&mut self.conn, brand.reborrow());
+        let Some(bound) = bridge.bind_input(handle, &mut conn)? else {
+            return Ok(None);
+        };
+        let input = if let Some(event) = conn.machine.streams.events.poll_mux() {
+            let (input, accept) = bridge.as_mut().receive(&mut conn, event.event());
+            conn.machine.streams.finish_mux(accept);
+            input
+        } else {
+            None
+        };
+        let pending = bridge.has_input(&mut conn);
+        conn.set_ready(pending);
+        Ok(input.map(|input| (bound.attempt_id(), input)))
+    }
+}

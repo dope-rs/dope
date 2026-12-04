@@ -17,7 +17,7 @@ pub struct Domain<'d, Tag, const N: usize> {
 
 impl<'d, Tag, const N: usize> Domain<'d, Tag, N> {
     pub fn try_new(parent: task::Parent<'d>) -> Result<Self, task::Error> {
-        let root = Root::initial(parent)?;
+        let root = Root::try_new(parent)?;
         let pool = Pool::try_new(parent)?;
         Ok(Self { pool, root })
     }

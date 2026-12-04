@@ -1,9 +1,6 @@
 use std::num::NonZero;
 
-use o3::{
-    base::num::bounded,
-    buffer::{storage::inline, write},
-};
+use o3::{base::num::bounded, buffer::storage::inline};
 
 use crate::wire::packet::header;
 
@@ -261,10 +258,6 @@ impl VarInt {
         pack_minimum(self, bounded::raw::NonZeroU32::exact::<1>())
     }
 
-    pub fn encode<W: write::Sink>(self, out: &mut W) -> Result<(), W::Error> {
-        out.write_slice(self.pack().as_ref())
-    }
-
     pub fn decode(input: &[u8]) -> Result<(Self, usize), Error> {
         let decoded = Decoded::parse(input)?;
         Ok((decoded.value, input.len() - decoded.rest.len()))
@@ -287,7 +280,10 @@ impl VarInt {
     }
 }
 
-pub(crate) fn pack_minimum(number: VarInt, minimum: bounded::raw::NonZeroU32<1, 2>) -> inline::Bytes<8> {
+pub(crate) fn pack_minimum(
+    number: VarInt,
+    minimum: bounded::raw::NonZeroU32<1, 2>,
+) -> inline::Bytes<8> {
     let value = number.get();
     match (number.0 >> VarInt::TAG_SHIFT).max(u64::from(minimum.get() - 1)) {
         0 => inline::Bytes::from([value as u8]),

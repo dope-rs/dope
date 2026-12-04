@@ -10,7 +10,7 @@ use std::{marker, mem};
 pub use backing::Backing;
 pub use complete::Complete;
 use dope_sys::{
-    engine::admit::Cancelled,
+    engine::admit::{self, Cancelled},
     io::reactor::event::{
         self, Report, fault,
         kind::{self, Native, Witness},
@@ -353,7 +353,7 @@ impl host::raw::Drain for Arena {
     type Reported = event::Reclaimed<
         Self::Fault,
         poll::Cause,
-        cancel::Failure,
+        <Backend as admit::Native>::Error<(Echo, admit::Cause<poll::Cause>)>,
         route::Token,
         handles::PhysicalSlot,
         accept::Failure,
@@ -420,7 +420,10 @@ impl<'d, C: Class> Flight<'d, C> {
     pub fn try_cancel(
         &mut self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Cancelled, cancel::Error> {
+    ) -> Result<
+        Cancelled,
+        admit::Error<<Backend as admit::Native>::Error<(Echo, admit::Cause<poll::Cause>)>>,
+    > {
         driver.native().try_cancel(self)
     }
 }
@@ -430,7 +433,8 @@ impl<'d, C: Class> Flight<'d, C> {
     pub fn try_stop(
         &mut self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<cancel::Outcome, cancel::Failure> {
+    ) -> Result<cancel::Outcome, <Backend as admit::Native>::Error<(Echo, admit::Cause<poll::Cause>)>>
+    {
         cancel::Outcome::try_from(self.try_cancel(driver))
     }
 }

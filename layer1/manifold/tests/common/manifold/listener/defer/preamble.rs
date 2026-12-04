@@ -1,34 +1,41 @@
-use dope_manifold::network::conn::egress::exec::Fallible;
-use o3::buffer::storage;
-use std::{convert, pin::Pin};
-
-use dope_core::{
-    driver::Seed,
-    driver::{self, route::Identity},
-};
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::mode;
-use dope_manifold::network::wire::send::reclaim;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
-use dope_manifold::{
-    app::receive::{Borrowed, End, Outcome},
-    network::listener::{
-        conn::{self, write, write::error},
-        handler::{Application, failures},
+use std::net::IpAddr;
+use {
+    crate::common::Buffer,
+    dope_core::{
+        driver::{self, Seed, route::Identity},
+        io::transfer,
     },
-};
-use dope_test::harness::signals::Gate;
-use o3::buffer::{
-    bytes::TryRetain,
-    resident,
-    write::{
-        Sink as _,
-        consume::{self, Consume as _},
+    dope_manifold::{
+        app::receive::{Borrowed, Outcome},
+        network::{
+            conn::egress::exec::Fallible,
+            listener::{
+                conn::{
+                    self,
+                    write::{self, error},
+                },
+                handler::{Application, events, failures},
+            },
+            wire::{
+                self, failure, open,
+                receive::{self, mode, publish},
+                send::{self, progress, reclaim},
+                terminal::{self, End},
+            },
+        },
     },
+    dope_test::harness::signals::Gate,
+    o3::buffer::{
+        bytes::TryRetain,
+        resident, storage,
+        write::{
+            Sink as _,
+            consume::{self, Consume as _},
+        },
+    },
+    std::{convert, mem::MaybeUninit, option, pin::Pin, task::Poll},
+    wire::receive::{eof, reserve},
 };
-use wire::receive::{eof, reserve};
-
-use crate::common::Buffer;
 
 pub const HANDSHAKE: &[u8] = b"hellohello";
 pub const PREFIX: u8 = 0xa5;
@@ -111,7 +118,7 @@ where
     F: for<'a> Fn(Event<'a>) + Clone + Unpin,
 {
     type Batch<'a>
-        = std::option::IntoIter<&'a [u8]>
+        = option::IntoIter<&'a [u8]>
     where
         Preamble<F>: 'a;
     type Cursor<'w, 'd>
@@ -128,10 +135,10 @@ where
     type Reserve = reserve::Borrowed;
     type Credit = mode::Disabled;
     type Discard = mode::Enabled;
-    type Publication = receive::publication::Decoded;
+    type Publication = publish::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Preamble<F>>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Preamble<F>>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>>,
     ) -> Self::Batch<'input>
@@ -140,7 +147,6 @@ where
         'd: 'w,
         'w: 'a + 'input,
     {
-        let wire = txn.into_wire();
         let count = (HANDSHAKE.len() - wire.pending).min(bytes.len());
         (wire.observe)(Event::Input {
             expected: &HANDSHAKE[wire.pending..][..count],
@@ -155,7 +161,7 @@ where
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Preamble<F>>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Preamble<F>>>::Transaction<'a, 'w, 'd, ID>,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -165,7 +171,6 @@ where
         'w: 'a,
     {
         let mut bytes = bytes;
-        let wire = txn.into_wire();
         let count = (HANDSHAKE.len() - wire.pending).min(bytes.as_ref().len());
         (wire.observe)(Event::Input {
             expected: &HANDSHAKE[wire.pending..][..count],
@@ -215,8 +220,8 @@ where
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        input: &mut send::progress::Input<'input, I>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+        input: &mut progress::Input<'input, I>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
@@ -227,13 +232,13 @@ where
                 (wire.observe)(Event::Write(store.bytes.write_slice(part.bytes())));
             }
         }
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 
     fn after_send<'w, ID: Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
@@ -245,14 +250,14 @@ where
     fn settle_send<'w, ID: Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
         _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (std::task::Poll<()>, send::Availability)
+    ) -> (Poll<()>, send::Availability)
     where
         Self: 'w,
     {
         send::Consume::consume_max(store, sent);
-        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+        (Poll::Ready(()), send::Availability::Unchanged)
     }
 }
 
@@ -270,17 +275,19 @@ where
     type Build = convert::Infallible;
     type Wire = Preamble<F>;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Borrowed;
     const NOTIFY: bool = true;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(0)
     }
 
@@ -300,82 +307,6 @@ where
     ) -> Outcome {
         conn.control().wake_target().wake();
         Outcome::Continue
-    }
-
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        state: &mut u8,
-        mut conn: conn::Ctx<
-            'e,
-            'w,
-            'd,
-            ID,
-            Preamble<F>,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let this = self.get_mut();
-        for frame in this.frames.iter().skip(usize::from(*state)) {
-            let mut output_slot = std::mem::MaybeUninit::uninit();
-            let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut output_slot) {
-                Ok(mut output) => {
-                    let mut prefix = output.get_mut().header();
-                    prefix.write_slice(frame).unwrap();
-                    *state += 1;
-                    write::raw::Output::finish(output, write::End::Open);
-                    Ok(())
-                }
-                Err(cause) => Err(cause),
-            };
-            (this.observe)(Event::Enqueued(result));
-        }
-    }
-
-    fn eof(
-        self: Pin<&mut Self>,
-        _: &mut u8,
-        _: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Preamble<F>,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
-        end: End,
-        _: &mut driver::Local<'d>,
-    ) {
-        (self.observe)(Event::Eof(end));
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut u8, _: conn::Id<'d, ID>) {
-        self.get_mut().gate.hit();
-    }
-
-    fn send(
-        self: Pin<&mut Self>,
-        state: &mut u8,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Preamble<F>,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
-        _: &mut driver::Local<'d>,
-    ) {
-        let sent = state;
-        if usize::from(*sent) == self.frames.len() {
-            conn.close_after();
-        }
     }
 
     fn receive<'call, R: TryRetain>(
@@ -399,5 +330,72 @@ where
     {
         (self.observe)(Event::Chunk(chunk.as_ref()));
         Outcome::Continue
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity, F> events::Activity<'w, 'd, ID, Self> for App<'_, F>
+where
+    F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'd,
+{
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut u8,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Preamble<F>,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
+        driver: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        match reason {
+            events::Wake::Activate => {
+                let this = self.get_mut();
+                for frame in this.frames.iter().skip(usize::from(*state)) {
+                    let mut slot = MaybeUninit::uninit();
+                    let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot)
+                    {
+                        Ok(mut output) => {
+                            let mut prefix = output.get_mut().header();
+                            if let Err(cause) = prefix.write_slice(frame) {
+                                (this.observe)(Event::Write(Err(cause)));
+                                return;
+                            }
+                            *state += 1;
+                            write::raw::Output::finish(output, write::End::Open);
+                            Ok(())
+                        }
+                        Err(cause) => Err(cause),
+                    };
+                    (this.observe)(Event::Enqueued(result));
+                }
+            }
+            events::Wake::Sent => {
+                let sent = state;
+                if usize::from(*sent) == self.frames.len() {
+                    conn.close_after();
+                }
+            }
+            events::Wake::Eof(end) => {
+                (self.observe)(Event::Eof(end));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity, F> events::Closing<'w, 'd, ID, Self> for App<'_, F>
+where
+    F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'd,
+{
+    fn closing(self: Pin<&mut Self>, _: &mut u8, end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            self.get_mut().gate.hit();
+        }
     }
 }

@@ -1,4 +1,8 @@
+use crate::network::listener::handler::events;
+use crate::network::conn::egress::metadata::pool::store::index::Index;
 use crate::network::conn::slot::types::Readiness;
+use crate::network::listener::conn::deadline::Kind;
+use crate::network::wire::receive::Policy;
 use crate::network::wire::receive::reserve::Kind as _;
 use dope_core::dope_sys::io::reactor::event::{Report, kind};
 use std::{ops::ControlFlow, pin};
@@ -6,7 +10,7 @@ use std::{ops::ControlFlow, pin};
 use dope_core::{
     Errno,
     driver::{
-        life,
+        self, life,
         route::{self, Identity},
         schedule,
     },
@@ -24,9 +28,13 @@ use crate::{
         },
         listener::{
             self, conn, handler,
-            writer::{self, phase},
+            writer::{
+                self,
+                memory::{self, release::Gate},
+                phase,
+            },
         },
-        wire::{receive, send::Availability},
+        wire::{self, send::Availability},
     },
 };
 
@@ -93,29 +101,27 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
             && let Some(lease) = output.send.descriptor.take()
         {
             // SAFETY: complete_send validated this lane's terminal native prefix.
-            let (head, mut bytes) = unsafe { lease.release() };
-            let mut cursor = Some(head);
-            let (native, _) = driver.context().regions_mut();
-            let account = credit::Lane::new(queue).account();
-            while let Some(body) = queue.acknowledge(account, &mut cursor, &mut bytes, native) {
-                writer::release_payload(
-                    app.as_mut(),
-                    key,
-                    body,
-                    handler::Disposition::Sent,
-                    &writes.headers,
-                );
-            }
+            let prefix = unsafe { lease.release() };
+            acknowledge(
+                app.as_mut(),
+                key,
+                queue,
+                prefix,
+                &writes.headers,
+                driver.context(),
+            );
         }
         pending
             .bound(key)
             .wait_send(resident.get().send_status().is_waiting());
-        receive::Reserve::<A::Wire>::release::<ID>(space, runtime);
+        <<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve::release::<ID>(
+            space, runtime,
+        );
         if space == Availability::Released {
             pending.release_send();
         }
         'complete: {
-            let unheld = 'observe: {
+            let observed = 'observe: {
                 'advance: {
                     let types::Entry {
                         control: source,
@@ -138,6 +144,10 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                     let (kind, body) = 'retire: {
                         let failure = match outcome {
                             SendOutcome::Pending => return,
+                            SendOutcome::Deferred => {
+                                scope.pending.wake();
+                                return;
+                            }
                             SendOutcome::Direct { consumed } => {
                                 match scope.state.send.complete(consumed) {
                                     Some(handler::Disposition::Sent) => {
@@ -149,7 +159,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                                     Some(handler::Disposition::Closed) => None,
                                     None => {
                                         if let Some(timer) = scope.schedule.as_deref_mut() {
-                                            timer.cancel_send(scope.source);
+                                            timer.roots.cancel(scope.source.key(), Kind::Send);
                                         };
                                         break 'advance;
                                     }
@@ -157,16 +167,21 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                             }
                             SendOutcome::Queued | SendOutcome::WriteShutdown => {
                                 if let Some(timer) = scope.schedule.as_deref_mut() {
-                                    timer.cancel_send(scope.source);
+                                    timer.roots.cancel(scope.source.key(), Kind::Send);
                                 };
                                 if A::NOTIFY {
-                                    A::send(app.as_mut(), app_conn, scope, driver.context());
+                                    events::Wake::Sent.dispatch::<ID, A>(
+                                        app.as_mut(),
+                                        app_conn,
+                                        scope,
+                                        driver.context(),
+                                    );
                                 }
                                 break 'advance;
                             }
                             SendOutcome::Terminal => {
                                 if let Some(timer) = scope.schedule.as_deref_mut() {
-                                    timer.cancel_send(scope.source);
+                                    timer.roots.cancel(scope.source.key(), Kind::Send);
                                 };
                                 phase::commit_end(app.as_mut(), scope, driver.context());
                                 break 'observe None;
@@ -187,14 +202,19 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                         )
                     };
                     if let Some(schedule) = scope.schedule.as_deref_mut() {
-                        schedule.cancel_send(scope.source);
+                        schedule.roots.cancel(scope.source.key(), Kind::Send);
                     }
                     writer::release(app.as_mut(), key, body, kind);
                     if kind == handler::Disposition::Closed {
                         break 'complete true;
                     }
                     if A::NOTIFY {
-                        A::send(app.as_mut(), app_conn, scope, driver.context());
+                        events::Wake::Sent.dispatch::<ID, A>(
+                            app.as_mut(),
+                            app_conn,
+                            scope,
+                            driver.context(),
+                        );
                     }
                     break 'observe None;
                 }
@@ -216,12 +236,11 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                     queue,
                     work: turn.reborrow().app(),
                 };
-                phase::advance(
+                phase::Wake::Io.advance(
                     app.as_mut(),
                     app_conn,
                     scope,
                     &egress.flights,
-                    phase::Wake::Io,
                     driver.context(),
                 )
             };
@@ -232,7 +251,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                 &output.send,
                 queue,
                 pending.bound(key),
-                unheld,
+                observed,
             ) == Readiness::Due
         }
     };
@@ -254,5 +273,24 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
             turn,
             driver,
         );
+    }
+}
+
+pub(super) fn acknowledge<'w, 'd: 'w, ID, A>(
+    mut app: pin::Pin<&mut A>,
+    key: pool::Key<'d, ID>,
+    queue: listener::Queue<'_, 'd, A::Egress, A::EgressTag, A::EgressMode>,
+    (head, mut bytes): (Index<'d>, Len),
+    headers: &Gate<'d, memory::Header, ID>,
+    driver: &mut driver::Local<'d>,
+) where
+    ID: Identity + 'd,
+    A: handler::Application<'w, 'd, ID>,
+{
+    let mut cursor = Some(head);
+    let (native, _) = driver.regions_mut();
+    let account = credit::Lane::new(queue).account();
+    while let Some(body) = queue.acknowledge(account, &mut cursor, &mut bytes, native) {
+        writer::release_payload(app.as_mut(), key, body, handler::Disposition::Sent, headers);
     }
 }

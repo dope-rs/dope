@@ -1,17 +1,23 @@
+use dope_core::driver::settings;
+use dope_core::executor::Build as _;
 use std::{collections::HashSet, num::NonZero};
 
 use dope_core::driver::{Binding, schedule::ready::task::owner};
 use dope_test::reclaim::Events;
 
 pub mod common;
-use common::rt::{Runtime, finish};
+use common::rt::profile;
 
 #[test]
 fn interleaves_issuance() {
     let mut events = Events(Vec::new());
-    Runtime::quic::<2, 8>().with_scope(
-        |scope| {
-            let driver = scope.context().driver_ref();
+    ().run(
+        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
+        (),
+        (),
+        &mut events,
+        |_, _, core| {
+            let driver = core.driver().driver_ref();
             let binding = Binding::new(driver.timer(), owner::Capacity::new(NonZero::<u32>::MIN));
             let mut issued = HashSet::new();
             for _ in 0..3 {
@@ -26,9 +32,7 @@ fn interleaves_issuance() {
                 }
             }
         },
-        &mut events,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let events = events.0;
-    assert!(events.is_empty(), "unexpected reclamation: {events:?}");
+    events.assert_empty();
 }

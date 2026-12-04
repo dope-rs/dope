@@ -1,26 +1,29 @@
-use std::{cell::Cell, ops::ControlFlow};
+use std::{cell::Cell, marker, ops::ControlFlow, pin};
 
-use dope_core::driver::{schedule, schedule::clock};
-use o3::base::cell::region;
-
-use crate::common::scenario::dispatch;
+use dope_core::driver::{route::KeyTag, schedule, settings};
+use dope_core::executor;
 
 #[derive(Default)]
 pub struct Quiesce {
     seen: Cell<bool>,
 }
 
-impl<'d> dispatch::Hooks<'d, ()> for Quiesce {
-    type Park = dispatch::Off;
+impl<'d> executor::raw::Layout<'d> for Quiesce {
+    type Scope = marker::PhantomData<KeyTag<0>>;
+    type ParkPlan = ();
+}
 
-    fn progress(
-        &self,
-        _: &(),
-        _: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
+/// SAFETY: this owner retains no driver resource and only observes its traversal.
+unsafe impl<'d> executor::raw::App<'d> for Quiesce {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+
+    fn progress<const STOP: bool>(
+        app: pin::Pin<&Self>,
+        _: executor::raw::Progress<'_, '_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        if self.seen.replace(true) {
+        if app.seen.replace(true) {
             ControlFlow::Continue(())
         } else {
             ControlFlow::Break(())

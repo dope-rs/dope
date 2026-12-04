@@ -1,12 +1,19 @@
-use std::{cell, marker, mem::size_of, ptr};
-
-use o3::{
-    base::marker::ThreadBound,
-    mem::{self, credit::fair},
-};
-
+use crate::reply::Item;
+use crate::reply::retain::Held;
 use crate::reply::retain::grant;
-
+use crate::reply::retain::grant::entries;
+use crate::reply::retain::grant::payload;
+use crate::reply::retain::pool::LeaseEdge;
+use crate::reply::usage::amount;
+use o3::base::marker::ThreadBound;
+use o3::depot::arena::linked;
+use o3::mem;
+use o3::mem::credit::fair;
+use std::cell;
+use std::marker;
+use std::marker::PhantomData;
+use std::mem::size_of;
+use std::ptr;
 pub(in crate::reply) struct Pools {
     capacity: cell::Cell<[usize; 1]>,
     payload: cell::Cell<[usize; 3]>,
@@ -78,14 +85,19 @@ impl State {
     /// This same account's Unit admission is preserved; only valid refunds intervened.
     pub(in crate::reply) unsafe fn admit(&self) {
         unsafe {
-            mem::raw::Amount::acquire(grant::entries::Unit, &self.capacity.held, &self.pools().capacity, &self.capacity.reserve)
+            mem::raw::Amount::acquire(
+                entries::Unit,
+                &self.capacity.held,
+                &self.pools().capacity,
+                &self.capacity.reserve,
+            )
         };
     }
 
     /// # Safety
     /// The consuming Payload owns this state's original entry admission.
-    pub(in crate::reply) unsafe fn release_slot(&self) {
-        unsafe { self.capacity.release(&self.pools().capacity, [1]) };
+    pub(in crate::reply) unsafe fn give_entries(&self, amount: impl mem::raw::Amount<1, usize>) {
+        unsafe { self.capacity.release(&self.pools().capacity, amount) };
     }
 
     pub(in crate::reply) fn can_acquire<A: mem::raw::Amount<3, usize>>(&self, amount: A) -> bool {
@@ -119,7 +131,11 @@ impl<const N: usize> Account<N> {
         }
     }
 
-    fn can_acquire<A: mem::raw::Amount<N, usize>>(&self, shared: &cell::Cell<[usize; N]>, amount: A) -> bool {
+    fn can_acquire<A: mem::raw::Amount<N, usize>>(
+        &self,
+        shared: &cell::Cell<[usize; N]>,
+        amount: A,
+    ) -> bool {
         mem::raw::Amount::try_acquire::<false>(amount, &self.held, shared, &self.reserve).is_ok()
     }
 
@@ -131,7 +147,11 @@ impl<const N: usize> Account<N> {
         mem::raw::Amount::try_acquire::<true>(amount, &self.held, shared, &self.reserve)
     }
 
-    unsafe fn release<A: mem::raw::Amount<N, usize>>(&self, shared: &cell::Cell<[usize; N]>, amount: A) {
+    unsafe fn release<A: mem::raw::Amount<N, usize>>(
+        &self,
+        shared: &cell::Cell<[usize; N]>,
+        amount: A,
+    ) {
         // SAFETY: the owning State consumes a disjoint outstanding acquisition;
         // conserved shared capacity bounds the refund in every return order.
         unsafe { mem::raw::Amount::release(amount, &self.held, shared, &self.reserve) };
@@ -142,3 +162,41 @@ const _: () = {
     assert!(size_of::<Pools>() == 4 * size_of::<usize>());
     assert!(size_of::<State>() == 9 * size_of::<usize>());
 };
+
+/// A scalar reply retained in its original pool slot.
+pub struct Node<
+    'arena,
+    'region,
+    D,
+    A: amount::Amount,
+    G = mem::Lease<LeaseEdge<'arena, 'region, payload::Failure<A>>>,
+> {
+    pub(in crate::reply) value:
+        linked::raw::Live<Item<D, A>, linked::raw::Borrow<'arena, Item<D, A>, false>>,
+    pub(in crate::reply) _claim: G,
+    pub(in crate::reply) _region: PhantomData<&'region ()>,
+}
+
+impl<D, A: amount::Amount, G> Node<'_, '_, D, A, G> {
+    pub fn get(&self) -> &D {
+        &self.value.get().0
+    }
+}
+
+impl<'arena, 'region, D, A: amount::Amount> Node<'arena, 'region, D, A, Held<'arena, 'region>> {
+    pub fn into_parts(self) -> (D, Held<'arena, 'region>) {
+        let Self { value, _claim, .. } = self;
+        (value.into_inner().0, _claim)
+    }
+}
+
+impl<'arena, 'region, D, A: amount::Amount> Node<'arena, 'region, D, A, Held<'arena, 'region>> {
+    /// # Safety
+    /// All value ownership has been consumed; no value loans or pin obligations remain.
+    pub unsafe fn recycle(self) -> Held<'arena, 'region> {
+        let Self { value, _claim, .. } = self;
+        // SAFETY: value ownership was consumed and the remaining amount is Copy.
+        unsafe { value.recycle() };
+        _claim
+    }
+}

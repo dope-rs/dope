@@ -1,13 +1,6 @@
-use std::{mem, pin::Pin};
+use std::mem;
 
 use crate::driver::{storage, storage::Path};
-
-/// Projects both fields of a pinned tuple storage output.
-pub fn split<A, B>(pair: Pin<&(A, B)>) -> (Pin<&A>, Pin<&B>) {
-    let (first, second) = pair.get_ref();
-    // SAFETY: the pinned tuple owns both fields in place and drops each there.
-    unsafe { (Pin::new_unchecked(first), Pin::new_unchecked(second)) }
-}
 
 /// The path from a storage plan to itself.
 #[derive(Clone, Copy, Default)]

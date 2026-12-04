@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::storage;
@@ -16,7 +17,7 @@ use dope_manifold::{
     network::listener::{
         self, conn,
         conn::write::{self, error::Admission},
-        handler::{self, failures},
+        handler::{self, events, failures},
     },
     timing::Throughput,
 };
@@ -82,17 +83,15 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = ();
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<bool, Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<bool, Infallible> {
         Ok(false)
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
-        match cause {}
     }
 
     fn accept(
@@ -121,28 +120,6 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
             wake.wake();
         }
         Pin::new(this)
-    }
-
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        _: &mut bool,
-        mut conn: conn::Ctx<
-            'e,
-            'w,
-            'd,
-            KeyTag<0>,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let this = self.get_mut();
-        if matches!(this.phase, Phase::Sealing) {
-            this.phase = Phase::Sealed;
-            this.writes.record(write(&mut conn, driver, b's'));
-        }
     }
 
     fn close_gate(
@@ -188,6 +165,33 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
     }
 }
 
+impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for App<'_, 'd> {
+    fn wake(
+        self: Pin<&mut Self>,
+        _: &mut bool,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            KeyTag<0>,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
+        driver: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Activate = reason {
+            let this = self.get_mut();
+            if matches!(this.phase, Phase::Sealing) {
+                this.phase = Phase::Sealed;
+                this.writes.record(write(&mut conn, driver, b's'));
+            }
+        }
+    }
+}
+
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
 #[dispatcher(core = ::dope_core, driver = 'd)]
@@ -230,8 +234,9 @@ unsafe impl<'watch, 'd> executor::raw::Drain<'d> for Host<'watch, 'd> {
 
     fn force(
         self: Pin<&mut Self>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut Lifecycle<'d, impl Report<Event = Reported>>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut Lifecycle<'d, impl Report<Event = Reported>>,
     ) {
+        executor::raw::App::shutdown(self.project().listener, turn, driver);
     }
 }

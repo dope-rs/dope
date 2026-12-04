@@ -1,6 +1,5 @@
 use std::mem;
 
-use dope::net::link::egress::data;
 use o3::buffer::{self, bytes, pool, storage::inline};
 
 use crate::{
@@ -93,7 +92,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(crate) fn tcp(self) -> data::Inline<MAX_STREAM_FRAME_BYTES> {
+    pub(crate) fn tcp(self) -> inline::Bytes<MAX_STREAM_FRAME_BYTES, u16> {
         const PREFIX: usize = STREAM_PREFIX_BYTES + HEADER_BYTES + 1;
         const NAME: usize = crate::host::Name::MAX_WIRE_LEN - 2;
         const TAIL: usize = MAX_STREAM_FRAME_BYTES - PREFIX - NAME;
@@ -110,7 +109,7 @@ impl<'a> Builder<'a> {
         tail[3..5].copy_from_slice(&records::Class::IN.wire().to_be_bytes());
         tail[6..8].copy_from_slice(&records::Kind::OPT.wire().to_be_bytes());
         tail[8..10].copy_from_slice(&EDNS_PAYLOAD.to_be_bytes());
-        let mut out = data::Inline::new();
+        let mut out = inline::Bytes::new();
         let fill = inline::Fill::new(&mut out);
         let (fill, header) = fill.write::<PREFIX, { NAME + TAIL }>((&header).into());
         let (fill, name) = fill.write::<NAME, TAIL>(self.name.into());
@@ -159,7 +158,7 @@ const _: () = {
         mem::size_of::<Datagram>()
             == mem::size_of::<pool::Cursor>() + 2 * mem::align_of::<pool::Cursor>()
     );
-    assert!(mem::size_of::<data::Inline<MAX_STREAM_FRAME_BYTES>>() == 286);
+    assert!(mem::size_of::<inline::Bytes<MAX_STREAM_FRAME_BYTES, u16>>() == 286);
 };
 
 // SAFETY: a datagram owns its cursor, and shared access cannot change its extent.

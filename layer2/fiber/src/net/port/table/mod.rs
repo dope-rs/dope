@@ -1,25 +1,36 @@
-use o3::buffer::storage;
-use std::{cell, ops::ControlFlow};
-
+use dope::manifold::app::{Maintain, Park};
+use crate::context::wake;
+use crate::core::driver::route::indices;
+use crate::core::driver::route::table;
+use crate::core::driver::route::table::conn;
+use crate::manifold::app::receive::limits;
+use crate::manifold::client::app::request::Requests;
+use crate::manifold::client::conn::Id;
+use crate::manifold::network::conn::identity;
+use crate::net::port;
+use crate::net::port::active;
+use crate::net::port::entry;
+use crate::net::port::state;
 use dope::core::driver::route::Identity;
-use o3::{base::cell::region, buffer::resident};
-
-use crate::{
-    context::wake,
-    core::driver::{route::table::conn, schedule::app},
-    manifold::{
-        app::receive::limits, client::app::request::Requests, network::conn::identity,
-    },
-    net::port::{self, active, entry, state},
-};
-
+use dope::core::driver::route::KeyTag;
+use o3::alloc;
+use o3::base::cell::region;
+use o3::buffer::resident;
+use o3::buffer::storage;
+use o3::depot::arena::linked;
+use std::cell;
+use std::marker;
+use std::mem;
+use std::ops;
+use std::ops::ControlFlow;
+use std::ptr;
+use std::slice;
 pub(crate) mod channel;
 pub(super) mod deferred;
 pub(super) mod queues;
-pub(super) mod raw;
 
 pub(crate) struct Table<'d, R, E, I: identity::Identity> {
-    entries: raw::Entries<'d, E, I>,
+    entries: Entries<'d, E, I>,
     pub(super) recv: port::Queue<'d, R>,
     deferred: deferred::Deferred<I>,
     cleanup: queues::Fifo<I, queues::Cleanup>,
@@ -119,7 +130,7 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
 
     fn shutdown_at(
         &self,
-        entry: raw::Shutdown<'_, 'd, E, I>,
+        entry: Shutdown<'_, 'd, E, I>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
         if !entry.cleanup.is_vacant() {
@@ -143,23 +154,6 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
         entry.advance();
     }
 
-    pub(crate) fn pre_park(
-        &self,
-        work: app::Work<'_, 'd>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) {
-        while let Some(lease) = work.lease() {
-            if let Some(front) = self.cleanup.front(&self.entries, |entry| &entry.cleanup) {
-                self.cleanup(front, region);
-            } else {
-                let Some(entry) = self.entries.shutdown() else {
-                    return;
-                };
-                self.shutdown_at(entry, region);
-            }
-            let _permit = lease.commit();
-        }
-    }
 
     pub(crate) fn shutdown(&self) {
         if self.shutting_down.replace(true) {
@@ -173,6 +167,175 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
+        }
+    }
+}
+
+/// Stable rows in the table's backing, with its exact domain and shutdown cursor.
+pub(in crate::net::port::table) struct Entries<'d, E, I: identity::Identity> {
+    items: ptr::NonNull<entry::Entry<'d, E, I>>,
+    capacity: conn::Capacity,
+    shutdown: cell::Cell<Option<indices::SlotIndex>>,
+}
+
+/// One shutdown entry borrowed from the owner that selected it.
+pub(in crate::net::port::table) struct Shutdown<'a, 'd, E, I: identity::Identity> {
+    entries: &'a Entries<'d, E, I>,
+    slot: indices::SlotIndex,
+    entry: &'a entry::Entry<'d, E, I>,
+}
+
+impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
+    pub(in crate::net) fn try_new(
+        plan: port::Plan,
+        defer: bool,
+        _: &region::Token<region::Identity<'d>>,
+    ) -> Result<Self, alloc::Error> {
+        let capacity = plan.connections();
+        let nodes = linked::raw::Capacity::<port::Chunk<R>>::new(plan.slots.get())?;
+        let bundle = nodes
+            .bundle()
+            .try_tail::<entry::Entry<'d, E, I>>(capacity.count().get() as usize)?;
+        let fields = bundle.try_allocate()?;
+        let items = fields.tail();
+        for index in 0..capacity.count().get() as usize {
+            // SAFETY: the admitted tail initializes each row once before publication.
+            unsafe { items.add(index).write(entry::Entry::default()) };
+        }
+        Ok(Self {
+            entries: Entries {
+                items,
+                capacity,
+                shutdown: cell::Cell::new(None),
+            },
+            recv: port::Queue {
+                // SAFETY: this root retains the distinct admitted lazy node region.
+                storage: unsafe { nodes.bind(fields.prior().root()) },
+                shared: cell::Cell::new(plan.shared),
+                region: marker::PhantomData,
+                receive: plan.receive,
+            },
+            deferred: deferred::Deferred::new(defer),
+            cleanup: queues::Fifo::new(),
+            shutting_down: cell::Cell::new(false),
+        })
+    }
+}
+
+impl<'d, R, E, I: identity::Identity> Drop for Table<'d, R, E, I> {
+    fn drop(&mut self) {
+        let count = self.entries.capacity.count().get() as usize;
+        // SAFETY: terminal ownership ends every row and node loan before backing return.
+        unsafe {
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
+                self.entries.items.as_ptr(),
+                count,
+            ));
+            self.recv.storage.drop_values();
+            let bundle = self
+                .recv
+                .storage
+                .capacity()
+                .bundle()
+                .tail::<entry::Entry<'d, E, I>>(count);
+            bundle.deallocate(self.recv.storage.pointer().cast());
+        }
+    }
+}
+
+impl<'d, E, I: identity::Identity> Entries<'d, E, I> {
+    fn items(&self) -> &[entry::Entry<'d, E, I>] {
+        // SAFETY: the table initializes and retains this exact row extent.
+        unsafe { slice::from_raw_parts(self.items.as_ptr(), self.capacity.count().get() as usize) }
+    }
+
+    pub(in crate::net::port::table) const fn capacity(&self) -> conn::Capacity {
+        self.capacity
+    }
+
+    pub(in crate::net::port::table) fn get(
+        &self,
+        slot: indices::SlotIndex,
+    ) -> Option<&entry::Entry<'d, E, I>> {
+        self.items().get(slot.index().get() as usize)
+    }
+
+    pub(in crate::net::port::table) fn close(&self) {
+        self.shutdown.set(Some(indices::SlotIndex::ZERO));
+    }
+
+    pub(in crate::net::port::table) fn is_closing(&self) -> bool {
+        self.shutdown.get().is_some()
+    }
+
+    pub(in crate::net::port::table) fn shutdown(&self) -> Option<Shutdown<'_, 'd, E, I>> {
+        let slot = self.shutdown.get()?;
+        // SAFETY: construction gives this owner exactly capacity entries and
+        // capacity is nonzero. Its cursor starts at ZERO; only Shutdown::advance
+        // changes it, using this same immutable capacity. No external index can
+        // enter this cursor or replace the retained entry slice.
+        let entry = unsafe { self.items().get_unchecked(slot.index().get() as usize) };
+        Some(Shutdown {
+            entries: self,
+            slot,
+            entry,
+        })
+    }
+
+    /// Returns an entry for a slot already proven live by a queue link.
+    ///
+    /// # Safety
+    /// `slot` must be one of this table's live queue identities.
+    pub(in crate::net::port::table) unsafe fn bind(
+        &self,
+        slot: indices::SlotIndex,
+    ) -> &entry::Entry<'d, E, I> {
+        unsafe { self.items().get_unchecked(slot.index().get() as usize) }
+    }
+}
+
+impl<E, I: identity::Identity> Shutdown<'_, '_, E, I> {
+    pub(in crate::net::port::table) fn advance(self) {
+        let slots = table::Capacity::from(self.entries.capacity);
+        self.entries.shutdown.set(slots.next(self.slot));
+    }
+}
+
+impl<'d, E, I: identity::Identity> ops::Deref for Shutdown<'_, 'd, E, I> {
+    type Target = entry::Entry<'d, E, I>;
+
+    fn deref(&self) -> &Self::Target {
+        self.entry
+    }
+}
+
+const _: () = {
+    assert!(
+        mem::size_of::<Entries<'_, (), Id<'_, KeyTag<0>>>>()
+            == mem::size_of::<(
+                ptr::NonNull<entry::Entry<'_, (), Id<'_, KeyTag<0>>>>,
+                conn::Capacity,
+                Option<indices::SlotIndex>,
+            )>()
+    );
+    assert!(
+        mem::align_of::<Entries<'_, (), Id<'_, KeyTag<0>>>>()
+            == mem::align_of::<ptr::NonNull<entry::Entry<'_, (), Id<'_, KeyTag<0>>>>>()
+    );
+};
+
+impl<'d, R, E, I: identity::Identity> Maintain<'d> for &Table<'d, R, E, I> {
+    fn park(self, Park { work, regions }: Park<'_, '_, 'd>) {
+        while let Some(lease) = work.lease() {
+            if let Some(front) = self.cleanup.front(&self.entries, |entry| &entry.cleanup) {
+                self.cleanup(front, &mut regions.0);
+            } else {
+                let Some(entry) = self.entries.shutdown() else {
+                    return;
+                };
+                self.shutdown_at(entry, &mut regions.0);
+            }
+            let _permit = lease.commit();
         }
     }
 }

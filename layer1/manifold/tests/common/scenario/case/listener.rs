@@ -1,31 +1,35 @@
-use std::{convert::Infallible, marker, net, time::Duration};
-
-use dope_core::{
-    driver::{
-        self,
-        life::creation::Cause,
-        route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
-        settings::{self, claim::Needs, errors},
+use {
+    crate::common::scenario::case::Failure,
+    dope_core::{
+        driver::{
+            self,
+            life::creation::Cause,
+            route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
+            settings::{self, claim::Needs, errors},
+        },
+        executor::{
+            self, Build as _,
+            session::{self, Session},
+        },
+        io::socket,
     },
-    executor::{
-        self, Build as _,
-        session::{self, Session},
+    dope_manifold::{
+        app::{
+            creation,
+            env::{self, quota},
+            receive,
+        },
+        network::{
+            conn::pool::change,
+            listener::{self, config, handler, topology::Layout},
+            wire::domain,
+        },
     },
-    io::socket,
+    dope_net::{link::egress, tcp},
+    dope_runtime::random,
+    dope_test::reclaim::Reports,
+    std::{convert::Infallible, marker, net, time::Duration},
 };
-use dope_manifold::{
-    app::{creation, env, env::quota, receive},
-    network::{
-        conn::pool::change,
-        listener::{self, config, handler, topology::Layout},
-        wire::domain,
-    },
-};
-use dope_net::{link::egress, tcp};
-use dope_runtime::random;
-use dope_test::reclaim::Reports;
-
-use crate::common::scenario::case::Failure;
 
 const DEFAULT_DIRECT_FLIGHTS: usize = 256;
 
@@ -38,7 +42,7 @@ pub struct Listener<I = receive::Borrowed> {
 }
 
 impl<I> Listener<I> {
-    pub fn new<const COUNT: usize>(spec: tcp::Config) -> Self {
+    pub fn new<const COUNT: usize>(spec: socket::Config) -> Self {
         let conns = conn::Capacity::fixed::<COUNT>();
         Self {
             config: config::Prepared {

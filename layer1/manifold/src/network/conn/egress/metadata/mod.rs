@@ -1,5 +1,5 @@
 use std::{
-    mem::{self, MaybeUninit},
+    mem::{self, ManuallyDrop, MaybeUninit},
     task,
 };
 
@@ -13,11 +13,11 @@ use o3::{
 use crate::network::conn::egress::reserve::{demand, error};
 use crate::network::conn::egress::{NonEmpty, Pending};
 use crate::network::conn::egress::{credit, reserve};
+use credit::Access as _;
 use dope_net::link::egress::{self, data, data::position};
 
 pub mod arena;
 pub mod batch;
-pub mod front;
 pub(crate) mod lane;
 pub(crate) mod pool;
 
@@ -31,10 +31,10 @@ pub struct Queue<
     'a,
     'd,
     T,
-    K: Copy,
-    M = Local,
+    K: Copy = (),
+    M = credit::Ready<'d>,
     D: demand::Mode = demand::Fallible,
-    P: position::State = (),
+    P: position::State = <T as data::raw::Payload<'d>>::Position,
 > {
     pub(crate) pool: &'a pool::Pool<'d, T, K, M, D, P>,
     pub(crate) lane: Lane,
@@ -114,8 +114,11 @@ impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>, D: demand::Mode, P: position
         unsafe { cell.initialize(geometry, self.lane) };
         self.append(token, index);
         if rest != egress::Resident::ZERO {
-            credit::Lane::new(self).refund(
+            let lane = credit::Lane::new(self);
+            M::refund(
                 token,
+                lane,
+                lane.account(),
                 credit::Amount::new(egress::Entries::new(0), rest),
             );
         }
@@ -216,7 +219,8 @@ impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
         task::Poll::Ready(match unsafe { bounds.take(self, token) } {
             Ok(slots) => Ok(slots),
             Err(free) => {
-                credit::Lane::new(self).refund(token, queued.amount());
+                let lane = credit::Lane::new(self);
+                credit::Ready::refund(token, lane, lane.account(), queued.amount());
                 Err(egress::Admission::Storage {
                     lane: self.lane,
                     requested: egress::Credit::new(
@@ -236,8 +240,11 @@ impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
         resident: egress::Resident,
     ) {
         self.pool.store.recycle(token, index);
-        credit::Lane::new(self).refund(
+        let lane = credit::Lane::new(self);
+        credit::Ready::refund(
             token,
+            lane,
+            lane.account(),
             credit::Amount::new(egress::Entries::new(1), resident),
         );
     }
@@ -285,5 +292,90 @@ impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
 }
 
 const _: () = {
-    assert!(mem::size_of::<Queue<'static, 'static, (), ()>>() == 2 * mem::size_of::<usize>());
+    assert!(
+        mem::size_of::<Queue<'static, 'static, (), (), Local, demand::Fallible, ()>>()
+            == 2 * mem::size_of::<usize>()
+    );
 };
+
+pub struct Front<'queue, 'token, 'd, T> {
+    queue: Queue<'queue, 'd, T, (), Local, demand::Fallible, ()>,
+    index: Index<'d>,
+    token: &'token mut region::Token<region::Identity<'d>>,
+}
+
+impl<'queue, 'token, 'd, T> Front<'queue, 'token, 'd, T> {
+    pub fn get(&self) -> &T {
+        let cell = self
+            .token
+            .borrow(&self.queue.pool.store.node(self.index).cell);
+        unsafe { &cell.value.assume_init_ref().0 }
+    }
+
+    pub fn into_inner(self) -> T {
+        let mut front = ManuallyDrop::new(self);
+        let queue = front.queue;
+        let index = front.index;
+        let node = queue.pool.store.node(index);
+        let (value, _) = unsafe { front.token.borrow_mut(&node.cell).value.assume_init_read() };
+        node.release(
+            queue,
+            index,
+            credit::Lane::new(queue).account(),
+            front.token,
+        );
+        value
+    }
+
+    pub fn restore(self) {
+        let mut front = ManuallyDrop::new(self);
+        let queue = front.queue;
+        let index = front.index;
+        let links = &queue.state().links;
+        let previous = links.head();
+        let cell = front.token.borrow_mut(&queue.pool.store.node(index).cell);
+        cell.next = previous;
+        cell.occupied = true;
+        unsafe { ends::Cell::push_front(depot::raw::Proof::new((links, index, previous))) };
+    }
+}
+
+impl<T> Drop for Front<'_, '_, '_, T> {
+    fn drop(&mut self) {
+        let node = self.queue.pool.store.node(self.index);
+        unsafe { self.token.borrow_mut(&node.cell).value.assume_init_drop() };
+        node.release(
+            self.queue,
+            self.index,
+            credit::Lane::new(self.queue).account(),
+            self.token,
+        );
+    }
+}
+
+impl<'queue, 'd, T> Queue<'queue, 'd, T, (), Local, demand::Fallible, ()> {
+    pub fn front<'a>(self, token: &'a region::Token<region::Identity<'d>>) -> Option<&'a T>
+    where
+        'queue: 'a,
+    {
+        let index = self.state().links.head()?;
+        let cell = token.borrow(&self.pool.store.node(index).cell);
+        Some(unsafe { &cell.value.assume_init_ref().0 })
+    }
+
+    pub fn take_front<'token>(
+        self,
+        token: &'token mut region::Token<region::Identity<'d>>,
+    ) -> Option<Front<'queue, 'token, 'd, T>> {
+        let links = &self.state().links;
+        let index = links.head()?;
+        let cell = token.borrow_mut(&self.pool.store.node(index).cell);
+        cell.occupied = false;
+        unsafe { depot::raw::EndsPop::advance(links, cell.next) };
+        Some(Front {
+            queue: self,
+            index,
+            token,
+        })
+    }
+}

@@ -22,12 +22,16 @@ pub(in crate::conn) struct State<'a, const SEND: bool> {
 }
 
 impl<'a, const SEND: bool> State<'a, SEND> {
-    pub(super) fn new(table: &'a mut table::Table) -> Self {
+    pub(in crate::conn) fn new(table: &'a mut table::Table) -> Self {
         Self { table }
     }
 
     pub(in crate::conn) fn hold(self, key: Key, id: stream::Id) -> Option<(Hold, Held<'a, SEND>)> {
-        let mut entry = self.table.core.exact(key.0, bounded::U64::mask(id.get())).ok()?;
+        let mut entry = self
+            .table
+            .core
+            .exact(key.0, bounded::U64::mask(id.get()))
+            .ok()?;
         let word = entry.get_mut().word_mut::<SEND>();
         if *word & node::SLOT_MASK >= node::SLOT_CLAIMED {
             return None;
@@ -42,7 +46,11 @@ impl<'a, const SEND: bool> State<'a, SEND> {
     }
 
     pub(in crate::conn) fn held(self, key: Key, id: stream::Id) -> Option<Held<'a, SEND>> {
-        let mut entry = self.table.core.exact(key.0, bounded::U64::mask(id.get())).ok()?;
+        let mut entry = self
+            .table
+            .core
+            .exact(key.0, bounded::U64::mask(id.get()))
+            .ok()?;
         if *entry.get_mut().word_mut::<SEND>() & node::EVENT == 0 {
             return None;
         }

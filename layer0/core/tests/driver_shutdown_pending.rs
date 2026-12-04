@@ -1,8 +1,9 @@
 use crate::common::{
     driver::tuning::{Notified, Shutdown},
-    rt,
+    rt::profile,
     wake::Seen,
 };
+use dope_core::driver::settings::Config;
 use dope_core::executor::{Build as _, session::Session};
 use std::{
     cell::Cell,
@@ -24,7 +25,7 @@ fn reports_pending() {
             observed: &observed,
         }
         .run(
-            rt::quic::<2, 8>(),
+            Config::for_profile::<profile::Datagram<2, 8>>(),
             (),
             (),
             &mut &seen,

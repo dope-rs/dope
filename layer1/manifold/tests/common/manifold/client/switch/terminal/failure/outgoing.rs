@@ -1,10 +1,14 @@
-use dope_core::driver::route::Identity;
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::mode::Disabled;
-use dope_manifold::network::wire::send::reclaim;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
-
-use crate::common::{Buffer, manifold::client::switch::terminal::failure::Cause};
+use {
+    crate::common::{Buffer, manifold::client::switch::terminal::failure::Cause},
+    dope_core::{driver::route::Identity, io::transfer},
+    dope_manifold::network::wire::{
+        self, failure, open,
+        receive::{self, mode::Disabled},
+        send::{self, progress, reclaim},
+        terminal,
+    },
+    std::task::Poll,
+};
 
 pub struct State {
     failed: bool,
@@ -44,19 +48,19 @@ impl<const LATE: bool> wire::Spec for Outgoing<LATE> {
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         _: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-        input: &mut send::progress::Input<'input, I>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+        input: &mut progress::Input<'input, I>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
         assert!(input.is_empty(), "unexpected application output");
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 
     fn after_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
@@ -74,21 +78,21 @@ impl<const LATE: bool> wire::Spec for Outgoing<LATE> {
     fn settle_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
         _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (std::task::Poll<()>, send::Availability)
+    ) -> (Poll<()>, send::Availability)
     where
         Self: 'w,
     {
         assert!(wire.failed, "retire outgoing close output");
         send::Consume::consume_max(store, sent);
-        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+        (Poll::Ready(()), send::Availability::Unchanged)
     }
 
     fn flush_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
@@ -96,25 +100,25 @@ impl<const LATE: bool> wire::Spec for Outgoing<LATE> {
             wire.failed || store.bytes.is_empty(),
             "only close output is buffered"
         );
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 
     fn drain_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
         _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> std::task::Poll<()>
+    ) -> Poll<()>
     where
         Self: 'w,
     {
         assert!(wire.failed, "retire outgoing close output");
-        std::task::Poll::Ready(())
+        Poll::Ready(())
     }
 
     fn close_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
@@ -122,9 +126,9 @@ impl<const LATE: bool> wire::Spec for Outgoing<LATE> {
         wire.failed = true;
         if LATE {
             store.bytes = (*b"!").into();
-            std::task::Poll::Ready(Ok(()))
+            Poll::Ready(Ok(()))
         } else {
-            std::task::Poll::Ready(Err(terminal::Error::from_cause(Cause::Close)))
+            Poll::Ready(Err(terminal::Error::from_cause(Cause::Close)))
         }
     }
 }

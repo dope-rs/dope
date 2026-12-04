@@ -51,7 +51,7 @@ where
             || files.output(slot),
             |error| match error {
                 Error::Missing(cause) => P::Failure::missing(op, cause),
-                Error::Index(error) => P::Failure::backing(error),
+                Error::Index(error) => error.into(),
             },
         )
     }
@@ -71,7 +71,7 @@ where
         };
         let file = match self
             .poll
-            .execute(|| self.files.write(file), P::Failure::backing)
+            .execute(|| self.files.write(file), P::Failure::from)
         {
             ControlFlow::Continue(Some(file)) => file,
             ControlFlow::Continue(None) => {

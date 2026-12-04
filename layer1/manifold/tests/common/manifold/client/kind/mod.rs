@@ -1,5 +1,3 @@
-mod traffic;
-pub use traffic::Traffic;
 pub mod redial;
 mod yielding;
 pub use yielding::Yielding;

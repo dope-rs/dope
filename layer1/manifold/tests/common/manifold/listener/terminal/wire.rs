@@ -1,17 +1,22 @@
-use std::{cell::Cell, rc::Rc};
-
-use dope_core::{
-    driver::{route::Identity, schedule::ready::task::owner},
-    io::socket,
+use {
+    crate::common::Buffer,
+    dope_core::{
+        driver::{route::Identity, schedule::ready::task::owner},
+        io::{socket, transfer},
+    },
+    dope_manifold::{
+        app::receive::Failure,
+        network::wire::{
+            self, failure, open,
+            receive::{self, eof, mode, publish, reserve},
+            send::{self, progress, reclaim},
+            terminal,
+        },
+    },
+    dope_test::harness::{observe::VecCellExt as _, signals::Gate},
+    o3::buffer::write::{Sink as _, consume},
+    std::{cell::Cell, option, rc::Rc, task::Poll},
 };
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::{eof, mode, reserve};
-use dope_manifold::network::wire::send::reclaim;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
-use dope_test::harness::{observe::VecCellExt as _, signals::Gate};
-use o3::buffer::write::{Sink as _, consume};
-
-use crate::common::Buffer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -33,7 +38,7 @@ pub enum Event {
     PeerEof,
     MissingAdmission,
     Wire(Fault, Option<Fault>, usize),
-    Application(dope_manifold::app::receive::Failure),
+    Application(Failure),
     Eof,
     Timeout,
     Close,
@@ -179,7 +184,7 @@ impl Wire {
 pub struct Ingress;
 
 impl receive::Policy<Wire> for Ingress {
-    type Batch<'a> = std::option::IntoIter<&'a [u8]>;
+    type Batch<'a> = option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
         = crate::common::Shared<'d>
     where
@@ -192,10 +197,10 @@ impl receive::Policy<Wire> for Ingress {
     type Reserve = reserve::Borrowed;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
-    type Publication = receive::publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Self::Batch<'input>
@@ -203,12 +208,11 @@ impl receive::Policy<Wire> for Ingress {
         'd: 'w,
         'w: 'a + 'input,
     {
-        let wire = txn.into_wire();
         wire.receive(Some(&*bytes).into_iter(), end)
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -216,7 +220,6 @@ impl receive::Policy<Wire> for Ingress {
         'd: 'w,
         'w: 'a,
     {
-        let wire = txn.into_wire();
         wire.receive(Some(bytes.into()), end)
             .map(receive::Chunk::from_raw)
     }
@@ -274,8 +277,8 @@ impl wire::Spec for Wire {
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        input: &mut send::progress::Input<'input, I>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+        input: &mut progress::Input<'input, I>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
@@ -285,13 +288,13 @@ impl wire::Spec for Wire {
                 .writes
                 .push(store.bytes.write_slice(part.bytes()));
         }
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 
     fn after_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
@@ -307,9 +310,9 @@ impl wire::Spec for Wire {
     fn settle_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
         end: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (std::task::Poll<()>, send::Availability)
+    ) -> (Poll<()>, send::Availability)
     where
         Self: 'w,
     {
@@ -321,13 +324,13 @@ impl wire::Spec for Wire {
             wire.terminal_inflight = false;
             wire.probe.observe(Event::ControlSent);
         }
-        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+        (Poll::Ready(()), send::Availability::Unchanged)
     }
 
     fn flush_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
@@ -337,14 +340,14 @@ impl wire::Spec for Wire {
             wire.terminal_inflight = true;
             wire.probe.observe(Event::ControlPrepared);
         }
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 
     fn drain_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
         end: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> std::task::Poll<()>
+    ) -> Poll<()>
     where
         Self: 'w,
     {
@@ -360,6 +363,6 @@ impl wire::Spec for Wire {
                 }
             }
         }
-        std::task::Poll::Ready(())
+        Poll::Ready(())
     }
 }

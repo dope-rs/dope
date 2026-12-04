@@ -7,6 +7,7 @@ use dope_core::{
     },
     io::socket,
 };
+use dope_net::link::egress::data;
 
 use crate::{
     app::creation,
@@ -49,7 +50,7 @@ impl<'d, ID: Identity + 'd> Startup<'d, ID> for side::Disabled {
 
 impl<'d, ID: Identity + 'd, I> Startup<'d, ID> for side::Enabled<&registry::Registry<'d, I, ID>>
 where
-    I: dope_net::link::egress::data::raw::StableOwner<'d> + 'd,
+    I: data::raw::StableOwner<'d> + 'd,
 {
     fn prepare<P>(
         self,

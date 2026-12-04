@@ -3,23 +3,19 @@ use std::{net, num, time};
 pub use bridge::Bridge;
 pub use dialer::Dialer;
 use dope::core::driver::schedule::clock;
-pub use life::Lifecycle;
-use o3::{
-    base::{cell::region::Identity, num::bounded},
-    mem::rc,
-};
+use o3::base::{cell::region::Identity, num::bounded};
 
 use crate::conn::{
     id,
     life::{options, tls::clients},
 };
 
-pub mod auth;
+mod auth;
 mod bridge;
 pub mod build;
 pub mod control;
 mod dialer;
-mod life;
+pub mod life;
 pub mod protocol;
 pub mod raw;
 
@@ -318,25 +314,10 @@ impl ConfigSource for options::Options {
     }
 }
 
-pub struct EndpointSpec {
-    pub addr: net::SocketAddr,
-    pub authority: clients::Authority,
-}
-
-impl EndpointSpec {
-    pub fn try_clone(&self) -> Result<Self, rc::Error> {
-        Ok(Self {
-            addr: self.addr,
-            authority: self.authority.try_clone()?,
-        })
-    }
-}
-
-/// One remote endpoint using borrowed TLS auth and handshake admission.
 #[derive(Clone, Copy)]
-pub struct PooledSpec<'tls> {
+pub struct EndpointSpec<A = clients::Authority> {
     pub addr: net::SocketAddr,
-    pub pool: &'tls clients::Pool,
+    pub authority: A,
 }
 
 #[derive(Clone, Copy)]

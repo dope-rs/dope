@@ -90,8 +90,6 @@ unsafe impl<'d> executor::raw::App<'d> for Unselected {
 
     const COORDS: usize = 1;
     const PARK: bool = false;
-
-
 }
 
 type Level<T> = Branch<T, T>;
@@ -105,18 +103,20 @@ pub struct Tree {
     root: Level<Four<Four<Four<Idle>>>>,
 }
 
-pub fn new(active: &Rc<Cell<bool>>, counts: &[Rc<Cell<usize>>; 128]) -> Tree {
-    let mut next = 0;
-    let mut leaf = || {
-        let value = Idle {
-            active: Rc::clone(active),
-            count: Rc::clone(&counts[next]),
+impl Tree {
+    pub fn new(active: &Rc<Cell<bool>>, counts: &[Rc<Cell<usize>>; 128]) -> Self {
+        let mut next = 0;
+        let mut leaf = || {
+            let value = Idle {
+                active: Rc::clone(active),
+                count: Rc::clone(&counts[next]),
+            };
+            next += 1;
+            value
         };
-        next += 1;
-        value
-    };
-    Tree {
-        root: pair(|| four(|| four(|| four(&mut leaf)))),
+        Self {
+            root: pair(|| four(|| four(|| four(&mut leaf)))),
+        }
     }
 }
 

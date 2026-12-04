@@ -1,3 +1,5 @@
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, rc::Rc, task::Poll};
 
 use dope_core::driver::{self, route, schedule::ready};
@@ -7,12 +9,10 @@ use dope_manifold::{
         app::{self, Application, connect::Full, failure::Observed, request, resume},
         attempt::{self, queue::mailbox},
         close::{self, Directive, LocalOrigin, Reason},
-        conn, open, session,
+        conn::{self, open},
+        session,
     },
-    network::{
-        conn::egress,
-        wire::{Identity, receive::Chunk},
-    },
+    network::wire::{Identity, receive::Chunk},
 };
 use dope_net::tcp::Tcp;
 use dope_test::harness::signals::{Gate, Progress as _};
@@ -29,10 +29,21 @@ pub struct Yielding {
     pub(crate) checks: Rc<Cell<usize>>,
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, Identity, ID> for Yielding {
+impl app::Stop for &mut Yielding {
+    fn stop(self) {
+        let quiesced = self.quiesced.hits();
+        let retired = self.retired.hits();
+        if (quiesced, retired) != (1, 1) {
+            self.audit
+                .faults
+                .record(Kind(Error::QuiesceShutdown { quiesced, retired }));
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity + 'd> Application<'w, 'd, Identity, ID> for Yielding {
     type ConnState = ();
     type Continuation = resume::Complete;
-    type Receipt = ();
     type Connect = Full;
     type Failure = Observed;
     type Send = Shared;
@@ -49,21 +60,8 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, Identity, ID> for Yiel
         }
     }
 
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.record_sent();
-    }
-
-    fn cancel(
-        &mut self,
-        _: slot::Occupied<'_, Shared>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.cancelled();
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send, ID>> {
+        Some(self.audit.send_counts::<false>())
     }
 
     fn io_fail(
@@ -73,28 +71,16 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, Identity, ID> for Yiel
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));
     }
 
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, ID>,
-        _: &mut (),
-        _: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-    }
-
     fn disconnect(
         &mut self,
         _: conn::Retired<'d, ID, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         _: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -102,25 +88,18 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, Identity, ID> for Yiel
         self.retired.hit();
     }
 
-    fn shutdown(&mut self) {
-        let quiesced = self.quiesced.hits();
-        let retired = self.retired.hits();
-        if (quiesced, retired) != (1, 1) {
-            self.audit
-                .faults
-                .record(Kind(Error::QuiesceShutdown { quiesced, retired }));
-        }
+    fn stopping(&mut self) -> Option<impl app::Stop> {
+        Some(self)
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> app::Owned<'w, 'd, Identity, ID> for Yielding {
+impl<'w, 'd: 'w, ID: route::Identity + 'd> app::Owned<'w, 'd, Identity, ID> for Yielding {
     const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
         &mut self,
         _: conn::Id<'d, ID>,
         chunk: Chunk<'w, 'd, Identity>,
-        _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         self.audit.faults.record(Kind(Error::Received));
@@ -129,7 +108,7 @@ impl<'w, 'd: 'w, ID: route::Identity> app::Owned<'w, 'd, Identity, ID> for Yield
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: route::Identity>
+impl<'source, 'w, 'd: 'w, ID: route::Identity + 'd>
     app::Connected<'w, 'd, Identity, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>
     for Yielding
 {
@@ -138,7 +117,7 @@ impl<'source, 'w, 'd: 'w, ID: route::Identity>
         opened: conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         let (key, _, _, _) = opened.into_parts();
@@ -148,7 +127,7 @@ impl<'source, 'w, 'd: 'w, ID: route::Identity>
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: route::Identity>
+impl<'source, 'w, 'd: 'w, ID: route::Identity + 'd>
     app::Exhausted<'w, 'd, Identity, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>
     for Yielding
 {
@@ -163,7 +142,7 @@ impl<'source, 'w, 'd: 'w, ID: route::Identity>
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: route::Identity>
+impl<'source, 'w, 'd: 'w, ID: route::Identity + 'd>
     app::Failed<'w, 'd, Identity, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>> for Yielding
 {
     fn failed(

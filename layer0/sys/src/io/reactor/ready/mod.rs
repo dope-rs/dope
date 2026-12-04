@@ -46,13 +46,12 @@ impl<F> From<F> for Failures<F> {
 }
 
 /// Exact readiness failure constructors retaining the caller's typed domains.
-pub trait Failure: Copy + From<Cause> {
+pub trait Failure: Copy + From<Cause> + From<Index<Self::Index>> {
     type Index: Copy + Eq;
     type Missing: Copy + Eq;
     type Operation: Copy;
 
     fn revoke(fd: usize, filter: Filter, errno: Errno) -> Self;
-    fn backing(error: Index<Self::Index>) -> Self;
     fn missing(op: Self::Operation, cause: Self::Missing) -> Self;
     fn system(op: Self::Operation, errno: Errno) -> Self;
 }

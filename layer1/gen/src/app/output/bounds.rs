@@ -23,7 +23,7 @@ pub(super) fn lifecycle(app: &Spec) -> syn::Generics {
         generics
             .make_where_clause()
             .predicates
-            .push(syn::parse_quote! { #ty: #core::driver::schedule::timing::Schedule<#lifetime> });
+            .push(syn::parse_quote! { #ty: #core::driver::schedule::timing::Deadline<#lifetime> });
     }
     for owner in &app.owners {
         let inner = owner.inner();

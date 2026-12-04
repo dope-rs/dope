@@ -1,5 +1,6 @@
 use crate::common::suite::peers::packet::Error;
-use dope_quic::wire::{frame, packet::cid, varint::VarInt};
+use dope_quic::wire::frame::decode::error::Fault;
+use dope_quic::wire::{frame, varint::{self, VarInt}};
 use o3::buffer::write::Sink;
 
 /// RFC 9001 Appendix A vectors. RFC code components are provided under the
@@ -28,35 +29,13 @@ pub const RFC_WIRE: &[u8] = b"\xcf\x00\x00\x00\x01\x00\x08\xf0\x67\xa5\x50\x2a\x
 pub const WIDTH_DCID: [u8; 8] = [0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93];
 pub const WIDTH_SCID: [u8; 8] = [0x23, 0x84, 0x62, 0x64, 0x33, 0x83, 0x27, 0x95];
 
-pub fn notice(sequence: u8, prior: u8) -> Result<Vec<u8>, Error> {
-    let id = cid::Id::try_from([0x59, sequence, 0, 0, 0, 0, 0, 0]).map_err(Error::Id)?;
-    notice_with_id(sequence, prior, id.as_ref_id())
-}
-
-pub fn notice_with_id(sequence: u8, prior: u8, id: cid::Ref<'_>) -> Result<Vec<u8>, Error> {
-    let mut frame = Vec::new();
-    frame
-        .write_slices([
-            &[frame::TYPE_NEW_CONNECTION_ID],
-            VarInt::from_u8(sequence).pack().as_ref(),
-            VarInt::from_u8(prior).pack().as_ref(),
-            &[id.length().get()],
-            id.into_slice(),
-            &[sequence; 16],
-        ])
-        .map_err(Error::Allocation)?;
-    Ok(frame)
-}
-
-pub fn crypto(offset: VarInt, data: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn crypto(offset: VarInt, data: &[u8]) -> Result<Vec<u8>, Error> {
     let mut frames = Vec::new();
-    let len = VarInt::from_usize(data.len()).ok_or(Error::Frame(
-        frame::decode::error::Fault::InvalidLength {
-            offset: offset.get(),
-            length: data.len() as u64,
-        },
-    ))?;
-    frame::decode::error::Fault::check_span(offset, len).map_err(Error::Frame)?;
+    let len = VarInt::from_usize(data.len()).ok_or(Error::Frame(Fault::InvalidLength {
+        offset: offset.get(),
+        length: data.len() as u64,
+    }))?;
+    Fault::check_span(offset, len).map_err(Error::Frame)?;
     frames
         .write_slices([
             &[frame::TYPE_CRYPTO],
@@ -66,6 +45,20 @@ pub fn crypto(offset: VarInt, data: &[u8]) -> Result<Vec<u8>, Error> {
         ])
         .map_err(Error::Allocation)?;
     Ok(frames)
+}
+
+pub(crate) fn push_ack(frames: &mut Vec<u8>, number: u64) -> Result<(), varint::Error> {
+    let largest = VarInt::try_from(number)?;
+    frames.push(frame::TYPE_ACK);
+    frames.extend_from_slice(largest.pack().as_ref());
+    frames.extend_from_slice(&[0, 0, 0]);
+    Ok(())
+}
+
+pub(crate) fn ack(number: u64) -> Result<Vec<u8>, varint::Error> {
+    let mut frame = Vec::with_capacity(12);
+    push_ack(&mut frame, number)?;
+    Ok(frame)
 }
 
 pub const DATAGRAM_PAYLOAD: &[u8] = b"d";

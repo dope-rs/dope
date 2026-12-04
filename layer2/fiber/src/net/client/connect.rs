@@ -1,23 +1,24 @@
-use std::{mem, pin::Pin, task};
-
-use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::io::socket;
-use dope::manifold::network::wire;
-use dope::net;
-
-use crate::{
-    abi, context,
-    manifold::client::attempt::{self, queue::mailbox},
-    net::{Io, client},
-};
-
+use crate::Fiber;
+use crate::context;
+use crate::manifold::client::attempt::queue::mailbox;
+use crate::manifold::client::{attempt, conn};
+use crate::net::Io;
+use crate::net::client;
+use dope::core::driver::route::Identity;
+use dope::core::driver::route::KeyTag;
+use dope::core::io::socket::option;
+use dope::manifold::network::wire::{self, open};
+use dope::net::{self, tcp};
+use std::mem;
+use std::pin::Pin;
+use std::task;
 enum Stage<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> {
     Init(T::Addr),
-    Ticket(client::Ticket<'scope, 'w, 'd, T, W, ID>),
+    Ticket(mailbox::Lease<'scope, 'd, T, (), client::Outcome<'d, ID, open::Error<'w, W>>, ID>),
     Settled,
 }
 
-/// A connect operation that owns any waker registration made for its dial ticket.
+/// A connect operation that owns any waker admission made for its dial ticket.
 #[must_use = "a fiber does nothing unless it is driven"]
 pub struct Connect<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity = KeyTag<0>> {
     host: client::Handle<'scope, 'w, 'd, T, W, ID>,
@@ -48,10 +49,13 @@ impl<T: net::Transport, W: wire::Spec, ID: Identity> Drop for Connect<'_, '_, '_
     }
 }
 
-impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> abi::Fiber<'d>
+impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Fiber<'d>
     for Connect<'scope, 'w, 'd, T, W, ID>
 {
-    type Output = client::Connected<'scope, 'w, 'd, W, ID>;
+    type Output = Result<
+        Io<'scope, 'w, 'd, W, conn::Id<'d, ID>>,
+        client::ConnectError<'d, open::Error<'w, W>, ID>,
+    >;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, admit) = call.into_admit();
@@ -65,7 +69,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> abi::Fi
                     return task::Poll::Ready(Err(error));
                 }
             };
-            let target = attempt::StreamTarget::new(addr, socket::option::Set::EMPTY);
+            let target = attempt::StreamTarget::new(addr, option::Set::EMPTY);
             this.stage = Stage::Settled;
             this.stage = Stage::Ticket(vacant.start((), target));
         }
@@ -74,7 +78,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> abi::Fi
         };
         // SAFETY: this original ticket stays in this field until Ready or cancellation.
         // Ready below drops it before the receipt or queue lease can be consumed.
-        let (result, _) = unsafe { context::raw::poll(Pin::new(ticket), admit) };
+        let (result, _) = unsafe { admit.invoke(Pin::new(ticket)) };
         let task::Poll::Ready((outcome, lease)) = result else {
             return task::Poll::Pending;
         };
@@ -93,3 +97,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> abi::Fi
         task::Poll::Ready(Err(error))
     }
 }
+
+const _: () = assert!(
+    mem::size_of::<Connect<'_, '_, '_, tcp::Tcp, wire::Identity>>() == 5 * mem::size_of::<usize>()
+);

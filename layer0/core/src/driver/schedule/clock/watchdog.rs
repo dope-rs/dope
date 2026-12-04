@@ -2,16 +2,12 @@ use dope_sys::io::reactor::event::Report;
 use std::mem;
 
 use dope_sys::{
-    engine::shutdown::Cause,
     kernel::Fatal,
     thread::{Thread, timer},
 };
 use o3::base::time::Positive;
 
-use crate::{
-    Backend, Fault, Reported, driver,
-    driver::{life::finish, result::poll},
-};
+use crate::{Backend, Reported, driver, driver::life::finish};
 
 /// Worker-local kernel deadline branded by its owning driver generation.
 #[repr(transparent)]
@@ -34,7 +30,7 @@ where
 
     pub fn refresh(&self) {
         if let Err(cause) = self.inner.try_refresh() {
-            Fatal::Retirement(&Cause::<Fault, poll::Cause>::TimerRefresh(cause)).terminate();
+            Fatal::TimerRefresh(cause).terminate();
         }
     }
 

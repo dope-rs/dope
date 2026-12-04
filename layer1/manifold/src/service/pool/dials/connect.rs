@@ -20,7 +20,7 @@ impl<ID: Identity> Connect<'_, '_, ID> {
     }
 }
 
-const _: [(); mem::size_of::<Connect<'static, 'static, KeyTag<0>>>()] =
-    [(); mem::size_of::<(&dials::Dial<'static, KeyTag<0>>, pool::Target)>()];
-const _: [(); 1] = [(); (mem::size_of::<Connect<'static, 'static, KeyTag<0>>>()
+const _: [(); mem::size_of::<Connect<'_, '_, KeyTag<0>>>()] =
+    [(); mem::size_of::<(&dials::Dial<'_, KeyTag<0>>, pool::Target)>()];
+const _: [(); 1] = [(); (mem::size_of::<Connect<'_, '_, KeyTag<0>>>()
     <= mem::size_of::<(&mut (), SlotIndex, pool::Target)>()) as usize];

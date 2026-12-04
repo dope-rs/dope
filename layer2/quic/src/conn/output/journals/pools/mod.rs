@@ -1,19 +1,21 @@
 use crate::conn::output::journals::stack;
+use crate::conn::stream::state::transmit::log::NodeTag;
+use o3::depot::arena::slab::key;
 use o3::depot::capacity;
 
 use crate::conn;
+use crate::conn::output::Count;
 use crate::conn::output::control::revision;
 use crate::conn::output::journals::{self, controls, streams};
-use crate::conn::output::{Count, delivery};
 
 pub(in crate::conn) struct Pools {
     controls: stack::raw::Slab<revision::Key, controls::Tag>,
-    streams: stack::raw::Slab<delivery::StreamKey, streams::Tag>,
+    streams: stack::raw::Slab<key::Handle<NodeTag>, streams::Tag>,
 }
 
 pub(in crate::conn::output::journals) struct Backing<'a> {
     controls: stack::raw::Growth<'a, revision::Key, controls::Tag>,
-    streams: stack::raw::Growth<'a, delivery::StreamKey, streams::Tag>,
+    streams: stack::raw::Growth<'a, key::Handle<NodeTag>, streams::Tag>,
 }
 
 impl Backing<'_> {
@@ -36,7 +38,7 @@ impl Pools {
         packet: &mut journals::Packet,
     ) -> (
         stack::raw::Drain<'a, revision::Key, controls::Tag>,
-        stack::raw::Drain<'a, delivery::StreamKey, streams::Tag>,
+        stack::raw::Drain<'a, key::Handle<NodeTag>, streams::Tag>,
     ) {
         // SAFETY: every packet head is created empty and can only enter this table.
         let controls = unsafe { self.controls.drain(&mut packet.carriers.controls) };
@@ -50,12 +52,13 @@ impl Pools {
             controls: Count::limit(
                 self.controls
                     .available()
-                    .saturating_sub(conn::PACKET_CONTROL_CAPACITY),
+                    .saturating_sub(conn::PACKET_CONTROL_CAPACITY)
+                    .min(conn::PACKET_CONTROL_CAPACITY),
             ),
             streams: Count::limit(
                 self.streams
                     .available()
-                    .saturating_sub(conn::PACKET_STREAM_CAPACITY),
+                    .saturating_sub(conn::RECOVERY_STREAM_LIMIT),
             ),
         }
     }

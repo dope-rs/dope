@@ -4,17 +4,30 @@ use dope_core::{
     driver::route::kind::{Any, Flight},
 };
 use std::{
-    cell::Cell, marker::PhantomData, mem,
-    os::fd::{BorrowedFd, OwnedFd}, path::Path, pin::Pin,
+    cell::Cell,
+    marker::PhantomData,
+    mem,
+    os::fd::{BorrowedFd, OwnedFd},
+    path::Path,
+    pin::Pin,
 };
 
 use dope_core::{
     Backend,
     driver::{self, life::Lifecycle, retained::flight, route, schedule, settings},
     executor::{self, boot},
-    io::{event::Selected, fd::handles::Descriptor, fs::{self, path}, socket::msg, transfer},
+    io::{
+        event::Selected,
+        fd::handles::Descriptor,
+        fs::{self, path},
+        socket::msg,
+        transfer,
+    },
 };
-use dope_sys::{io::socket::msg::{Header, Iovec}, kernel};
+use dope_sys::{
+    io::socket::msg::{Header, Iovec},
+    kernel,
+};
 use o3::depot::array;
 
 use crate::common::contract::submit::Error;
@@ -39,10 +52,8 @@ impl Identity {
         // SAFETY: path remains terminated and borrowed, and stat is writable.
         let result = unsafe { libc::stat(path.as_ptr(), stat.as_mut_ptr()) };
         // SAFETY: stat returns zero or -1 with this thread's unchanged errno.
-        unsafe {
-            kernel::raw::Status::new(result).try_zero::<Backend, Errno>()
-        }
-        .map_err(IdentityError::Syscall)?;
+        unsafe { kernel::raw::Status::new(result).try_zero::<Backend, Errno>() }
+            .map_err(IdentityError::Syscall)?;
         // SAFETY: successful stat initialized the complete value.
         let stat = unsafe { stat.assume_init() };
         Ok(Self {
@@ -154,14 +165,9 @@ pub struct Flushed;
 impl<'d> boot::Root<'d> for Flushed {
     type Output = ();
 
-    fn poll(
-        self,
-        _: boot::Context<'_, 'd>,
-    ) -> boot::Poll<Self, ()> {
+    fn poll(self, _: boot::Context<'_, 'd>) -> boot::Poll<Self, ()> {
         boot::Poll::Ready(())
     }
-
-    fn cancel(self) {}
 }
 
 pub struct Activated<'a, 'd> {
@@ -178,8 +184,7 @@ impl<'d> executor::raw::Layout<'d> for Activated<'_, 'd> {
 // SAFETY: the exact descriptor and target stay owned until the installed
 // application has quiesced. Only its declared route records activation.
 unsafe impl<'d> executor::raw::App<'d> for Activated<'_, 'd> {
-    const ROUTES: settings::Routes =
-        settings::Routes::singleton::<route::KeyTag<7>>();
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
     const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
 
@@ -213,8 +218,7 @@ impl<'d> executor::raw::Layout<'d> for Synced<'_, 'd> {
 // SAFETY: the exact file descriptor remains borrowed through this owner's
 // native completion and final quiescence.
 unsafe impl<'d> executor::raw::App<'d> for Synced<'_, 'd> {
-    const ROUTES: settings::Routes =
-        settings::Routes::singleton::<route::KeyTag<7>>();
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
 
     fn dispatch<'event>(
         this: Pin<&mut Self>,
@@ -249,8 +253,7 @@ impl<'d> executor::raw::Layout<'d> for Read<'_, 'd> {
 // SAFETY: both the descriptor and exclusive output borrow remain installed
 // until the native read has completed and the executor has quiesced.
 unsafe impl<'d> executor::raw::App<'d> for Read<'_, 'd> {
-    const ROUTES: settings::Routes =
-        settings::Routes::singleton::<route::KeyTag<7>>();
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
 
     fn dispatch<'event>(
         this: Pin<&mut Self>,
@@ -270,7 +273,7 @@ unsafe impl<'d> executor::raw::App<'d> for Read<'_, 'd> {
 }
 
 pub struct Opened<'a, 'd> {
-    pub request: &'a fs::OpenRequest,
+    pub request: &'a fs::raw::OpenRequest,
     pub target: route::Operation<'d, route::KeyTag<7>, kind::Open>,
     pub result: &'a Cell<Option<Result<OwnedFd, Errno>>>,
     pub count: &'a Cell<usize>,
@@ -284,8 +287,7 @@ impl<'d> executor::raw::Layout<'d> for Opened<'_, 'd> {
 // SAFETY: the exact directory/path request remains borrowed by its installed
 // owner through native completion and final quiescence.
 unsafe impl<'d> executor::raw::App<'d> for Opened<'_, 'd> {
-    const ROUTES: settings::Routes =
-        settings::Routes::singleton::<route::KeyTag<7>>();
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
 
     fn dispatch<'event>(
         this: Pin<&mut Self>,

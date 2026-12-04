@@ -1,10 +1,12 @@
-use crate::conn::output::journals::table;
+use crate::conn::output::{journals::table, transmit::permit::timer};
+use o3::base::num::bounded;
 use std::collections;
 use std::num::NonZero;
+use std::ops::ControlFlow;
 use std::time;
 
 mod cc;
-pub(in crate::conn) mod control;
+pub mod control;
 mod count;
 pub(in crate::conn) mod delivery;
 mod derived;
@@ -16,10 +18,10 @@ pub use count::Count;
 pub(super) use derived::Derived;
 
 use crate::errors;
-use crate::proto::recovery::{numbers, pmtud, rtt};
+use crate::proto::recovery::{RttTracker, numbers, pmtud};
 
-use crate::conn::life::{options, status::phase::Close};
-use crate::conn::machine::storage::capacity;
+use crate::conn::life::options::capacity;
+use crate::conn::life::status::phase::Close;
 use crate::conn::wire::tls::ciphers;
 use crate::conn::{self, Epoch, State, Timing};
 use crate::wire::stream::Initiator;
@@ -29,27 +31,27 @@ pub(super) struct Setup {
     pub(super) control_journal_capacity: capacity::Capacity<capacity::Control>,
     pub(super) stream_journal_capacity: capacity::Capacity<capacity::Stream>,
     pub(super) max_pmtu: pmtud::Maximum,
-    pub(super) pending_datagrams_capacity: options::Capacity,
+    pub(super) pending_datagrams_capacity: bounded::Usize<{ crate::conn::MAX_QUEUE_CAPACITY }>,
     pub(super) peer_address_validated: bool,
 }
 
-pub(super) struct Egress {
+pub struct Egress {
     pub(super) derived: Derived,
-    pub(super) recovery: Recovery,
-    pub(super) cc: cc::State,
-    pub(super) datagrams: Datagram,
-    pub(super) lifecycle: Lifecycle,
-    pub(super) activity: Activity,
+    pub recovery: Recovery,
+    pub cc: cc::State,
+    pub datagrams: Datagram,
+    pub lifecycle: Lifecycle,
+    pub activity: Activity,
 }
 
-pub(super) struct Recovery {
+pub struct Recovery {
     pub(super) spaces: [numbers::PnSpace; 3],
-    pub(super) rtt: rtt::RttTracker,
+    pub rtt: RttTracker,
     pub(super) timer: Timer,
     pub(super) probe: Probe,
     pub(super) peer_max_ack_delay: time::Duration,
     pub(super) streaks: [recovery::Streak; 3],
-    pub(super) packet_journals: table::Table,
+    pub packet_journals: table::Table,
 }
 
 pub(super) struct Timer {
@@ -129,13 +131,21 @@ impl PtoCount {
     }
 }
 
-pub(super) struct Datagram {
+pub struct Datagram {
     pub(super) pending_datagrams: collections::VecDeque<Vec<u8>>,
-    pub(super) pending_datagrams_capacity: options::Capacity,
+    pub(super) pending_datagrams_capacity: bounded::Usize<{ crate::conn::MAX_QUEUE_CAPACITY }>,
     bytes: usize,
 }
 
 impl Datagram {
+    pub fn len(&self) -> usize {
+        self.pending_datagrams.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending_datagrams.is_empty()
+    }
+
     pub(in crate::conn) fn try_push(
         &mut self,
         datagram: Vec<u8>,
@@ -175,15 +185,15 @@ impl Datagram {
     }
 }
 
-pub(super) struct Lifecycle {
-    pub(super) pending_close: Option<Close>,
+pub struct Lifecycle {
+    pub pending_close: Option<Close>,
     /// Fixed Opening or Closing/Draining deadline, selected by `state`.
     pub(super) deadline: Option<time::Instant>,
     close_stride: NonZero<u32>,
     close_remaining: u32,
-    pub(super) state: State,
+    pub state: State,
     pub(super) sent_initial: bool,
-    pub(super) handshake_confirmed: bool,
+    pub handshake_confirmed: bool,
 }
 
 impl Lifecycle {
@@ -200,23 +210,27 @@ impl Lifecycle {
             .saturating_mul(NonZero::<u32>::MIN.saturating_add(1));
     }
 
-    pub(super) fn received(&mut self) -> bool {
+    pub(super) fn received(&mut self) -> ControlFlow<()> {
         if self.state != State::Closing || self.close_remaining == 0 {
-            return false;
+            return ControlFlow::Break(());
         }
         self.close_remaining -= 1;
-        self.close_remaining == 0
+        if self.close_remaining == 0 {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
     }
 }
 
-pub(crate) struct Activity {
-    pub(super) last_activity: Option<time::Instant>,
-    pub(super) amplification_received: u64,
-    pub(super) amplification_sent: u64,
-    pub(super) outer_amplification_received: u64,
-    pub(super) outer_amplification_sent: u64,
-    pub(super) ack_eliciting_sent_since_last_receive: bool,
-    pub(super) peer_address_validated: bool,
+pub struct Activity {
+    pub(in crate::conn) last_activity: Option<time::Instant>,
+    pub amplification_received: u64,
+    pub(in crate::conn) amplification_sent: u64,
+    pub(in crate::conn) outer_amplification_received: u64,
+    pub(in crate::conn) outer_amplification_sent: u64,
+    pub(in crate::conn) ack_eliciting_sent_since_last_receive: bool,
+    pub peer_address_validated: bool,
 }
 
 pub(crate) struct AmpSent {
@@ -225,70 +239,86 @@ pub(crate) struct AmpSent {
     bytes: NonZero<usize>,
 }
 
-pub(super) enum AmpError {
+pub(in crate::conn) enum AmpError {
     Inner,
     Outer,
 }
 
 impl Activity {
-    pub(super) fn credit(validated: bool, received: u64, sent: u64) -> u64 {
-        if validated {
+    pub(super) fn new(valid: bool) -> Self {
+        Self {
+            last_activity: None,
+            amplification_received: 0,
+            amplification_sent: 0,
+            outer_amplification_received: 0,
+            outer_amplification_sent: 0,
+            ack_eliciting_sent_since_last_receive: false,
+            peer_address_validated: valid,
+        }
+    }
+
+    pub(in crate::conn) fn credit(valid: bool, received: u64, sent: u64) -> u64 {
+        if valid {
             return u64::MAX;
         }
         received.saturating_mul(3).saturating_sub(sent)
     }
 
-    pub(super) fn amp_credit(&self) -> u64 {
-        Self::credit(
-            self.peer_address_validated,
-            self.amplification_received,
-            self.amplification_sent,
-        )
-    }
-
-    pub(super) fn outer_credit(&self) -> u64 {
-        Self::credit(
-            self.peer_address_validated,
+    pub(in crate::conn::output) fn available(&self, overhead: usize) -> u64 {
+        if self.peer_address_validated {
+            return u64::MAX;
+        }
+        let inner = Self::credit(false, self.amplification_received, self.amplification_sent);
+        let outer = Self::credit(
+            false,
             self.outer_amplification_received,
             self.outer_amplification_sent,
-        )
+        );
+        inner.min(outer.saturating_sub(overhead as u64))
     }
 
-    pub(super) fn plan_amp(
+    fn charge(&self, bytes: NonZero<usize>, received: u64, sent: u64) -> Option<u64> {
+        let bytes = u64::try_from(bytes.get()).ok()?;
+        if self.peer_address_validated {
+            Some(sent)
+        } else if bytes <= Self::credit(false, received, sent) {
+            Some(sent + bytes)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::conn) fn plan_amp(
         &self,
         bytes: NonZero<usize>,
         overhead: usize,
     ) -> Result<AmpSent, AmpError> {
-        let inner = u64::try_from(bytes.get()).map_err(|_| AmpError::Inner)?;
-        if inner > self.amp_credit() {
-            return Err(AmpError::Inner);
-        }
+        let inner = self
+            .charge(bytes, self.amplification_received, self.amplification_sent)
+            .ok_or(AmpError::Inner)?;
         let bytes = bytes.checked_add(overhead).ok_or(AmpError::Outer)?;
-        let outer = u64::try_from(bytes.get()).map_err(|_| AmpError::Outer)?;
-        if outer > self.outer_credit() {
-            return Err(AmpError::Outer);
-        }
+        let outer = self
+            .charge(
+                bytes,
+                self.outer_amplification_received,
+                self.outer_amplification_sent,
+            )
+            .ok_or(AmpError::Outer)?;
         Ok(AmpSent {
-            inner: if self.peer_address_validated {
-                self.amplification_sent
-            } else {
-                self.amplification_sent + inner
-            },
-            outer: if self.peer_address_validated {
-                self.outer_amplification_sent
-            } else {
-                self.outer_amplification_sent + outer
-            },
+            inner,
+            outer,
             bytes,
         })
     }
 
-    pub(super) fn commit_amp(&mut self, sent: AmpSent) -> usize {
+    pub(in crate::conn) fn commit_amp(&mut self, sent: AmpSent) -> usize {
         self.amplification_sent = sent.inner;
         self.outer_amplification_sent = sent.outer;
         sent.bytes.get()
     }
 }
+
+const _: () = assert!(std::mem::size_of::<AmpSent>() == 3 * std::mem::size_of::<u64>());
 
 impl Egress {
     pub(super) fn new(setup: Setup) -> Self {
@@ -296,7 +326,7 @@ impl Egress {
             derived: Derived::default(),
             recovery: Recovery {
                 spaces: Default::default(),
-                rtt: rtt::RttTracker::default(),
+                rtt: RttTracker::default(),
                 timer: Timer {
                     idle: None,
                     loss: None,
@@ -330,21 +360,12 @@ impl Egress {
                 sent_initial: false,
                 handshake_confirmed: false,
             },
-            activity: Activity {
-                last_activity: None,
-                amplification_received: 0,
-                amplification_sent: 0,
-                outer_amplification_received: 0,
-                outer_amplification_sent: 0,
-                ack_eliciting_sent_since_last_receive: false,
-                peer_address_validated: setup.peer_address_validated,
-            },
+            activity: Activity::new(setup.peer_address_validated),
         }
     }
 }
 
 const _: () = assert!(std::mem::size_of::<journals::Packet>() == 40);
-const _: () = assert!(std::mem::size_of::<AmpSent>() == 3 * std::mem::size_of::<u64>());
 const _: () =
     assert!(std::mem::size_of::<Option<time::Instant>>() == std::mem::size_of::<time::Instant>());
 /// Keeps split close variants within the former tagged-record layout.
@@ -371,7 +392,7 @@ impl Egress {
         } else {
             time::Duration::ZERO
         };
-        let period = try_period(&self.recovery.rtt, &self.recovery.probe, ack, None)?;
+        let period = timer::try_period(&self.recovery.rtt, &self.recovery.probe, ack, None)?;
         Timing::try_deadline(now, Timing::try_mul(period, 3)?)
     }
 
@@ -400,7 +421,7 @@ impl Egress {
         } else {
             time::Duration::ZERO
         };
-        let floor = Timing::try_mul(try_pto(&self.recovery.rtt, ack, admitted)?, 3)?;
+        let floor = Timing::try_mul(timer::try_pto(&self.recovery.rtt, ack, admitted)?, 3)?;
         Timing::try_deadline(last, time::Duration::from_millis(millis).max(floor)).map(Some)
     }
 
@@ -412,7 +433,7 @@ impl Egress {
         changed: bool,
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<(), Timing> {
-        let (loss, pto_epoch) = self.try_loss(keys, peer.local, now, None, admitted)?;
+        let (loss, epoch) = timer::try_loss(self, keys, peer.local, now, None, admitted)?;
         let idle = if changed {
             self.try_idle(peer, self.activity.last_activity, admitted)?
         } else {
@@ -420,7 +441,7 @@ impl Egress {
         };
         self.recovery.timer = Timer {
             loss,
-            pto_epoch,
+            pto_epoch: epoch,
             idle,
         };
         Ok(())
@@ -433,7 +454,7 @@ impl Egress {
         now: time::Instant,
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<Timer, Timing> {
-        let (loss, pto_epoch) = self.try_loss(keys, peer.local, now, Some(now), admitted)?;
+        let (loss, epoch) = timer::try_loss(self, keys, peer.local, now, Some(now), admitted)?;
         let idle = if self.activity.ack_eliciting_sent_since_last_receive {
             self.recovery.timer.idle
         } else {
@@ -441,7 +462,7 @@ impl Egress {
         };
         Ok(Timer {
             loss,
-            pto_epoch,
+            pto_epoch: epoch,
             idle,
         })
     }
@@ -452,7 +473,7 @@ impl Egress {
         local: Initiator,
         now: time::Instant,
     ) -> Result<(), Timing> {
-        let (loss, epoch) = self.try_loss(keys, local, now, None, None)?;
+        let (loss, epoch) = timer::try_loss(self, keys, local, now, None, None)?;
         self.recovery.timer.loss = loss;
         self.recovery.timer.pto_epoch = epoch;
         Ok(())
@@ -466,97 +487,4 @@ impl Egress {
                 .largest_acked
                 .is_some()
     }
-
-    fn try_loss(
-        &self,
-        keys: &ciphers::State,
-        local: Initiator,
-        now: time::Instant,
-        datagram: Option<time::Instant>,
-        admitted: Option<(time::Duration, time::Duration)>,
-    ) -> Result<(Option<time::Instant>, Option<Epoch>), Timing> {
-        let life = &self.lifecycle;
-        let recovery = &self.recovery;
-        let spaces = &recovery.spaces;
-        let rtt = &recovery.rtt;
-        let probe = &recovery.probe;
-        let delay = &recovery.peer_max_ack_delay;
-        let journals = &recovery.packet_journals;
-        let mut rack: Option<time::Instant> = None;
-        for (epoch, space) in Epoch::ALL.into_iter().zip(spaces) {
-            let Some(largest) = space.largest_acked else {
-                continue;
-            };
-            if let Some(sent) = journals.loss_sent(epoch, largest) {
-                rack = Some(rack.map_or(sent, |previous| previous.min(sent)));
-            }
-        }
-        if let Some(sent) = rack {
-            let instant = Timing::try_deadline(sent, rtt.try_delay()?)?;
-            return Ok((Some(instant), None));
-        }
-
-        let mut pto: Option<(time::Instant, Epoch)> = None;
-        let mut periods = [None; 2];
-        for (epoch, space) in Epoch::ALL.into_iter().zip(spaces) {
-            if epoch == Epoch::Application && !life.handshake_confirmed {
-                continue;
-            }
-            let incoming = (epoch == Epoch::Application).then_some(datagram).flatten();
-            if (incoming.is_some() || journals.has_elicit(epoch))
-                && let Some(instant) = incoming.or(space.time_of_last_ack_eliciting)
-            {
-                let with_ack = epoch == Epoch::Application && !delay.is_zero();
-                let period = match periods[with_ack as usize] {
-                    Some(period) => period,
-                    None => {
-                        let ack = if with_ack {
-                            *delay
-                        } else {
-                            time::Duration::ZERO
-                        };
-                        let period = try_period(rtt, probe, ack, admitted)?;
-                        periods[with_ack as usize] = Some(period);
-                        period
-                    }
-                };
-                let deadline = Timing::try_deadline(instant, period)?;
-                if pto.is_none_or(|prior| deadline < prior.0) {
-                    pto = Some((deadline, epoch));
-                }
-            }
-        }
-        if pto.is_none() && life.sent_initial && !self.is_validated(local) {
-            let epoch = if keys.long.handshake().is_some() {
-                Epoch::Handshake
-            } else if keys.long.initial().is_some() {
-                Epoch::Initial
-            } else {
-                return Ok((None, None));
-            };
-            let period = try_period(rtt, probe, time::Duration::ZERO, admitted)?;
-            pto = Some((Timing::try_deadline(now, period)?, epoch));
-        }
-        Ok(pto.unzip())
-    }
-}
-
-fn try_pto(
-    rtt: &rtt::RttTracker,
-    ack: time::Duration,
-    admitted: Option<(time::Duration, time::Duration)>,
-) -> Result<time::Duration, Timing> {
-    match admitted {
-        Some((delay, pto)) if delay == ack => Ok(pto),
-        _ => rtt.try_pto(ack),
-    }
-}
-
-fn try_period(
-    rtt: &rtt::RttTracker,
-    probe: &Probe,
-    ack: time::Duration,
-    admitted: Option<(time::Duration, time::Duration)>,
-) -> Result<time::Duration, Timing> {
-    Timing::try_mul(try_pto(rtt, ack, admitted)?, probe.count.backoff())
 }

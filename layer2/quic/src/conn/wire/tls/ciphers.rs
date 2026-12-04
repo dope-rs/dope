@@ -1,3 +1,4 @@
+use crate::security::crypto::error;
 use o3::buffer;
 use rustls::{Error, quic};
 use std::{cell, mem, time};
@@ -10,6 +11,7 @@ use crate::{
 use crypto::op;
 use qkdf::origin;
 
+use crate::conn::wire::Tls;
 use crate::conn::wire::tls::{keys, packets};
 
 pub(in crate::conn) enum Update {
@@ -18,7 +20,7 @@ pub(in crate::conn) enum Update {
     Key,
     UnexpectedEpoch,
     Timing(conn::Timing),
-    Dimensions(crypto::Dimensions),
+    Dimensions(error::Dimensions),
 }
 
 impl From<conn::Timing> for Update {
@@ -27,8 +29,8 @@ impl From<conn::Timing> for Update {
     }
 }
 
-impl From<crypto::Dimensions> for Update {
-    fn from(error: crypto::Dimensions) -> Self {
+impl From<error::Dimensions> for Update {
+    fn from(error: error::Dimensions) -> Self {
         Self::Dimensions(error)
     }
 }
@@ -37,7 +39,7 @@ impl From<Update> for conn::Error {
     fn from(error: Update) -> Self {
         match error {
             Update::AeadLimitReached => Self::AeadLimitReached,
-            Update::ConfidentialityLimit => Self::Crypto(crypto::Error::Limit),
+            Update::ConfidentialityLimit => Self::Crypto(error::Error::Limit),
             Update::Key => Self::KeyUpdate,
             Update::UnexpectedEpoch => Self::UnexpectedEpoch,
             Update::Timing(error) => Self::Timing(error),
@@ -106,9 +108,9 @@ impl Usage {
         self.count() >= self.limit
     }
 
-    pub(super) fn record(&self) -> Result<(), crypto::Error> {
+    pub(super) fn record(&self) -> Result<(), error::Error> {
         if self.is_exhausted() {
-            return Err(crypto::Error::Limit);
+            return Err(error::Error::Limit);
         }
         self.encrypted.set(self.count() + 1);
         Ok(())
@@ -140,7 +142,7 @@ impl<K: kind::Long> LongWrite<K> {
 
     pub(in crate::conn) fn permit(
         &self,
-    ) -> Result<&crypto::Key<K, origin::Local, op::Seal>, crypto::Error> {
+    ) -> Result<&crypto::Key<K, origin::Local, op::Seal>, error::Error> {
         self.usage.record()?;
         Ok(&self.protection)
     }
@@ -163,7 +165,7 @@ impl<K: kind::Long> LongRead<'_, K> {
         match packet.decrypt(self.key, next) {
             Ok(packet) => Ok(packet),
             Err(error) => {
-                if matches!(error, crypto::Error::Decrypt(Error::DecryptError)) {
+                if matches!(error, error::Error::Decrypt(Error::DecryptError)) {
                     self.fails.record()?;
                 }
                 Err(conn::Error::Crypto(error))
@@ -356,7 +358,7 @@ impl State {
     pub(super) fn try_pending(&mut self) -> Result<keys::Pending<'_>, conn::Error> {
         self.app
             .as_mut()
-            .ok_or(conn::Error::Tls(conn::wire::Tls::MissingApplicationKeys))?
+            .ok_or(conn::Error::Tls(Tls::MissingApplicationKeys))?
             .try_pending()
     }
 

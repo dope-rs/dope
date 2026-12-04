@@ -1,3 +1,4 @@
+use crate::security::crypto::error;
 pub mod detail;
 
 use std::{convert::Infallible, mem};
@@ -7,11 +8,11 @@ use dope::{core::Errno, core::driver::schedule::sequence, runtime::civil};
 use dope_sys::io::socket::route::selector;
 use life::options;
 use o3::{alloc, base::time, buffer::write::consume, mem::rc};
-use options::builder;
+use options::Invalid;
 
 use crate::{
     conn::{self, life, stream},
-    security::{crypto, relay},
+    security::relay,
     wire::{packet::long::retry, varint},
 };
 
@@ -99,7 +100,7 @@ pub enum Connect {
     RandomSpaceExhausted(sequence::Exhausted),
     IdentifierSpaceExhausted,
     InvalidConfig,
-    Options(builder::Invalid),
+    Options(Invalid),
     Param(alloc::Error),
     Protocol(conn::Error),
     Reference(rc::Error),
@@ -130,8 +131,8 @@ impl From<Infallible> for Connect {
     }
 }
 
-impl From<builder::Invalid> for Connect {
-    fn from(error: builder::Invalid) -> Self {
+impl From<Invalid> for Connect {
+    fn from(error: Invalid) -> Self {
         Self::Options(error)
     }
 }
@@ -161,8 +162,9 @@ impl From<consume::Error> for Connect {
 }
 
 /// Rejection before a saved address capability crosses TLS installation.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Preflight {
+pub enum Preflight {
     AuthorityMismatch,
     InvalidConfig,
     Capacity,
@@ -260,12 +262,12 @@ impl<I, const DOMAIN: u8> Transmit<I, DOMAIN> {
 
 #[derive(Debug, PartialEq)]
 pub enum SendFailure<T> {
-    Admission(T, transmit::Admission<crypto::Dimensions>),
+    Admission(T, transmit::Admission<error::Dimensions>),
     Closed(T),
     Full(T),
     TooLarge(T),
     Unsupported(T),
-    Crypto(crypto::Error),
+    Crypto(error::Error),
 }
 
 const _: () = {

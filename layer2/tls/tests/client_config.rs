@@ -1,3 +1,4 @@
+use rustls::{ClientConnection, ServerConnection};
 use std::sync::Arc;
 
 use dope::core::driver::route::KeyTag;
@@ -7,7 +8,7 @@ use dope_test::alloc::Tracker;
 use dope_tls::{
     config::{Ext as _, raw::Identity},
     roots::Ext as _,
-    tls::{Tls, client::Plan, endpoint, roles},
+    tls::{Tls, client::Plan, endpoint},
 };
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 
@@ -40,12 +41,12 @@ fn configs_stay_alive() {
     let native = Arc::new(Identity::client(key.public_key()).expect("client config"));
     let retained = Arc::downgrade(&native);
     let name = ServerName::try_from(String::from("localhost")).expect("owned server name");
-    let original = Plan::new(native, name);
+    let original = Plan::from((native, name));
     let plan = original.clone();
     drop(original);
 
-    let slots = endpoint::Sessions::<roles::Client>::try_new(1).expect("session storage");
-    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
+    let slots = endpoint::Sessions::<ClientConnection>::try_new(1).expect("session storage");
+    let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(plan).bind(&slots),
     )
@@ -64,8 +65,8 @@ fn configs_stay_alive() {
     let config = key.server().expect("server config");
     let native = Arc::new(config.clone());
     let retained = Arc::downgrade(&native);
-    let slots = endpoint::Sessions::<roles::Server>::try_new(2).expect("session storage");
-    let mut run = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let slots = endpoint::Sessions::<ServerConnection>::try_new(2).expect("session storage");
+    let mut run = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<2, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(native).bind(&slots),
     )
@@ -84,7 +85,7 @@ fn configs_stay_alive() {
         Ok(None) | Err(_) => false,
     });
     let native = Arc::new(config);
-    let replacement = Arc::downgrade(&native);
+    let next_ref = Arc::downgrade(&native);
     run.reconfigure(native);
     let (next, send) = match run.try_open() {
         Ok(parts) => parts,
@@ -94,9 +95,9 @@ fn configs_stay_alive() {
     drop(send);
     drop(run);
     assert!(retained.upgrade().is_some());
-    assert!(replacement.upgrade().is_some());
+    assert!(next_ref.upgrade().is_some());
     drop(server);
     assert!(retained.upgrade().is_none());
     drop(next);
-    assert!(replacement.upgrade().is_none());
+    assert!(next_ref.upgrade().is_none());
 }

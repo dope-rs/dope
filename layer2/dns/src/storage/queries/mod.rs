@@ -19,7 +19,10 @@ use o3::{
         time::{Nanos, Positive, Unix},
     },
     buffer::pool,
-    depot::index::set,
+    depot::{
+        self,
+        index::{Initialized, Ordinal, set},
+    },
     mem::{Lease, Return, quota},
 };
 
@@ -37,6 +40,9 @@ pub(crate) mod receive;
 pub(crate) mod state;
 pub(crate) mod stream;
 pub(crate) mod tx;
+
+type Index = Ordinal<index::LaneTag, u16>;
+type Bound<Q> = depot::raw::Proof<(Q, Index), Initialized<()>>;
 
 type Entry<'s> = set::Entry<
     &'s set::State<index::Branch, u16, { config::MAX_SERVERS + 1 }>,
@@ -62,7 +68,7 @@ pub(crate) enum Submission {
 #[must_use = "a pending completion must update its exact ledger lane"]
 enum Finish<T> {
     Done(T),
-    Complete { value: T, lane: index::Lane },
+    Complete { value: T, lane: Index },
 }
 
 impl<T> Finish<T> {
@@ -158,7 +164,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         token.borrow_mut(&self.inner)
     }
 
-    pub(in crate::storage::queries) fn is_cancelled(&self, lane: index::Lane) -> bool {
+    pub(in crate::storage::queries) fn is_cancelled(&self, lane: Index) -> bool {
         self.lanes.contains(set::Id::at::<0>(), lane)
     }
 
@@ -168,7 +174,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         token: &'loan mut region::Token<region::Identity<'d, 1>>,
     ) -> Option<(
         Removed<'queries>,
-        ledger::Lane<&'loan mut ledger::Ledger<'s, LANES, N>>,
+        Bound<&'loan mut ledger::Ledger<'s, LANES, N>>,
     )>
     where
         'queries: 'loan,
@@ -176,7 +182,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         let removed = set::Entry::take_front(&self.lanes, plane)?;
         let index = removed.index();
         // SAFETY: construction gives this set and ledger the same immutable lane extent.
-        let lane = unsafe { ledger::Lane::new((self.get_mut(token), index)) };
+        let lane = unsafe { Bound::new((self.get_mut(token), index)) };
         Some((removed, lane))
     }
 
@@ -415,19 +421,19 @@ impl<'queries, 's, 'd, const LANES: usize, const N: usize> Lane<'queries, 's, 'd
     fn read<'a>(
         &'a self,
         token: &'a region::Token<region::Identity<'d, 1>>,
-    ) -> ledger::Lane<&'a ledger::Ledger<'s, LANES, N>> {
+    ) -> Bound<&'a ledger::Ledger<'s, LANES, N>> {
         let index = self.removed.sink().0.index();
         // SAFETY: this retained lane belongs to the exact queries owner being borrowed.
-        unsafe { ledger::Lane::new((token.borrow(&self.queries.inner), index)) }
+        unsafe { Bound::new((token.borrow(&self.queries.inner), index)) }
     }
 
     fn write<'a>(
         &'a self,
         token: &'a mut region::Token<region::Identity<'d, 1>>,
-    ) -> ledger::Lane<&'a mut ledger::Ledger<'s, LANES, N>> {
+    ) -> Bound<&'a mut ledger::Ledger<'s, LANES, N>> {
         let index = self.removed.sink().0.index();
         // SAFETY: this retained lane belongs to the exact queries owner being borrowed.
-        unsafe { ledger::Lane::new((self.queries.get_mut(token), index)) }
+        unsafe { Bound::new((self.queries.get_mut(token), index)) }
     }
 
     pub(crate) fn start(

@@ -1,6 +1,7 @@
 use dope_core::dope_sys::engine::Pending as _;
+use dope_core::driver::settings::Config;
 
-use crate::common::{contract::Scope, rt};
+use crate::common::{contract::Scope, rt::profile};
 use dope_core::{
     driver::{
         Local,
@@ -17,7 +18,7 @@ use dope_test::{alloc::Tracker, reclaim::Events};
 
 #[test]
 fn reuses_quiescent_config() {
-    let config = rt::quic::<2, 8>();
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let receive = config.receive();
     let mut events = Events(Vec::new());
 
@@ -49,7 +50,7 @@ fn retains_live_route() {
     let mut events = Events(Vec::new());
 
     ().run(
-        rt::quic::<2, 8>(),
+        Config::for_profile::<profile::Datagram<2, 8>>(),
         (),
         (),
         &mut events,
@@ -86,7 +87,7 @@ fn retains_deferred_route() {
     let mut events = Events(Vec::new());
 
     ().run(
-        rt::quic::<2, 8>(),
+        Config::for_profile::<profile::Datagram<2, 8>>(),
         (),
         (),
         &mut events,
@@ -148,7 +149,7 @@ fn retires_route_words() {
     }
 
     ().run(
-        rt::quic::<2, 8>(),
+        Config::for_profile::<profile::Datagram<2, 8>>(),
         (),
         (),
         &mut events,
@@ -190,7 +191,7 @@ fn retains_dropping_value() {
     let mut events = Events(Vec::new());
 
     ().run(
-        rt::quic::<2, 8>(),
+        Config::for_profile::<profile::Datagram<2, 8>>(),
         (),
         (),
         &mut events,

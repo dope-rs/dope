@@ -1,9 +1,10 @@
 use crate::conn::stream::state::streams::closed;
 use crate::conn::stream::state::streams::closed::storage;
 use crate::conn::stream::state::streams::closed::storage::index::{Index, RawIndex};
-use crate::conn::stream::state::streams::closed::storage::node::{Gap, Interval};
+use crate::conn::stream::state::streams::closed::storage::node::Interval;
 use crate::conn::stream::state::streams::closed::tree::edit::Edit;
 use crate::conn::stream::state::streams::closed::tree::path::Path;
+use o3::depot::array;
 use o3::depot::array::copy;
 use std::mem::MaybeUninit;
 
@@ -114,7 +115,7 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
     fn place(
         held: &mut storage::Reserved<'_>,
         index: Index<'owner, L>,
-        gap: Gap,
+        gap: array::Index<{ closed::MAX_CHILDREN }>,
         interval: Interval,
         right: Option<Index<'owner, L>>,
     ) -> Option<Place<'owner, L>> {
@@ -135,7 +136,7 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
     fn split(
         held: &mut storage::Reserved<'_>,
         index: Index<'owner, L>,
-        gap: Gap,
+        gap: array::Index<{ closed::MAX_CHILDREN }>,
         interval: Interval,
         right: Option<Index<'owner, L>>,
     ) -> Option<Split<'owner, L>> {

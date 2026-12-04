@@ -1,7 +1,9 @@
+use std::{convert::Infallible, ops::ControlFlow, task};
+
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
-    schedule::{self, clock, ready},
+    schedule::{self, app::Work, clock, ready},
 };
 use dope_net::link::egress::data;
 use o3::{
@@ -10,15 +12,54 @@ use o3::{
 };
 
 use crate::{
-    app::receive,
-    client::{attempt, close, conn, session},
-    network::{conn::egress, wire},
+    app::{
+        Maintain,
+        receive::{self, limits::Retention},
+    },
+    client::{
+        attempt, close,
+        conn::{self, open},
+        session,
+    },
+    network::{
+        conn::egress::{self, metadata::Queue},
+        wire::{self, receive::Chunk, terminal},
+    },
 };
 
 pub mod connect;
 pub mod failure;
 pub mod request;
 pub mod resume;
+
+pub struct Output<'a, 'd, S, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+    pub id: conn::Id<'d, ID>,
+    pub state: &'a mut S,
+    pub close: &'a conn::Closing,
+    pub queue: Queue<'a, 'd, B>,
+    pub driver: &'a mut driver::Local<'d>,
+    pub input: session::Input,
+}
+
+pub trait Prepare<'d, S, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+    fn prepare(self, output: Output<'_, 'd, S, B, ID>);
+}
+
+impl<'d, S, B: data::raw::Payload<'d>, ID: Identity> Prepare<'d, S, B, ID> for Infallible {
+    fn prepare(self, _: Output<'_, 'd, S, B, ID>) {
+        match self {}
+    }
+}
+
+pub trait Stop {
+    fn stop(self);
+}
+
+impl Stop for Infallible {
+    fn stop(self) {
+        match self {}
+    }
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
@@ -41,79 +82,66 @@ pub enum Inbound {
 
 const _: () = assert!(size_of::<Fence>() == 1);
 
-pub trait Application<'w, 'd: 'w, W, ID: Identity = KeyTag<0>>: Sized
+pub trait SendEvents<'d, T, ID: Identity = KeyTag<0>>: Sized {
+    fn sent(
+        self,
+        id: conn::Id<'d, ID>,
+        pending: egress::Pending,
+        token: &mut region::Token<region::Identity<'d, 1>>,
+    );
+
+    fn cancel(
+        self,
+        payload: slot::Occupied<'_, T>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
+        drop(payload);
+    }
+}
+
+impl<'d, T, ID: Identity> SendEvents<'d, T, ID> for Infallible {
+    fn sent(
+        self,
+        _: conn::Id<'d, ID>,
+        _: egress::Pending,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
+        match self {}
+    }
+}
+
+pub(in crate::client) fn cancel<'d, T, ID: Identity>(
+    events: Option<impl SendEvents<'d, T, ID>>,
+    payload: slot::Occupied<'_, T>,
+    token: &mut region::Token<region::Identity<'d, 1>>,
+) {
+    match events {
+        Some(events) => events.cancel(payload, token),
+        None => drop(payload),
+    }
+}
+
+pub trait Application<'w, 'd: 'w, W, ID: Identity + 'd = KeyTag<0>>: Sized
 where
     W: wire::Spec + 'd,
 {
     type ConnState: Default;
-    type Continuation;
-    type Receipt: Default;
+    type Continuation: resume::Mode<'w, 'd, W, Self, ID>;
     type Connect: connect::Mode;
     type Failure: failure::Mode;
     type Send: data::raw::Payload<'d>;
     type Requests: request::Mode;
 
-    fn receipt(
-        &self,
-        _: conn::Id<'d, ID>,
-        _: &Self::ConnState,
-        _: &region::Token<region::Identity<'d>>,
-    ) -> Self::Receipt {
-        Self::Receipt::default()
+    fn quiesce(&self, _: conn::Id<'d, ID>, _: &mut driver::Local<'d>) -> task::Poll<()> {
+        task::Poll::Ready(())
     }
 
-    fn received(
-        &mut self,
-        _: Self::Receipt,
-        _: bool,
-        _: conn::Id<'d, ID>,
-        _: &mut Self::ConnState,
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Local<'d>,
-    ) {
+    fn output(&mut self) -> Option<impl Prepare<'d, Self::ConnState, Self::Send, ID>> {
+        None::<Infallible>
     }
 
-    fn quiesce(&self, _: conn::Id<'d, ID>, _: &mut driver::Local<'d>) -> std::task::Poll<()> {
-        std::task::Poll::Ready(())
-    }
-
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        _: &mut Self::ConnState,
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &W::Connection<'w, ID>,
-    ) {
-    }
-
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-    }
-
-    fn settled(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        payload: slot::Occupied<'_, Self::Send>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        drop(payload);
-    }
-
-    fn cancel(
-        &mut self,
-        _: slot::Occupied<'_, Self::Send>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send, ID>> {
+        None::<Infallible>
     }
 
     fn take_close(&self, _: conn::Id<'d, ID>) -> Option<close::Directive> {
@@ -124,7 +152,7 @@ where
         Fence::Ready
     }
 
-    fn transmit_failed(
+    fn send_failed(
         &self,
         _: conn::Id<'d, ID>,
         failure: conn::Transmit,
@@ -143,37 +171,15 @@ where
         state: &mut Self::ConnState,
         close: &impl close::Request,
         ready: ready::Target<'d>,
-        queue: egress::Queue<'_, 'd, Self::Send>,
+        queue: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     );
-
-    fn quarantine(
-        &self,
-        id: conn::Id<'d, ID>,
-        state: &mut Self::ConnState,
-        reason: close::Reason,
-        region: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    );
-
-    fn clear_send(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        _: &Self::ConnState,
-        _: close::Reason,
-        _: schedule::app::Work<'_, 'd>,
-        _: &mut driver::Local<'d>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
 
     fn clear_recv(
         &self,
         _: conn::Id<'d, ID>,
         _: close::Reason,
-        _: schedule::app::Work<'_, 'd>,
+        _: Work<'_, 'd>,
         _: &mut driver::Local<'d>,
     ) -> egress::Cleared {
         egress::Cleared::Done
@@ -184,9 +190,9 @@ where
         _: conn::Id<'d, ID>,
         _: &mut Self::ConnState,
         _: &conn::Closing,
-        _: receive::End,
-    ) -> bool {
-        false
+        _: terminal::End,
+    ) -> ControlFlow<()> {
+        ControlFlow::Break(())
     }
 
     fn fence(
@@ -210,42 +216,30 @@ where
 
     fn disconnect(
         &mut self,
-        proof: conn::Retired<'d, ID, Self>,
-        state: &mut Self::ConnState,
-        reason: &close::Reason,
-        transmit: &mut Option<conn::Transmit>,
-        driver: &mut driver::Local<'d>,
-    );
-
-    fn park(
-        &mut self,
-        _: schedule::app::Work<'_, 'd>,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
+        _: conn::Retired<'d, ID, Self>,
+        state: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
+        _: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
     ) {
+        drop(state);
     }
 
-    fn shutdown(&mut self) {}
+    fn maintenance(&mut self) -> Option<impl Maintain<'d>> {
+        None::<Infallible>
+    }
+
+    fn stopping(&mut self) -> Option<impl Stop> {
+        None::<Infallible>
+    }
 
     fn progress(
         &self,
         _: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
-    ) -> std::ops::ControlFlow<()> {
-        std::ops::ControlFlow::Continue(())
-    }
-
-    fn inbound(
-        &self,
-        _: conn::Id<'d, ID>,
-        _: &Self::ConnState,
-        _: o3::base::time::Positive,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> Inbound {
-        Inbound::Quiescent
+    ) -> ControlFlow<()> {
+        ControlFlow::Continue(())
     }
 }
 
@@ -253,7 +247,6 @@ pub trait Requests<'w, 'd: 'w, W, ID: Identity + 'd = KeyTag<0>>:
     Application<'w, 'd, W, ID, Requests = request::Enabled>
 where
     W: wire::Spec + 'd,
-    Self::Continuation: resume::Mode<'w, 'd, W, Self, ID>,
 {
     fn drain(
         &self,
@@ -263,7 +256,7 @@ where
     );
 }
 
-pub trait Connected<'w, 'd: 'w, W, ID: Identity = KeyTag<0>, R = (), I = ()>:
+pub trait Connected<'w, 'd: 'w, W, ID: Identity + 'd = KeyTag<0>, R = (), I = ()>:
     Application<'w, 'd, W, ID>
 where
     W: wire::Spec + 'd,
@@ -277,15 +270,15 @@ where
 
     fn connect(
         &mut self,
-        activation: <Self::Connect as connect::Mode>::Activation<'_, 'd, ID, R, I>,
+        active: <Self::Connect as connect::Mode>::Activation<'_, 'd, ID, R, I>,
         state: &mut Self::ConnState,
         close: &conn::Closing,
-        queue: egress::Queue<'_, 'd, Self::Send>,
+        queue: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     );
 }
 
-pub trait Exhausted<'w, 'd: 'w, W, ID: Identity = KeyTag<0>, R = ()>:
+pub trait Exhausted<'w, 'd: 'w, W, ID: Identity + 'd = KeyTag<0>, R = ()>:
     Application<'w, 'd, W, ID>
 where
     W: wire::Spec + 'd,
@@ -293,12 +286,12 @@ where
     fn exhaust(
         &mut self,
         key: attempt::Completion<'_, 'd, ID, R>,
-        cause: crate::client::open::Exhaustion,
+        cause: open::Exhaustion,
         driver: &mut driver::Local<'d>,
     );
 }
 
-pub trait Failed<'w, 'd: 'w, W, ID: Identity = KeyTag<0>, R = ()>:
+pub trait Failed<'w, 'd: 'w, W, ID: Identity + 'd = KeyTag<0>, R = ()>:
     Application<'w, 'd, W, ID, Failure = failure::Observed>
 where
     W: wire::Spec + 'd,
@@ -311,22 +304,21 @@ where
     );
 }
 
-pub trait Owned<'w, 'd: 'w, W, ID: Identity = KeyTag<0>>:
+pub trait Owned<'w, 'd: 'w, W, ID: Identity + 'd = KeyTag<0>>:
     Application<'w, 'd, W, ID, Continuation = resume::Complete>
 where
     W: wire::Spec + 'd,
 {
-    const RETENTION: receive::limits::Retention;
+    const RETENTION: Retention;
 
-    fn retention(&self) -> receive::limits::Retention {
+    fn retention(&self) -> Retention {
         Self::RETENTION
     }
 
     fn chunk(
         &mut self,
         id: conn::Id<'d, ID>,
-        chunk: wire::receive::Chunk<'w, 'd, W>,
-        receipt: Self::Receipt,
+        chunk: Chunk<'w, 'd, W>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure>;
 }

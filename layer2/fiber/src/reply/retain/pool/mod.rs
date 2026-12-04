@@ -1,98 +1,52 @@
 //! Reply resource ownership, fair lanes, and retained entry slots.
 
-use std::{marker::PhantomData, mem::size_of, num::NonZero};
-
+use crate::reply::{
+    self, Length, layout,
+    retain::{
+        self,
+        grant::payload,
+        pool::{self, state::Resident},
+    },
+};
 use o3::{
     alloc::{self, tail},
-    depot::{self, arena::slab},
-    mem,
-    mem::{Lease, Return, credit::fair, rc},
+    depot,
+    mem::{self, Lease, Return, rc},
 };
+use std::{cell, marker::PhantomData, mem::size_of, num::NonZero};
 
-use crate::reply::{
-    LaneIndex, Length,
-    arena::state::{self as arena, EntryKey, EntryTag, Index, Retired},
-    layout, retain,
-    retain::{
-        grant::payload,
-        pool::{lanes::Lanes, raw::Queue, state::Entry},
-    },
-    usage,
-};
-
+mod credits;
 mod lane;
-mod lanes;
 mod owner;
 pub(in crate::reply) mod raw;
-mod returns;
 mod state;
+mod wake;
 
+pub(in crate::reply) use credits::{Lanes, Registration, Slots};
 pub(in crate::reply) use lane::Lane;
-pub(in crate::reply) use lanes::{Registration, Slots};
 pub(in crate::reply) use owner::{Owner, Payload};
 
-#[derive(Debug)]
-pub enum Acquire {
-    Capacity(usage::Capacity),
-    Backpressure(usage::Backpressure),
-}
-
-impl Acquire {
-    fn new(cause: fair::Cause<usize, 3>) -> Self {
-        match cause {
-            fair::Cause::Overflow {
-                axis,
-                held,
-                requested: added,
-            } => Self::Capacity(usage::Capacity::Arithmetic {
-                resource: Self::resource(axis),
-                current: usage::Current::new(held),
-                added: usage::Added::new(added),
-            }),
-            fair::Cause::Exhausted {
-                axis,
-                required,
-                available: free,
-            } => Self::Backpressure(usage::Backpressure::new(
-                Self::resource(axis),
-                usage::Required::new(required),
-                usage::Available::new(free),
-            )),
-        }
-    }
-
-    fn resource(axis: fair::Axis<3>) -> usage::Resource {
-        if axis == fair::Axis::<3>::ALL[0] {
-            usage::Resource::Items
-        } else if axis == fair::Axis::<3>::ALL[1] {
-            usage::Resource::Values
-        } else {
-            usage::Resource::Bytes
-        }
-    }
-}
-
 /// Complete owner of reply credits, wake topology, and retained entry state.
-pub(crate) struct Pool<'region> {
-    storage: tail::Block<Core<'region>, Entry, NonZero<u32>>,
+pub(crate) struct Storage<'region> {
+    storage: tail::Block<Core<'region>, Resident, NonZero<u32>>,
 }
 
-impl<'region> Pool<'region> {
+impl<'region> Storage<'region> {
     pub(in crate::reply) fn new<const ONE: bool>(
         layout: layout::Layout<ONE>,
         slots: Slots<'region>,
-        memory: tail::Uninit<Core<'region>, Entry, NonZero<u32>>,
+        memory: tail::Uninit<Core<'region>, Resident, NonZero<u32>>,
     ) -> Self {
         let storage = memory.fill(
             Core {
                 lanes: Lanes::new(slots),
-                retiring: Queue::new(),
-                released: Queue::new(),
+                retiring: pool::raw::Queue::new(),
+                released: pool::raw::Queue::new(),
                 limit: layout.limit(),
             },
             |_, index| {
                 // SAFETY: the exact initialized tail index belongs to this arena layout.
-                Entry::new(unsafe { depot::raw::Compact::from_raw(index) })
+                Resident::new(unsafe { depot::raw::Compact::from_raw(index) })
             },
         );
         Self { storage }
@@ -114,37 +68,11 @@ impl<'region> Pool<'region> {
         self.lanes().advance();
     }
 
-    pub(in crate::reply::retain::pool) fn lanes(&self) -> &Lanes<'region> {
+    pub(in crate::reply) fn lanes(&self) -> &Lanes<'region> {
         &tail::View::new(&self.storage).header().lanes
     }
 
-    /// # Safety
-    /// This complete vacancy is this pool's unchanged admitted entry without field loans.
-    pub(in crate::reply) unsafe fn bind<'a, E, K, const KINDS: usize>(
-        &'a self,
-        lane: LaneIndex,
-        vacant: slab::raw::Vacant<
-            'a,
-            arena::Entry<'region, E, K, KINDS>,
-            EntryTag,
-            { u32::MAX },
-            slab::entries::Exclusive,
-            1,
-            false,
-        >,
-    ) -> (EntryKey, &'a mut arena::Entry<'region, E, K, KINDS>) {
-        let (key, entry) = unsafe { vacant.publish() };
-        // SAFETY: this original vacancy belongs to the exact bounded reply layout.
-        let key = unsafe { EntryKey::from_raw(key) };
-        // SAFETY: the arena and this retained tail share the validated entry count.
-        let resident = unsafe {
-            alloc::raw::Resident::new(tail::View::new(&self.storage), key.index().get() as u32)
-        };
-        resident.get().lane.set(lane);
-        (key, entry)
-    }
-
-    pub(in crate::reply) unsafe fn key(&self, index: Index) -> Key<'_, 'region> {
+    pub(in crate::reply) unsafe fn key(&self, index: reply::raw::Index) -> Key<'_, 'region> {
         Key {
             resident: unsafe {
                 alloc::raw::Resident::new(tail::View::new(&self.storage), index.get() as u32)
@@ -162,36 +90,36 @@ impl<'region> Pool<'region> {
         })
     }
 
-    pub(in crate::reply) fn defer(&self, retired: Retired) {
+    pub(in crate::reply) fn defer(&self, retired: reply::raw::Retired) {
         let view = tail::View::new(&self.storage);
         view.header()
             .retiring
             .push_retired(view.as_slice(), retired);
     }
 
-    pub(in crate::reply) fn pop_retired(&self) -> Option<Retired> {
+    pub(in crate::reply) fn pop_retired(&self) -> Option<reply::raw::Retired> {
         let view = tail::View::new(&self.storage);
         let (index, _) = view.header().retiring.pop(view.as_slice())?;
-        Some(Retired::new(index))
+        Some(reply::raw::Retired::new(index))
     }
 
-    pub(in crate::reply) fn has_retirements(&self) -> bool {
+    pub(in crate::reply) fn has_retired(&self) -> bool {
         let core = tail::View::new(&self.storage).header();
         !core.retiring.is_empty() || !core.released.is_empty()
     }
 }
 
-impl Drop for Pool<'_> {
+impl Drop for Storage<'_> {
     fn drop(&mut self) {
         let (core, entries) = self.storage.parts_mut();
         for entry in entries {
             let source = core.lanes.credits.state(entry.lane());
             if let Some(amount) = entry.values.take() {
-                // The final owner retains this entry's original accounted amount.
+                // SAFETY: the final owner retains this entry's original accounted amount.
                 unsafe { source.release(amount) };
             }
             if let Some(amount) = entry.bytes.take() {
-                // The final owner retains this entry's original accounted amount.
+                // SAFETY: the final owner retains this entry's original accounted amount.
                 unsafe { source.release(amount) };
             }
         }
@@ -200,21 +128,21 @@ impl Drop for Pool<'_> {
 
 pub(in crate::reply) struct Core<'region> {
     lanes: Lanes<'region>,
-    retiring: Queue,
-    released: Queue,
+    retiring: pool::raw::Queue,
+    released: pool::raw::Queue,
     limit: layout::Limit,
 }
 
 struct Parts<'arena, 'region> {
     core: &'arena Core<'region>,
     active: Active<'arena, 'region>,
-    states: &'arena [Entry],
+    states: &'arena [Resident],
 }
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub(in crate::reply) struct Key<'arena, 'region> {
-    resident: alloc::raw::Resident<'arena, Core<'region>, Entry, NonZero<u32>>,
+    resident: alloc::raw::Resident<'arena, Core<'region>, Resident, NonZero<u32>>,
 }
 
 #[derive(Clone, Copy)]
@@ -224,12 +152,12 @@ pub(in crate::reply::retain) struct Active<'arena, 'region> {
 }
 
 pub(in crate::reply) struct Released<'arena> {
-    index: Index,
-    owner: PhantomData<&'arena Entry>,
+    index: reply::raw::Index,
+    owner: PhantomData<&'arena Resident>,
 }
 
 impl Released<'_> {
-    pub(in crate::reply) const fn index(&self) -> Index {
+    pub(in crate::reply) const fn index(&self) -> reply::raw::Index {
         self.index
     }
 }
@@ -240,7 +168,11 @@ pub struct LeaseEdge<'arena, 'region, A> {
 }
 
 impl<'arena, 'region> Key<'arena, 'region> {
-    pub(in crate::reply) fn state(self) -> &'arena Entry {
+    pub(in crate::reply) fn bind(self, lane: reply::raw::LaneIndex) {
+        self.state().lane.set(lane);
+    }
+
+    pub(in crate::reply) fn state(self) -> &'arena Resident {
         self.resident.get()
     }
 
@@ -263,7 +195,7 @@ impl<'arena, 'region> Key<'arena, 'region> {
         }
     }
 
-    pub(in crate::reply) fn cancel_entry(self, lane: LaneIndex) {
+    pub(in crate::reply) fn cancel_entry(self, lane: reply::raw::LaneIndex) {
         self.parts()
             .core
             .lanes
@@ -272,7 +204,10 @@ impl<'arena, 'region> Key<'arena, 'region> {
 
     pub(in crate::reply) fn defer_retire(self) {
         let parts = self.parts();
-        parts.core.retiring.push(parts.states, self.state());
+        parts
+            .core
+            .retiring
+            .push(parts.states, self.state().index(), self.state());
         parts.core.lanes.wake(self.state().lane());
     }
 
@@ -280,9 +215,8 @@ impl<'arena, 'region> Key<'arena, 'region> {
         unsafe { self.parts().core.lanes.credits.release_slot(self.source()) };
     }
 
-    #[inline]
     fn parts(self) -> Parts<'arena, 'region> {
-        // SAFETY: Entry's immutable ordinal is exactly the one used to bind
+        // SAFETY: Resident's immutable ordinal is exactly the one used to bind
         // this resident; the original allocation provenance and lifetime survive.
         let view = unsafe { self.resident.view(self.state().index().get() as u32) };
         let states = view.as_slice();
@@ -296,7 +230,7 @@ impl<'arena, 'region> Key<'arena, 'region> {
 }
 
 impl<'arena, 'region> Active<'arena, 'region> {
-    fn state(self) -> &'arena Entry {
+    fn state(self) -> &'arena Resident {
         self.key.state()
     }
 
@@ -360,27 +294,13 @@ impl<A: mem::raw::Amount<3, usize>> Return for LeaseEdge<'_, '_, A> {
     }
 }
 
-impl Parts<'_, '_> {
-    fn finish(&self) {
-        let state = self.active.state();
-        if state.is_active() {
-            return;
-        }
-        if state.life.queue() {
-            self.core.released.push(self.states, state);
-            self.core.lanes.wake(state.lane());
-        }
-    }
-}
-
-const _: [(); size_of::<Pool<'static>>()] = [(); size_of::<usize>()];
-const _: [(); size_of::<Key<'static, 'static>>()] = [(); size_of::<usize>()];
-const _: [(); size_of::<Option<Key<'static, 'static>>>()] = [(); size_of::<usize>()];
-const _: [(); size_of::<Active<'static, 'static>>()] = [(); size_of::<usize>()];
-const _: [(); size_of::<Released<'static>>()] = [(); size_of::<Index>()];
-const _: [(); size_of::<LeaseEdge<'static, 'static, payload::Failure>>()] =
-    [(); size_of::<usize>()];
-const _: [(); size_of::<Lease<LeaseEdge<'static, 'static, payload::Failure>>>()] =
+const _: [(); size_of::<Storage<'_>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Key<'_, '_>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Option<Key<'_, '_>>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Active<'_, '_>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Released<'_>>()] = [(); size_of::<reply::raw::Index>()];
+const _: [(); size_of::<LeaseEdge<'_, '_, payload::Failure>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Lease<LeaseEdge<'_, '_, payload::Failure>>>()] =
     [(); 3 * size_of::<usize>()];
 
 impl<'arena, 'region> Key<'arena, 'region> {
@@ -452,3 +372,61 @@ impl<'arena, 'region> Key<'arena, 'region> {
         })
     }
 }
+
+#[derive(Clone, Copy)]
+enum LifeState {
+    Vacant,
+    Active,
+    Retired,
+    Queued,
+}
+
+#[repr(transparent)]
+struct Life(cell::Cell<LifeState>);
+
+impl Life {
+    const fn new() -> Self {
+        Self(cell::Cell::new(LifeState::Vacant))
+    }
+
+    fn activate(&self) {
+        if let LifeState::Vacant = self.0.get() {
+            self.0.set(LifeState::Active);
+        }
+    }
+
+    fn retire(&self, retained: bool) {
+        match self.0.get() {
+            LifeState::Vacant | LifeState::Queued => {}
+            LifeState::Active | LifeState::Retired => {
+                self.0.set(if retained {
+                    LifeState::Retired
+                } else {
+                    LifeState::Vacant
+                });
+            }
+        }
+    }
+
+    fn is_vacant(&self) -> bool {
+        matches!(self.0.get(), LifeState::Vacant)
+    }
+
+    fn settle(&self) {
+        self.0.set(LifeState::Vacant);
+    }
+}
+
+impl Parts<'_, '_> {
+    fn finish(&self) {
+        let state = self.active.state();
+        if state.is_active() || !matches!(state.life.0.get(), LifeState::Retired) {
+            return;
+        }
+        state.life.0.set(LifeState::Queued);
+        self.core.released.push(self.states, state.index(), state);
+        self.core.lanes.wake(state.lane());
+    }
+}
+
+const _: [(); size_of::<Life>()] = [(); size_of::<u8>()];

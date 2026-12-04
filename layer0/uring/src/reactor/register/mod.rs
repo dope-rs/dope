@@ -2,17 +2,15 @@ type Invariant<T> = marker::PhantomData<(ThreadBound, fn(T) -> T)>;
 
 mod attempt;
 mod cleanup;
-mod closing;
 pub(crate) use attempt::Attempt;
 pub(crate) use cleanup::Cleanup;
-pub(crate) use closing::Closing;
 use dope_sys::{
     io::reactor::complete,
     kernel,
     ring::{register, register::Occupied as _},
 };
+pub(crate) mod owned;
 mod probe;
-pub(crate) mod raw;
 
 use std::{marker, mem, os::fd, ptr};
 
@@ -32,7 +30,7 @@ pub struct Register<'a, T> {
     local: Invariant<T>,
 }
 
-type Remove = register::Remove<raw::Occupied, kernel::Errno<error::Register<6>>>;
+type Remove = register::Remove<owned::Occupied, kernel::Errno<error::Register<6>>>;
 
 impl Authority {
     pub(crate) const fn index(&self) -> u32 {
@@ -90,7 +88,8 @@ impl<'a, T> Register<'a, T> {
         // SAFETY: the successful registration above replaced the
         // FILE_INDEX_ALLOC sentinel with the kernel-allocated fixed-file index,
         // and a ring's file table indexes from zero, so it never holds u32::MAX.
-        let index = unsafe { bounded::raw::U32::<0, { u32::MAX - 1 }>::from_proven(payload.offset) };
+        let index =
+            unsafe { bounded::raw::U32::<0, { u32::MAX - 1 }>::from_proven(payload.offset) };
         Ok(Authority(index))
     }
 
@@ -121,7 +120,7 @@ const _: () = {
 impl<T> register::Registry for Register<'_, T> {
     type Token = T;
     type Target = sq::Fixed;
-    type File = raw::Occupied;
+    type File = owned::Occupied;
     type Cancel = kernel::Errno<error::Register<24>>;
     type Files = kernel::Errno<error::Register<13>>;
     type Range = kernel::Errno<error::Register<25>>;
@@ -189,11 +188,11 @@ impl<T> register::Registry for Register<'_, T> {
         &mut self,
         slot: sq::Fixed,
         file: fd::BorrowedFd<'_>,
-    ) -> Result<raw::Occupied, kernel::Errno<error::Register<6>>> {
+    ) -> Result<owned::Occupied, kernel::Errno<error::Register<6>>> {
         self.install(slot, file)?;
-        Ok(raw::Occupied::new(slot))
+        Ok(owned::Occupied::new(slot))
     }
-    fn try_remove(&mut self, file: raw::Occupied) -> Result<(), Remove> {
+    fn try_remove(&mut self, file: owned::Occupied) -> Result<(), Remove> {
         use crate::reactor::ring::ffi;
 
         let raw = -1;

@@ -1,6 +1,6 @@
 pub(in crate::reactor::ring) mod cleanup;
 pub(in crate::reactor::ring) mod closing;
-pub(in crate::reactor::ring) mod setups;
+pub(in crate::reactor::ring) mod plan;
 
 use std::{mem, num, ptr};
 
@@ -11,7 +11,10 @@ use dope_sys::{
 };
 use o3::mem::Rejected;
 
-use crate::{Mapping, error, reactor::ring};
+use crate::{
+    Mapping, error,
+    reactor::{cq, ring, sq},
+};
 
 type Cause = create::Cause<kernel::Errno<error::Setup>, kernel::Errno<error::Map>>;
 
@@ -37,7 +40,17 @@ pub(crate) enum Open {
 }
 
 #[derive(Debug)]
-pub(crate) struct Set(ring::ffi::Map, ring::ffi::Map);
+pub(super) struct Mapped {
+    pub(super) sq: sq::raw::State,
+    pub(super) completion: cq::raw::State,
+    pub(super) maps: Set,
+}
+
+#[derive(Debug)]
+pub(crate) struct Set {
+    rings: ring::ffi::Map,
+    entries: ring::ffi::Map,
+}
 
 #[derive(Debug)]
 struct State<C> {
@@ -135,26 +148,38 @@ impl Close for Pending {
     }
 }
 
+impl Open {
+    fn recover(self, previous: Option<ring::ffi::Map>) -> ring::Error {
+        match self {
+            Self::Failure(failure) => cleanup::Cleanup::finish(
+                None,
+                Cause::Map(failure),
+                previous.map_or(Ok(()), |map| Closing::close(map, None)),
+            ),
+            Self::Cleanup { failure, unmap } => ring::Error::Cleanup(cleanup::Cleanup::new(
+                None,
+                Cause::Map(failure),
+                Closing::dirty(unmap, previous),
+            )),
+        }
+    }
+}
+
 impl Set {
-    pub(crate) const fn single(submit: ring::ffi::Map, entries: ring::ffi::Map) -> Self {
-        Self(submit, entries)
-    }
-
-    pub(crate) const fn rings(&self) -> &ring::ffi::Map {
-        &self.0
-    }
-
-    pub(crate) const fn entries(&self) -> &ring::ffi::Map {
-        &self.1
-    }
-
     pub(crate) fn try_close(self) -> Result<(), Closing> {
-        let Self(submit, entries) = self;
-        Closing::close(entries, Some(submit))
+        Closing::close(self.entries, Some(self.rings))
     }
 }
 
 const _: () = {
+    assert!(
+        mem::size_of::<Mapped>()
+            == mem::size_of::<sq::raw::State>()
+                + mem::size_of::<cq::raw::State>()
+                + mem::size_of::<Set>()
+    );
+    assert!(mem::align_of::<Mapped>() == mem::align_of::<ring::ffi::Map>());
+    assert!(mem::size_of::<Option<Mapped>>() == mem::size_of::<Mapped>());
     assert!(mem::size_of::<Set>() == 2 * mem::size_of::<ring::ffi::Map>());
     assert!(mem::align_of::<Set>() == mem::align_of::<ring::ffi::Map>());
     assert!(mem::size_of::<crate::Unmap>() == 3 * mem::size_of::<usize>());

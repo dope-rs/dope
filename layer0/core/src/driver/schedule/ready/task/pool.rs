@@ -27,7 +27,7 @@ pub struct Root<'d>(ready::Key<'d>);
 pub struct RootId(u64);
 
 impl<'d> Root<'d> {
-    pub(super) fn initial(parent: task::Parent<'d>) -> Result<Self, task::Error> {
+    pub fn try_new(parent: task::Parent<'d>) -> Result<Self, task::Error> {
         parent.validate(task::MAX_WAKE_HOPS - 1)?;
         Ok(Self(parent.key()))
     }
@@ -53,10 +53,6 @@ impl<'d, Tag, const N: usize> Pool<'d, Tag, N> {
             chain,
             tag: marker::PhantomData,
         })
-    }
-
-    pub fn try_root(&self, parent: task::Parent<'d>) -> Result<Root<'d>, task::Error> {
-        Root::initial(parent)
     }
 
     pub fn parent(&self, root: Root<'d>) -> task::Parent<'d> {

@@ -1,9 +1,8 @@
-use std::{marker, ops};
-
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::Chunk;
 use o3::buffer::write::consume;
-
+use std::marker;
+use std::ops;
 /// A retained cursor that exclusively borrows its `Io` until it is dropped.
 #[must_use = "dropping a read lease discards unread bytes and returns receive credit"]
 pub struct Lease<'io, 'w, 'd: 'w, W: wire::Spec + 'w> {

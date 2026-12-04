@@ -1,6 +1,4 @@
-use std::marker;
-
-use crate::conn::output::control::{self, owner};
+use crate::conn::output::control::{self, kind, owner};
 use crate::{errors::Code, wire::varint::VarInt};
 
 const DEFERRED: u64 = 1 << 62;
@@ -8,11 +6,11 @@ const LIVE: u64 = 1 << 63;
 const STATE: u64 = DEFERRED | LIVE;
 
 #[repr(transparent)]
-pub(in crate::conn) struct Signal<Kind>(u64, marker::PhantomData<fn() -> Kind>);
+pub(in crate::conn) struct Signal(u64);
 
-impl<Kind> Signal<Kind> {
+impl Signal {
     pub(in crate::conn) const fn new() -> Self {
-        Self(0, marker::PhantomData)
+        Self(0)
     }
 
     pub(in crate::conn) const fn is_deferred(&self) -> bool {
@@ -23,7 +21,7 @@ impl<Kind> Signal<Kind> {
         self.0 == 0
     }
 
-    pub(in crate::conn) fn deferred(&mut self) -> Option<owner::Deferred<'_, Kind>> {
+    pub(in crate::conn) fn deferred(&mut self) -> Option<owner::Deferred<'_>> {
         if !self.is_deferred() {
             return None;
         }
@@ -34,16 +32,12 @@ impl<Kind> Signal<Kind> {
         })
     }
 
-    pub(in crate::conn) fn defer(&mut self, pending: &mut control::Pending, value: Code) {
+    pub(in crate::conn) fn defer(&mut self, pending: &mut control::State, value: Code) {
         pending.storage.remove(&mut self.owner());
-        *self = Self::pending(value);
+        self.0 = DEFERRED | value.get();
     }
 
-    pub(in crate::conn) const fn pending(value: Code) -> Self {
-        Self(DEFERRED | value.get(), marker::PhantomData)
-    }
-
-    pub(in crate::conn::output::control) fn owner(&self) -> Option<owner::Key<Kind>> {
+    pub(in crate::conn::output::control) fn owner(&self) -> Option<owner::Key<kind::StopSending>> {
         if self.0 & LIVE == 0 {
             None
         } else {
@@ -51,7 +45,10 @@ impl<Kind> Signal<Kind> {
         }
     }
 
-    pub(in crate::conn::output::control::owner) fn set_owner(&mut self, owner: owner::Key<Kind>) {
+    pub(in crate::conn::output::control::owner) fn set_owner(
+        &mut self,
+        owner: owner::Key<kind::StopSending>,
+    ) {
         self.0 = LIVE | owner.into_raw();
     }
 

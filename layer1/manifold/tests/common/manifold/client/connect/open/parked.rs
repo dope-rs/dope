@@ -1,26 +1,27 @@
-use std::{cell::Cell, option, rc::Rc};
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
+use dope_manifold::network::conn::pool::recv::storage;
+use std::{cell::Cell, convert::Infallible, option, rc::Rc};
 
-use dope_core::{
-    driver::{
-        self,
-        receive::credit,
-        route::{Identity, table::conn::Capacity},
-        schedule::{app::Work, ready},
-    },
+use dope_core::driver::{
+    self,
+    receive::credit,
+    route::{Identity, table::conn::Capacity},
+    schedule::{app::Work, ready},
 };
-use dope_manifold::client::open::Exhaustion;
+use dope_manifold::client::conn::open::Exhaustion;
 use dope_manifold::network::conn::egress;
 use dope_manifold::network::conn::pool::change;
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::domain::Limits;
-use dope_manifold::network::wire::receive::{Chunk, Policy, eof, mode, publication, reserve};
+use dope_manifold::network::wire::receive::{Chunk, Policy, eof, mode, publish, reserve};
 use dope_manifold::network::wire::{failure, open, send::reclaim, terminal};
 use dope_manifold::{
     app::receive::{self, limits::Retention},
     client::{
         app::{self, Application, connect, failure::Observed, request, resume},
         attempt::{self, queue::mailbox},
-        close, conn, session,
+        close, conn,
     },
 };
 use dope_net::tcp::Tcp;
@@ -59,20 +60,8 @@ impl Drop for Runtime {
     }
 }
 
-impl reserve::Registration for Reservation {
-    fn commit(self) {
-        match self {}
-    }
-}
-
-impl reserve::Completion for Reservation {
-    fn complete(self) {
-        match self {}
-    }
-}
-
-impl<'d, ID: Identity> reserve::Wait<'d, ID, Wire> for Wait {
-    type Registration = Reservation;
+impl<'d, ID: Identity> reserve::Wait<'d, ID> for Wait {
+    type Registration = Infallible;
 
     fn register(
         self,
@@ -85,9 +74,11 @@ impl<'d, ID: Identity> reserve::Wait<'d, ID, Wire> for Wait {
     }
 }
 
-impl reserve::Try<Wire> for Receive {
-    type Block<'a, 'w, 'd, ID: Identity + 'w>
-        = Wait
+impl reserve::Kind<Wire> for Receive {
+    type Store<M: storage::raw::Mode> = mode::Enabled;
+    type Failure<'w> = terminal::Error<'w, Wire>;
+    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>
+        = reserve::Waiting<Wait>
     where
         Wire: 'w,
         'd: 'w,
@@ -99,13 +90,13 @@ impl reserve::Try<Wire> for Receive {
         'd: 'w,
         'w: 'a;
 
-    fn try_reserve<'a, 'w, 'd, ID: Identity + 'w>(
+    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>(
         _: &'a mut wire::Identity,
         _: Option<&'a mut ()>,
         _: &'a mut Runtime,
     ) -> reserve::Outcome<
         Self::Transaction<'a, 'w, 'd, ID>,
-        Self::Block<'a, 'w, 'd, ID>,
+        Self::Block<'a, 'w, 'd, ID, M>,
         terminal::Error<'w, Wire>,
     >
     where
@@ -113,37 +104,36 @@ impl reserve::Try<Wire> for Receive {
         'd: 'w,
         'w: 'a,
     {
-        reserve::Outcome::Blocked(Wait)
+        reserve::Outcome::Blocked(reserve::Waiting(Wait))
     }
 
-    fn cancel<'w, 'd, ID: Identity + 'w>(run: &mut Runtime, target: credit::Id<'d, ID>)
+    fn resources<'a, 'w, 'd: 'w, ID: Identity + 'w>(
+        run: &'a mut Runtime,
+    ) -> Option<impl reserve::Resources<'d, ID> + 'a>
     where
         Wire: 'w,
-        'd: 'w,
+        'w: 'a,
     {
-        let slot = target.slot().index().get();
-        let capacity = run.limits.connections().count().get();
-        if slot >= capacity {
-            run.audit
-                .faults
-                .record(Error::CreditTarget { slot, capacity }.into());
+        Some(&mut *run)
+    }
+}
+
+impl<'d, ID: Identity> reserve::Resources<'d, ID> for &mut Runtime {
+    fn wake(self, resource: reserve::Resource) {
+        match resource {
+            reserve::Resource::Recv => self.recv += 1,
+            reserve::Resource::Send => self.send += 1,
         }
     }
 
-    fn release_recv<'w, 'd, ID: Identity + 'w>(run: &mut Runtime)
-    where
-        Wire: 'w,
-        'd: 'w,
-    {
-        run.recv += 1;
-    }
-
-    fn release_send<'w, 'd, ID: Identity + 'w>(run: &mut Runtime)
-    where
-        Wire: 'w,
-        'd: 'w,
-    {
-        run.send += 1;
+    fn cancel(self, target: credit::Id<'d, ID>) {
+        let slot = target.slot().index().get();
+        let capacity = self.limits.connections().count().get();
+        if slot >= capacity {
+            self.audit
+                .faults
+                .record(Error::CreditTarget { slot, capacity }.into());
+        }
     }
 }
 
@@ -158,10 +148,10 @@ impl Policy<Wire> for Receive {
     where
         'd: 'w;
     type Eof = eof::Clean;
-    type Reserve = reserve::Waiting<Self>;
+    type Reserve = Self;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
-    type Publication = publication::Decoded;
+    type Publication = publish::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: Reservation,
@@ -230,47 +220,29 @@ pub struct Parked {
     pub(crate) live: Cell<bool>,
 }
 
-impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, Wire, ID> for Parked {
-    type ConnState = ();
-    type Continuation = resume::Complete;
-    type Receipt = ();
-    type Connect = connect::Full;
-    type Failure = Observed;
-    type Send = Shared;
-    type Requests = request::Disabled;
-
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        _: &mut (),
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &wire::Identity,
-    ) {
+impl<'d, ID: Identity + 'd> app::Prepare<'d, (), Shared, ID> for &mut Parked {
+    fn prepare(self, _: app::Output<'_, 'd, (), Shared, ID>) {
         let live = self.live.get();
         if !live {
             self.audit.faults.record(Error::Preparation(live).into());
         }
     }
+}
 
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.record_sent();
+impl<'w, 'd: 'w, ID: Identity + 'd> Application<'w, 'd, Wire, ID> for Parked {
+    type ConnState = ();
+    type Continuation = resume::Complete;
+    type Connect = connect::Full;
+    type Failure = Observed;
+    type Send = Shared;
+    type Requests = request::Disabled;
+
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send, ID>> {
+        Some(self)
     }
 
-    fn cancel(
-        &mut self,
-        _: slot::Occupied<'_, Shared>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.cancelled();
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send, ID>> {
+        Some(self.audit.send_counts::<false>())
     }
 
     fn io_fail(
@@ -280,22 +252,10 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, Wire, ID> for Parked {
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(cause));
-    }
-
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, ID>,
-        _: &mut (),
-        _: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
     }
 
     fn clear_recv(
@@ -316,7 +276,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, Wire, ID> for Parked {
     fn disconnect(
         &mut self,
         _: conn::Retired<'d, ID, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         _: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -331,14 +291,13 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, Wire, ID> for Parked {
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity> app::Owned<'w, 'd, Wire, ID> for Parked {
+impl<'w, 'd: 'w, ID: Identity + 'd> app::Owned<'w, 'd, Wire, ID> for Parked {
     const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
         &mut self,
         _: conn::Id<'d, ID>,
         chunk: Chunk<'w, 'd, Wire>,
-        _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         self.audit.faults.record(Error::Received.into());
@@ -347,7 +306,7 @@ impl<'w, 'd: 'w, ID: Identity> app::Owned<'w, 'd, Wire, ID> for Parked {
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: Identity>
+impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
     app::Connected<'w, 'd, Wire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>> for Parked
 {
     fn connect(
@@ -355,7 +314,7 @@ impl<'source, 'w, 'd: 'w, ID: Identity>
         opened: conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         let (key, _, _, _) = opened.into_parts();
@@ -370,7 +329,7 @@ impl<'source, 'w, 'd: 'w, ID: Identity>
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: Identity>
+impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
     app::Exhausted<'w, 'd, Wire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>> for Parked
 {
     fn exhaust(
@@ -387,7 +346,7 @@ impl<'source, 'w, 'd: 'w, ID: Identity>
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: Identity>
+impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
     app::Failed<'w, 'd, Wire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>> for Parked
 {
     fn failed(

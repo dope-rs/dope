@@ -15,6 +15,17 @@ pub struct Cleanup {
     maps: map::Closing,
 }
 impl Cleanup {
+    pub(in crate::reactor::ring) fn finish(
+        fd: Option<ring::ffi::Fd>,
+        failure: Cause,
+        close: Result<(), map::Closing>,
+    ) -> ring::Error {
+        match close {
+            Ok(()) => failure.into(),
+            Err(maps) => ring::Error::Cleanup(Self { fd, failure, maps }),
+        }
+    }
+
     pub(crate) const fn new(fd: Option<ring::ffi::Fd>, failure: Cause, maps: map::Closing) -> Self {
         Self { fd, failure, maps }
     }

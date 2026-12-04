@@ -2,7 +2,10 @@ use crate::network::conn::egress::reserve::exact;
 use crate::network::conn::event;
 use dope_core::driver::result;
 
-use crate::{app::receive, client::deadline};
+use crate::{
+    app::receive,
+    client::{conn::CloseStatus, deadline},
+};
 
 /// Why the connector retired a transport connection, independent of redial policy.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,7 +175,7 @@ impl Directive {
 pub trait Request {
     fn request(&self, rule: Directive);
 
-    fn status(&self) -> crate::client::conn::CloseStatus;
+    fn status(&self) -> CloseStatus;
 
     fn is_closing(&self) -> bool {
         !self.status().is_receiving()

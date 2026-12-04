@@ -1,8 +1,9 @@
-use std::{cell::Cell, rc::Rc, task::Poll, time};
-
-use dope_core::{control, driver::route::KeyTag, executor::root};
-use dope_manifold::timing::interval::{Interval, Tick};
-use dope_test::harness::signals::{Gate, Progress as _};
+use {
+    dope_core::{control, driver::route::KeyTag, executor::root},
+    dope_manifold::timing::interval::{Interval, Tick},
+    dope_test::harness::signals::Gate,
+    std::{cell::Cell, rc::Rc, task::Poll, time},
+};
 
 type ID = KeyTag<41>;
 
@@ -20,10 +21,6 @@ impl<'d, F: Fn() -> bool> root::Root<'d> for Until<F> {
             Poll::Pending
         }
     }
-}
-
-pub fn until_hits(gate: &Gate, count: u32) -> Until<impl Fn() -> bool + '_> {
-    Until(move || gate.hits() >= count)
 }
 
 #[pin_project::pin_project]

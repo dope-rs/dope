@@ -7,18 +7,17 @@ use o3::base::marker::ThreadBound;
 
 mod sip;
 
-pub(crate) use sip::Sip;
+pub use sip::Sip;
 
 type SipHasher24 = Sip<2, 4>;
-
-/// Owned hashing state that remains confined to its creating thread.
-pub type OwnedHasher = Sip<1, 3>;
 
 pub(crate) fn derive_seed(seed: &Seed, domain: Domain) -> Seed {
     seed.map(|words| Key::new(words).derive(domain, ()).into_words())
 }
 
 type Invariant<'d> = marker::PhantomData<(fn(&'d ()) -> &'d (), ThreadBound)>;
+
+pub struct Branded<'d>(Invariant<'d>);
 
 /// Owned, thread-bound hash key derived from already acquired seed material.
 /// Clones retain the same hash namespace without acquiring OS entropy or a
@@ -51,7 +50,7 @@ impl HashSeed {
 }
 
 impl hash::BuildHasher for HashSeed {
-    type Hasher = OwnedHasher;
+    type Hasher = Sip<1, 3>;
 
     fn build_hasher(&self) -> Self::Hasher {
         self.state.0.hasher(())
@@ -79,15 +78,12 @@ impl<'d> HashState<'d> {
 }
 
 impl<'d> hash::BuildHasher for HashState<'d> {
-    type Hasher = Hasher<'d>;
+    type Hasher = Sip<1, 3, Branded<'d>>;
 
     fn build_hasher(&self) -> Self::Hasher {
-        self.state.0.hasher(sip::Branded(self.state.1))
+        self.state.0.hasher(Branded(self.state.1))
     }
 }
-
-/// Hashing state retaining the exact driver brand of its key source.
-pub type Hasher<'d> = Sip<1, 3, sip::Branded<'d>>;
 
 /// Compile-time purpose separating random roots without runtime state.
 /// Implementations use a stable, globally distinct domain.
@@ -187,8 +183,8 @@ impl<'d, P: Purpose> Root<'d, P> {
 
 const _: () = assert!(mem::size_of::<HashState<'static>>() == 2 * mem::size_of::<u64>());
 const _: () = assert!(mem::size_of::<HashSeed>() == 2 * mem::size_of::<u64>());
-const _: () = assert!(mem::size_of::<OwnedHasher>() == mem::size_of::<(usize, [u64; 5])>());
-const _: () = assert!(mem::size_of::<Hasher<'static>>() == mem::size_of::<OwnedHasher>());
+const _: () = assert!(mem::size_of::<Sip<1, 3>>() == mem::size_of::<(usize, [u64; 5])>());
+const _: () = assert!(mem::size_of::<Sip<1, 3, Branded<'static>>>() == mem::size_of::<Sip<1, 3>>());
 
 /// Secret key retained by one runtime authority.
 #[repr(transparent)]

@@ -44,10 +44,8 @@ impl<'d, B: route::Tag> Reserved<'d, B> {
         }
     }
 
-    /// Binds one local pool target to its physical descriptor slot.
-    ///
-    /// A target from another route cannot acquire this reservation.
-    /// Unavailable slots report `Full`; permanently consumed descriptor generations
+    /// Binds this route's pool target to its physical descriptor slot.
+    /// Unavailable slots report `Full`; permanently consumed generations
     /// report `IdentityExhausted`.
     pub fn bind(
         &self,

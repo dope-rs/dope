@@ -1,17 +1,20 @@
-use crate::conn::output::transmit::{self, Admission, batch};
-use crate::conn::wire::packet;
-use crate::proto::recovery::pmtud;
-use crate::wire::packet::long::retry;
-use o3::alloc;
-use std::{collections, ops, time};
+use crate::conn::output::control;
+use crate::conn::output::transmit;
+use o3::base::cell::region::Identity;
+use std::{collections, ops::ControlFlow, time};
 
+pub(super) mod packets;
 pub(in crate::conn) mod storage;
 
-use crate::proto::{datagram, path::Peer};
-use crate::{conn, errors, stream};
+use crate::proto::path::Peer;
+use crate::{conn, stream};
 use conn::stream::Streams;
 use conn::{Effects, Epoch, Timing, output, wire};
-use output::{control, journals::table, recovery::epochs};
+use conn::{
+    life::status::{View, phase::Close},
+    scope::Access,
+};
+use output::{journals::table, recovery::epochs};
 use path::reset;
 use transmit::permit::fit;
 use wire::{path, tls};
@@ -23,7 +26,7 @@ pub(crate) enum Reset {
 
 pub struct Machine<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize = 1> {
     pub(in crate::conn) egress: output::Egress,
-    pub(in crate::conn) control: control::Pending,
+    pub(in crate::conn) control: control::State,
     pub(in crate::conn) handshake: tls::Handshake<DOMAIN>,
     pub(in crate::conn) path: path::State,
     pub(in crate::conn) streams: Streams<'d, B>,
@@ -33,55 +36,16 @@ pub struct Machine<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize =
 }
 
 impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DOMAIN, B, TRACKED> {
-    pub fn view(&self) -> conn::life::status::View<'_, 'd, DOMAIN, B, TRACKED> {
-        conn::life::status::View::new(self)
+    pub fn view(&self) -> View<'_, 'd, DOMAIN, B, TRACKED> {
+        View { conn: self }
     }
 
     pub(crate) fn mark(&mut self, bits: u8) {
         self.peer.reconcile.insert(bits);
     }
 
-    pub(crate) fn queue_datagram(
-        &mut self,
-        data: Vec<u8>,
-    ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        let Some(max) = self.datagram_max_payload() else {
-            return Err(errors::SendFailure::Unsupported(data));
-        };
-        if data.len() > max {
-            return Err(errors::SendFailure::TooLarge(data));
-        }
-        self.egress.datagrams.try_push(data)?;
-        self.mark(Effects::TRANSMIT);
-        Ok(())
-    }
-
-    pub(crate) fn datagram_max_payload(&self) -> Option<usize> {
-        let peer = self
-            .peer
-            .transport_params
-            .as_ref()
-            .and_then(|params| params.flow().datagram())?;
-        if peer == 0 {
-            return None;
-        }
-        let by_peer = usize::try_from(peer).ok()?.saturating_sub(1);
-        let bytes = usize::try_from(self.egress.cc.metrics().current_mtu())
-            .ok()?
-            .min(usize::from(self.path.address.max_payload().get()));
-        let by_pmtu = datagram::Arena::payload_max(bytes, self.path.peer.id().len())?;
-        Some(by_peer.min(by_pmtu))
-    }
-
-    pub(in crate::conn) fn is_closing(&self) -> bool {
-        matches!(
-            self.egress.lifecycle.state,
-            conn::State::Closing | conn::State::Draining | conn::State::Closed
-        )
-    }
-
     fn end(&mut self) {
-        if self.is_closing() {
+        if self.egress.lifecycle.state.is_closing() {
             return;
         }
         self.streams.state.receive.map.discard();
@@ -125,22 +89,22 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
             self.close_now();
             self.peer.reconcile.insert(Effects::LIFECYCLE);
         }
-        Ok(self.is_closing())
+        Ok(self.egress.lifecycle.state.is_closing())
     }
 
-    pub(in crate::conn) fn drain(&mut self) -> bool {
+    pub(in crate::conn) fn drain(&mut self) -> ControlFlow<()> {
         if matches!(
             self.egress.lifecycle.state,
             conn::State::Draining | conn::State::Closed
         ) {
-            return false;
+            return ControlFlow::Continue(());
         }
-        if !self.is_closing() {
+        if !self.egress.lifecycle.state.is_closing() {
             self.egress.lifecycle.deadline = None;
         }
         self.end();
         self.egress.lifecycle.state = conn::State::Draining;
-        true
+        ControlFlow::Break(())
     }
 
     pub fn try_loss(&mut self, now: time::Instant) -> Result<(), Timing> {
@@ -243,144 +207,29 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
             return;
         }
         if let Some(code) = error.close_code()
-            && self.queue_close(conn::life::status::phase::Close::LocalTransport(code))
+            && self.queue_close(Close::LocalTransport(code)).is_break()
         {
             self.peer.reconcile.insert(Effects::LIFECYCLE);
         }
     }
 
-    pub(crate) fn queue_close(&mut self, close: conn::life::status::phase::Close) -> bool {
-        if self.is_closing() {
-            return false;
+    pub(crate) fn queue_close(&mut self, close: Close) -> ControlFlow<()> {
+        if self.egress.lifecycle.state.is_closing() {
+            return ControlFlow::Continue(());
         }
         self.end();
         self.egress.lifecycle.pending_close = Some(close);
         self.egress.lifecycle.deadline = None;
         self.egress.lifecycle.state = conn::State::Closing;
-        true
-    }
-}
-
-impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B, 0> {
-    pub fn recv(
-        &mut self,
-        work: &mut conn::Workspace,
-        wire: &mut [u8],
-        now: time::Instant,
-    ) -> Result<(), conn::Error> {
-        let len = wire.len();
-        self.receive(
-            work,
-            None,
-            crate::wire::packet::long::Datagram::protected(wire),
-            (),
-            now,
-            &mut (),
-            (),
-            (),
-            len,
-        )
-        .0
-    }
-
-    pub fn send(
-        &mut self,
-        now: time::Instant,
-    ) -> (Vec<retry::Suffix>, Result<(), transmit::Error>) {
-        let packets = if self.control.has_output() {
-            1
-        } else {
-            conn::MAX_BATCH_PACKETS
-        };
-        let capacity = self.egress.datagrams.pending_datagrams.len().min(packets);
-        let mut out = match alloc::VecExt::try_new(capacity) {
-            Ok(out) => out,
-            Err(error) => {
-                return (
-                    Vec::new(),
-                    Err(Admission::Packets {
-                        error,
-                        requested: capacity,
-                    }
-                    .into()),
-                );
-            }
-        };
-        let result = batch::fill::<DOMAIN, B, 0, _, 0, 1>(
-            self,
-            &mut out,
-            &(),
-            now,
-            packets,
-            pmtud::MAX_PMTU as usize,
-            &mut [],
-        );
-        (out, result)
-    }
-
-    pub fn send_into<'a>(
-        &mut self,
-        bytes: &'a mut Vec<u8>,
-        ranges: &'a mut Vec<ops::Range<u16>>,
-        now: time::Instant,
-        packets: usize,
-        maximum: usize,
-    ) -> (
-        impl ExactSizeIterator<Item = &'a mut [u8]> + use<'a, 'd, DOMAIN, B>,
-        Result<(), transmit::Error>,
-    ) {
-        let maximum = maximum.min(self.egress.cc.metrics().current_mtu() as usize);
-        let packets = packets
-            .min(conn::MAX_BATCH_PACKETS)
-            .min(if self.control.has_output() {
-                1
-            } else {
-                conn::MAX_BATCH_PACKETS
-            });
-        bytes.clear();
-        ranges.clear();
-        let result = batch::fill::<DOMAIN, B, 0, _, 0, 1>(
-            self,
-            &mut (&mut *bytes, &mut *ranges),
-            &(),
-            now,
-            packets,
-            maximum,
-            &mut [],
-        );
-        // SAFETY: only successful publication appended to these cleared, exclusively held owners.
-        let packets = unsafe { packet::raw::packets(bytes.as_mut_slice(), ranges.as_slice()) };
-        (packets, result)
-    }
-}
-
-impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DOMAIN, B, TRACKED> {
-    pub fn try_datagram(&mut self, data: Vec<u8>) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        if self.is_closing() {
-            return Err(errors::SendFailure::Closed(data));
-        }
-        self.queue_datagram(data)
-    }
-
-    pub fn recv_datagram(&mut self) -> Option<B> {
-        if self.is_closing() {
-            return None;
-        }
-        let result = self.receive.datagrams.pop_front();
-        if result.is_some() {
-            self.mark(Effects::NOTIFY);
-        }
-        result
+        ControlFlow::Break(())
     }
 }
 
 impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B, 0> {
     pub fn access<R>(
         &mut self,
-        run: impl for<'conn> FnOnce(conn::scope::Access<'conn, 'd, DOMAIN, B, 0>) -> R,
+        run: impl for<'conn> FnOnce(Access<'conn, 'd, DOMAIN, B, 0>) -> R,
     ) -> R {
-        o3::base::cell::region::Identity::scope_mut(self, |brand, machine| {
-            run(conn::scope::Access::new(machine, brand))
-        })
+        Identity::scope_mut(self, |brand, machine| run(Access::new(machine, brand)))
     }
 }

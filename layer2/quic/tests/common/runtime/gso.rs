@@ -1,26 +1,27 @@
 use crate::common::{recovery, retry, runtime::Error, suite::peers::tls};
 use dope::core::{
-    driver::{life::creation, route, schedule::clock},
+    driver::{route, schedule::clock},
     executor::{
         Build as _,
         drive::clock::{Bound, Span},
         session::{self, Session},
     },
-    io::datagram::ReceiveError,
 };
-use dope::manifold::network::datagram::{self, send};
+use dope::manifold::network::datagram::send;
 use dope_quic::runtime::mux::handler::writable;
+use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
+use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
-    config,
+    config::keys,
     conn::{
         id,
-        life::options::Options,
+        life::options::{self, Options},
         scope::Access,
         stream::{self, Event},
         wire::ingress::events,
     },
     errors,
-    proto::datagram::Sealed,
+    proto::{datagram::Sealed, param},
     runtime::{
         endpoint::{self, Endpoint, client, owner, server},
         mux::{self, handler},
@@ -30,9 +31,24 @@ use dope_quic::{
 };
 use dope_test::harness::scenario::TIMEOUT;
 use o3::buffer::hold::evidence;
-use std::{convert::Infallible, net::SocketAddr, pin::Pin, time::Duration};
+use std::{net::SocketAddr, pin::Pin, time::Duration};
 
 pub const CID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+pub(crate) fn try_options() -> Result<Options, Error> {
+    let mut config = options::Config::default();
+    config.path.params = param::Set::builder()
+        .idle_ms(30_000)
+        .udp_max(1200)
+        .datagram(Some(65_535))
+        .initial_data(1 << 20)
+        .stream_uni(1 << 20)
+        .uni_count(4)
+        .try_build()
+        .map_err(Error::Parameters)?;
+    config.path.max_pmtu = 1200;
+    Options::try_from(config).map_err(Error::Options)
+}
 
 #[derive(Default)]
 pub struct Events<'d, const ID: u8> {
@@ -86,9 +102,6 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
     type Connection = ();
     type Writable = writable::Off;
     const ESTABLISHED: bool = true;
-    const DATAGRAMS: bool = true;
-    const STREAMS: bool = true;
-    const SOCKET: bool = true;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
@@ -98,14 +111,20 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         Ok(())
     }
 
-    fn established<'scope>(
+    fn transition<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut Self::Connection,
         _: Access<'scope, 'd, ID, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, ID>,
-        _: clock::Moment<'d>,
-    ) {
-        self.get_mut().established.push(handle);
+        change: Change<clock::Moment<'d>>,
+    ) -> Disposition {
+        match change {
+            Change::Established(_) => {
+                self.get_mut().established.push(handle);
+            }
+            _ => {}
+        }
+        Disposition::Accept
     }
 
     fn datagram<'scope>(
@@ -123,7 +142,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         }
     }
 
-    fn stream<'scope>(
+    fn stream<'scope, const READY: bool>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut Self::Connection,
         _: Access<'scope, 'd, ID, Vec<u8>>,
@@ -143,47 +162,43 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         mux::Disposition::Accept
     }
 
-    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        self.get_mut().fail(Error::Receive(error));
-    }
-
-    fn accepted(
+    fn observer(
         self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, ID>,
-        _: <id::Driver<'d> as id::Temporal>::Queued<ID>,
-        to: SocketAddr,
-        bytes: usize,
-        shape: handler::Shape,
-    ) {
-        self.get_mut().accepted.push((to, bytes, shape));
+        interest: handler::Interest,
+    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
+        matches!(
+            interest,
+            handler::Interest::Transport | handler::Interest::Socket | handler::Interest::Queued
+        )
+        .then_some(self)
     }
+}
 
-    fn settled(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, ID>,
-        _: <id::Driver<'d> as id::Temporal>::Owner<ID>,
-        to: SocketAddr,
-        outcome: &send::Outcome,
-        payload: &[u8],
-        _: clock::Moment<'d>,
-    ) {
-        self.get_mut().settle(to, outcome, payload);
-    }
-
-    fn transmit(self: Pin<&mut Self>, error: errors::Transmit<id::Driver<'d>, ID>) {
-        self.get_mut().transmitted.push(error);
-    }
-
-    fn receive_error(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, ID>, error: ReceiveError) {
-        self.get_mut().fail(Error::NativeReceive(error));
-    }
-
-    fn rejected(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, ID>,
-        error: datagram::RejectCause,
-    ) {
-        self.get_mut().fail(Error::NativeReject(error));
+impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
+    for Pin<&mut &mut Events<'d, ID>>
+{
+    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
+        match event {
+            SocketEvent::Packet(_, error, _) => {
+                self.get_mut().fail(Error::Receive(error));
+            }
+            SocketEvent::Transmit(error) => {
+                self.get_mut().transmitted.push(error);
+            }
+            SocketEvent::Receive(_, error) => {
+                self.get_mut().fail(Error::NativeReceive(error));
+            }
+            SocketEvent::Rejected(_, error) => {
+                self.get_mut().fail(Error::NativeReject(error));
+            }
+            SocketEvent::Accepted(_, _, to, bytes, shape) => {
+                self.get_mut().accepted.push((to, bytes, shape));
+            }
+            SocketEvent::Settled(_, _, to, outcome, payload, _) => {
+                self.get_mut().settle(to, outcome, payload);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -193,15 +208,8 @@ impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
     type Mode = evidence::Off;
 }
 
-impl<'d, 'peer, const ID: u8> events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
-    for Pin<&mut &mut Events<'d, ID>>
-{
-    fn certificate(
-        &mut self,
-        _: id::Handle<id::Driver<'d>, ID>,
-        _: &'peer SocketAddr,
-        _: &rustls::Error,
-    ) {
+impl<'d, I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Events<'d, ID>> {
+    fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         let this = self.as_mut().get_mut();
         if let Some(Error::Certificates(count)) = &mut this.error {
             *count += 1;
@@ -257,14 +265,8 @@ impl Pair<'_, '_, '_> {
             id::Handle<id::Driver<'d>, 1>,
             Bound<Span>,
         ),
-        finish: impl for<'error> FnOnce(
-            Result<
-                Result<Result<Result<(), Error>, session::Error<Result<(), Error>>>, Error>,
-                creation::Cause<'error, &'error Infallible>,
-            >,
-        ) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let signing = config::raw::Identity::from_seed(&[0x47; 32]).map_err(Error::Identity)?;
+        let signing = keys::Identity::from_seed(&[0x47; 32]).map_err(Error::Identity)?;
         let public = signing.public_key();
         let serve = server::Plan::<0, receive::Copied>::new(
             retry::BIND,
@@ -303,13 +305,7 @@ impl Pair<'_, '_, '_> {
                             if let Some((mut peers, step)) = turn.step() {
                                 let handle = peers
                                     .client
-                                    .connect(
-                                        step.now(),
-                                        remote,
-                                        &auth,
-                                        cli_opts,
-                                        vec![0x47; 8],
-                                    )
+                                    .connect(step.now(), remote, &auth, cli_opts, vec![0x47; 8])
                                     .map_err(Error::Connect)?;
                                 let _ = turn.finish().map_err(Error::Drive)?;
                                 break handle;
@@ -334,7 +330,9 @@ impl Pair<'_, '_, '_> {
                                         peers.client.inspect(client).ok_or(Error::Connection)?;
                                     let (_, _, right) =
                                         peers.server.inspect(server).ok_or(Error::Connection)?;
-                                    if left.is_ready() && right.is_ready() {
+                                    if left.output().lifecycle.state.is_ready()
+                                        && right.output().lifecycle.state.is_ready()
+                                    {
                                         let _ = turn.finish().map_err(Error::Drive)?;
                                         break server;
                                     }
@@ -356,7 +354,7 @@ impl Pair<'_, '_, '_> {
                     Err(error) => Err(error),
                 })
             },
-            finish,
+            crate::assert_session,
         );
         teardown.verify().map_err(Error::Retire)?;
         output

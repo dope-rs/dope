@@ -24,7 +24,7 @@ impl Member<'_> {
             Self::Control(owner) => {
                 let inner = owner.inner();
                 syn::parse_quote! {
-                    #inner: #core::control::Control<#lifetime>
+                    #inner: #core::control::raw::Project<#lifetime>
                         + #step
                 }
             }
@@ -46,7 +46,7 @@ impl Member<'_> {
                 let name = owner.name();
                 let inner = owner.inner();
                 let control = quote::quote! {
-                    <#inner as #core::control::Control<#lifetime>>::View<#step>
+                    <#inner as #core::control::raw::Project<#lifetime>>::View<#step>
                 };
                 let ty = if owner.is_optional() {
                     quote::quote! { ::core::option::Option<#control> }
@@ -76,7 +76,7 @@ impl Member<'_> {
                     // SAFETY: `__owner` is the projection of this exact field,
                     // still pinned by the installed application root for `'d`.
                     unsafe {
-                        <#inner as #core::control::Control<#lifetime>>::root(
+                        <#inner as #core::control::raw::Project<#lifetime>>::root(
                             #vowner,
                         )
                     }

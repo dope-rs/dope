@@ -3,13 +3,12 @@ use std::{convert::Infallible, mem::ManuallyDrop};
 use crate::stream::{self, send};
 use o3::{
     buffer::storage::inline,
-    depot::{arena::linked, capacity, raw::Proof},
+    depot::{self, arena::linked, capacity},
 };
 
 /// # Safety
-/// The unchanged input owns at most two native buffers. Demand excludes empty
-/// buffers and gives their exact wire, resident, logical-range and node counts.
-/// Admission preserves those same owners until publication or disposal.
+/// The unchanged input owns at most two buffers through admission, publication or disposal.
+/// Demand excludes empty buffers and gives exact wire, resident, logical-range and node counts.
 pub unsafe trait Batch<'d>: Sized {
     type Admitted;
     type Error: Into<send::Overflow>;
@@ -51,7 +50,7 @@ unsafe impl<'d> Batch<'d> for send::Buffer<'d> {
         let mut nodes = ManuallyDrop::new(nodes);
         if !owner.is_empty() {
             // SAFETY: this original nonempty owner consumes its one admitted debit.
-            linked::raw::Reserve::append(unsafe { Proof::new(&mut nodes) }, owner);
+            linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, owner);
         }
         send::Boundary::More
     }
@@ -99,11 +98,11 @@ unsafe impl<'d> Batch<'d> for (send::Buffer<'d>, Option<send::Buffer<'d>>, send:
         let (head, tail, boundary) = owner;
         let mut nodes = ManuallyDrop::new(nodes);
         if !head.is_empty() {
-            linked::raw::Reserve::append(unsafe { Proof::new(&mut nodes) }, head);
+            linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, head);
         }
         if let Some(tail) = tail {
             if !tail.is_empty() {
-                linked::raw::Reserve::append(unsafe { Proof::new(&mut nodes) }, tail);
+                linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, tail);
             }
         }
         boundary
@@ -135,7 +134,7 @@ unsafe impl<'d> Batch<'d> for inline::Bytes {
         let mut nodes = ManuallyDrop::new(nodes);
         if !owner.is_empty() {
             linked::raw::Reserve::append(
-                unsafe { Proof::new(&mut nodes) },
+                unsafe { depot::raw::Proof::new(&mut nodes) },
                 send::Buffer::Inline(owner),
             );
         }

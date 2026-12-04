@@ -11,7 +11,7 @@ use crate::{
             control,
             transmit::{builder, packet::seals},
         },
-        wire::path,
+        wire::{path, tls::ciphers},
     },
     proto::recovery::numbers,
     stream,
@@ -115,7 +115,7 @@ pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv, const TR
         || (epoch == conn::Epoch::Application
             && !journals
                 .pools
-                .has_room(conn::PACKET_CONTROL_CAPACITY, conn::PACKET_STREAM_CAPACITY))
+                .has_room(conn::PACKET_CONTROL_CAPACITY, conn::RECOVERY_STREAM_LIMIT))
     {
         return false;
     }
@@ -153,6 +153,28 @@ pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv, const TR
     }
 }
 
+pub(super) fn can_flush<
+    K: numbers::AckSpace + seals::LongKind,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    const TRACKED: usize,
+>(
+    conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
+    now: time::Instant,
+    intent: CryptoIntent,
+) -> bool {
+    let Some(key) = K::write_key(&conn.handshake.keys) else {
+        return false;
+    };
+    let pending = match intent {
+        CryptoIntent::AckOnly => conn.receive.packet_numbers.has_ack::<K>(),
+        CryptoIntent::CongestionControlledPacket => {
+            permit::has_crypto::<K, DOMAIN, B, TRACKED>(conn)
+        }
+    };
+    pending && can_crypto(conn, key, now, intent)
+}
+
 pub(super) fn can_crypto<
     'd,
     K: numbers::AckSpace + seals::LongKind,
@@ -161,6 +183,7 @@ pub(super) fn can_crypto<
     const TRACKED: usize,
 >(
     conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
+    _key: &ciphers::LongWrite<K>,
     now: time::Instant,
     intent: CryptoIntent,
 ) -> bool {
@@ -182,9 +205,6 @@ pub(super) fn can_crypto<
     ) else {
         return false;
     };
-    if K::write_key(&conn.handshake.keys).is_none() {
-        return false;
-    }
     let Some((number, limit, elicits)) = crypto::<K, false, DOMAIN, B, TRACKED>(conn, max) else {
         return false;
     };

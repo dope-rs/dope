@@ -26,8 +26,6 @@ impl NewReno {
     }
 
     pub(crate) fn allows_send(&self, flight: u64) -> bool {
-        // Ordinary builders may fill one current-MTU packet. Reserve that
-        // complete ceiling so publication cannot overshoot the window.
         self.cwnd.saturating_sub(flight) >= self.max_datagram_size
     }
 

@@ -4,9 +4,10 @@ use dope::manifold::network::wire::open::Runtime as _;
 use dope::manifold::network::wire::send::Store as _;
 use dope_test::alloc::Tracker;
 use dope_tls::{
-    config::raw::Identity,
-    tls::{Tls, endpoint, roles},
+    config::keys::Identity,
+    tls::{Tls, endpoint},
 };
+use rustls::{ClientConnection, ServerConnection, pki_types::ServerName};
 use std::sync::Arc;
 
 #[global_allocator]
@@ -14,12 +15,12 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn full_admission_no_alloc() {
-    let slots = endpoint::Sessions::<roles::Client>::try_new(1).expect("one session slot");
-    let config = endpoint::Config::client(
+    let slots = endpoint::Sessions::<ClientConnection>::try_new(1).expect("one session slot");
+    let config = endpoint::Config::from((
         Arc::new(Identity::client([7; 32]).expect("client configuration")),
-        "example.com".try_into().expect("server name"),
-    );
-    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
+        ServerName::try_from("example.com").expect("server name"),
+    ));
+    let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         config.bind(&slots),
     )
@@ -42,21 +43,21 @@ fn full_admission_no_alloc() {
 
 #[test]
 fn rejects_rebinding() {
-    let pool = endpoint::Sessions::<roles::Server>::try_new(1).expect("one session slot");
+    let pool = endpoint::Sessions::<ServerConnection>::try_new(1).expect("one session slot");
     let config = Arc::new(
         Identity::from_seed(&[11; 32])
             .expect("server identity")
             .server()
             .expect("server configuration"),
     );
-    let runtime = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let runtime = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(config.clone()).bind(&pool),
     )
     .expect("bind storage");
     drop(runtime);
 
-    let result = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let result = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(config).bind(&pool),
     );
@@ -70,7 +71,7 @@ fn rejects_rebinding() {
 
 #[test]
 fn failed_binding_retries() {
-    let pool = endpoint::Sessions::<roles::Server>::try_new(1).expect("one session slot");
+    let pool = endpoint::Sessions::<ServerConnection>::try_new(1).expect("one session slot");
     let config = Arc::new(
         Identity::from_seed(&[11; 32])
             .expect("server identity")
@@ -79,7 +80,7 @@ fn failed_binding_retries() {
     );
     let (result, activity) = Tracker::activity(|| {
         Tracker::fail_after(2, || {
-            Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
+            Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
                 Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
                 endpoint::Config::from(config.clone()).bind(&pool),
             )
@@ -93,7 +94,7 @@ fn failed_binding_retries() {
     assert_eq!(activity.deallocations, 2);
     assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
 
-    let mut runtime = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let mut runtime = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(config).bind(&pool),
     )

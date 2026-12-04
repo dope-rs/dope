@@ -5,10 +5,9 @@ use o3::{
 use std::net;
 use std::num;
 
-use dope::core::driver;
+use dope::core::{driver, executor};
 
 use crate::client;
-use crate::client::auth;
 use crate::client::life;
 use crate::client::protocol;
 use crate::conn::id;
@@ -64,98 +63,38 @@ pub struct Builder<P, A, B, C, R: routing::PeerRoute = routing::Plain> {
     config: client::Config,
 }
 
-impl<P, B, C> Builder<P, auth::Owned, B, C, routing::Plain> {
-    pub fn owned(
-        specs: Vec<client::EndpointSpec>,
+impl<P, A, B, C> Builder<P, A, B, C, routing::Plain> {
+    pub fn flat(
+        peers: Vec<client::EndpointSpec<A>>,
         configs: C,
         protocol: P,
         backoff: B,
         config: client::Config,
     ) -> Self {
-        let peers = specs
-            .into_iter()
-            .map(|endpoint| topology::Peer {
-                addr: endpoint.addr,
-                auth: auth::Owned::new(endpoint.authority),
-                route: routing::Plain,
-            })
-            .collect::<Vec<_>>();
-        Self {
-            topology: topology::Topology::Flat(peers.into_boxed_slice()),
-            config_provider: configs,
-            protocol,
-            backoff,
-            config,
-        }
-    }
-
-    pub fn owned_dense(
-        paths: Vec<net::SocketAddr>,
-        auth: clients::Authority,
-        configs: C,
-        protocol: P,
-        backoff: B,
-        config: client::Config,
-    ) -> Result<Self, Error> {
-        Self::dense(
-            paths,
-            auth::Owned::new(auth),
-            routing::Count::MIN,
+        Self::new(
+            topology::Topology::Flat(peers.into_boxed_slice(), routing::Plain),
             configs,
             protocol,
             backoff,
             config,
         )
     }
-}
 
-impl<'tls, P, B, C> Builder<P, auth::Pooled<'tls>, B, C, routing::Plain> {
-    pub fn pooled(
-        specs: Vec<client::PooledSpec<'tls>>,
-        configs: C,
-        protocol: P,
-        backoff: B,
-        config: client::Config,
-    ) -> Self {
-        let peers = specs
-            .into_iter()
-            .map(|endpoint| topology::Peer {
-                addr: endpoint.addr,
-                auth: auth::Pooled::new(endpoint.pool),
-                route: routing::Plain,
-            })
-            .collect::<Vec<_>>();
-        Self {
-            topology: topology::Topology::Flat(peers.into_boxed_slice()),
-            config_provider: configs,
-            protocol,
-            backoff,
-            config,
-        }
-    }
-
-    pub fn pooled_dense(
+    pub fn dense(
         paths: Vec<net::SocketAddr>,
-        pool: &'tls clients::Pool,
+        auth: A,
         configs: C,
         protocol: P,
         backoff: B,
         config: client::Config,
     ) -> Result<Self, Error> {
-        Self::dense(
-            paths,
-            auth::Pooled::new(pool),
-            routing::Count::MIN,
-            configs,
-            protocol,
-            backoff,
-            config,
-        )
+        let topology = topology::Topology::dense(paths, auth, routing::Count::MIN)?;
+        Ok(Self::new(topology, configs, protocol, backoff, config))
     }
 }
 
-impl<'tls, P, B, C> Builder<P, auth::Pooled<'tls>, B, C, routing::Shard> {
-    pub fn pooled_dense(
+impl<'tls, P, B, C> Builder<P, &'tls clients::Pool, B, C, routing::Shard> {
+    pub fn sharded(
         paths: Vec<net::SocketAddr>,
         pool: &'tls clients::Pool,
         shards: routing::Count,
@@ -164,35 +103,26 @@ impl<'tls, P, B, C> Builder<P, auth::Pooled<'tls>, B, C, routing::Shard> {
         backoff: B,
         config: client::Config,
     ) -> Result<Self, Error> {
-        Self::dense(
-            paths,
-            auth::Pooled::new(pool),
-            shards,
-            configs,
-            protocol,
-            backoff,
-            config,
-        )
+        let topology = topology::Topology::dense(paths, pool, shards)?;
+        Ok(Self::new(topology, configs, protocol, backoff, config))
     }
 }
 
 impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
-    fn dense(
-        paths: Vec<net::SocketAddr>,
-        auth: A,
-        shards: routing::Count,
+    fn new(
+        topology: topology::Topology<A, R>,
         configs: C,
         protocol: P,
         backoff: B,
         config: client::Config,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            topology: topology::Topology::dense(paths, auth, shards).ok_or(Error::EmptyTopology)?,
+    ) -> Self {
+        Self {
+            topology,
             config_provider: configs,
             protocol,
             backoff,
             config,
-        })
+        }
     }
 
     pub fn bind<'pool, 'd, const ID: u8>(
@@ -203,15 +133,15 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
     where
         P: protocol::Protocol<'d>,
         B: client::Backoff,
-        A: auth::Mode,
-        A::Binding: owner::Binding<'d, ID>,
-        <A::Binding as owner::Binding<'d, ID>>::Mode: Mode<
+        A: owner::Binding<'d, ID>,
+        A::Mode: Mode<
                 'd,
                 ID,
                 LocalRoute = routing::Plain,
                 Random = <Owned<routing::Plain, id::Driver<'d>> as Mode<'d, ID>>::Random,
             >,
         C: client::ConfigSource,
+        client::Dialer<'pool, 'd, ID, P, B, A, C, R>: executor::raw::App<'d>,
     {
         let work = WorkLimits::new(self.config.event_budget, self.config.retry_budget)?;
         let capacity = endpoint.capacity();
@@ -225,7 +155,7 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
         let state = life::Lifecycle::try_new(self.backoff, capacity, now)?;
         let bridge = client::Bridge::new(self.protocol, state);
         let endpoint = endpoint
-            .bind::<_, A::Binding>(bridge, driver)
+            .bind::<_, A>(bridge, driver)
             .map_err(Error::Endpoint)?;
         Ok(client::Dialer {
             endpoint,

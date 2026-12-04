@@ -10,8 +10,8 @@ use crate::{
             task::{pool, topology},
         },
     },
-    executor::task as abi,
-    executor::task::context,
+    executor::task::context::{self, wake},
+    executor::task::{Fiber, Ready},
     executor::task::{
         batch::{Error, Index, Pool, RootError, Tag, state},
         storage::slots,
@@ -23,7 +23,7 @@ use crate::{
 #[must_use = "a fiber does nothing unless it is driven"]
 pub struct Join<'pool, 'd, F, const N: usize>
 where
-    F: abi::Fiber<'d>,
+    F: Fiber<'d>,
 {
     #[pin]
     table: slots::Table<'d, F, F::Output, N>,
@@ -34,7 +34,7 @@ where
 
 impl<'pool, 'd, F, const N: usize> Join<'pool, 'd, F, N>
 where
-    F: abi::Fiber<'d>,
+    F: Fiber<'d>,
 {
     /// Builds an empty fixed-capacity batch.
     pub fn new(pool: &'pool mut Pool<'d, N>) -> Self {
@@ -93,23 +93,24 @@ where
         mut self: pin::Pin<&mut Self>,
         error: Error,
     ) -> Poll<Result<array::IntoIter<F::Output, N>, Error>> {
-        self.as_mut().cancel();
+        let root = self.as_mut().project().root.take();
+        if let Some(root) = root {
+            self.cancel(root);
+        }
         Poll::Ready(Err(error))
     }
 
-    fn cancel(self: pin::Pin<&mut Self>) {
+    fn cancel(self: pin::Pin<&mut Self>, root: pool::Root<'d>) {
         let mut this = self.project();
-        if let Some(root) = this.root.take() {
-            let pool = *this.pool;
-            for index in slots::Index::until(this.state.next()) {
-                let (slot, bindings) = this.table.as_mut().parts(index);
-                if let Some(live) = slot.live() {
-                    if let Some(bound) = task::raw::Binding::get(bindings.at(index)) {
-                        // SAFETY: this node was admitted by this exact pool and root.
-                        unsafe { bound.reclaim_pool(&pool.tasks, root) };
-                    }
-                    live.discard();
+        let pool = *this.pool;
+        for index in slots::Index::until(this.state.next()) {
+            let (slot, bindings) = this.table.as_mut().parts(index);
+            if let Some(live) = slot.live() {
+                if let Some(bound) = task::raw::Binding::get(bindings.at(index)) {
+                    // SAFETY: this node was admitted by this exact pool and root.
+                    unsafe { bound.reclaim_pool(&pool.tasks, root) };
                 }
+                live.discard();
             }
         }
     }
@@ -124,7 +125,7 @@ fn poll_slot<'turn, 'd: 'turn, F, const N: usize>(
     root: pool::Root<'d>,
 ) -> Result<state::Completion, task::Error>
 where
-    F: abi::Fiber<'d>,
+    F: Fiber<'d>,
 {
     let (slot, bindings) = table.as_mut().parts(index);
     let Some(mut live) = slot.live() else {
@@ -139,7 +140,7 @@ where
             unsafe { task::raw::Binding::bind_leased(node, admit, edge) }
         }
     };
-    let wake = context::wake::Waker::from_parent(bound.waker());
+    let wake = wake::Waker::from_parent(bound.waker());
     let poll = {
         let mut child = context.child(wake);
         F::poll(context::PollCall {
@@ -156,9 +157,9 @@ where
     Ok(state::Completion::Ready)
 }
 
-impl<'pool, 'd, F, const N: usize> abi::Fiber<'d> for Join<'pool, 'd, F, N>
+impl<'pool, 'd, F, const N: usize> Fiber<'d> for Join<'pool, 'd, F, N>
 where
-    F: abi::Fiber<'d>,
+    F: Fiber<'d>,
 {
     type Output = Result<array::IntoIter<F::Output, N>, Error>;
 
@@ -171,7 +172,7 @@ where
             }
 
             let pool = *this.pool;
-            let root = match pool.tasks.try_root(context.waker().0) {
+            let root = match pool::Root::try_new(context.waker().0) {
                 Ok(root) => root,
                 Err(error) => return owner.fail(Error::Root(RootError::Invalid(error))),
             };
@@ -271,10 +272,13 @@ where
 #[pin_project::pinned_drop]
 impl<'d, F, const N: usize> PinnedDrop for Join<'_, 'd, F, N>
 where
-    F: abi::Fiber<'d>,
+    F: Fiber<'d>,
 {
-    fn drop(self: pin::Pin<&mut Self>) {
-        self.cancel();
+    fn drop(mut self: pin::Pin<&mut Self>) {
+        let root = self.as_mut().project().root.take();
+        if let Some(root) = root {
+            self.cancel(root);
+        }
     }
 }
 
@@ -282,7 +286,7 @@ const _: () = {
     use core::mem;
 
     let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<Join<'static, 'static, abi::Ready<()>, 0>>() == 4 * word);
-    assert!(mem::align_of::<Join<'static, 'static, abi::Ready<()>, 0>>() == word);
-    assert!(mem::size_of::<Option<Join<'static, 'static, abi::Ready<()>, 0>>>() == 4 * word);
+    assert!(mem::size_of::<Join<'static, 'static, Ready<()>, 0>>() == 4 * word);
+    assert!(mem::align_of::<Join<'static, 'static, Ready<()>, 0>>() == word);
+    assert!(mem::size_of::<Option<Join<'static, 'static, Ready<()>, 0>>>() == 4 * word);
 };

@@ -142,13 +142,13 @@ where
         &mut self,
         now: clock::Moment<'d>,
         reason: Reason,
-        error: error::Error<ADDRESSES>,
+        error: error::Error<error::Completion<ADDRESSES>>,
     ) -> discover::Action<
         'd,
         net::SocketAddr,
         net::SocketAddr,
         Metadata,
-        error::Error<ADDRESSES>,
+        error::Error<error::Completion<ADDRESSES>>,
         ADDRESSES,
     > {
         let due = if error.terminal().is_some() {
@@ -179,7 +179,7 @@ where
         net::SocketAddr,
         net::SocketAddr,
         Metadata,
-        error::Error<ADDRESSES>,
+        error::Error<error::Completion<ADDRESSES>>,
         ADDRESSES,
     > {
         let state::Answer {
@@ -268,7 +268,7 @@ where
         net::SocketAddr,
         net::SocketAddr,
         Metadata,
-        error::Error<ADDRESSES>,
+        error::Error<error::Completion<ADDRESSES>>,
         ADDRESSES,
     > {
         self.schedule.expire(now);
@@ -299,7 +299,7 @@ where
         net::SocketAddr,
         net::SocketAddr,
         Metadata,
-        error::Error<ADDRESSES>,
+        error::Error<error::Completion<ADDRESSES>>,
         ADDRESSES,
     > {
         let unix = match self.clock.observe(&now) {
@@ -334,7 +334,7 @@ where
     P: refresh::Policy,
 {
     type Metadata<'driver> = Metadata;
-    type Error = error::Error<ADDRESSES>;
+    type Error = error::Error<error::Completion<ADDRESSES>>;
 }
 
 impl<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B> discover::RefreshAt<'d>

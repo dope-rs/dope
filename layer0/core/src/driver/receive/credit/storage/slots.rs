@@ -1,5 +1,7 @@
 use std::{marker, num};
 
+use o3::depot;
+
 use crate::driver::{
     receive::credit::{storage, storage::error},
     route::indices,
@@ -43,5 +45,21 @@ impl<T: Copy, S: Copy, C> Drop for Slots<'_, T, S, C> {
         let owners = self.iter().filter(|slot| slot.is_held()).count();
         self.group.attachment.set(storage::Attachment::Retired);
         self.group.retire(owners);
+    }
+}
+
+// SAFETY: the loan keeps this exact initialized logical extent active until the slot is released.
+unsafe impl<'a, 'owner, T: Copy, S: Copy, C> depot::raw::Project<usize>
+    for &'a Slots<'owner, T, S, C>
+{
+    type Output = storage::Slot<'a, 'owner, T, S, C>;
+
+    unsafe fn project(self, index: usize) -> Self::Output {
+        // SAFETY: the caller proves index lies in this active logical extent.
+        let entry = unsafe { self.entries.get_unchecked(index) };
+        storage::Slot {
+            entry,
+            active: marker::PhantomData,
+        }
     }
 }

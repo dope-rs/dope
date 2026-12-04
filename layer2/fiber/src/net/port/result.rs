@@ -1,5 +1,5 @@
-use crate::net::error::{self, read::Read};
-
+use crate::net::error;
+use crate::net::error::read::Read;
 pub(crate) enum Recv<R, E> {
     Ready(R),
     Closed,

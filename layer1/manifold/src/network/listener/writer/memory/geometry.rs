@@ -1,7 +1,8 @@
+use dope_net::link::egress;
 use std::num;
 
-use dope_core::{driver::route::table::conn, io::transfer};
 use crate::network::conn::egress::{exec, reserve};
+use dope_core::{driver::route::table::conn, io::transfer};
 use reserve::demand;
 
 use crate::network::listener::{config, writer::memory};
@@ -26,7 +27,7 @@ impl<M: exec::Mode> Geometry<M> {
     }
 
     pub(in crate::network::listener) fn resolve(
-        queue: dope_net::link::egress::Config,
+        queue: egress::Config,
         policy: config::Flights,
         count: conn::Capacity,
     ) -> Result<Self, crate::ConfigError> {
@@ -58,11 +59,11 @@ impl<M: exec::Mode> Geometry<M> {
             demand::Provision::Direct(setup) => {
                 if direct.is_none() {
                     match M::EXECUTION {
-                        crate::network::conn::egress::exec::Execution::Fallible => {}
-                        crate::network::conn::egress::exec::Execution::Bounded(body) => {
+                        exec::Execution::Fallible => {}
+                        exec::Execution::Bounded(body) => {
                             return Err(crate::ConfigError::ListenerBoundedEgress { body });
                         }
-                        crate::network::conn::egress::exec::Execution::Unbounded => {
+                        exec::Execution::Unbounded => {
                             return Err(crate::ConfigError::ListenerUnboundedEgress);
                         }
                     }
@@ -71,9 +72,9 @@ impl<M: exec::Mode> Geometry<M> {
                     setup,
                     direct,
                     headers: match M::EXECUTION {
-                        crate::network::conn::egress::exec::Execution::Fallible => queue
+                        exec::Execution::Fallible => queue
                             .chunks(transfer::NonZero::fixed_size::<{ memory::WRITE_BUF_CAP }>()),
-                        crate::network::conn::egress::exec::Execution::Bounded(_) | crate::network::conn::egress::exec::Execution::Unbounded => None,
+                        exec::Execution::Bounded(_) | exec::Execution::Unbounded => None,
                     },
                 })
             }

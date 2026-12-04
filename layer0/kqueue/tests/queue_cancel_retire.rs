@@ -285,7 +285,8 @@ fn receipts_full() {
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     let Failures { first, rest } = poll
         .revoke(&mut files)
-        .err().expect("invalid descriptor changes must fail");
+        .err()
+        .expect("invalid descriptor changes must fail");
     let write = Failure::Revoke {
         fd: usize::MAX,
         filter: change::Filter::Write,
@@ -302,7 +303,8 @@ fn receipts_full() {
     assert_eq!(poll.check(), Err(write));
     let Failures { first, rest } = poll
         .revoke(&mut files)
-        .err().expect("failed reactor must retain retirement failure");
+        .err()
+        .expect("failed reactor must retain retirement failure");
     assert_eq!(first, write);
     assert!(rest.into_iter().all(|entry| entry.is_none()));
     assert_eq!(files.changes().len(), 2);
@@ -342,8 +344,8 @@ fn mixed_error_keeps_edits() {
         .write(id)
         .expect("invalid write cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
-    let source = quota::Ledger::new(2);
-    let mut budget = quota::Lease::reserve_all(&source);
+    let source = quota::Ledger::<()>::new(2);
+    let mut budget = quota::Lease::<()>::reserve_all(&source);
     let mut storage = Poll::storage();
     let failure = Failure::Ready(ready::Cause::Wait(Errno::BAD_DESCRIPTOR));
     assert_eq!(
@@ -360,5 +362,5 @@ fn mixed_error_keeps_edits() {
     );
     assert_eq!(poll.check(), Err(failure));
     assert_eq!(files.changes().len(), 2);
-    assert_eq!(dope_sys::Budget::remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
 }

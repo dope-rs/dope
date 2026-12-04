@@ -1,7 +1,9 @@
 use std::{ops, os::fd, time};
 
+use o3::mem::quota;
+
 use crate::{
-    Budget, Errno,
+    Errno,
     io::{
         reactor,
         reactor::ready::{self, delivery::Event},
@@ -28,13 +30,13 @@ pub trait Poll<S: table::raw::Slots>: Sized + fd::AsFd {
         run: impl FnOnce() -> Result<T, E>,
         classify: impl FnOnce(E) -> Self::Failure,
     ) -> ops::ControlFlow<(), T>;
-    fn wait<'a>(
+    fn wait<'a, Tag>(
         &mut self,
         files: &mut Self::Files,
         events: &'a mut Self::Storage,
         limit: usize,
         timeout: Option<time::Duration>,
-        changes: &mut impl Budget,
+        changes: &mut quota::Lease<'_, Tag>,
     ) -> Result<Self::Events<'a>, Self::Failure>;
     fn arm_shutdown(&self, fd: fd::BorrowedFd<'_>, data: S::Data) -> Result<(), Errno>;
 }

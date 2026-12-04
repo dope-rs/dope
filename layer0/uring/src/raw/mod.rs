@@ -12,7 +12,7 @@ use dope_sys::{
     Errno,
     io::{
         fd,
-        file::{self, watch::Event},
+        file::{self, metadata, watch::Event},
         reactor::{complete, submit},
         socket::addr,
     },
@@ -37,15 +37,17 @@ impl Metadata {
 
     /// # Safety
     /// A successful native operation initialized this output and ended access.
-    pub unsafe fn try_result(&self) -> Result<file::MetadataValue, file::MetadataError> {
+    pub unsafe fn try_result(
+        &self,
+    ) -> Result<(file::Kind, file::Offset, Option<metadata::Identity>), metadata::Error> {
         // SAFETY: the successful native writer initialized the complete statx.
         let raw = unsafe { self.0.assume_init_ref() };
         if let Some(missing) = NonZero::new(Self::MASK & !raw.stx_mask) {
-            return Err(file::MetadataError::Missing(missing));
+            return Err(metadata::Error::Missing(missing));
         }
         let size =
-            file::Offset::new(raw.stx_size).ok_or(file::MetadataError::Overflow(raw.stx_size))?;
-        let identity = (raw.stx_mask & libc::STATX_INO != 0).then_some(file::Identity {
+            file::Offset::new(raw.stx_size).ok_or(metadata::Error::Overflow(raw.stx_size))?;
+        let identity = (raw.stx_mask & libc::STATX_INO != 0).then_some(metadata::Identity {
             device: libc::makedev(raw.stx_dev_major, raw.stx_dev_minor),
             inode: raw.stx_ino,
         });

@@ -1,3 +1,4 @@
+use o3::buffer::storage::provided::native;
 use std::{mem, num};
 
 use dope_sys::{
@@ -75,7 +76,7 @@ impl complete::Flags for Flags {
 }
 
 impl buffer::Index for Buffer {
-    type Error = o3::buffer::storage::provided::native::raw::Index;
+    type Error = native::raw::Index;
 
     const ZERO: Self = Self(0);
 
@@ -88,7 +89,7 @@ impl buffer::Index for Buffer {
     }
 
     fn invalid(self, capacity: num::NonZero<u16>) -> Self::Error {
-        o3::buffer::storage::provided::native::raw::Index {
+        native::raw::Index {
             index: self.0,
             capacity,
         }

@@ -1,9 +1,8 @@
 //! Consuming terminal-state transitions.
 
-use std::{cell, mem};
-
 use crate::net::error::read;
-
+use std::cell;
+use std::mem;
 pub(in crate::net::port) enum Terminal<E> {
     Open,
     ReadClosed,

@@ -1,20 +1,20 @@
-use dope_core::executor::{Build as _, session::Session};
-use dope_core::io::{fd::outbound::Reserved, socket::option};
-pub mod common;
-
-use std::{cell::Cell, mem::MaybeUninit, net::SocketAddr, ptr, time::Duration};
-
-use dope_core::{
-    driver::{
-        route::{KeyTag, Tag, table::conn},
-        settings,
+use {
+    crate::common::{manifold::root::Until, oneshot::Failure},
+    dope_core::{
+        dope_sys::io::reactor::event::Reclaimed,
+        driver::{
+            route::{KeyTag, Tag, table::conn},
+            settings,
+        },
+        executor::{Build as _, session::Session},
+        io::{fd::outbound::Reserved, socket::option},
     },
-    io::Reclaimed,
+    dope_test::reclaim::{Events, Reports},
+    o3::{buffer::storage::Shared, mem::slot},
+    std::{cell::Cell, mem::MaybeUninit, net::SocketAddr, ptr, time::Duration},
 };
-use dope_test::reclaim::{Events, Reports};
-use o3::{buffer::storage::Shared, mem::slot};
 
-use crate::common::{manifold::root::Until, oneshot::Failure, rt::throughput};
+pub mod common;
 
 type Route = KeyTag<23>;
 
@@ -249,7 +249,7 @@ fn oneshot_rejects_outside() {
     {
         let mut reports = Events(Vec::new());
         ().run(
-            throughput(),
+            settings::Config::for_profile::<Profile>(),
             (),
             (),
             &mut reports,
@@ -321,4 +321,11 @@ fn oneshot_rejects_outside() {
             reports.0
         );
     };
+}
+
+struct Profile;
+
+impl settings::Profile for Profile {
+    const QUEUES: settings::QueueLayout = settings::QueueLayout::fixed::<4096, 65_536>();
+    const RECEIVE: settings::Receive = settings::Receive::fixed::<1024, { 64 * 1024 }>();
 }

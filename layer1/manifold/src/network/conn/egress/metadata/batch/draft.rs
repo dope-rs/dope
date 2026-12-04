@@ -1,15 +1,14 @@
-use std::{
-    mem::{ManuallyDrop, MaybeUninit},
-};
+use dope_net::link::egress::{Admission, Credit, Entries, Rejection, Resident};
+use std::mem::{ManuallyDrop, MaybeUninit};
 
 use o3::{base::cell::region, depot, depot::arena::linked::fifo::ends};
 
 use crate::network::conn::egress;
-use crate::network::conn::egress::{credit, metadata};
-use dope_net::link::egress::data::position;
 use crate::network::conn::egress::metadata::batch;
 use crate::network::conn::egress::metadata::pool::store::index::Index;
 use crate::network::conn::egress::reserve::demand;
+use crate::network::conn::egress::{credit, metadata};
+use dope_net::link::egress::data::position;
 
 pub struct Draft<'queue, 'token, 'd, T, M, P: position::State = ()>
 where
@@ -21,8 +20,7 @@ where
     remaining: credit::Amount,
 }
 
-impl<'queue, 'token, 'd, T, M, P: position::State>
-    Draft<'queue, 'token, 'd, T, M, P>
+impl<'queue, 'token, 'd, T, M, P: position::State> Draft<'queue, 'token, 'd, T, M, P>
 where
     M: credit::Access<'d>,
 {
@@ -30,35 +28,38 @@ where
         queue: metadata::Queue<'queue, 'd, T, (), M, demand::Fallible, P>,
         token: &'token mut region::Token<region::Identity<'d>>,
         plan: batch::Plan,
-    ) -> Result<Self, dope_net::link::egress::Admission> {
-        let remaining = plan.amount();
-        queue.pool.credit.mode.try_acquire(token, queue, remaining)?;
-        Ok(Self { queue, token, links: ends::Exclusive::empty(), remaining })
+    ) -> Result<Self, Admission> {
+        let amount = plan.amount();
+        queue.pool.credit.mode.try_acquire(token, queue, amount)?;
+        Ok(Self {
+            queue,
+            token,
+            links: ends::Exclusive::empty(),
+            remaining: amount,
+        })
     }
 
     pub fn try_push(&mut self, load: egress::NonEmpty<T>) -> Result<(), batch::Rejected<T>> {
         let geometry = load.geometry();
-        let held = credit::Amount::new(dope_net::link::egress::Entries::new(1), geometry.resident());
+        let held = credit::Amount::new(Entries::new(1), geometry.resident());
         let rest = match self.remaining.checked_sub(held) {
             Ok(rest) => rest,
             Err(cause) => {
-                let reason = dope_net::link::egress::Rejection::BatchCapacity {
+                let reason = Rejection::BatchCapacity {
                     requested: load.charge(),
-                    remaining: dope_net::link::egress::Credit::new(
-                        self.remaining.entries(), self.remaining.resident(),
-                    ),
+                    remaining: Credit::new(self.remaining.entries(), self.remaining.resident()),
                     cause,
                 };
                 return Err(batch::Rejected { load, reason });
             }
         };
         let Some(index) = self.queue.pool.store.take_one(self.token) else {
-            let reason = dope_net::link::egress::Rejection::Capacity {
+            let reason = Rejection::Capacity {
                 charge: load.charge(),
-                cause: dope_net::link::egress::Admission::Storage {
+                cause: Admission::Storage {
                     lane: self.queue.lane,
-                    requested: dope_net::link::egress::Credit::new(held.entries(), held.resident()),
-                    available: dope_net::link::egress::Entries::new(0),
+                    requested: Credit::new(held.entries(), held.resident()),
+                    available: Entries::new(0),
                 },
             };
             return Err(batch::Rejected { load, reason });
@@ -71,7 +72,10 @@ where
         unsafe { cell.initialize(geometry, self.queue.lane) };
         cell.occupied = true;
         if let Some(previous) = previous {
-            self.queue.pool.store.set_next(self.token, previous, Some(index));
+            self.queue
+                .pool
+                .store
+                .set_next(self.token, previous, Some(index));
         }
         unsafe {
             ends::Exclusive::push_back(depot::raw::Proof::new((&mut self.links, index, previous)));
@@ -79,10 +83,11 @@ where
         Ok(())
     }
 
-    pub fn publish(self) -> Result<(), dope_net::link::egress::Credit> {
+    pub fn publish(self) -> Result<(), Credit> {
         if self.remaining != credit::Amount::ZERO {
-            return Err(dope_net::link::egress::Credit::new(
-                self.remaining.entries(), self.remaining.resident(),
+            return Err(Credit::new(
+                self.remaining.entries(),
+                self.remaining.resident(),
             ));
         }
         let mut draft = ManuallyDrop::new(self);
@@ -91,18 +96,24 @@ where
             let lane = queue.state();
             let previous = lane.links.back();
             if let Some(previous) = previous {
-                queue.pool.store.set_next(draft.token, previous, Some(first));
+                queue
+                    .pool
+                    .store
+                    .set_next(draft.token, previous, Some(first));
             }
             unsafe {
                 ends::Cell::append(depot::raw::Proof::new((
-                    &lane.links, Some(first), draft.links.back(), previous,
+                    &lane.links,
+                    Some(first),
+                    draft.links.back(),
+                    previous,
                 )));
             }
         }
         Ok(())
     }
 
-    fn discard_front(&mut self) -> Option<dope_net::link::egress::Resident> {
+    fn pop(&mut self) -> Option<Resident> {
         let index = self.links.head()?;
         let node = self.queue.pool.store.node(index);
         let cell = self.token.borrow_mut(&node.cell);
@@ -123,14 +134,14 @@ where
     fn drop(&mut self) {
         let lane = credit::Lane::new(self.queue);
         let account = lane.account();
-        if let Some(mut previous) = self.discard_front() {
-            while let Some(resident) = self.discard_front() {
+        if let Some(mut previous) = self.pop() {
+            while let Some(resident) = self.pop() {
                 unsafe {
-                    account.release(credit::Amount::new(dope_net::link::egress::Entries::new(1), previous));
+                    account.release(credit::Amount::new(Entries::new(1), previous));
                 }
                 previous = resident;
             }
-            unsafe { account.release(credit::Amount::new(dope_net::link::egress::Entries::new(1), previous)) };
+            unsafe { account.release(credit::Amount::new(Entries::new(1), previous)) };
         }
         M::refund(self.token, lane, account, self.remaining);
     }

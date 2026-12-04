@@ -1,4 +1,3 @@
-pub(crate) mod buffer;
 pub mod control;
 pub mod duplex;
 pub mod host;

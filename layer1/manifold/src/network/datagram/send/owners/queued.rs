@@ -1,3 +1,4 @@
+use o3::base::cell::region;
 use std::{marker, mem, num};
 
 use dope_core::driver::route::{Identity, KeyTag};
@@ -8,7 +9,7 @@ use o3::base::marker::ThreadBound;
 #[repr(transparent)]
 pub struct Queued<'d, ID: Identity> {
     serial: num::NonZero<u64>,
-    driver: marker::PhantomData<fn(o3::base::cell::region::Identity<'d>) -> ID>,
+    driver: marker::PhantomData<fn(region::Identity<'d>) -> ID>,
     thread: ThreadBound,
 }
 

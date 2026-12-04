@@ -5,7 +5,7 @@ use std::{mem, net, num::NonZero};
 
 use dope::core::io::datagram;
 use dope_sys::io::socket::route::{
-    count,
+    Plan, count,
     selector::{Bootstrap, PrefixPlan, Selector},
 };
 
@@ -74,7 +74,6 @@ impl Count {
         if index >= self.extent(paths)? {
             return None;
         }
-        // index < count * paths proves index / paths < count <= 256.
         let shard = Shard::from_index((index / paths) as u8);
         Some((shard, index % paths))
     }
@@ -88,7 +87,7 @@ impl Count {
     }
 
     fn extent(self, paths: NonZero<usize>) -> Option<usize> {
-        usize::from(self.get()).checked_mul(paths.get())
+        usize::from(self.0.encode()).checked_mul(paths.get())
     }
 }
 
@@ -131,9 +130,9 @@ impl Sealed for Shard {}
 /// Sealing prevents external fabrication of socket routing auth.
 #[doc(hidden)]
 pub trait LocalRoute: Sealed {
-    const CONNECTION_ID_LEN: usize;
+    type Format: PeerRoute;
 
-    fn issue(&self, entropy: [u8; ENTROPY_LEN]) -> cid::Id;
+    fn format(&self) -> Self::Format;
 
     fn prefix(&self) -> Option<PrefixPlan> {
         None
@@ -146,7 +145,17 @@ pub trait LocalRoute: Sealed {
 pub trait PeerRoute: Sealed + Copy {
     const CONNECTION_ID_LEN: usize;
 
-    fn issue(self, entropy: [u8; ENTROPY_LEN]) -> cid::Id;
+    fn issue(self, entropy: [u8; ENTROPY_LEN]) -> cid::Id {
+        match self.shard() {
+            None => cid::Id::from_array(entropy),
+            Some(shard) => {
+                let mut bytes = [0_u8; CONNECTION_ID_LEN];
+                bytes[0] = shard.index();
+                bytes[1..].copy_from_slice(&entropy);
+                cid::Id::from_array(bytes)
+            }
+        }
+    }
 
     fn matches(self, cid: &cid::Id) -> bool;
 
@@ -168,22 +177,18 @@ pub struct Plain;
 impl Sealed for Plain {}
 
 impl LocalRoute for Plain {
-    const CONNECTION_ID_LEN: usize = ENTROPY_LEN;
+    type Format = Self;
 
-    fn issue(&self, entropy: [u8; ENTROPY_LEN]) -> cid::Id {
-        cid::Id::from_array(entropy)
+    fn format(&self) -> Self::Format {
+        *self
     }
 }
 
 impl PeerRoute for Plain {
     const CONNECTION_ID_LEN: usize = ENTROPY_LEN;
 
-    fn issue(self, entropy: [u8; ENTROPY_LEN]) -> cid::Id {
-        cid::Id::from_array(entropy)
-    }
-
     fn matches(self, cid: &cid::Id) -> bool {
-        cid.len() == ENTROPY_LEN
+        cid.len() == Self::CONNECTION_ID_LEN
     }
 
     fn shard(self) -> Option<Shard> {
@@ -197,13 +202,6 @@ impl PeerRoute for Plain {
 
 impl PeerRoute for Shard {
     const CONNECTION_ID_LEN: usize = CONNECTION_ID_LEN;
-
-    fn issue(self, entropy: [u8; ENTROPY_LEN]) -> cid::Id {
-        let mut bytes = [0_u8; CONNECTION_ID_LEN];
-        bytes[0] = self.index();
-        bytes[1..].copy_from_slice(&entropy);
-        cid::Id::from_array(bytes)
-    }
 
     fn matches(self, cid: &cid::Id) -> bool {
         matches_peer(Some(self), cid.as_ref_id())
@@ -243,10 +241,10 @@ pub struct SingleRoute(());
 impl Sealed for SingleRoute {}
 
 impl LocalRoute for SingleRoute {
-    const CONNECTION_ID_LEN: usize = ENTROPY_LEN;
+    type Format = Plain;
 
-    fn issue(&self, entropy: [u8; ENTROPY_LEN]) -> cid::Id {
-        <Plain as LocalRoute>::issue(&Plain, entropy)
+    fn format(&self) -> Self::Format {
+        Plain
     }
 
     fn prefix(&self) -> Option<PrefixPlan> {
@@ -264,10 +262,10 @@ pub struct Routed {
 impl Sealed for Routed {}
 
 impl LocalRoute for Routed {
-    const CONNECTION_ID_LEN: usize = CONNECTION_ID_LEN;
+    type Format = Shard;
 
-    fn issue(&self, entropy: [u8; ENTROPY_LEN]) -> cid::Id {
-        self.shard.issue(entropy)
+    fn format(&self) -> Self::Format {
+        self.shard
     }
 
     fn prefix(&self) -> Option<PrefixPlan> {
@@ -305,24 +303,17 @@ pub struct Group {
 
 impl Group {
     pub fn bind(addr: net::SocketAddr, count: Count) -> Result<Self, datagram::Error> {
-        use dope_sys::io::socket::route::Plan;
-
         Self::install(addr, Plan::new(count.0, SELECTOR))
     }
 
     /// Admits both direct QUIC packets and packets carrying one return ticket.
     pub fn bind_relay(addr: net::SocketAddr, count: Count) -> Result<Self, datagram::Error> {
-        use dope_sys::io::socket::route::Plan;
-
         Self::install(addr, Plan::new(count.0, SELECTOR).with_prefix(PREFIX))
     }
 
-    fn install(
-        addr: net::SocketAddr,
-        plan: dope_sys::io::socket::route::Plan,
-    ) -> Result<Self, datagram::Error> {
+    fn install(addr: net::SocketAddr, plan: Plan) -> Result<Self, datagram::Error> {
         Ok(Self {
-            native: datagram::Group::bind(addr, plan.with_bootstrap(BOOTSTRAP))?,
+            native: datagram::Group::bind(addr, plan.with_boot(BOOTSTRAP))?,
             prefix: plan.prefix(),
         })
     }

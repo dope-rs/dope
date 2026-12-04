@@ -17,7 +17,7 @@ use crate::{
     lookup::error,
     net::entropy,
     query::family,
-    storage::queries::{Finish, Submission, index, ledger, state, stream, tx},
+    storage::queries::{Finish, Index, Submission, index, ledger, state, stream, tx},
     wire::{frames, tx::Id},
 };
 
@@ -45,7 +45,7 @@ struct Ready<'ledger, 's, const N: usize> {
     slot: &'ledger mut state::Row<'s, N>,
     live: &'ledger mut stream::Live,
     ids: &'ledger mut tx::Table<'s>,
-    lane: index::Lane,
+    lane: Index,
     family: family::Version,
     probe: state::Attempt<'s>,
 }
@@ -272,7 +272,7 @@ impl<'ledger, 's, const N: usize> Ready<'ledger, 's, N> {
         claim.commit();
     }
 
-    fn fail(self, cause: error::Kind) -> index::Lane {
+    fn fail(self, cause: error::Kind) -> Index {
         let Self {
             claim,
             slot,
@@ -287,16 +287,16 @@ impl<'ledger, 's, const N: usize> Ready<'ledger, 's, N> {
         lane
     }
 
-    fn reject(self, cancel: tx::Cancel, cause: error::Kind) -> index::Lane {
-        self.ids.cancel(cancel);
+    fn reject(self, cancel: tx::Occupied, cause: error::Kind) -> Index {
+        self.ids.release_tcp(cancel);
         self.fail(cause)
     }
 
-    fn defer(self, cancel: tx::Cancel) {
+    fn defer(self, cancel: tx::Occupied) {
         let Self {
             slot, ids, probe, ..
         } = self;
-        ids.cancel(cancel);
+        ids.release_tcp(cancel);
         slot.value = state::Branch::Pending(probe);
     }
 

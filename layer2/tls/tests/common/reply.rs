@@ -1,4 +1,6 @@
+use std::net::IpAddr;
 use o3::buffer::write::Sink as _;
+use rustls::ServerConnection;
 use std::{
     cell::Cell,
     convert,
@@ -18,15 +20,15 @@ use dope::core::{
     io::socket,
 };
 use dope::manifold::app::env::Bundle;
-use dope::manifold::app::receive::{Borrowed, End, Outcome};
+use dope::manifold::app::receive::{Borrowed, Outcome};
 use dope::manifold::network::conn::egress::{self, exec};
-use dope::manifold::network::listener::handler::{Application, failures};
+use dope::manifold::network::listener::handler::{Application, events, failures};
 use dope::manifold::network::listener::{Listener, conn, handler};
-use dope::manifold::network::wire::{open, terminal};
+use dope::manifold::network::wire::terminal;
 use dope::manifold::timing;
 use dope::net::tcp::Tcp;
 use dope_test::harness::{peer, signals::Gate};
-use dope_tls::tls::{Tls, roles::Server};
+use dope_tls::tls::Tls;
 use o3::{
     buffer::{
         Residency as _,
@@ -38,14 +40,14 @@ use o3::{
     mem::slot,
 };
 
-use conn::write::{self, body, error};
+use conn::write::{self, error};
 
 use crate::common::{
     fiber::Peer,
     native::{self, Error},
 };
 
-type Wire = Tls<Server>;
+type Wire = Tls<ServerConnection>;
 
 pub const LEN: usize = 50_000;
 pub const CAPACITY_BODY: &[u8] = b"direct reply after ciphertext release";
@@ -74,7 +76,7 @@ pub enum Event {
     Copy(storage::AllocError),
     Write(Result<(), error::Admission>),
     Header(consume::Error),
-    Publication(body::Failure),
+    Publication(egress::Failure),
     Missing(usize),
     Input(Vec<u8>),
     Eof(bool),
@@ -152,44 +154,19 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Reply<'_> {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = Self;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<LEN>>;
     type Input = Borrowed;
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(false)
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn eof(
-        self: Pin<&mut Self>,
-        state: &mut bool,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<LEN>>,
-        >,
-        _: End,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let this = self.get_mut();
-        (this.observe)(Event::Eof(*state));
-        if matches!(this.mode, Mode::Peer) {
-            this.reply(&mut conn, driver);
-        }
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut bool, _: conn::Id<'d, ID>) {
-        self.get_mut().closes.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -232,13 +209,47 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Reply<'_> {
     }
 }
 
-impl<'r, 'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, Reply<'r>, ID> for Reply<'r> {
-    fn open_failed(app: Pin<&mut Reply<'r>>, cause: open::Error<'w, Wire>) {
-        (app.get_mut().observe)(Event::Open(cause.into_cause()));
+impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Reply<'_> {
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut bool,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<LEN>>,
+        >,
+        driver: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Eof(_) = reason {
+            let this = self.get_mut();
+            (this.observe)(Event::Eof(*state));
+            if matches!(this.mode, Mode::Peer) {
+                this.reply(&mut conn, driver);
+            }
+        }
     }
+}
 
-    fn peer(app: Pin<&mut Reply<'r>>, cause: socket::Error) {
-        (app.get_mut().observe)(Event::Peer(cause));
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Reply<'_> {
+    fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, ID>) {
+        if let events::End::Closing(_) = end {
+            self.get_mut().closes.hit();
+        }
+    }
+}
+
+impl<'r, 'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, Reply<'r>, ID> for Reply<'r> {
+    fn open_failed(app: Pin<&mut Reply<'r>>, cause: failures::Open<'w, Wire>) {
+        (app.get_mut().observe)(match cause {
+            failures::Open::Wire(cause) => Event::Open(cause.into_cause()),
+            failures::Open::Peer(cause) => Event::Peer(cause),
+        });
     }
 
     fn wire_failed<'e>(
@@ -285,6 +296,8 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = Self;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>;
@@ -305,49 +318,12 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
         });
     }
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(false)
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        state: &mut bool,
-        mut conn: conn::Ctx<
-            'e,
-            'w,
-            'd,
-            KeyTag<0>,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>,
-        >,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let this = self.get_mut();
-        if this.armed.get() && !*state {
-            *state = true;
-            let index = conn.id().index().into_usize();
-            match this.bodies[index].take() {
-                Some(body) => match Reply::send(&mut conn, driver, body) {
-                    event @ Event::Write(Ok(())) => {
-                        (this.reply.observe)(event);
-                        (this.observe)(Change::Activated(index));
-                    }
-                    event => (this.reply.observe)(event),
-                },
-                None => (this.reply.observe)(Event::Missing(index)),
-            }
-            conn.close_after();
-        }
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut bool, _: conn::Id<'d, KeyTag<0>>) {
-        self.get_mut().reply.closes.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -380,13 +356,58 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
     }
 }
 
-impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for Capacity<'r, 'd> {
-    fn open_failed(app: Pin<&mut Capacity<'r, 'd>>, cause: open::Error<'w, Wire>) {
-        (app.get_mut().reply.observe)(Event::Open(cause.into_cause()));
+impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for Capacity<'_, 'd> {
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut bool,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            KeyTag<0>,
+            Wire,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>,
+        >,
+        driver: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Activate = reason {
+            let this = self.get_mut();
+            if this.armed.get() && !*state {
+                *state = true;
+                let index = conn.id().index().into_usize();
+                match this.bodies[index].take() {
+                    Some(body) => match Reply::send(&mut conn, driver, body) {
+                        event @ Event::Write(Ok(())) => {
+                            (this.reply.observe)(event);
+                            (this.observe)(Change::Activated(index));
+                        }
+                        event => (this.reply.observe)(event),
+                    },
+                    None => (this.reply.observe)(Event::Missing(index)),
+                }
+                conn.close_after();
+            }
+        }
     }
+}
 
-    fn peer(app: Pin<&mut Capacity<'r, 'd>>, cause: socket::Error) {
-        (app.get_mut().reply.observe)(Event::Peer(cause));
+impl<'w, 'd: 'w> events::Closing<'w, 'd, KeyTag<0>, Self> for Capacity<'_, 'd> {
+    fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, KeyTag<0>>) {
+        if let events::End::Closing(_) = end {
+            self.get_mut().reply.closes.hit();
+        }
+    }
+}
+
+impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for Capacity<'r, 'd> {
+    fn open_failed(app: Pin<&mut Capacity<'r, 'd>>, cause: failures::Open<'w, Wire>) {
+        (app.get_mut().reply.observe)(match cause {
+            failures::Open::Wire(cause) => Event::Open(cause.into_cause()),
+            failures::Open::Peer(cause) => Event::Peer(cause),
+        });
     }
 
     fn wire_failed<'e>(

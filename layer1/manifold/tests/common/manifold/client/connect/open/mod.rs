@@ -1,4 +1,6 @@
 use dope_core::driver::route::Identity;
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
 
 use dope_manifold::network::wire::receive::{Chunk, Transparent, mode};
 use dope_manifold::network::wire::{domain, failure, open, send::reclaim};
@@ -15,7 +17,7 @@ use dope_core::driver::{
     self,
     schedule::{app::Work, ready},
 };
-use dope_manifold::client::open::Exhaustion;
+use dope_manifold::client::conn::open::Exhaustion;
 use dope_manifold::network::conn::egress;
 use dope_manifold::network::wire;
 use dope_manifold::service::bindings::failures::start;
@@ -24,7 +26,7 @@ use dope_manifold::{
     client::{
         app::{self, Application, connect, failure::Observed, request, resume},
         attempt::{self, queue::mailbox},
-        close, conn, session,
+        close, conn,
     },
 };
 use dope_net::tcp::Tcp;
@@ -197,44 +199,26 @@ pub struct Failed {
     pub(crate) gate: Gate,
 }
 
-impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, Wire, ID> for Failed {
+impl<'d, ID: Identity + 'd> app::Prepare<'d, (), Shared, ID> for &mut Failed {
+    fn prepare(self, _: app::Output<'_, 'd, (), Shared, ID>) {
+        self.counts.prepared.set(self.counts.prepared.get() + 1);
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity + 'd> Application<'w, 'd, Wire, ID> for Failed {
     type ConnState = ();
     type Continuation = resume::Complete;
-    type Receipt = ();
     type Connect = connect::Full;
     type Failure = Observed;
     type Send = Shared;
     type Requests = request::Disabled;
 
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        _: &mut (),
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &Wire,
-    ) {
-        self.counts.prepared.set(self.counts.prepared.get() + 1);
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send, ID>> {
+        Some(self)
     }
 
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.record_sent();
-    }
-
-    fn cancel(
-        &mut self,
-        _: slot::Occupied<'_, Shared>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.cancelled();
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send, ID>> {
+        Some(self.audit.send_counts::<false>())
     }
 
     fn io_fail(
@@ -244,22 +228,10 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, Wire, ID> for Failed {
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(cause));
-    }
-
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, ID>,
-        _: &mut (),
-        _: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
     }
 
     fn clear_recv(
@@ -286,7 +258,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, Wire, ID> for Failed {
     fn disconnect(
         &mut self,
         _: conn::Retired<'d, ID, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         _: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -295,14 +267,13 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, Wire, ID> for Failed {
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity> app::Owned<'w, 'd, Wire, ID> for Failed {
+impl<'w, 'd: 'w, ID: Identity + 'd> app::Owned<'w, 'd, Wire, ID> for Failed {
     const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
         &mut self,
         _: conn::Id<'d, ID>,
         chunk: Chunk<'w, 'd, Wire>,
-        _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         self.counts.received.set(self.counts.received.get() + 1);
@@ -311,7 +282,7 @@ impl<'w, 'd: 'w, ID: Identity> app::Owned<'w, 'd, Wire, ID> for Failed {
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: Identity>
+impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
     app::Connected<'w, 'd, Wire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>> for Failed
 {
     fn connect(
@@ -319,7 +290,7 @@ impl<'source, 'w, 'd: 'w, ID: Identity>
         opened: conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         let (key, _, _, _) = opened.into_parts();
@@ -331,7 +302,7 @@ impl<'source, 'w, 'd: 'w, ID: Identity>
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: Identity>
+impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
     app::Exhausted<'w, 'd, Wire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>> for Failed
 {
     fn exhaust(
@@ -349,7 +320,7 @@ impl<'source, 'w, 'd: 'w, ID: Identity>
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: Identity>
+impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
     app::Failed<'w, 'd, Wire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>> for Failed
 {
     fn failed(

@@ -1,5 +1,12 @@
+use std::num::NonZero;
+
+use dope_core::driver::settings;
+use dope_core::executor::Build as _;
 use o3::base::num::Epoch;
-use o3::depot::queue::resident;
+use o3::{
+    depot,
+    depot::queue::resident::{self, fifo::Scope},
+};
 
 pub mod common;
 
@@ -12,16 +19,19 @@ use dope_core::driver::{
 };
 use dope_test::{alloc::Tracker, reclaim::Events};
 
-use crate::common::{
-    rt::{Runtime, finish},
-    wake::{ONE_LANE, THREE_LANES, TWO_LANES},
-};
+use crate::common::wake::{ONE_LANE, THREE_LANES, TWO_LANES};
 
 #[test]
 fn scoped_index_wakes() {
     let mut reports = Events(Vec::new());
-    Runtime::throughput().with_turn(
-        |_, driver| {
+    ().run(
+settings::Config::default(),
+(),
+(),
+&mut reports,
+|_, _, core| {
+let driver = core.driver();
+
             let driver = driver.driver_ref();
             let target = driver.targets::<KeyTag<0>>()
                 .bind(SlotIndex::from(0_u16), Epoch::INITIAL)
@@ -30,80 +40,83 @@ fn scoped_index_wakes() {
             queue::Queue::try_with(driver, 1, TWO_LANES, (), |_, queue| {
                 let index = queue.try_index(1).expect("second lane");
                 assert!(matches!(queue.try_index(2), Err(resident::Bounds { index: 2, len }) if len.get() == 2));
-                let mut entry = queue::Registration::new();
-                queue.try_register(index, &mut entry, &wake::Waker::from(slot.target()))
+                let mut entry = queue::Registration::<Scope<'_>>::new();
+                entry.try_register(&queue, index, &wake::Waker::from(slot.target()))
                     .expect("scoped registration");
                 assert!(matches!(queue.wake_one(index), wake::Once::Woke));
                 assert!(matches!(slot.take(), Readiness::Ready));
                 assert!(!driver.ready().has_ready());
             }).expect("scoped queue");
-        },
-&mut reports,
-finish,
-    );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+
+},
+|native| native.expect("native retirement"),
+);
+    reports.assert_empty();
 }
 
 #[test]
-fn cancelled_notification_wakes_successor() {
+fn cancel_wakes_successor() {
     let mut reports = Events(Vec::new());
-    Runtime::throughput().with_turn(
-        |_, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
+
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
-            let first_target = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let second_target = targets
+            let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
+            let target_b = targets
                 .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
                 .dispatch();
-            let first_ready = driver
+            let ready_a = driver
                 .ready()
-                .make_slot(first_target)
+                .make_slot(target_a)
                 .expect("first ready slot");
-            let second_ready = driver
+            let ready_b = driver
                 .ready()
-                .make_slot(second_target)
+                .make_slot(target_b)
                 .expect("second ready slot");
             queue::Queue::try_with(driver, 2, TWO_LANES, (), |_, queue| {
                 let lane = queue.try_index(1).expect("second lane");
-                let mut first = queue::Registration::new();
-                let mut second = queue::Registration::new();
-                queue
-                    .try_register(lane, &mut first, &wake::Waker::from(first_ready.target()))
+                let mut first = queue::Registration::<Scope<'_>>::new();
+                let mut second = queue::Registration::<Scope<'_>>::new();
+                first
+                    .try_register(&queue, lane, &wake::Waker::from(ready_a.target()))
                     .expect("first registration");
-                queue
-                    .try_register(lane, &mut second, &wake::Waker::from(second_ready.target()))
+                second
+                    .try_register(&queue, lane, &wake::Waker::from(ready_b.target()))
                     .expect("second registration");
                 assert!(matches!(queue.wake_one(lane), wake::Once::Woke));
-                assert!(matches!(first_ready.take(), Readiness::Ready));
-                assert!(matches!(second_ready.take(), Readiness::Idle));
+                assert!(matches!(ready_a.take(), Readiness::Ready));
+                assert!(matches!(ready_b.take(), Readiness::Idle));
                 assert!(matches!(queue.cancel(&mut first), wake::Once::Woke));
-                assert!(matches!(second_ready.take(), Readiness::Ready));
+                assert!(matches!(ready_b.take(), Readiness::Ready));
                 assert!(matches!(queue.cancel(&mut first), wake::Once::Empty));
                 assert!(matches!(queue.cancel(&mut second), wake::Once::Empty));
                 assert!(!driver.ready().has_ready());
             })
             .expect("scoped queue");
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
 fn lanes_keep_fifo() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |_, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
+
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let ready = [0_u16, 1, 2].map(|index| {
@@ -114,24 +127,23 @@ fn lanes_keep_fifo() {
                 (target, slot)
             });
             let registry = (queue::Queue::try_new(driver, 3, TWO_LANES)).expect("queue registry");
-            let mut first = queue::Registration::new();
-            let mut second = queue::Registration::new();
-            let mut peer = queue::Registration::new();
+            let mut first = queue::Registration::<NonZero<usize>>::new();
+            let mut second = queue::Registration::<NonZero<usize>>::new();
+            let mut peer = queue::Registration::<NonZero<usize>>::new();
             assert!(matches!(
-                queue::Queue::try_keep(
+                first.try_keep(
                     // SAFETY: this exact queue was constructed with TWO_LANES.
-                    unsafe { o3::depot::raw::Proof::new((&registry, 1)) },
-                    &mut first,
+                    unsafe { depot::raw::Proof::new((&registry, 1)) },
                     &wake::Waker::from(ready[0].1.target()),
                 ),
                 Ok(())
             ));
             assert!(matches!(
-                registry.try_register(1, &mut second, &wake::Waker::from(ready[1].1.target())),
+                second.try_register(&registry, 1, &wake::Waker::from(ready[1].1.target())),
                 Ok(())
             ));
             assert!(matches!(
-                registry.try_register(0, &mut peer, &wake::Waker::from(ready[2].1.target())),
+                peer.try_register(&registry, 0, &wake::Waker::from(ready[2].1.target())),
                 Ok(())
             ));
 
@@ -142,31 +154,32 @@ fn lanes_keep_fifo() {
 
             for index in [0, 1] {
                 // SAFETY: the original queue retains its immutable TWO_LANES extent.
-                let lane = unsafe { o3::depot::raw::Proof::new((&registry, 1)) };
+                let lane = unsafe { depot::raw::Proof::new((&registry, 1)) };
                 assert!(matches!(
-                    queue::Queue::<std::num::NonZero<usize>>::wake_one(lane),
+                    queue::Queue::<NonZero<usize>>::wake_one(lane),
                     wake::Once::Woke
                 ));
                 assert!(matches!(ready[index].1.take(), Readiness::Ready));
                 assert!(!driver.ready().has_ready());
             }
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
 fn next_is_round_robin() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |_, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
+
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let bound = [0_u16, 1, 2].map(|index| {
@@ -178,19 +191,19 @@ fn next_is_round_robin() {
             });
 
             let registry = (queue::Queue::try_new(driver, 3, THREE_LANES)).expect("queue registry");
-            let mut first = queue::Registration::new();
-            let mut second = queue::Registration::new();
-            let mut peer = queue::Registration::new();
+            let mut first = queue::Registration::<NonZero<usize>>::new();
+            let mut second = queue::Registration::<NonZero<usize>>::new();
+            let mut peer = queue::Registration::<NonZero<usize>>::new();
             assert!(matches!(
-                registry.try_register(2, &mut first, &wake::Waker::from(bound[0].1.target())),
+                first.try_register(&registry, 2, &wake::Waker::from(bound[0].1.target())),
                 Ok(())
             ));
             assert!(matches!(
-                registry.try_register(2, &mut second, &wake::Waker::from(bound[1].1.target())),
+                second.try_register(&registry, 2, &wake::Waker::from(bound[1].1.target())),
                 Ok(())
             ));
             assert!(matches!(
-                registry.try_register(0, &mut peer, &wake::Waker::from(bound[2].1.target())),
+                peer.try_register(&registry, 0, &wake::Waker::from(bound[2].1.target())),
                 Ok(())
             ));
 
@@ -206,22 +219,23 @@ fn next_is_round_robin() {
             });
             assert_eq!(alloc, (0, 0));
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
 fn wake_reserves_rearm() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |_, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
+
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -231,16 +245,16 @@ fn wake_reserves_rearm() {
             let slot_a = (driver.ready().make_slot(target_a)).expect("first ready slot");
             let slot_b = (driver.ready().make_slot(target_b)).expect("second ready slot");
             let registry = (queue::Queue::try_new(driver, 1, TWO_LANES)).expect("queue registry");
-            let mut wait = queue::Registration::new();
-            let mut overflow = queue::Registration::new();
+            let mut wait = queue::Registration::<NonZero<usize>>::new();
+            let mut overflow = queue::Registration::<NonZero<usize>>::new();
 
             assert!(matches!(
-                registry.try_register(0, &mut wait, &wake::Waker::from(slot_a.target())),
+                wait.try_register(&registry, 0, &wake::Waker::from(slot_a.target())),
                 Ok(())
             ));
             let ((), alloc) = Tracker::usage(|| {
                 assert!(matches!(
-                    registry.try_register(1, &mut wait, &wake::Waker::from(slot_a.target())),
+                    wait.try_register(&registry, 1, &wake::Waker::from(slot_a.target())),
                     Ok(())
                 ));
                 assert!(matches!(registry.try_wake_one(0), Ok(wake::Once::Empty)));
@@ -249,7 +263,7 @@ fn wake_reserves_rearm() {
             assert_eq!(alloc, (0, 0));
             assert!(wait.is_active());
             assert!(matches!(
-                registry.try_register(0, &mut overflow, &wake::Waker::from(slot_b.target())),
+                overflow.try_register(&registry, 0, &wake::Waker::from(slot_b.target())),
                 Err(queue::Error::Full { .. })
             ));
 
@@ -257,7 +271,7 @@ fn wake_reserves_rearm() {
             assert!(!driver.ready().has_ready());
 
             assert!(matches!(
-                registry.try_register(1, &mut wait, &wake::Waker::from(slot_b.target())),
+                wait.try_register(&registry, 1, &wake::Waker::from(slot_b.target())),
                 Ok(())
             ));
             assert!(matches!(registry.try_wake_one(1), Ok(wake::Once::Woke)));
@@ -266,26 +280,27 @@ fn wake_reserves_rearm() {
 
             wait.clear();
             assert!(matches!(
-                registry.try_register(0, &mut overflow, &wake::Waker::from(slot_a.target())),
+                overflow.try_register(&registry, 0, &wake::Waker::from(slot_a.target())),
                 Ok(())
             ));
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
 fn failed_move_keeps_owner() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |_, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
+
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -300,18 +315,18 @@ fn failed_move_keeps_owner() {
             let new_slot = (driver.ready().make_slot(next)).expect("replacement ready slot");
             let original = (queue::Queue::try_new(driver, 1, ONE_LANE)).expect("original queue");
             let filled = (queue::Queue::try_new(driver, 1, ONE_LANE)).expect("filled queue");
-            let mut wait = queue::Registration::new();
-            let mut occupied = queue::Registration::new();
+            let mut wait = queue::Registration::<NonZero<usize>>::new();
+            let mut occupied = queue::Registration::<NonZero<usize>>::new();
             assert!(matches!(
-                original.try_register(0, &mut wait, &wake::Waker::from(slot_a.target())),
+                wait.try_register(&original, 0, &wake::Waker::from(slot_a.target())),
                 Ok(())
             ));
             assert!(matches!(
-                filled.try_register(0, &mut occupied, &wake::Waker::from(busy.target())),
+                occupied.try_register(&filled, 0, &wake::Waker::from(busy.target())),
                 Ok(())
             ));
             assert!(matches!(
-                filled.try_register(0, &mut wait, &wake::Waker::from(new_slot.target())),
+                wait.try_register(&filled, 0, &wake::Waker::from(new_slot.target())),
                 Err(queue::Error::Active { .. })
             ));
             assert!(matches!(original.try_wake_one(0), Ok(wake::Once::Woke)));
@@ -319,22 +334,23 @@ fn failed_move_keeps_owner() {
             assert!(matches!(slot_a.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
 fn hot_path_has_no_alloc() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |_, driver| {
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver();
+
             let driver = driver.driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -343,11 +359,10 @@ fn hot_path_has_no_alloc() {
             let ready = (driver.ready().make_slot(target)).expect("ready slot");
             let registry =
                 queue::Queue::try_new(driver, 1, resident::Fixed::<1>).expect("queue registry");
-            let mut wait = queue::Registration::new();
+            let mut wait = queue::Registration::<resident::Fixed<1>>::new();
 
             let ((), alloc) = Tracker::usage(|| {
-                registry
-                    .try_register::<0>(&mut wait, &wake::Waker::from(ready.target()))
+                wait.try_register::<0>(&registry, &wake::Waker::from(ready.target()))
                     .expect("wake registration");
                 assert!(matches!(registry.wake_one::<0>(), wake::Once::Woke));
                 wait.clear();
@@ -357,12 +372,7 @@ fn hot_path_has_no_alloc() {
             assert!(matches!(ready.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }

@@ -1,19 +1,26 @@
-use std::{cell::Cell, mem, num::NonZero};
+use {
+    common::contract::metadata::Counted,
+    dope_manifold::network::conn::egress::metadata::arena,
+    dope_net::link::egress::{
+        Config, Credit,
+        lane::{Capacity, Lane},
+    },
+    o3::base::cell::region,
+    std::{cell::Cell, mem, num::NonZero},
+};
 
-use common::metadata::Counted;
-use dope_net::link::egress::Config;
-use dope_net::link::egress::lane::{Lane, LaneCount};
-use dope_manifold::network::conn::egress::metadata::arena;
 pub mod common;
-use o3::base::cell::region;
 
 #[test]
 fn reports_lane_count() {
     let actual = NonZero::<usize>::MIN.saturating_add(u32::MAX as usize - 1);
-    let observed = LaneCount::try_new(actual);
+    let observed = Capacity::try_new(actual);
 
     assert!(matches!(observed, Err(cause) if cause.actual() == actual));
-    assert_eq!(dope_net::link::egress::lane::Count::MAXIMUM, actual.get() - 1);
+    assert_eq!(
+        dope_net::link::egress::lane::Count::MAXIMUM,
+        actual.get() - 1
+    );
 }
 
 #[test]
@@ -35,12 +42,12 @@ fn drops_before_reuse() {
         for pass in 1..=2 {
             {
                 let store = arena::Store::try_lanes(
-                    Config::shared(dope_net::link::egress::Credit::fixed::<2, 0>()),
-                    LaneCount::fixed::<1>(),
+                    Config::shared(Credit::fixed::<2, 0>()),
+                    Capacity::fixed::<1>(),
                 )
                 .expect("metadata store");
-                let arena = arena::Arena::<Counted<'_>>::try_new(&token, store)
-                    .expect("metadata arena");
+                let arena =
+                    arena::Arena::<Counted<'_>>::try_new(&token, store).expect("metadata arena");
                 let queue = arena
                     .get(Lane::at(NonZero::<u32>::MIN))
                     .expect("first lane")
@@ -55,11 +62,11 @@ fn drops_before_reuse() {
 }
 
 #[test]
-fn forgotten_front_keeps_capacity() {
+fn holds_forgotten_front() {
     region::Token::scope(|mut token| {
         let store = arena::Store::try_lanes(
-            Config::shared(dope_net::link::egress::Credit::fixed::<1, 0>()),
-            LaneCount::fixed::<1>(),
+            Config::shared(Credit::fixed::<1, 0>()),
+            Capacity::fixed::<1>(),
         )
         .expect("metadata store");
         let arena = arena::Arena::<&[u8]>::try_new(&token, store).expect("metadata arena");
@@ -70,8 +77,10 @@ fn forgotten_front_keeps_capacity() {
         assert!(queue.try_enqueue(&mut token, &b"held"[..]).is_ok());
         mem::forget(queue.take_front(&mut token).expect("committed front"));
         assert!(queue.is_empty());
-        let rejected = queue.try_enqueue(&mut token, &b"next"[..])
-            .err().expect("forgotten front retains reservation");
+        let rejected = queue
+            .try_enqueue(&mut token, &b"next"[..])
+            .err()
+            .expect("forgotten front retains reservation");
         assert_eq!(rejected.into_parts().0, b"next");
     });
 }

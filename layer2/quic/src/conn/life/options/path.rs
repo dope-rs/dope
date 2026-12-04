@@ -1,12 +1,12 @@
 use crate::conn;
-use crate::conn::life::options::builder;
+use crate::conn::life::options::Invalid;
 use crate::proto::{datagram, param, recovery::pmtud};
 use crate::wire::varint;
 use conn::stream;
 
-pub(super) struct Path {
-    pub(super) params: param::Set,
-    pub(super) max_pmtu: u64,
+pub struct Path {
+    pub params: param::Set,
+    pub max_pmtu: u64,
 }
 
 #[derive(Clone)]
@@ -27,11 +27,9 @@ impl Path {
         max_pmtu: pmtud::DEFAULT_MAX_PMTU,
     };
 
-    pub(super) const fn try_prove(
-        self,
-    ) -> Result<(Transport, [stream::Count; 2]), builder::Invalid> {
+    pub(super) const fn try_prove(self) -> Result<(Transport, [stream::Count; 2]), Invalid> {
         let Some(max_pmtu) = pmtud::Maximum::new(self.max_pmtu) else {
-            return Err(builder::Invalid::Pmtu {
+            return Err(Invalid::Pmtu {
                 actual: self.max_pmtu,
                 minimum: pmtud::BASE_PMTU,
                 maximum: pmtud::MAX_PMTU,
@@ -43,7 +41,7 @@ impl Path {
         };
         let actual = self.params.identity().cid_limit();
         if actual > conn::MAX_ACTIVE_CONNECTION_IDS as u64 {
-            return Err(builder::Invalid::ConnectionIds {
+            return Err(Invalid::ConnectionIds {
                 actual,
                 minimum: 2,
                 maximum: conn::MAX_ACTIVE_CONNECTION_IDS as u64,
@@ -58,11 +56,11 @@ impl Path {
         ))
     }
 
-    const fn try_flow(&self) -> Result<[stream::Count; 2], builder::Invalid> {
+    const fn try_flow(&self) -> Result<[stream::Count; 2], Invalid> {
         let flow = self.params.flow();
         let actual = flow.initial_data().get();
         if actual > conn::MAX_FLOW_CONTROL_CREDIT {
-            return Err(builder::Invalid::InitialData {
+            return Err(Invalid::InitialData {
                 actual,
                 minimum: 0,
                 maximum: conn::MAX_FLOW_CONTROL_CREDIT,
@@ -70,7 +68,7 @@ impl Path {
         }
         let actual = flow.local_bidi().get();
         if actual > conn::MAX_FLOW_CONTROL_CREDIT {
-            return Err(builder::Invalid::LocalBidiData {
+            return Err(Invalid::LocalBidiData {
                 actual,
                 minimum: 0,
                 maximum: conn::MAX_FLOW_CONTROL_CREDIT,
@@ -78,7 +76,7 @@ impl Path {
         }
         let actual = flow.remote_bidi().get();
         if actual > conn::MAX_FLOW_CONTROL_CREDIT {
-            return Err(builder::Invalid::RemoteBidiData {
+            return Err(Invalid::RemoteBidiData {
                 actual,
                 minimum: 0,
                 maximum: conn::MAX_FLOW_CONTROL_CREDIT,
@@ -86,7 +84,7 @@ impl Path {
         }
         let actual = flow.stream_uni().get();
         if actual > conn::MAX_FLOW_CONTROL_CREDIT {
-            return Err(builder::Invalid::StreamUniData {
+            return Err(Invalid::StreamUniData {
                 actual,
                 minimum: 0,
                 maximum: conn::MAX_FLOW_CONTROL_CREDIT,
@@ -94,7 +92,7 @@ impl Path {
         }
         let actual = flow.bidi_count();
         let Some(bidi) = stream::Count::from_u64(actual) else {
-            return Err(builder::Invalid::PeerBidi {
+            return Err(Invalid::PeerBidi {
                 actual,
                 minimum: 0,
                 maximum: conn::MAX_STREAMS,
@@ -102,7 +100,7 @@ impl Path {
         };
         let actual = flow.uni_count();
         let Some(uni) = stream::Count::from_u64(actual) else {
-            return Err(builder::Invalid::PeerUni {
+            return Err(Invalid::PeerUni {
                 actual,
                 minimum: 0,
                 maximum: conn::MAX_STREAMS,

@@ -10,12 +10,9 @@ use std::{
     time::{self, Duration},
 };
 
-use common::manifold::{
-    client,
-    listener::defer::{
-        preamble::{self, FRAMES, HANDSHAKE, PREFIX},
-        script::{self, BODY_LEN},
-    },
+use common::manifold::listener::defer::{
+    preamble::{self, FRAMES, HANDSHAKE, PREFIX},
+    script::{self, BODY_LEN},
 };
 use dope_core::executor::session::Session;
 use dope_core::{
@@ -25,7 +22,6 @@ use dope_core::{
     },
     io::socket::{self, option},
 };
-use dope_fiber::BlockOn as _;
 use dope_manifold::network::wire::{Identity, domain};
 use dope_manifold::{
     app::{env::Bundle, receive},
@@ -97,9 +93,7 @@ fn reports_early_frames() {
             );
             let hash = random::HashState::new(
                 core.driver(),
-                listener::Domain::for_listener(
-                    <KeyTag<0> as route::Identity>::ID.raw(),
-                ),
+                listener::Domain::for_listener(<KeyTag<0> as route::App>::ID.raw()),
             );
             let watch = listener::Watch::new();
             let prepared = install
@@ -186,9 +180,7 @@ fn recycle_resumes_waiter() {
             );
             let hash = random::HashState::new(
                 core.driver(),
-                listener::Domain::for_listener(
-                    <KeyTag<0> as route::Identity>::ID.raw(),
-                ),
+                listener::Domain::for_listener(<KeyTag<0> as route::App>::ID.raw()),
             );
             let watch = listener::Watch::new();
             let prepared = install
@@ -240,7 +232,7 @@ fn recycle_resumes_waiter() {
                                 if error.is_block() || error.is_intr()),
                                     "read peer: {error:?}"
                                 );
-                                app.block_on(fibers::Yield::new()).expect("drive peer");
+                                app.drive(fibers::Yield::new()).expect("drive peer");
                             }
                         }
                     }
@@ -271,7 +263,7 @@ fn recycle_resumes_waiter() {
                                 if error.is_block() || error.is_intr()),
                                     "read peer: {error:?}"
                                 );
-                                app.block_on(fibers::Yield::new()).expect("drive peer");
+                                app.drive(fibers::Yield::new()).expect("drive peer");
                             }
                         }
                     }

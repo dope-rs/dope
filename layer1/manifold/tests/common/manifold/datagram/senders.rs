@@ -14,7 +14,7 @@ use dope_core::{
     },
     executor,
     io::{
-        datagram::{Payload, ReceiveError},
+        datagram::{self, ReceiveError},
         event::Selected,
     },
     topology::lending,
@@ -47,7 +47,7 @@ pub enum Collect {
     },
 }
 
-type Pending<A> = (Payload<Vec<u8>>, Payload<Vec<u8>>, A);
+type Pending<A> = (datagram::raw::Payload<Vec<u8>>, datagram::raw::Payload<Vec<u8>>, A);
 
 pub struct State<'a, M: send::Segmented = send::Plain> {
     pub queued: Gate,

@@ -1,23 +1,20 @@
+use crate::core::driver::route::table::conn::Capacity;
+use crate::core::io::socket;
+use crate::manifold::app::env;
+use crate::manifold::network::listener;
+use crate::manifold::network::listener::config;
+use crate::manifold::timing;
 use dope::core::driver::route::Identity;
 use dope::manifold::network::wire;
 use dope::net;
-
-use crate::{
-    core::{driver::route::table::conn::Capacity, io::socket},
-    manifold::{
-        app::env,
-        network::{listener, listener::config},
-        timing,
-    },
-};
-
+use dope::net::link::egress;
 pub struct Config<T: net::Listen, R> {
     pub direct_flights: config::Flights,
     pub bind: T::Addr,
     pub backlog: socket::Backlog,
     pub stream: T::StreamConfig,
     pub transport: T::ListenerConfig,
-    pub egress: dope::net::link::egress::Config,
+    pub egress: egress::Config,
     pub bound: T::BoundListener,
     pub wire: R,
 }

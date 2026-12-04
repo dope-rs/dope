@@ -20,7 +20,12 @@ impl<R: raw::Receiver> Signal for Source<'_, R> {
     type Error = crate::Errno;
 
     fn wait(&self) -> Result<(), Self::Error> {
-        R::wait(self)
+        loop {
+            match R::try_wait(self) {
+                Err(error) if error.is_intr() => continue,
+                result => return result,
+            }
+        }
     }
 }
 

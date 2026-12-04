@@ -18,9 +18,8 @@ use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::{env::Bundle, receive},
     client::{
-        app::{connect::Full, failure::Controlled, request},
         close::Reason,
-        session::{self, codec::Codec, ingress},
+        session::ingress,
     },
     network::client::topology::plan,
     service::{Endpoint, Revision, Snapshot, bindings::failures, health, sync},
@@ -81,23 +80,10 @@ fn capacity_is_typed() {
     );
 }
 
-fn run<C: Codec, E: PartialEq>(
+fn run<C: observe::Input<E>, E: PartialEq>(
     case: Run<C, E>,
     finish: impl for<'error> FnOnce(Result<(), creation::Cause<'error, &'error Infallible>>),
-) where
-    for<'d> observe::Session<'d, C, E>: session::Parser<
-            'd,
-            'd,
-            Identity,
-            Codec = C,
-            ConnState = (),
-            Receipt = (),
-            Connect = Full,
-            Failure = Controlled,
-            Requests = request::Disabled,
-            Send = Shared,
-        >,
-{
+) {
     let listener = peer::TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
     let addr = listener.local_addr().expect("listener address");
     let plan = (plan::Plan::<KeyTag<0>, 1, plan::Standard, plan::Local<C::Staging>>::new(

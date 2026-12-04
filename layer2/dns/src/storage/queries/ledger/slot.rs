@@ -8,8 +8,7 @@ use crate::{
     storage::{
         self,
         queries::{
-            Entry, index,
-            ledger,
+            Entry, Index, index, ledger,
             state::{self, poll},
         },
     },
@@ -26,7 +25,7 @@ pub(in crate::storage::queries) enum Slot<'s, const N: usize> {
 impl<'s, const N: usize> Slot<'s, N> {
     pub(in crate::storage::queries::ledger) fn try_new(
         store: &'s storage::Store,
-        lane: index::Lane,
+        lane: Index,
     ) -> Result<Self, bitmap::Error> {
         let four = store
             .pending

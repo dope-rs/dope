@@ -1,3 +1,4 @@
+use o3::mem::{Lease, lease};
 use std::num::NonZero;
 
 use o3::mem::quota;
@@ -27,7 +28,7 @@ impl<const DOMAIN: u8> Pool<DOMAIN> {
         self.auth.reconfigure(config)
     }
 
-    pub(crate) fn reserve(&self) -> Result<super::Permit<'_>, errors::Connect> {
+    pub(crate) fn reserve(&self) -> Result<Lease<quota::Return<'_>, lease::Open>, errors::Connect> {
         self.permits.open().ok_or(errors::Connect::Capacity)
     }
 }

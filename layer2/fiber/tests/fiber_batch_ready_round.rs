@@ -1,3 +1,4 @@
+use dope::core::executor::task::wait::Slot;
 use dope::{
     core::{
         driver::settings::Config,
@@ -8,21 +9,15 @@ use dope::{
     },
     manifold::timing::Throughput,
 };
-use dope_fiber::wait::Slot;
 use dope_test::{harness::scenario, reclaim::Events};
 
-use crate::common::runtime::Empty;
 pub mod common;
 
 use core::array;
 use std::cell::Cell;
 
-use dope_fiber::{
-    BlockOn,
-    task::{
-        batch::{Join, Pool},
-        done::Once,
-    },
+use dope::core::executor::task::{
+    batch::{Join, Pool},
     wait::Waiter,
 };
 use dope_test::alloc::Tracker;
@@ -56,13 +51,13 @@ fn preserves_ready_round() {
                     wakes: &wakes,
                 });
                 let (outputs, (allocs, bytes)) = Tracker::usage(|| {
-                    Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
+                    Session::run_for(session, (), scenario::TIMEOUT, |app| {
                         app.drive_on(
                             scenario::TIMEOUT,
-                            Once::new(dope_fiber::fiber!('_ => async move {
+                            dope_fiber::fiber!('_ => async move {
                                 let mut domain = Pool::<WIDTH>::acquire().await?;
                                 Join::from_array(&mut domain, fibers).await
-                            })),
+                            }),
                         )
                     })
                     .expect("batch session failed")
@@ -117,8 +112,8 @@ fn preserves_parked_child() {
                 },
             ];
 
-            let outputs = Session::run_for(session, Empty, scenario::TIMEOUT, |app| {
-                app.block_on(dope_fiber::fiber!('_ => async move {
+            let outputs = Session::run_for(session, (), scenario::TIMEOUT, |app| {
+                app.drive(dope_fiber::fiber!('_ => async move {
                     let mut domain = Pool::<2>::acquire().await?;
                     Join::from_array(&mut domain, fibers)
                         .await

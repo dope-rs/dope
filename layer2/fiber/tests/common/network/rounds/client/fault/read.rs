@@ -1,9 +1,10 @@
-use std::{marker, ops::ControlFlow};
+use std::{marker, ops::ControlFlow, option};
 
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::receive::{eof, mode, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
+use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
-use dope::manifold::network::wire::{failure, open, receive, send, terminal};
+use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::route::Identity;
 
 use crate::common::network::rounds::client::fault::{self, Error};
@@ -55,11 +56,11 @@ pub struct Recv;
 
 impl<S: Observe> receive::Policy<Wire<S>> for Recv {
     type Batch<'a>
-        = std::option::IntoIter<&'a [u8]>
+        = option::IntoIter<&'a [u8]>
     where
         Wire<S>: 'a;
     type Cursor<'w, 'd>
-        = crate::common::Shared<'d>
+        = crate::common::Retained<'d>
     where
         Wire<S>: 'w,
         'd: 'w;
@@ -72,10 +73,10 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
     type Reserve = reserve::Borrowed;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
-    type Publication = receive::publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Wire<S>>,
+        wire: &'a mut Conn<'w, S>,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
     ) -> Self::Batch<'input>
@@ -84,13 +85,12 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
         'd: 'w,
         'w: 'a + 'input,
     {
-        let wire = txn.into_wire();
         let output = Some(&*bytes).into_iter();
         wire.process(bytes.len(), output, end)
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Wire<S>>,
+        wire: &'a mut Conn<'w, S>,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -99,7 +99,6 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
         'd: 'w,
         'w: 'a,
     {
-        let wire = txn.into_wire();
         let len = bytes.as_ref().len();
         let output = Some(bytes.into());
         wire.process(len, output, end).map(receive::Chunk::from_raw)
@@ -149,7 +148,7 @@ impl<S: Observe> wire::Spec for Wire<S> {
 
     type Bootstrap = Self;
     type Receive = Recv;
-    type Reclaim = send::reclaim::OnComplete;
+    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, S: Observe + 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire<S>, ID>

@@ -8,7 +8,7 @@ pub enum Interest {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Source<'a> {
-    pub fd: std::os::fd::BorrowedFd<'a>,
+    pub fd: fd::BorrowedFd<'a>,
     pub interest: Interest,
 }
 
@@ -18,3 +18,4 @@ pub enum Error {
     Full(Full),
     Register(Errno),
 }
+use std::os::fd;

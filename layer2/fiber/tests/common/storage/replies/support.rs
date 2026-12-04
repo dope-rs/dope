@@ -14,17 +14,17 @@ use dope::core::{
 use dope_fiber::{
     reply,
     reply::{
-        Arena, Work, layout,
+        Work, layout,
         layout::{Capacity, Data, Entries, Lanes, Layout, Limit},
         usage,
-        usage::{Bytes, Usage, Values},
+        usage::{Bytes, Usage},
     },
 };
 use dope_test::harness::scenario;
 use o3::mem::rc;
 
 pub(crate) fn limit(data: usize, bytes: usize, values: usize) -> layout::Limit {
-    Limit::new(Data::new(data), Bytes::new(bytes), Values::new(values))
+    Limit::new(Data::new(data), Bytes::new(bytes), values)
 }
 
 pub(crate) fn capacity(
@@ -39,7 +39,7 @@ pub(crate) fn capacity(
         Entries::new(entries),
         Data::new(data),
         Bytes::new(bytes),
-        Values::new(values),
+        values,
     )
 }
 
@@ -118,7 +118,7 @@ impl usage::Footprint for Counted<'_> {
     fn footprint(&self) -> usage::Usage {
         Usage::new(
             Bytes::new(self.bytes),
-            Values::new(usize::from(self.failure.is_none())),
+            usize::from(self.failure.is_none()),
         )
     }
 }
@@ -158,15 +158,15 @@ impl From<Counted<'_>> for Error {
 }
 
 pub struct Maintenance<'scope, 'region, 'a, D: usage::Footprint = Counted<'a>> {
-    arena: &'scope Arena<'region, D, D::Amount, Counted<'a>>,
+    arena: &'scope reply::raw::Arena<'region, D, D::Amount, Counted<'a>>,
     drops: &'a Drops,
-    pub(crate) released: Vec<reply::Released>,
+    pub(crate) released: Vec<reply::raw::Released>,
     pub(crate) max_drops: usize,
 }
 
 impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, D> {
     pub const fn new(
-        arena: &'scope Arena<'region, D, D::Amount, Counted<'a>>,
+        arena: &'scope reply::raw::Arena<'region, D, D::Amount, Counted<'a>>,
         drops: &'a Drops,
     ) -> Self {
         Self {

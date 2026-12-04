@@ -1,3 +1,10 @@
+use crate::conn::output::{
+    Activity, AmpSent,
+    transmit::{Admission, packet},
+};
+use crate::conn::wire::packet::Destination;
+use crate::proto::datagram;
+use dope::core::io::datagram::payload::Wire as _;
 use std::{net, num::NonZero};
 
 use crate::security::relay::Ticket;
@@ -10,13 +17,6 @@ pub struct Peer {
 }
 
 impl Peer {
-    pub const fn direct(address: net::SocketAddr) -> Self {
-        Self {
-            address,
-            ticket: None,
-        }
-    }
-
     pub const fn relayed(address: net::SocketAddr, ticket: Ticket) -> Self {
         Self {
             address,
@@ -32,34 +32,53 @@ impl Peer {
         self.ticket.as_ref()
     }
 
-    pub(crate) fn prefix(&self) -> &[u8] {
+    pub(crate) const fn is_relayed(self) -> bool {
+        self.ticket.is_some()
+    }
+}
+
+impl From<net::SocketAddr> for Peer {
+    fn from(address: net::SocketAddr) -> Self {
+        Self {
+            address,
+            ticket: None,
+        }
+    }
+}
+
+impl Destination for Peer {
+    fn select(active: &Self, selected: Option<&Peer>) -> Self {
+        selected.copied().unwrap_or(*active)
+    }
+
+    fn max_payload(&self) -> NonZero<u16> {
+        NonZero::<u16>::MIN
+            .saturating_add(self.address.maximum().get() - self.overhead() as u16 - 1)
+    }
+
+    fn overhead(&self) -> usize {
+        if self.is_relayed() { Ticket::LEN } else { 0 }
+    }
+
+    fn prefix(&self) -> &[u8] {
         match &self.ticket {
             Some(ticket) => ticket.as_bytes(),
             None => &[],
         }
     }
 
-    pub(crate) const fn is_relayed(self) -> bool {
-        self.ticket.is_some()
+    fn address(&self) -> Option<net::SocketAddr> {
+        Some(self.addr())
     }
 
-    pub(crate) const fn overhead(self) -> usize {
-        if self.is_relayed() { Ticket::LEN } else { 0 }
-    }
-
-    /// Maximum ordinary UDP payload for this physical IP family.
-    pub(crate) const fn max_udp_payload(self) -> NonZero<u16> {
-        dope::core::io::datagram::payload::maximum(self.address)
-    }
-
-    pub(crate) fn max_payload(self) -> NonZero<u16> {
-        NonZero::<u16>::MIN
-            .saturating_add(self.max_udp_payload().get() - self.overhead() as u16 - 1)
-    }
-}
-
-impl From<net::SocketAddr> for Peer {
-    fn from(address: net::SocketAddr) -> Self {
-        Self::direct(address)
+    fn admit<P>(
+        &self,
+        activity: &Activity,
+        bytes: NonZero<usize>,
+    ) -> Result<AmpSent, Admission<P>> {
+        self.addr()
+            .try_extent(bytes, self.overhead())
+            .map_err(|cause| Admission::Datagram(datagram::Error::Extent(cause)))?;
+        packet::admit(activity, bytes, self.overhead())
     }
 }

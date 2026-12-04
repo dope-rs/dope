@@ -1,16 +1,13 @@
+use crate::network::conn::egress::storage::Storage;
 use o3::base::num::Epoch;
 use std::mem::ManuallyDrop;
 
 use crate::network::{
-    conn::{
-        Rearm,
-        egress::{self, reserve::demand},
-        slot::types,
-    },
+    conn::{Rearm, egress::reserve::demand, slot::types},
     wire,
 };
 use dope_core::driver::{
-    receive::credit::{Take, Wake},
+    receive::credit::Take,
     retained::flight,
     route::{self, Identity, lease},
     schedule::ready,
@@ -22,7 +19,10 @@ use crate::network::conn::pool::recv::{
     input,
     storage::{queue::Ops as _, tail},
 };
-use crate::network::wire::receive::{Reserve, reserve::Kind as _};
+use crate::network::wire::receive::{
+    Policy,
+    reserve::{self, Kind as _},
+};
 
 pub mod change;
 mod key;
@@ -38,8 +38,14 @@ pub use physical::Physical;
 type Resident<'w, 'd, ID, W, S, M, C = ()> = tail::Table<
     ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
     ID,
-    input::Tail<'w, 'd, W, M>,
-    recv::State<'d, input::Ingress<W, M>, C>,
+    <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
+    recv::State<
+        'd,
+        <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
+            <M as input::Mode<W>>::Storage,
+        >,
+        C,
+    >,
 >;
 
 type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C = ()> = (
@@ -64,7 +70,7 @@ pub(crate) struct Connections<
     pub(crate) keys: lease::Owner<'d, ID, Keyspace<'d, ID>>,
     pub(crate) flights: flight::raw::Slots<'d, ID>,
     pub(crate) slab: Resident<'w, 'd, ID, W, S, M, C>,
-    pub(crate) egress: egress::Storage<'d, ID, B, K, IOV, D, O>,
+    pub(crate) egress: Storage<'d, ID, B, K, IOV, D, O>,
     pub(crate) runtime: W::Runtime<'w, 'd, ID>,
     pub(crate) pending: pending::Queue<'d, ID>,
 }
@@ -80,7 +86,7 @@ where
     D: demand::Mode,
 {
     fn drop(&mut self) {
-        self.keys.advance_to(self.slab.next_generation());
+        self.keys.advance_to(self.slab.next_epoch());
     }
 }
 
@@ -95,8 +101,7 @@ where
     D: demand::Mode,
 {
     pub(crate) fn is_send_idle(&self) -> bool {
-        self.pending.is_empty()
-            && !(self.pending.has_waiting() && W::has_send_capacity(&self.runtime))
+        self.pending.is_empty() && !(self.pending.has_waiting() && W::has_capacity(&self.runtime))
     }
 
     pub(crate) fn resume_recv(
@@ -112,7 +117,7 @@ where
         } = self;
         let (mut entry, mut recv) = slab.try_entry(key)?;
         let slot = &mut **entry.get_mut();
-        if !slot.is_recv_done() && slot.engine.recv.exhaustion().try_resume().is_started() {
+        if !slot.is_recv_done() && slot.engine.recv.arm.returned().is_needed() {
             recv.rearm.queue();
         }
         if let Take::Ready(wake) = recv.storage.take_credit() {
@@ -127,9 +132,7 @@ where
             {
                 recv.rearm.queue();
             }
-            if matches!(wake, Wake::Returned) {
-                Reserve::<W>::release_recv::<ID>(&mut *runtime);
-            }
+            <<W as wire::Spec>::Receive as Policy<W>>::Reserve::returned::<ID>(wake, &mut *runtime);
             if closing {
                 pending.bound(key).wake();
             }

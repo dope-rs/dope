@@ -1,12 +1,12 @@
 use crate::conn::output::control;
 use crate::conn::output::delivery;
-use crate::conn::stream::{State, state::streams};
+use crate::conn::stream::state::{State, streams};
 use crate::stream;
 use crate::wire::stream::Direction;
 
 pub(in crate::conn) fn drain<'d, B: stream::Recv>(
     state: &mut State<'d, B>,
-    ctrl: &mut control::Pending,
+    ctrl: &mut control::State,
     left: usize,
 ) -> Result<(), control::Admission> {
     let mut left = left.min(ctrl.storage.available().get());
@@ -33,7 +33,7 @@ pub(in crate::conn) fn drain<'d, B: stream::Recv>(
             owner,
             delivery::Control::MaxStreams(dir, *dir.bind(&state.peer_initiated.max)),
         )?;
-        state.receive.map.clear_stream(dir);
+        state.receive.map.meta.clear_stream(dir);
         left -= 1;
     }
 
@@ -41,7 +41,7 @@ pub(in crate::conn) fn drain<'d, B: stream::Recv>(
         return Ok(());
     }
     let allowed = state.local_initiated.all_allowed();
-    let mut work = state.receive.map.work().min(left);
+    let mut work = state.receive.map.core.work().min(left);
     while left != 0 && work != 0 {
         work -= 1;
         let local = state.local();

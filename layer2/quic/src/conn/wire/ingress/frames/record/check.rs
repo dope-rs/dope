@@ -1,6 +1,6 @@
-use super::{FrameRecord, Kind};
+use crate::conn::wire::ingress::frames::record::{FrameRecord, Kind};
 use crate::{conn, stream};
-use conn::stream::{Access, State};
+use conn::stream::state::{Access, State};
 use conn::wire::ingress::frames;
 
 pub(super) fn validate<'d, B: stream::Recv>(

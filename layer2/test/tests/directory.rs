@@ -78,10 +78,7 @@ fn cleans_failed_scope() {
         fs::read(root.path().join("missing"))?;
         Ok(())
     })();
-    assert_eq!(
-        result.expect_err("missing input").kind(),
-        io::ErrorKind::NotFound
-    );
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
     assert_eq!(calls.get(), 1);
     assert!(!path.try_exists().expect("scope cleanup"));
 

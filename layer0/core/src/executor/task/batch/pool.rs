@@ -2,7 +2,7 @@ use std::task::Poll;
 
 use crate::{
     driver::schedule::ready::task::{pool, topology},
-    executor::task as abi,
+    executor::task::Fiber,
     executor::task::context::{PollCall, wake},
     executor::task::{batch, storage::slots::Index},
 };
@@ -23,14 +23,14 @@ impl<'d, const N: usize> Pool<'d, N> {
     }
 
     /// Reserves one reusable fixed-capacity batch pool in the current driver.
-    pub fn acquire() -> impl abi::Fiber<'d, Output = Result<Self, batch::Error>> {
+    pub fn acquire() -> impl Fiber<'d, Output = Result<Self, batch::Error>> {
         Acquire::<N>
     }
 }
 
 struct Acquire<const N: usize>;
 
-impl<'d, const N: usize> abi::Fiber<'d> for Acquire<N> {
+impl<'d, const N: usize> Fiber<'d> for Acquire<N> {
     type Output = Result<Pool<'d, N>, batch::Error>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {

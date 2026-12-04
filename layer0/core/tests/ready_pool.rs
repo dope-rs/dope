@@ -1,59 +1,65 @@
+use dope_core::driver::settings;
+use dope_core::executor::Build as _;
 pub mod common;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use o3::base::num::Epoch;
 use dope_core::driver::{
     route::{KeyTag, indices::SlotIndex},
     schedule,
-    schedule::ready::{wake, wake::store},
+    schedule::ready::{Readiness, wake, wake::store},
 };
 use dope_test::{alloc::Tracker, reclaim::Events};
-
-use crate::common::rt::{Runtime, finish};
+use o3::base::num::Epoch;
 
 #[test]
 fn reuses_ready_pool() {
-    Runtime::throughput().run(|scope| {
-        let (_, ctx, mut control) = scope.split();
-        let driver = ctx.driver_ref();
-        let target = driver
-            .targets::<KeyTag<0>>()
-            .bind(SlotIndex::ZERO, Epoch::INITIAL)
-            .dispatch();
+    let mut reports = Events(Vec::new());
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver().driver_ref();
+            let target = driver
+                .targets::<KeyTag<0>>()
+                .bind(SlotIndex::ZERO, Epoch::INITIAL)
+                .dispatch();
 
-        let ((), usage) = Tracker::usage(|| {
-            for cycle in 0..4 {
-                {
-                    let turn = control.begin();
+            let ((), usage) = Tracker::usage(|| {
+                for cycle in 0..4 {
                     for step in 0..schedule::LIMIT {
                         let slot = (driver.ready().make_slot(target))
                             .expect("recycled dynamic ready slot");
                         slot.activate();
-                        let mut rounds = turn.ready();
                         let index = cycle * schedule::LIMIT + step;
                         assert!(
-                            rounds
-                                .drain(|token| assert!(target.matches(token)))
-                                .is_some(),
+                            matches!(slot.take(), Readiness::Ready),
                             "ready slot was not drained at iteration {index}",
                         );
                     }
                 }
-            }
-        });
-        assert_eq!(usage, (0, 0));
-    });
+            });
+            assert_eq!(usage, (0, 0));
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
 fn wakes_after_vacancy() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |turn, ctx| {
-            let driver = ctx.driver_ref();
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL)
@@ -68,30 +74,24 @@ fn wakes_after_vacancy() {
                 wakes.wake_once(&entry);
             });
             assert_eq!(usage, (0, 0));
-            let mut rounds = turn.ready();
-            assert!(
-                rounds
-                    .drain(|token| assert!(target.matches(token)))
-                    .is_some()
-            );
+            assert!(matches!(ready.take(), Readiness::Ready));
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
 fn ignores_retired_wake() {
     let mut reports = Events(Vec::new());
 
-    Runtime::throughput().with_turn(
-        |turn, ctx| {
-            let driver = ctx.driver_ref();
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL)
@@ -105,26 +105,13 @@ fn ignores_retired_wake() {
                 (driver.ready().make_slot(target)).expect("released ready slot must be reusable");
             let ((), usage) = Tracker::usage(|| {
                 stale.wake(driver);
-                assert!(
-                    turn.ready()
-                        .drain(|token| assert!(!target.matches(token), "retired slot woke"))
-                        .is_none()
-                );
+                assert!(matches!(next.take(), Readiness::Idle));
                 next.target().key().wake(driver);
-                assert!(
-                    turn.ready()
-                        .drain(|token| assert!(target.matches(token)))
-                        .is_some()
-                );
+                assert!(matches!(next.take(), Readiness::Ready));
             });
             assert_eq!(usage, (0, 0));
         },
-        &mut reports,
-        finish,
+        |native| native.expect("native retirement"),
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }

@@ -71,14 +71,8 @@ pub(in crate::io::fd) struct Lifecycle<'a> {
 }
 
 pub(super) struct Queue {
-    state: cell::Cell<QueueState>,
-}
-
-#[derive(Clone, Copy)]
-struct QueueState {
-    heads: [Option<indices::SlotIndex>; 2],
-    active: Side,
-    draining: Option<Side>,
+    heads: [cell::Cell<Option<indices::SlotIndex>>; 2],
+    active: cell::Cell<Side>,
 }
 
 #[derive(Clone, Copy)]
@@ -317,56 +311,36 @@ impl Inflight {
 impl Queue {
     const fn new() -> Self {
         Self {
-            state: cell::Cell::new(QueueState {
-                heads: [None, None],
-                active: Side::Zero,
-                draining: None,
-            }),
+            heads: [const { cell::Cell::new(None) }; 2],
+            active: cell::Cell::new(Side::Zero),
         }
     }
 
     fn push(&self, index: indices::SlotIndex, link: &cell::Cell<u64>) {
-        let mut state = self.state.get();
-        let side = state.active;
-        let head = state.heads[side.index()];
-        link.set(u64::from(head.map_or(EMPTY_LINK, indices::SlotIndex::raw)));
-        state.heads[side.index()] = Some(index);
-        self.state.set(state);
+        let head = &self.heads[self.active.get() as usize];
+        link.set(u64::from(
+            head.get().map_or(EMPTY_LINK, indices::SlotIndex::raw),
+        ));
+        head.set(Some(index));
     }
 
     fn front(&self) -> Option<(indices::SlotIndex, Side)> {
-        let mut state = self.state.get();
-        let side = state.draining.unwrap_or(state.active);
-        let head = state.heads[side.index()]?;
-        if state.draining.is_none() {
-            state.active = side.other();
-            state.draining = Some(side);
-            self.state.set(state);
+        let active = self.active.get();
+        let draining = active.other();
+        if let Some(head) = self.heads[draining as usize].get() {
+            return Some((head, draining));
         }
-        Some((head, side))
+        let head = self.heads[active as usize].get()?;
+        self.active.set(draining);
+        Some((head, active))
     }
 
     pub(super) fn commit(&self, side: Side, next: u32) {
-        let mut state = self.state.get();
-        let head = if next == EMPTY_LINK {
-            state.draining = None;
-            None
-        } else {
-            Some(indices::SlotIndex::from_field(u64::from(next)))
-        };
-        state.heads[side.index()] = head;
-        self.state.set(state);
+        self.heads[side as usize].set(indices::SlotIndex::from_raw(u64::from(next)));
     }
 }
 
 impl Side {
-    const fn index(self) -> usize {
-        match self {
-            Self::Zero => 0,
-            Self::One => 1,
-        }
-    }
-
     const fn other(self) -> Self {
         match self {
             Self::Zero => Self::One,

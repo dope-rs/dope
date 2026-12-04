@@ -1,67 +1,85 @@
 use dope::core::driver::schedule;
-use dope_fiber::reply::{LaneIndex, Work, layout, recv};
+use dope::core::driver::settings::Config;
+use dope::core::executor::Build as _;
+use dope_fiber::reply;
+use dope_fiber::reply::{Work, layout, recv};
+use dope_test::reclaim::Events;
+use o3::mem::slot;
+use std::mem::MaybeUninit;
 
 use std::task::Poll;
 
 pub mod common;
 use common::{
-    runtime::{self, profile},
+    runtime::profile,
     storage::replies::{
         builds::{SCALAR, Scalar},
-        support::{Cause, Counted, Drops, Error as ReplyError, capacity, limit},
+        support::{Cause, Counted, Drops, Error, capacity, limit},
     },
 };
 
 #[test]
 fn retire_lanes_fairly() {
+    let mut reports = Events::default();
     let drops = Drops::new();
     let failures = Drops::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        profile::Tasks,
-    >())
-    .with_scope(
-        |scope| {
+    ().run(
+        Config::for_profile::<profile::Tasks>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, scope| {
             let (_, context, control) = scope.split();
             let driver = context.context();
             let layout = layout::Layout::new(capacity(2, 2, 10, 10, 10), limit(8, 8, 8))
                 .expect("reply layout");
             {
                 let arena =
-                    dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
+                    reply::raw::Storage::<_, _>::try_new(layout, driver.region_token().proof())
                         .expect("reply storage")
                         .try_arena::<Counted<'_>, ()>()
                         .expect("reply arena");
-                let lane = arena.try_lane(LaneIndex::ZERO).expect("batch lane");
-                let other = arena.try_lane(LaneIndex::new::<1>()).expect("other lane");
-                let source = lane
-                    .register(driver.region_token(), [recv::Accepted::Complete], ())
-                    .expect("reply registration");
+                let lane = arena
+                    .try_lane(reply::raw::LaneIndex::ZERO)
+                    .expect("batch lane");
+                let other = arena
+                    .try_lane(reply::raw::LaneIndex::new::<1>())
+                    .expect("other lane");
+                let source = reply::raw::Receiver::try_new(
+                    lane,
+                    driver.region_token(),
+                    [recv::Accepted::Complete],
+                    (),
+                )
+                .expect("reply registration");
                 for _ in 0..8 {
                     assert!(
-                        lane.select(driver.region_token())
+                        reply::raw::Push::new(lane, driver.region_token())
                             .try_push(Counted::mixed(&drops))
                             .is_ok()
                     );
                 }
-                lane.complete(driver.region_token());
+                reply::raw::Push::new(lane, driver.region_token()).complete();
                 let Poll::Ready(Ok(batch)) =
                     (unsafe { source.poll_all(driver.region_token(), None) })
                 else {
                     panic!("completed batch")
                 };
                 drop(source);
-                let pending = other
-                    .register(driver.region_token(), [recv::Accepted::Payload], ())
-                    .expect("reply registration");
+                let pending = reply::raw::Receiver::try_new(
+                    other,
+                    driver.region_token(),
+                    [recv::Accepted::Payload],
+                    (),
+                )
+                .expect("reply registration");
                 assert!(
-                    other
-                        .select(driver.region_token())
+                    reply::raw::Push::new(other, driver.region_token())
                         .try_push(Counted::data(&drops))
                         .is_ok()
                 );
                 assert!(
-                    other
-                        .select(driver.region_token())
+                    reply::raw::Push::new(other, driver.region_token())
                         .try_fail(Counted::from(&Cause::new(7, &failures)))
                         .is_ok()
                 );
@@ -75,7 +93,7 @@ fn retire_lanes_fairly() {
                         let work = turn.turn().app();
                         let _share = work.share::<{ schedule::LIMIT }>();
                         if let Some(lane) = arena.maintain(work, driver.region_token())
-                            && lane.index() == LaneIndex::new::<1>()
+                            && lane.index() == reply::raw::LaneIndex::new::<1>()
                         {
                             assert_eq!(failures.count(), 1);
                             assert!(drops.count() < 9);
@@ -88,19 +106,21 @@ fn retire_lanes_fairly() {
                 assert_eq!(arena.inflight().get(), 0);
             };
         },
-        &mut (),
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
+    reports.assert_empty();
 }
 
 #[test]
 fn retained_order_release() {
+    let mut reports = Events::default();
     let drops = Drops::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        profile::Tasks,
-    >())
-    .with_scope(
-        |scope| {
+    ().run(
+        Config::for_profile::<profile::Tasks>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, scope| {
             {
                 let (_, context, control) = scope.split();
                 let driver = context.context();
@@ -110,19 +130,25 @@ fn retained_order_release() {
                     [(false, false), (true, false), (false, true), (true, true)]
                 {
                     {
-                        let arena = dope_fiber::reply::Storage::<_>::try_new(
+                        let arena = reply::raw::Storage::<_, _>::try_new(
                             layout,
                             driver.region_token().proof(),
                         )
                         .expect("reply storage")
                         .try_arena::<Counted<'_>, ()>()
                         .expect("reply arena");
-                        let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
-                        let source = lane
-                            .register(driver.region_token(), [recv::Accepted::Payload], ())
-                            .expect("reply registration");
+                        let lane = arena
+                            .try_lane(reply::raw::LaneIndex::ZERO)
+                            .expect("reply lane");
+                        let source = reply::raw::Receiver::try_new(
+                            lane,
+                            driver.region_token(),
+                            [recv::Accepted::Payload],
+                            (),
+                        )
+                        .expect("reply registration");
                         assert!(
-                            lane.select(driver.region_token())
+                            reply::raw::Push::new(lane, driver.region_token())
                                 .try_push(Scalar {
                                     bytes: SCALAR,
                                     drops: &drops
@@ -130,7 +156,7 @@ fn retained_order_release() {
                                 .is_ok()
                         );
                         let Poll::Ready(Ok(Some(value))) =
-                            source.poll_stream::<ReplyError>(driver.region_token(), None)
+                            source.poll_stream::<Error>(driver.region_token(), None)
                         else {
                             panic!("available row")
                         };
@@ -163,7 +189,12 @@ fn retained_order_release() {
                                 assert_eq!(progress.depth().get(), 0);
                             }
                         } else {
-                            assert_eq!(lane.complete(driver.region_token()).get(), 0);
+                            assert_eq!(
+                                reply::raw::Push::new(lane, driver.region_token())
+                                    .complete()
+                                    .get(),
+                                0
+                            );
                         }
                         drop(row.take());
                         for _ in 0..3 {
@@ -186,28 +217,34 @@ fn retained_order_release() {
                     };
                 }
                 {
-                    let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(
+                    let arena = reply::raw::Storage::<Counted<'_>, _>::try_new(
                         layout,
                         driver.region_token().proof(),
                     )
                     .expect("reply storage")
                     .try_arena::<Counted<'_>, ()>()
                     .expect("reply arena");
-                    let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
-                    let source = lane
-                        .register(driver.region_token(), [recv::Accepted::Payload], ())
-                        .expect("reply");
+                    let lane = arena
+                        .try_lane(reply::raw::LaneIndex::ZERO)
+                        .expect("reply lane");
+                    let source = reply::raw::Receiver::try_new(
+                        lane,
+                        driver.region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    )
+                    .expect("reply");
                     assert!(
-                        lane.select(driver.region_token())
+                        reply::raw::Push::new(lane, driver.region_token())
                             .try_push(Counted::from(&Cause::new(7, &drops)))
                             .is_ok()
                     );
-                    lane.complete(driver.region_token());
-                    let mut row_place = std::mem::MaybeUninit::uninit();
-                    let Poll::Ready(Ok(Some(row))) = source.poll_retained::<ReplyError>(
+                    reply::raw::Push::new(lane, driver.region_token()).complete();
+                    let mut place = MaybeUninit::uninit();
+                    let Poll::Ready(Ok(Some(row))) = source.poll_held::<Error>(
                         driver.region_token(),
                         None,
-                        o3::mem::slot::raw::Vacant::new(&mut row_place),
+                        slot::raw::Vacant::new(&mut place),
                     ) else {
                         panic!("zero footprint row")
                     };
@@ -233,7 +270,7 @@ fn retained_order_release() {
                 }
             };
         },
-        &mut (),
-        runtime::check_scope,
+        |native| native.expect("native lifecycle"),
     );
+    reports.assert_empty();
 }

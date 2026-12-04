@@ -8,7 +8,7 @@ use o3::base::marker::ThreadBound;
 use subtle::ConstantTimeEq as _;
 use zeroize::{Zeroize as _, Zeroizing};
 
-use super::secrets::{self, Context};
+use crate::security::secrets::{self, Context};
 
 const BODY_LEN: usize = 15;
 const WIRE_LEN: usize = BODY_LEN + secrets::TOKEN_TAG_LEN;
@@ -53,8 +53,8 @@ impl Ticket {
         u32::from_be_bytes([self.0[11], self.0[12], self.0[13], self.0[14]])
     }
 
-    fn source(&self, canonical: net::IpAddr) -> Result<net::SocketAddr, Reject> {
-        let address = canonical.to_canonical();
+    fn source(&self, peer: net::IpAddr) -> Result<net::SocketAddr, Reject> {
+        let address = peer.to_canonical();
         let addr = match (self.0[0] == IPV4, address) {
             (true, net::IpAddr::V4(ip)) => {
                 net::SocketAddr::V4(net::SocketAddrV4::new(ip, self.port()))
@@ -147,12 +147,8 @@ impl Key {
         ticket
     }
 
-    pub fn verify(
-        &self,
-        ticket: &Ticket,
-        canonical: net::IpAddr,
-    ) -> Result<net::SocketAddr, Reject> {
-        let original = ticket.source(canonical)?;
+    pub fn verify(&self, ticket: &Ticket, peer: net::IpAddr) -> Result<net::SocketAddr, Reject> {
+        let original = ticket.source(peer)?;
         let expected = self.tag(ticket, original);
         if !bool::from(ticket.0[BODY_LEN..].ct_eq(&expected)) {
             return Err(Reject::Authentication);

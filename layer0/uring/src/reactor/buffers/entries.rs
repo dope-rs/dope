@@ -26,7 +26,7 @@ struct Entry {
 
 #[derive(Debug)]
 pub struct Producer<L: memory::raw::Receive> {
-    entries: mappings::Mapping<Entry>,
+    entries: mappings::Buffer<Entry>,
     base: *const u8,
     layout: L,
     mask: num::NonZero<u16>,
@@ -45,7 +45,7 @@ impl<L: memory::raw::Receive> provided::Producer for Producer<L> {
         let capacity = layout.capacity();
         let tail = layout.entries().get();
         let ring = tail.next_power_of_two();
-        let mut entries = mappings::Mapping::<Entry>::allocate(usize::from(ring))?;
+        let mut entries = mappings::Buffer::<Entry>::allocate(usize::from(ring))?;
         // SAFETY: the fresh zeroed mapping holds exactly ring valid entries.
         // Rounding up the logical count covers the prefix before registration.
         let (offered, spare) = unsafe {
@@ -125,7 +125,7 @@ impl<L: memory::raw::Receive> Producer<L> {
 }
 
 impl<L: memory::raw::Receive> Close for Producer<L> {
-    type State = mappings::Cleanup;
+    type State = <mappings::Region as Close>::State;
 
     fn try_close(self) -> Result<(), Self::State> {
         self.entries.try_close()

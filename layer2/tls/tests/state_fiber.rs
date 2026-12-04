@@ -1,11 +1,10 @@
 use dope::core::driver::route::KeyTag;
 use dope_tls::tls::Tls;
-use dope_tls::tls::roles::Server;
-type Wire = Tls<Server>;
+use rustls::ServerConnection;
+type Wire = Tls<ServerConnection>;
 use crate::common::fiber::Bound;
-use dope::core::driver::life::creation::Attempt;
 use dope::core::driver::settings::claim::Needs;
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::{Build as _, session::Session};
 use dope_test::harness::scenario::TIMEOUT;
 use std::iter;
 pub mod common;
@@ -16,11 +15,10 @@ use dope::core::{
     io::socket,
 };
 use dope::manifold::network::listener;
+use dope::manifold::network::wire::terminal;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::terminal;
-use dope::runtime::executor::Executor;
-use dope_fiber::BlockOn;
+use dope::runtime::random::HashState;
 use dope_fiber::net::server::{Config, Listener, Plan};
 use dope_test::harness::peer;
 use dope_test::reclaim::Reports;
@@ -55,19 +53,11 @@ fn records_share_cursors() {
         let config = Needs::from_tree(&plan)
             .and_then(|needs| needs.resolve::<Balanced>())
             .expect("listener configuration");
-        let mut attempt = Attempt::new();
-        let exec = Executor::new(&mut attempt, config.with_queues(state::QUEUES))
-            .map_err(|cause| format!("{:?}", cause.kind()))
-            .expect("create TLS executor");
-        let exec = exec.with_plan(storage::Value::new(plan));
-
-        exec.run(|exec| {
-            let mut reports =
-                Reports::<1>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-            let entered = exec.enter_with(move |mut scope| {
-                let hash = scope.hash_state(listener::Domain::DEFAULT);
-                let plan = scope.storage();
-                let store = plan.try_build(scope.driver().storage).expect("listener port must initialize");
+        let mut reports = Reports::<1>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        ().run(config.with_queues(state::QUEUES), storage::Value::new(plan), (), &mut reports, move |(), loan, core| {
+                let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
+                let plan = loan.pinned().get_ref();
+                let store = plan.try_build(core.driver().storage()).expect("listener port must initialize");
                 let config = Config {
                     direct_flights: MAX_CONNECTIONS.into(),
                     bind: addr,
@@ -82,24 +72,21 @@ fn records_share_cursors() {
                     },
                 };
                 let mut rejected = Vec::new();
-                let result = Listener::<KeyTag<0>, Tcp, Wire, _>::adopt(
+                let watch = listener::Watch::new();
+                let pool = Listener::<KeyTag<0>, Tcp, Wire, _>::adopt(
                     &store,
                     config,
                     |cause| rejected.push(cause),
-                    hash,
-                    &mut scope,
-                    |scope| scope.driver(),
-                    |pool, scope| {
+                    hash, &watch, core.driver()).expect("TLS listener must be adopted");
+                    {
                         let accept = pool.handle();
                         peer::Peer::at(addr).with(move |socket| run_client(socket, pubkey), |client| {
-                        let mut finish = Completion::new();
-                        let data = scope
-                            .with_quiesce(&mut finish, App { pool }, TIMEOUT, |mut app| {
-                                let stream = app.block_on(dope_fiber::fiber!('_ => async move {
+                        let data = Session::run_for(core, App { pool }, TIMEOUT, |app| {
+                                let stream = app.drive(dope_fiber::fiber!('_ => async move {
                                     accept.accept().await
                                 }))?;
                                 let stream = stream.ok().expect("accept TLS connection");
-                                app.block_on(dope_fiber::fiber!('_ => async move {
+                                app.drive(dope_fiber::fiber!('_ => async move {
                                     let mut stream = stream;
                                     let want = FIRST.len() + SECOND.len() + TAIL_RECORDS;
                                     let mut data = Vec::with_capacity(want);
@@ -130,16 +117,15 @@ fn records_share_cursors() {
                         let reply = (client.finish()).expect("finish TLS client");
                         assert_eq!(reply, b"!");
                         }).expect("spawn TLS client");
-                    },
-                );
-                assert!(result.is_ok(), "TLS listener must be adopted");
+                    }
                 assert!(rejected.is_empty(), "TLS open failed");
-            }, |report| reports.push(report));
-            assert!(
-                reports.events().expect("reclamation observations").is_empty(),
-                "unexpected reclaimed completions: {reports:?}"
-            );
-            assert!(entered.is_ok(), "listener port storage");
-        });
+            }, |native| native.expect("listener port storage"));
+        assert!(
+            reports
+                .events()
+                .expect("reclamation observations")
+                .is_empty(),
+            "unexpected reclaimed completions: {reports:?}"
+        );
     }
 }

@@ -1,6 +1,8 @@
+use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
+use dope_quic::runtime::mux::{Disposition, handler::Change};
 pub mod domains;
+pub mod failure;
 pub mod sender;
-pub mod socket;
 pub mod timing;
 pub mod traces;
 use dope::core::io::datagram::payload::Len;
@@ -13,10 +15,10 @@ use std::cell::Cell;
 use std::marker::PhantomPinned;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
-use std::rc::Rc;
+use std::ptr;
 use std::time::Duration;
 
-use crate::common::retry::traces::{CausalConfig, CauseBackoff, Immediate};
+use crate::common::{peer, retry::traces::Immediate, runtime::Error, suite::peers::tls};
 use dope::core::driver::schedule::clock;
 use dope::core::driver::settings;
 use dope::runtime::shutdown;
@@ -25,22 +27,23 @@ use dope_quic::client::AttemptId;
 use dope_quic::client::AttemptScope;
 use dope_quic::client::Dialer;
 use dope_quic::client::SlotId;
-use dope_quic::client::auth;
 use dope_quic::client::protocol;
 use dope_quic::conn::{
     id,
-    life::{options, status},
+    life::{options, tls::clients},
     scope,
     stream::Event,
     wire::ingress::events,
 };
-use dope_quic::errors::{self, Connect, detail};
-use dope_quic::proto::cid;
+use dope_quic::errors::{self, Connect};
+use dope_quic::proto::{cid, param};
 use dope_quic::runtime::mux::handler::{self, writable::Off};
-use dope_quic::runtime::{endpoint::Endpoint, routing};
+use dope_quic::runtime::{
+    endpoint::{Endpoint, client::Plan, server},
+    receive, routing,
+};
 use dope_quic::stream::release;
 use dope_quic::wire::stream::Id;
-use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::hold::evidence;
 
 pub const ENDPOINT: Config = Config {
@@ -56,38 +59,50 @@ pub const SERVER_ROUTE: u8 = 0;
 pub const CLIENT_ROUTE: u8 = 1;
 pub const BIND: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
-pub struct Finish {
-    pub stop: Option<shutdown::Trigger>,
-    pub done: Rc<Cell<Vec<Result<(), Fire>>>>,
+pub(crate) fn endpoints<'g>() -> Result<
+    (
+        server::Plan<'g, SERVER_ROUTE, receive::Copied>,
+        Plan<CLIENT_ROUTE>,
+        clients::Authority,
+        options::Options,
+    ),
+    Error,
+> {
+    let (identity, pin) = peer::raw(0x39).map_err(Error::Identity)?;
+    let params = param::Set::builder()
+        .idle_ms(30_000)
+        .datagram(Some(65_535))
+        .try_build()
+        .map_err(Error::Parameters)?;
+    let source = identity.server().map_err(Error::Tls)?;
+    let auth = tls::client(pin).map_err(Error::Tls)?;
+    let serve =
+        server::Plan::from_params(BIND, source, params.clone(), ENDPOINT).map_err(Error::Plan)?;
+    let dial = Plan::new(BIND, ENDPOINT).map_err(Error::Config)?;
+    let options = options::Options::try_from(params).map_err(Error::Options)?;
+    Ok((serve, dial, auth, options))
 }
 
-#[derive(Debug)]
-pub enum Fire {
-    Missing,
-    Trigger(shutdown::FireError),
+#[derive(Default)]
+pub struct Observed {
+    pub connects: Cell<u32>,
+    pub stops: Cell<u32>,
+    pub failure: Cell<Option<shutdown::FireError>>,
+    pub address: Cell<*const ()>,
+    pub stream: Cell<Option<Id>>,
+    pub packet: Cell<Option<errors::Receive>>,
+    pub cert: Cell<Option<rustls::Error>>,
 }
 
-impl Finish {
-    pub fn fire(&mut self) {
-        self.done.push(
-            self.stop
-                .take()
-                .ok_or(Fire::Missing)
-                .and_then(|stop| stop.fire().map_err(Fire::Trigger)),
-        );
-    }
-}
-
-pub struct Close<const READY: bool = true>(pub Rc<Errors>);
+pub struct Close<'a, const READY: bool = true>(pub &'a Observed);
 
 impl<'d, const READY: bool> handler::Handler<'d, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>
-    for Close<READY>
+    for Close<'_, READY>
 {
     type Connection = ();
     type Writable = Off;
 
     const ESTABLISHED: bool = READY;
-    const DATAGRAMS: bool = !READY;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
@@ -97,16 +112,22 @@ impl<'d, const READY: bool> handler::Handler<'d, SERVER_ROUTE, Vec<u8>, id::Driv
         Ok(())
     }
 
-    fn established<'scope>(
+    fn transition<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut (),
         mut conn: scope::Access<'scope, 'd, SERVER_ROUTE, Vec<u8>>,
         _: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
-        _: clock::Moment<'d>,
-    ) {
-        if READY {
-            conn.close(Code::ZERO, Vec::new());
+        change: Change<clock::Moment<'d>>,
+    ) -> Disposition {
+        match change {
+            Change::Established(_) => {
+                if READY {
+                    conn.close(Code::ZERO, Vec::new());
+                }
+            }
+            _ => {}
         }
+        Disposition::Accept
     }
 
     fn datagram<'scope>(
@@ -123,71 +144,60 @@ impl<'d, const READY: bool> handler::Handler<'d, SERVER_ROUTE, Vec<u8>, id::Driv
         }
     }
 
-    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
-        self.0.packets.push((from, error, len));
+    fn observer(
+        self: Pin<&mut Self>,
+        interest: handler::Interest,
+    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, SERVER_ROUTE>>> {
+        matches!(interest, handler::Interest::Transport).then_some(self)
+    }
+}
+
+impl<'event, 'd, const READY: bool> Observe<SocketEvent<'event, id::Driver<'d>, SERVER_ROUTE>>
+    for Pin<&mut Close<'_, READY>>
+{
+    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, SERVER_ROUTE>) {
+        match event {
+            SocketEvent::Packet(_, error, _) => {
+                self.0.packet.set(Some(error));
+            }
+            _ => {}
+        }
     }
 }
 
 impl<'d, const READY: bool> release::Sink<id::Handle<id::Driver<'d>, SERVER_ROUTE>>
-    for Pin<&mut Close<READY>>
+    for Pin<&mut Close<'_, READY>>
 {
     type Mode = evidence::Off;
 }
 
-impl<'peer, 'd, const READY: bool>
-    events::Sink<id::Handle<id::Driver<'d>, SERVER_ROUTE>, &'peer SocketAddr>
-    for Pin<&mut Close<READY>>
-{
-    const DIAGNOSTICS: bool = true;
-
-    fn certificate(
-        &mut self,
-        handle: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
-        from: &'peer SocketAddr,
-        failure: &rustls::Error,
-    ) {
-        self.0.certificate(handle, *from, failure);
+impl<I, P, const READY: bool> events::Certificate<I, P> for Pin<&mut Close<'_, READY>> {
+    fn certificate(&mut self, _: I, _: P, failure: &rustls::Error) {
+        self.0.cert.set(Some(failure.clone()));
     }
-
-    fn diagnostic(&mut self, from: &'peer SocketAddr, len: usize, detail: &detail::Diagnostic) {
-        self.0.detail.set(Some((*from, len, detail.clone())));
-    }
-}
-
-#[derive(Default)]
-pub struct Attempts {
-    pub connects: Rc<Cell<usize>>,
-    pub connected: bool,
-    pub previous: Cell<Option<AttemptId>>,
-    pub current: Cell<Option<AttemptId>>,
-    pub closing: Cell<Option<AttemptId>>,
-    pub exact_checked: Rc<Cell<bool>>,
 }
 
 #[pin_project::pin_project]
-pub struct Events {
-    pub attempts: Attempts,
-    pub finish: Finish,
-    pub timed_out: Rc<Cell<bool>>,
-    pub address: Rc<Cell<*const Events>>,
-    pub streams: Rc<Cell<Option<(AttemptId, Id, usize)>>>,
-    pub errors: Rc<Errors>,
+pub struct Events<'a> {
+    observed: &'a Observed,
+    stop: Cell<Option<shutdown::Trigger>>,
+    pub current: Option<AttemptId>,
+    pub previous: Option<AttemptId>,
+    pub connected: bool,
+    closing: Option<AttemptId>,
     #[pin]
-    pub pinned: PhantomPinned,
+    pinned: PhantomPinned,
 }
 
-impl Events {
-    pub fn new(stop: shutdown::Trigger) -> Self {
+impl<'a> Events<'a> {
+    pub fn new(observed: &'a Observed, stop: shutdown::Trigger) -> Self {
         Self {
-            attempts: Attempts::default(),
-            finish: Finish {
-                stop: Some(stop),
-                done: Rc::default(),
-            },
-            timed_out: Rc::default(),
-            address: Rc::default(),
-            streams: Rc::default(),
-            errors: Rc::default(),
+            observed,
+            stop: Cell::new(Some(stop)),
+            current: None,
+            previous: None,
+            connected: false,
+            closing: None,
             pinned: PhantomPinned,
         }
     }
@@ -200,161 +210,113 @@ impl Events {
         Needs::from_tree(&res)?.apply_to(baseline)
     }
 
-    pub fn observe(self: Pin<&Self>) {
-        let address = self.get_ref() as *const Self;
-        let prior = self.address.get();
-        if prior.is_null() {
-            self.address.set(address);
-        } else if prior != address {
-            self.errors
-                .violations
-                .push(Violation::Moved(prior, address));
+    pub fn observe(&self) {
+        let address = ptr::from_ref(self).cast::<()>();
+        let previous = self.observed.address.replace(address);
+        assert!(previous.is_null() || previous == address);
+    }
+
+    pub fn stop(&self) {
+        self.observe();
+        self.observed.stops.set(self.observed.stops.get() + 1);
+        if let Some(stop) = self.stop.take() {
+            self.observed.failure.set(stop.fire().err());
         }
     }
 
-    pub fn stop_timeout(self: Pin<&mut Self>) {
-        self.as_ref().observe();
-        let events = self.project();
-        events.timed_out.set(true);
-        events.finish.fire();
-    }
-
-    fn slot(&self, callback: Call, slot: &client::SlotScope<'_>, expected: usize) {
-        if slot.id() != SlotId::from_index(0) || slot.generation() != expected as u32 {
-            self.errors.violations.push(Violation::Slot {
-                callback,
-                timed_out: self.timed_out.get(),
-                id: slot.id(),
-                generation: slot.generation(),
-                expected,
-            });
-        }
+    fn check_slot(&self, slot: &client::SlotScope<'_>) {
+        assert_eq!(slot.id(), SlotId::from_index(0));
+        assert_eq!(slot.generation(), self.observed.connects.get());
     }
 }
 
-impl<'d> protocol::Protocol<'d> for Events {
+impl<'d> protocol::Protocol<'d> for Events<'_> {
     type Writable = Off;
+    const CLOSING: bool = true;
     type Receive = Vec<u8>;
 
-    fn failed(self: Pin<&mut Self>, attempt: AttemptScope<'_, 'd>, error: Connect) {
+    fn failed(self: Pin<&mut Self>, _: AttemptScope<'_, 'd>, _: Connect) {
         self.as_ref().observe();
-        self.errors.connections.push(format!(
-            "connect attempt {} failed: {error:?}",
-            attempt.id().generation(),
-        ));
     }
 
-    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
         self.as_ref().observe();
-        self.errors.packets.push((from, error, len));
+        self.observed.packet.set(Some(error));
     }
 
-    fn diagnostic(self: Pin<&mut Self>, from: SocketAddr, detail: &detail::Diagnostic, len: usize) {
-        self.as_ref().observe();
-        self.errors.detail.set(Some((from, len, detail.clone())));
+    fn notice<const DOMAIN: u8>(
+        self: Pin<&mut Self>,
+        notice: protocol::Notice<'_, 'd, DOMAIN, Self::Receive>,
+    ) {
+        match notice {
+            protocol::Notice::Closing(slot, state) if self.connected => {
+                assert!(state.tls().certs().is_some());
+                assert_eq!(self.project().closing.replace(slot.attempt_id()), None);
+            }
+            protocol::Notice::Diagnostic { .. } => self.as_ref().observe(),
+            _ => {}
+        }
     }
 
     fn certificate<const DOMAIN: u8>(
         self: Pin<&mut Self>,
-        handle: id::Handle<id::Driver<'d>, DOMAIN>,
-        from: SocketAddr,
+        _: id::Handle<id::Driver<'d>, DOMAIN>,
+        _: SocketAddr,
         failure: &rustls::Error,
     ) {
         self.as_ref().observe();
-        self.errors.certificate(handle, from, failure);
+        self.observed.cert.set(Some(failure.clone()));
     }
 
     fn connect<'scope>(mut self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
         self.as_ref().observe();
-        let connects = self.attempts.connects.get() + 1;
-        self.slot(Call::Connect, &slot, connects);
-        if slot.attempt_id().generation() != slot.generation() {
-            self.errors.violations.push(Violation::Generation {
-                attempt: slot.attempt_id().generation(),
-                slot: slot.generation(),
-            });
-        }
+        let count = self.observed.connects.get() + 1;
+        self.observed.connects.set(count);
+        self.check_slot(&slot);
+        assert_eq!(slot.attempt_id().generation(), slot.generation());
         let this = self.as_mut().project();
-        this.attempts
-            .previous
-            .set(this.attempts.current.replace(Some(slot.attempt_id())));
-        this.attempts.connects.set(connects);
-        this.attempts.connected = true;
-        if connects == 3 {
-            this.finish.fire();
+        *this.previous = this.current.replace(slot.attempt_id());
+        *this.connected = true;
+        if count == 3 {
+            self.stop();
         }
     }
 
     fn datagram<'scope>(
         self: Pin<&'scope mut Self>,
         slot: client::SlotScope<'scope>,
-        data: Self::Receive,
+        data: Vec<u8>,
     ) {
         self.as_ref().observe();
-        self.slot(Call::Datagram, &slot, self.attempts.connects.get());
-        if data.as_slice() != [0x42] {
-            self.errors.violations.push(Violation::Datagram(data));
-        }
+        self.check_slot(&slot);
+        assert_eq!(data, [0x42]);
     }
 
     fn stream<'scope>(
         self: Pin<&'scope mut Self>,
-        slot: client::SlotScope<'scope>,
+        _: client::SlotScope<'scope>,
         id: Id,
-        data: Option<Self::Receive>,
+        _: Option<Vec<u8>>,
         _: bool,
     ) {
         self.as_ref().observe();
-        self.streams.set(Some((
-            slot.attempt_id(),
-            id,
-            data.map_or(0, |data| data.len()),
-        )));
+        self.observed.stream.set(Some(id));
     }
 
-    fn close<'scope>(mut self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
+    fn close<'scope>(self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
         self.as_ref().observe();
-        self.slot(Call::Close, &slot, self.attempts.connects.get());
-        assert_eq!(self.attempts.closing.take(), Some(slot.attempt_id()));
-        self.as_mut().project().attempts.connected = false;
+        self.check_slot(&slot);
+        let this = self.project();
+        assert_eq!(this.closing.take(), Some(slot.attempt_id()));
+        *this.connected = false;
     }
 
-    fn closing<'scope, const DOMAIN: u8>(
-        self: Pin<&'scope mut Self>,
-        slot: client::SlotScope<'scope>,
-        state: status::View<'scope, 'd, DOMAIN, Vec<u8>>,
-    ) {
-        if self.attempts.connected {
-            assert!(state.peer_certificates().is_some());
-            assert_eq!(self.attempts.closing.replace(Some(slot.attempt_id())), None);
-        }
-    }
-
-    fn stream_event<'scope>(
-        self: Pin<&'scope mut Self>,
-        slot: client::SlotScope<'scope>,
-        event: Event,
-    ) {
+    fn stream_event<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>, _: Event) {
         self.as_ref().observe();
-        let (kind, id, code) = match event {
-            Event::Reset {
-                id,
-                error_code: code,
-            } => ("reset", id, code),
-            Event::Stopped {
-                id,
-                error_code: code,
-            } => ("stopped", id, code),
-            Event::Writable | Event::Readable { .. } => return,
-        };
-        self.errors.connections.push(format!(
-            "unexpected {kind} for {:?}, stream {id:?}: {code:?}",
-            slot.attempt_id(),
-        ));
     }
 }
 
-impl<'d> client::raw::Control<'d> for Events {
+impl<'d> client::raw::Control<'d> for Events<'_> {
     type View<'step>
         = Pin<&'step mut Self>
     where
@@ -375,17 +337,17 @@ impl<'d> client::raw::Control<'d> for Events {
 pub struct Causal<'d, 'state> {
     #[pin]
     #[app]
-    pub server: Endpoint<'d, SERVER_ROUTE, Close>,
+    pub server: Endpoint<'d, SERVER_ROUTE, Close<'state>>,
     #[pin]
     #[app(control)]
     pub client: Dialer<
         'd,
         'd,
         CLIENT_ROUTE,
-        Events,
-        CauseBackoff<'state>,
-        auth::Owned,
-        CausalConfig<'state>,
+        Events<'state>,
+        traces::Backoff<'state>,
+        clients::Authority,
+        traces::Config<'state>,
     >,
 }
 
@@ -395,61 +357,10 @@ pub struct Causal<'d, 'state> {
 pub struct Pooled<'d, 'tls> {
     #[pin]
     #[app]
-    pub server: Endpoint<'d, SERVER_ROUTE, Close<false>>,
+    pub server: Endpoint<'d, SERVER_ROUTE, Close<'tls, false>>,
     #[pin]
     #[app(control)]
-    pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events, Immediate, auth::Pooled<'tls>>,
-}
-
-#[derive(Default)]
-pub struct Errors {
-    pub packets: Cell<Vec<(SocketAddr, errors::Receive, usize)>>,
-    pub certificates: Cell<Vec<String>>,
-    pub connections: Cell<Vec<String>>,
-    pub detail: Cell<Option<(SocketAddr, usize, detail::Diagnostic)>>,
-    pub violations: Cell<Vec<Violation>>,
-}
-
-#[derive(Debug)]
-pub enum Call {
-    Connect,
-    Datagram,
-    Close,
-}
-
-#[derive(Debug)]
-pub enum Violation {
-    Moved(*const Events, *const Events),
-    Slot {
-        callback: Call,
-        timed_out: bool,
-        id: SlotId,
-        generation: u32,
-        expected: usize,
-    },
-    Generation {
-        attempt: u32,
-        slot: u32,
-    },
-    Datagram(Vec<u8>),
-    MissingCurrent,
-    Current(errors::Access),
-    Previous(Result<(), errors::Access>),
-    Path(Option<(Option<Duration>, u64)>),
-}
-
-impl Errors {
-    fn certificate<'d, const DOMAIN: u8>(
-        &self,
-        handle: id::Handle<id::Driver<'d>, DOMAIN>,
-        from: SocketAddr,
-        failure: &rustls::Error,
-    ) {
-        self.certificates.push(format!(
-            "certificate route: {DOMAIN}, connection: {}, generation: {}, from: {from:?}, failure: {failure:?}",
-            handle.index(), handle.generation(),
-        ));
-    }
+    pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events<'tls>, Immediate, &'tls clients::Pool>,
 }
 
 pub struct Routed {

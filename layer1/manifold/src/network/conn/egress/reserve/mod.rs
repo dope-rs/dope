@@ -1,3 +1,4 @@
+use crate::network::conn::egress::credit::Access as _;
 use std::{mem, num::NonZero};
 
 use dope_core::io::transfer;
@@ -145,8 +146,11 @@ impl<const BYTES: usize> geometry::raw::Slots for Capacity<BYTES> {
     ) {
         queue.pool.store.recycle(token, second);
         queue.pool.store.recycle(token, first);
-        credit::Lane::new(queue).refund(
+        let lane = credit::Lane::new(queue);
+        credit::Ready::refund(
             token,
+            lane,
+            lane.account(),
             credit::Amount::new(egress::Entries::new(2), capacity.resident()),
         );
     }

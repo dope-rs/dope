@@ -1,31 +1,32 @@
-use dope_core::executor::{Build as _, session::Session};
-use o3::base::num::Epoch;
-pub mod common;
-
-use std::{cell::Cell, net, rc::Rc, time::Duration};
-
-use dope_core::{
-    dope_sys::io::reactor::event::kind::Send,
-    driver::{
-        retained::flight,
-        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+use {
+    crate::common::{
+        manifold::datagram::{handler, owners::*, *},
+        scenario,
     },
-    io::socket::install::Install,
-};
-use dope_manifold::network::{
-    datagram,
-    datagram::{plan, plan::Config, send::Outcome},
-};
-use dope_test::{
-    fibers,
-    harness::signals::{Gate, Progress as _},
-    reclaim::Reports,
+    dope_core::{
+        dope_sys::io::reactor::event::kind::Send,
+        driver::{
+            retained::flight,
+            route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+        },
+        executor::{Build as _, session::Session},
+        io::socket::install::Install,
+    },
+    dope_manifold::network::datagram::{
+        self,
+        plan::{self, Config},
+        send::Outcome,
+    },
+    dope_test::{
+        fibers,
+        harness::signals::{Gate, Progress as _},
+        reclaim::Reports,
+    },
+    o3::base::num::Epoch,
+    std::{cell::Cell, net, rc::Rc, time::Duration},
 };
 
-use crate::common::{
-    manifold::datagram::{handler, owners::*, *},
-    scenario,
-};
+pub mod common;
 
 #[test]
 fn settles_exact_owner() {
@@ -44,7 +45,7 @@ fn settles_exact_owner() {
     let events = Rc::new(Cell::new(Vec::new()));
     let rejected = Cell::new(None);
     let drops = Cell::new(0);
-    let config = scenario::quic::<64, 2048>();
+    let config = scenario::Runtime::quic::<64, 2048>().config();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     ().run(

@@ -1,5 +1,6 @@
-use o3::buffer::storage;
 use dope_manifold::network::conn::egress::exec::Fallible;
+use o3::buffer::storage;
+use std::net::IpAddr;
 use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
 use dope_core::{
@@ -10,7 +11,7 @@ use dope_manifold::{
     app::{env::Bundle, receive},
     network::listener::{
         self, conn,
-        handler::{self, failures},
+        handler::{self, events, failures},
     },
     timing::Throughput,
 };
@@ -32,17 +33,15 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<(), Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<(), Infallible> {
         Ok(())
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
-        match cause {}
     }
 
     fn accept(
@@ -53,14 +52,6 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
         self.id.set(Some(conn.id()));
         self.accepted.hit();
         receive::Outcome::Continue
-    }
-
-    fn close(
-        self: Pin<&mut Self>,
-        _: &mut (),
-        _: conn::Id<'d, KeyTag<0>>,
-    ) {
-        self.closed.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -77,6 +68,14 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
         );
         self.received.hit();
         receive::Outcome::Continue
+    }
+}
+
+impl<'w, 'd: 'w> events::Closing<'w, 'd, KeyTag<0>, Self> for App<'d> {
+    fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, KeyTag<0>>) {
+        if let events::End::Closing(_) = end {
+            self.closed.hit();
+        }
     }
 }
 

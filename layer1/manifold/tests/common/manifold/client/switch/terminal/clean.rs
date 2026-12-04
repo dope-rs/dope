@@ -1,8 +1,14 @@
-use dope_core::driver::route::Identity;
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::{eof, mode};
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
-use wire::receive::reserve;
+use {
+    dope_core::driver::route::Identity,
+    dope_manifold::network::wire::{
+        self, failure, open,
+        receive::{self, eof, mode, publish},
+        send::reclaim,
+        terminal,
+    },
+    std::option,
+    wire::receive::reserve,
+};
 
 #[derive(Default)]
 pub struct Clean<const EOF: bool = false>;
@@ -29,7 +35,7 @@ impl State {
 pub struct Ingress<const EOF: bool>;
 
 impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
-    type Batch<'a> = std::option::IntoIter<&'a [u8]>;
+    type Batch<'a> = option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
         = crate::common::Shared<'d>
     where
@@ -42,10 +48,10 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
     type Reserve = reserve::Borrowed;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
-    type Publication = receive::publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Clean<EOF>>,
+        wire: &'a mut State,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Clean<EOF>>>,
     ) -> Self::Batch<'input>
@@ -55,12 +61,12 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
         'w: 'a + 'input,
     {
         let output = Some(&*bytes).into_iter();
-        txn.into_wire().finish::<EOF, _>(end);
+        wire.finish::<EOF, _>(end);
         output
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Clean<EOF>>,
+        wire: &'a mut State,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Clean<EOF>>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -70,7 +76,7 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
         'w: 'a,
     {
         let output = Some(receive::Chunk::from_raw(bytes.into()));
-        txn.into_wire().finish::<EOF, _>(end);
+        wire.finish::<EOF, _>(end);
         output
     }
 }
@@ -98,5 +104,5 @@ impl<const EOF: bool> wire::Spec for Clean<EOF> {
 
     type Bootstrap = Self;
     type Receive = Ingress<EOF>;
-    type Reclaim = send::reclaim::OnComplete;
+    type Reclaim = reclaim::OnComplete;
 }

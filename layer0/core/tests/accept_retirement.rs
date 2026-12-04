@@ -1,4 +1,5 @@
-use crate::common::rt;
+use crate::common::rt::profile;
+use dope_core::driver::settings::Config;
 use std::env::consts::OS;
 use {
     dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::kind},
@@ -62,7 +63,8 @@ fn failure_provenance() {
 
 #[test]
 fn pending_accept_identity() {
-    let config = rt::quic::<2, 8>().with_files(settings::FileSlots::fixed::<1, 16>());
+    let config = Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
     ().run(
         config,
@@ -220,7 +222,8 @@ fn terminal_accept_identity() {
     use common::driver::accept::{Capture, Next};
     use std::cell::Cell;
 
-    let config = rt::quic::<2, 8>().with_files(settings::FileSlots::fixed::<1, 16>());
+    let config = Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
     ().run(
         config,
@@ -391,7 +394,8 @@ fn terminal_accept_identity() {
 fn installed_owner_retires() {
     use std::time::Duration;
 
-    let config = rt::quic::<2, 8>().with_files(settings::FileSlots::fixed::<1, 16>());
+    let config = Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
     ().run(
         config,

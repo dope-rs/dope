@@ -1,6 +1,9 @@
 use o3::base::num::Epoch;
-use std::{num::NonZero, sync::Arc};
+use o3::mem::slot;
+use rustls::{ClientConnection, ServerConnection, pki_types::ServerName};
+use std::{mem::MaybeUninit, num::NonZero, sync::Arc};
 
+use dope::core::executor::Build as _;
 use dope::core::{
     driver::{
         receive::credit::{self, Take, Wake},
@@ -11,28 +14,29 @@ use dope::core::{
 };
 use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
 use dope::manifold::network::wire::open::Runtime as _;
-use dope::manifold::network::wire::receive::reserve::{
-    Completion as _, Outcome, Registration as _, Try as _, Wait,
+use dope::manifold::network::wire::receive::{
+    mode::Enabled,
+    reserve::{Kind as _, Outcome, Registration as _, Resources as _, Wait as _},
 };
 use dope::manifold::network::wire::send::{Availability, Consume as _, Store as _};
-use dope_test::scope::Driver;
+use dope_test::reclaim::Events;
 use dope_tls::{
-    config::raw::Identity,
+    config::keys::Identity,
     tls::{
         Tls,
         endpoint::{self, layout::Staged},
-        roles,
+        output,
     },
 };
 
 #[test]
 fn reuses_hello() {
-    let slots = endpoint::Sessions::<roles::Client>::try_new(1).expect("session storage");
-    let config = endpoint::Config::client(
+    let slots = endpoint::Sessions::<ClientConnection>::try_new(1).expect("session storage");
+    let config = endpoint::Config::from((
         Arc::new(Identity::client([9; 32]).expect("client policy")),
-        "example.com".try_into().expect("server name"),
-    );
-    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
+        ServerName::try_from("example.com").expect("server name"),
+    ));
+    let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         config.bind(&slots),
     )
@@ -60,10 +64,12 @@ fn reuses_hello() {
     }
     .expect("reuse admitted connection");
     assert!(
-        <Tls<roles::Client> as dope::manifold::network::wire::Spec>::negotiated_protocol::<KeyTag<0>>(&wire)
-            .is_pending()
+        <Tls<ClientConnection> as dope::manifold::network::wire::Spec>::protocol::<KeyTag<0>>(
+            &wire
+        )
+        .is_pending()
     );
-    let txn = match Tls::<roles::Client>::try_reserve::<KeyTag<0>>(
+    let txn = match Tls::<ClientConnection>::reserve::<KeyTag<0>, Enabled>(
         &mut wire,
         Some(&mut send),
         &mut run,
@@ -81,13 +87,13 @@ fn reuses_hello() {
 
 #[test]
 fn loan_limits() {
-    let slots = endpoint::Sessions::<roles::Client>::try_new(2).expect("session storage");
-    let config = endpoint::Config::client(
+    let slots = endpoint::Sessions::<ClientConnection>::try_new(2).expect("session storage");
+    let config = endpoint::Config::from((
         Arc::new(Identity::client([9; 32]).expect("client policy")),
-        "example.com".try_into().expect("server name"),
-    )
+        ServerName::try_from("example.com").expect("server name"),
+    ))
     .with_send(NonZero::<usize>::MIN);
-    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<2, 0, 0, { 64 * 1024 }>(),
         config.bind(&slots),
     )
@@ -99,7 +105,10 @@ fn loan_limits() {
     .expect("first client open");
     assert!(!send.as_slice().is_empty());
     assert!(matches!(run.try_open(), Ok(None)));
-    assert!(matches!(send.release(), Availability::Released));
+    assert!(matches!(
+        output::Storage::release(slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
+        Availability::Released
+    ));
     let second = match run.try_open() {
         Ok(parts) => parts,
         Err(_) => None,
@@ -116,7 +125,7 @@ fn server_slots() {
         .expect("server identity")
         .server()
         .expect("server policy");
-    let mut run = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<2, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(Arc::new(config))
             .with_send(NonZero::<usize>::MIN)
@@ -140,12 +149,12 @@ fn server_slots() {
 
 #[test]
 fn runtime_drop() {
-    let slots = endpoint::Sessions::<roles::Client>::try_new(1).expect("session storage");
-    let config = endpoint::Config::client(
+    let slots = endpoint::Sessions::<ClientConnection>::try_new(1).expect("session storage");
+    let config = endpoint::Config::from((
         Arc::new(Identity::client([9; 32]).expect("client policy")),
-        "example.com".try_into().expect("server name"),
-    );
-    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
+        ServerName::try_from("example.com").expect("server name"),
+    ));
+    let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         config.bind(&slots),
     )
@@ -158,7 +167,10 @@ fn runtime_drop() {
     drop(run);
     assert!(!send.as_slice().is_empty());
     drop(wire);
-    assert!(matches!(send.release(), Availability::Released));
+    assert!(matches!(
+        output::Storage::release(slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
+        Availability::Released
+    ));
 }
 
 #[test]
@@ -168,7 +180,7 @@ fn pool_return() {
         .expect("server identity")
         .server()
         .expect("server policy");
-    let mut run = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<2, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(Arc::new(config))
             .with_staged(Staged::fixed::<0>())
@@ -187,7 +199,7 @@ fn pool_return() {
     }
     for complete in [true, false] {
         for (wire, send) in &mut opened {
-            let txn = match Tls::<roles::Server>::try_reserve::<KeyTag<0>>(
+            let txn = match Tls::<ServerConnection>::reserve::<KeyTag<0>, Enabled>(
                 wire,
                 Some(&mut *send),
                 &mut run,
@@ -208,17 +220,23 @@ fn pool_return() {
 
 #[test]
 fn cancelled_waiter() {
-    let mut reports = Vec::new();
-    Driver::new(settings::Config::default()).with_driver(
-        |driver| {
+    let mut reports = Events::default();
+    ().run(
+        settings::Config::default(),
+        (),
+        (),
+        &mut reports,
+        |(), _, core| {
+            let driver = core.driver();
             let site = driver.driver_ref();
-            let slots = endpoint::Sessions::<roles::Client>::try_new(3).expect("session storage");
-            let config = endpoint::Config::client(
+            let slots =
+                endpoint::Sessions::<ClientConnection>::try_new(3).expect("session storage");
+            let config = endpoint::Config::from((
                 Arc::new(Identity::client([9; 32]).expect("client policy")),
-                "example.com".try_into().expect("server name"),
-            )
+                ServerName::try_from("example.com").expect("server name"),
+            ))
             .with_send(NonZero::<usize>::MIN);
-            let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
+            let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
                 Limits::fixed::<3, 0, 0, { 64 * 1024 }>(),
                 config.bind(&slots),
             )
@@ -230,7 +248,7 @@ fn cancelled_waiter() {
                 }
                 .expect("handshaking client");
                 send.consume_max(Len::MAX);
-                let txn = match Tls::<roles::Client>::try_reserve::<KeyTag<0>>(
+                let txn = match Tls::<ClientConnection>::reserve::<KeyTag<0>, Enabled>(
                     &mut wire,
                     Some(&mut send),
                     &mut run,
@@ -264,7 +282,7 @@ fn cancelled_waiter() {
                 .iter_mut()
                 .zip(indices.into_iter().zip(targets).zip(&ready))
             {
-                let blocked = match Tls::<roles::Client>::try_reserve::<KeyTag<0>>(
+                let blocked = match Tls::<ClientConnection>::reserve::<KeyTag<0>, Enabled>(
                     wire,
                     Some(&mut *send),
                     &mut run,
@@ -279,19 +297,28 @@ fn cancelled_waiter() {
                     .control()
                     .arm(target, ready.target())
                     .expect("idle credit");
-                Wait::<KeyTag<0>, Tls<roles::Client>>::register(blocked, pending)
+                blocked
+                    .0
+                    .register(pending)
                     .expect("handshake waiter")
                     .commit();
             }
 
             assert!(!run.is_ready(), "occupied send capacity must not spin");
-            assert!(matches!(send.release(), Availability::Released));
-            Tls::<roles::Client>::release_send::<KeyTag<0>>(&mut run);
+            assert!(matches!(
+                output::Storage::release(
+                    slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(send)
+                ),
+                Availability::Released
+            ));
+            Tls::<ClientConnection>::release::<KeyTag<0>>(Availability::Released, &mut run);
             assert!(matches!(
                 credits.get(SlotIndex::ZERO).expect("first credit").take(),
                 Take::Ready(Wake::Retry)
             ));
-            Tls::<roles::Client>::cancel(&mut run, credit::Id::new(targets[0]));
+            Tls::<ClientConnection>::resources::<KeyTag<0>>(&mut run)
+                .expect("TLS waiters")
+                .cancel(credit::Id::new(targets[0]));
             let [first, (mut wire, mut send)] = peers;
             drop(first);
 
@@ -306,7 +333,7 @@ fn cancelled_waiter() {
                     .take(),
                 Take::Ready(Wake::Retry)
             ));
-            let txn = match Tls::<roles::Client>::try_reserve::<KeyTag<0>>(
+            let txn = match Tls::<ClientConnection>::reserve::<KeyTag<0>, Enabled>(
                 &mut wire,
                 Some(&mut send),
                 &mut run,
@@ -318,15 +345,7 @@ fn cancelled_waiter() {
             txn.complete();
             assert!(!run.is_ready());
         },
-        |event| reports.push(event),
-        |result| {
-            result
-                .map_err(|cause| format!("{:?}", cause.cause()))
-                .expect("driver lifecycle");
-        },
+        |native| native.expect("driver lifecycle"),
     );
-    assert!(
-        reports.is_empty(),
-        "unexpected native retirement: {reports:?}"
-    );
+    reports.assert_empty();
 }

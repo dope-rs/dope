@@ -1,3 +1,5 @@
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, convert::Infallible, rc::Rc};
 
 use dope_core::{
@@ -11,11 +13,10 @@ use dope_manifold::{
         app::{self, connect::Full, failure::Controlled, request, resume},
         attempt,
         close::{self, Reason},
-        conn,
-        open::Exhaustion,
+        conn::{self, open::Exhaustion},
         session::{self, codec::Codec, response::work},
     },
-    network::{conn::egress, wire},
+    network::wire,
 };
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{
@@ -72,6 +73,20 @@ impl Events<'_> {
     }
 }
 
+pub trait Input<E>: Codec + Sized {
+    fn decode<'w, 'd: 'w, W: wire::Spec + 'd>(
+        app: &mut Session<'d, Self, E>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, E>, W>,
+        close: &conn::Closing,
+    ) -> Result<bool, receive::Failure>;
+
+    fn decode_eof<'w, 'd: 'w, W: wire::Spec + 'd>(
+        app: &mut Session<'d, Self, E>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, E>, W>,
+        close: &impl close::Request,
+    ) -> Result<bool, receive::Failure>;
+}
+
 pub struct Session<'d, C: Codec, E = errors::Inbound> {
     pub(crate) audit: Rc<Report>,
 
@@ -82,7 +97,7 @@ pub struct Session<'d, C: Codec, E = errors::Inbound> {
     pub(crate) wait_reply: Option<Gate>,
 }
 
-impl<C: Codec, E> Session<'_, C, E> {
+impl<'d, C: Codec, E> Session<'d, C, E> {
     pub fn new(codec: C) -> Self {
         Self {
             audit: Rc::default(),
@@ -93,6 +108,14 @@ impl<C: Codec, E> Session<'_, C, E> {
             wait_reply: None,
         }
     }
+
+    fn quarantine(&self, conn: conn::Id<'d, KeyTag<0>>) {
+        let mut events = self.events.take();
+        let count = events.conn.len();
+        let closed = events.closed.len();
+        events.quarantined.push((conn, count, closed));
+        self.events.set(events);
+    }
 }
 
 impl<C: Codec + Default, E> Default for Session<'_, C, E> {
@@ -101,49 +124,30 @@ impl<C: Codec + Default, E> Default for Session<'_, C, E> {
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Application<'w, 'd, W>
+impl<'d, C: Input<E>, E> app::Prepare<'d, (), Shared> for &mut Session<'d, C, E> {
+    fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
+        if !out.queue.is_empty() {
+            self.audit.faults.record(Finish(Error::NonemptyOutput));
+        }
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Application<'w, 'd, W>
     for Session<'d, C, E>
 {
     type ConnState = ();
     type Continuation = resume::Retained;
-    type Receipt = ();
     type Connect = Full;
     type Failure = Controlled;
     type Requests = request::Disabled;
     type Send = Shared;
 
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        sink: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &W::Connection<'w, KeyTag<0>>,
-    ) {
-        if !sink.is_empty() {
-            self.audit.faults.record(Finish(Error::NonemptyOutput));
-        }
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
+        Some(self)
     }
 
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.record_sent();
-    }
-
-    fn cancel(
-        &mut self,
-        payload: slot::Occupied<'_, Shared>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        drop(payload);
-        self.audit.cancelled();
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self.audit.send_counts::<true>())
     }
 
     fn withdraw(&mut self, _: conn::Id<'d, KeyTag<0>>, _: &mut ()) -> app::Fence {
@@ -168,33 +172,16 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Application<'w, 'd, W>
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));
     }
 
-    fn quarantine(
-        &self,
-        conn: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        let mut events = self.events.take();
-        let count = events.conn.len();
-        let closed = events.closed.len();
-        events.quarantined.push((conn, count, closed));
-        self.events.set(events);
-    }
-
     fn disconnect(
         &mut self,
         proof: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         reason: &Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -212,13 +199,15 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Application<'w, 'd, W>
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Connected<'w, 'd, W> for Session<'d, C, E> {
+impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Connected<'w, 'd, W>
+    for Session<'d, C, E>
+{
     fn connect(
         &mut self,
         opened: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         let (_, peer, lifetime, _) = opened.into_parts();
@@ -230,7 +219,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Connected<'w, 'd, W> for 
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Exhausted<'w, 'd, W> for Session<'d, C, E> {
+impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Exhausted<'w, 'd, W>
+    for Session<'d, C, E>
+{
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -241,11 +232,25 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Codec, E> app::Exhausted<'w, 'd, W> for 
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W>
-    for Session<'d, Outbound, errors::Inbound>
+impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> session::Parser<'w, 'd, W>
+    for Session<'d, C, E>
 {
-    type Codec = Outbound;
+    type Observation = ();
+    type Codec = C;
     type Pending = Infallible;
+
+    fn quarantine(
+        &self,
+        conn: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: Reason,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        Session::quarantine(self, conn);
+    }
 
     fn codec(&self) -> &Self::Codec {
         &self.codec
@@ -259,180 +264,126 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W>
         work: &mut A,
         close: &conn::Closing,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !input.next(work, false)? {
             return Ok(false);
         }
+        C::decode(self, input, close)
+    }
+
+    fn decode_eof<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if input.admit(work).is_pending() {
+            return Ok(false);
+        }
+        C::decode_eof(self, input, close)
+    }
+}
+
+impl Input<errors::Inbound> for Outbound {
+    fn decode<'w, 'd: 'w, W: wire::Spec + 'd>(
+        app: &mut Session<'d, Self, errors::Inbound>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, errors::Inbound>, W>,
+        close: &conn::Closing,
+    ) -> Result<bool, receive::Failure> {
         if input.parts().0.as_ref().is_empty() {
             let next = input.wait(None);
             input.direct();
             next
         } else {
-            self.errors.record(errors::Inbound);
+            app.errors.record(errors::Inbound);
             close.request(close::Directive::reconnect(Reason::Protocol));
             input.direct();
             Ok(false)
         }
     }
 
-    fn decode_eof<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+    fn decode_eof<'w, 'd: 'w, W: wire::Spec + 'd>(
+        app: &mut Session<'d, Self, errors::Inbound>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, errors::Inbound>, W>,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
-            return Ok(false);
-        }
         if !input.parts().0.as_ref().is_empty() {
-            self.errors.record(errors::Inbound);
+            app.errors.record(errors::Inbound);
             close.request(close::Directive::reconnect(Reason::Protocol));
         }
-        input.clear(&self.codec);
+        input.clear(&app.codec);
         Ok(true)
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd, const N: usize> session::Parser<'w, 'd, W>
-    for Session<'d, Pending<N>, errors::Truncated>
-{
-    type Codec = Pending<N>;
-    type Pending = Infallible;
-
-    fn codec(&self) -> &Self::Codec {
-        &self.codec
-    }
-
-    fn decode<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+impl<const N: usize> Input<errors::Truncated> for Pending<N> {
+    fn decode<'w, 'd: 'w, W: wire::Spec + 'd>(
+        _: &mut Session<'d, Self, errors::Truncated>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, errors::Truncated>, W>,
         _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.next(work, false)? {
-            return Ok(false);
-        }
         let next = input.wait(None);
         input.direct();
         next
     }
 
-    fn decode_eof<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+    fn decode_eof<'w, 'd: 'w, W: wire::Spec + 'd>(
+        app: &mut Session<'d, Self, errors::Truncated>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, errors::Truncated>, W>,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
-            return Ok(false);
-        }
         if !input.parts().0.as_ref().is_empty() {
-            self.errors.record(errors::Truncated);
+            app.errors.record(errors::Truncated);
             close.request(close::Directive::reconnect(Reason::Protocol));
         }
-        input.clear(&self.codec);
+        input.clear(&app.codec);
         Ok(true)
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W>
-    for Session<'d, Exhausted, Infallible>
-{
-    type Codec = Exhausted;
-    type Pending = Infallible;
-
-    fn codec(&self) -> &Self::Codec {
-        &self.codec
-    }
-
-    fn decode<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+impl Input<Infallible> for Exhausted {
+    fn decode<'w, 'd: 'w, W: wire::Spec + 'd>(
+        _: &mut Session<'d, Self, Infallible>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, Infallible>, W>,
         _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.next(work, false)? {
-            return Ok(false);
-        }
         let next = input.wait(None);
         input.direct();
         next
     }
 
-    fn decode_eof<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+    fn decode_eof<'w, 'd: 'w, W: wire::Spec + 'd>(
+        app: &mut Session<'d, Self, Infallible>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, Infallible>, W>,
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
-            return Ok(false);
-        }
         if !input.parts().0.as_ref().is_empty() {
             return Err(receive::Failure::ParseCapacity);
         }
-        input.clear(&self.codec);
+        input.clear(&app.codec);
         Ok(true)
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W>
-    for Session<'d, Decode, scope::Error>
-{
-    type Codec = Decode;
-    type Pending = Infallible;
-
-    fn codec(&self) -> &Self::Codec {
-        &self.codec
-    }
-
-    fn decode<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+impl Input<scope::Error> for Decode {
+    fn decode<'w, 'd: 'w, W: wire::Spec + 'd>(
+        app: &mut Session<'d, Self, scope::Error>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, scope::Error>, W>,
         close: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.next(work, false)? {
-            return Ok(false);
-        }
         let (source, _, _, _) = input.parts();
         match Decode::select(source) {
             Ok(Some((_, selected))) => {
-                let mut events = self.events.take();
+                let mut events = app.events.take();
                 events.replies = events.replies.and_then(|count| count.checked_add(1));
-                self.events.set(events);
+                app.events.set(events);
                 selected.commit();
                 input.direct();
                 Ok(true)
@@ -443,7 +394,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W>
                 next
             }
             Err(cause) => {
-                self.errors.record(cause);
+                app.errors.record(cause);
                 close.request(close::Directive::reconnect(Reason::Protocol));
                 input.direct();
                 Ok(false)
@@ -451,21 +402,12 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W>
         }
     }
 
-    fn decode_eof<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+    fn decode_eof<'w, 'd: 'w, W: wire::Spec + 'd>(
+        app: &mut Session<'d, Self, scope::Error>,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, scope::Error>, W>,
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
-            return Ok(false);
-        }
-        input.clear(&self.codec);
+        input.clear(&app.codec);
         Ok(true)
     }
 }

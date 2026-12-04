@@ -123,7 +123,6 @@ pub(crate) fn publish(queue: &mut sq::raw::State) -> sq::Pending {
     queue.pending()
 }
 
-#[inline(always)]
 pub(crate) fn wait(
     binding: ring::ffi::Binding<'_>,
     submit: sq::Pending,

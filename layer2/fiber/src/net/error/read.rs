@@ -1,13 +1,10 @@
-use std::mem;
-
+use crate::core::driver::result;
+use crate::core::io::transfer;
+use crate::manifold::client::conn;
+use crate::manifold::network::listener;
 use dope::manifold::network::conn::event;
 use dope::manifold::network::conn::slot::transmit;
-
-use crate::{
-    core::{driver::result, io::transfer},
-    manifold::{client::conn, network::listener},
-};
-
+use std::mem;
 /// Number of bytes retained across receive chunks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]

@@ -1,13 +1,10 @@
 use std::{hash::BuildHasher as _, marker, mem, net, num};
 
-use dope_core::driver::route::{Identity, KeyTag, table::Capacity};
 use crate::network::conn::pool;
 use crate::network::conn::pool::Physical;
+use dope_core::driver::route::{Identity, KeyTag, table::Capacity};
 use dope_runtime::random;
-use o3::{
-    alloc::{self, BoxSliceExt as _},
-    depot::raw::Compact as _,
-};
+use o3::alloc::{self, BoxSliceExt as _};
 
 use crate::app::{creation, env::quota::PerIp};
 
@@ -142,6 +139,7 @@ impl Slots {
         &mut self,
         key: Physical<'d, ID>,
     ) -> &mut mem::MaybeUninit<net::IpAddr> {
+        use o3::depot::raw::Compact as _;
         unsafe { self.entries.get_unchecked_mut(key.into_raw() as usize) }
     }
 }

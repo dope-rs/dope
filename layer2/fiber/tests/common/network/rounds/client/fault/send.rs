@@ -2,7 +2,7 @@ use std::task::Poll;
 
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::mode;
-use dope::manifold::network::wire::send::reclaim;
+use dope::manifold::network::wire::send::{progress, reclaim};
 use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_core::driver::route::Identity;
 
@@ -42,7 +42,7 @@ impl wire::Spec for Wire {
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         wire: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-        plain: &mut send::progress::Input<'input, I>,
+        plain: &mut progress::Input<'input, I>,
     ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,

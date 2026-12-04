@@ -1,19 +1,18 @@
 use crate::conn::output::control;
 use crate::conn::stream::resident::slot;
 use crate::conn::stream::state::transmit::log::journal;
-use crate::conn::stream::state::transmit::queue;
-use crate::stream::outbound;
+use crate::conn::stream::state::transmit::queue::{self, Phase};
 use crate::wire::varint;
 
 /// Exclusive owners required to detach and recycle one send entry.
 pub(in crate::conn) struct Recycle<'a> {
-    control: &'a mut control::Pending,
+    control: &'a mut control::State,
     deliveries: &'a mut journal::Journal,
 }
 
 impl<'a> Recycle<'a> {
     pub(in crate::conn) fn new(
-        ctrl: &'a mut control::Pending,
+        ctrl: &'a mut control::State,
         log: &'a mut journal::Journal,
     ) -> Self {
         Self {
@@ -27,7 +26,9 @@ impl slot::Recycle for Recycle<'_> {
     type Value = queue::Entry;
 
     fn recycle(self, value: &mut Self::Value) {
-        self.control.storage.clear(&mut value.reset_stream);
+        if let Phase::Reset { owner, .. } = value.phase() {
+            self.control.storage.remove(&mut Some(*owner));
+        }
         self.control.storage.remove(&mut value.credit.blocked);
         if let Some(group) = value.delivery_group.take() {
             self.deliveries.cancel(group);
@@ -35,9 +36,8 @@ impl slot::Recycle for Recycle<'_> {
         value.front = 0;
         value.base_offset = varint::VarInt::ZERO;
         value.pending = varint::Span::ZERO;
-        value.finish = outbound::Finish::More;
+        value.phase = Phase::Open;
         value.stop_error = None;
-        value.reset_error = None;
         value.cursor.clear();
         value.credit = queue::Credit::new(varint::VarInt::ZERO);
     }

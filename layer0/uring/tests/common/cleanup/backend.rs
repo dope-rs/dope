@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible, num, task};
+use std::{cell::Cell, convert::Infallible, iter, num, task};
 
 use dope_sys::{
     engine::{
@@ -12,7 +12,7 @@ use dope_sys::{
         socket::option::tuning::{self, Create as _, Table as _},
     },
     memory::buffer::provided::{self, Context as _},
-    ring::{self, ready},
+    ring::{self, create, ready},
     table::{Retire as _, reclaim},
 };
 use dope_uring::Backend;
@@ -21,13 +21,35 @@ use ready::Ready as _;
 
 use crate::common::{
     cleanup::{Echo, Token},
-    receive::Layout,
     ring::try_create,
+    storage::Layout,
 };
 
 type Ready = <Backend as ring::Source>::Ready<Token, Layout>;
 type Storage = <Backend as provided::Source>::Context<Layout>;
 type Table = <Backend as tuning::Source>::Table<num::NonZero<u64>, 7>;
+type Ring = <Backend as ring::Source>::Ring<Token>;
+type Setup = create::Error<
+    <Ring as create::Create>::Setup,
+    <Ring as create::Create>::Map,
+    <Ring as create::Create>::Cleanup,
+>;
+type ReadyError = ready::Error<
+    Ring,
+    <Ready as ready::Ready>::Producer,
+    <<Ready as ready::Ready>::Producer as provided::Producer>::Error,
+    <Ready as ready::Ready>::Registration,
+    <Ready as ready::Ready>::Registered,
+    <Ready as ready::Ready>::BufferError,
+>;
+pub enum Error {
+    Tuning(alloc::Error),
+    Ring(Setup),
+    Storage(<Storage as provided::Context>::Error, Ring),
+    Ready(ReadyError, Storage),
+    Shutdown(<Owner as Shutdown>::State),
+}
+
 type Owner = <Backend as engine::Source<Inputs>>::Backend;
 pub enum Inputs {}
 
@@ -48,9 +70,11 @@ impl admit::Context for Inputs {
 impl request::Context for Inputs {
     type Target = [u8; 3];
     type Outbound = [u8; 3];
-    type Datagram<'d> = Infallible;
+    type Datagram<'d> = Self;
+}
 
-    fn datagram<'d>(fd: &Self::Datagram<'d>) -> Self::Target {
+impl From<&Inputs> for [u8; 3] {
+    fn from(fd: &Inputs) -> Self {
         match *fd {}
     }
 }
@@ -76,43 +100,62 @@ impl reclaim::View for View<'_> {
     }
 }
 
-pub fn with(run: impl FnOnce(&mut Owner)) {
-    use ready::raw::Create as _;
-    let table = Table::try_new(num::NonZero::<u32>::MIN.saturating_add(1)).expect("tuning");
-    let ring = try_create::<Token, 16, 32>(false).expect("ring");
-    let storage = Storage::new(Layout::fixed::<2, 64>()).expect("storage");
-    // SAFETY: storage remains owned until this backend completes native shutdown.
-    let ready = unsafe { Ready::new(ring, &storage) }.expect("ready");
-    let mut backend = Owner::new(ready, table);
-    run(&mut backend);
-    assert!(backend.try_shutdown(storage).is_ok(), "native shutdown");
+impl Inputs {
+    pub fn with(run: impl FnOnce(&mut Owner)) -> Result<(), Error> {
+        use ready::raw::Create as _;
+        let table =
+            Table::try_new(num::NonZero::<u32>::MIN.saturating_add(1)).map_err(Error::Tuning)?;
+        let ring = try_create::<Token, 16, 32>(false).map_err(Error::Ring)?;
+        let storage = match Storage::new(Layout::fixed::<2, 64>()) {
+            Ok(storage) => storage,
+            Err(error) => return Err(Error::Storage(error, ring)),
+        };
+        // SAFETY: storage remains owned until this backend completes native shutdown.
+        let ready = match unsafe { Ready::new(ring, &storage) } {
+            Ok(ready) => ready,
+            Err(error) => return Err(Error::Ready(error, storage)),
+        };
+        let mut backend = Owner::new(ready, table);
+        run(&mut backend);
+        backend.try_shutdown(storage).map_err(Error::Shutdown)
+    }
 }
 
-pub fn occupy(backend: &mut Owner, target: num::NonZero<u64>) -> Option<&mut [libc::c_int; 7]> {
-    use tuning::raw::State as _;
-    // SAFETY: no tuning SQE is submitted by this fixture; the previous target
-    // is cleared before reuse, and the backend keeps this exact pinned array.
-    Some(unsafe {
-        backend
-            .tuning()
-            .get(1)?
-            .values(target, num::NonZero::<u32>::MIN)
-    })
+pub trait State {
+    fn occupy(&mut self, target: num::NonZero<u64>) -> Option<&mut [libc::c_int; 7]>;
+    fn queued(&mut self) -> u32;
+    fn try_retire(
+        &mut self,
+        observed: &mut Vec<Option<u64>>,
+    ) -> Result<task::Poll<iter::Empty<Infallible>>, alloc::Error>;
 }
 
-pub fn queued(backend: &mut Owner) -> u32 {
-    backend.ring().submission().len().get()
-}
+impl State for Owner {
+    fn occupy(&mut self, target: num::NonZero<u64>) -> Option<&mut [libc::c_int; 7]> {
+        use tuning::raw::State as _;
+        // SAFETY: no tuning SQE is submitted by this fixture; the previous target
+        // is cleared before reuse, and the backend keeps this exact pinned array.
+        Some(unsafe {
+            self.tuning()
+                .get(1)?
+                .values(target, num::NonZero::<u32>::MIN)
+        })
+    }
 
-/// Reserves the one observation allowed by native submit's `FnOnce` callback
-/// before retirement can publish any native work.
-pub fn try_retire(
-    backend: &mut Owner,
-    observed: &mut Vec<Option<u64>>,
-) -> Result<task::Poll<std::iter::Empty<Infallible>>, alloc::Error> {
-    alloc::VecExt::try_reserve(observed, 1)?;
-    Ok(backend.retire(
-        reclaim::Kind::Close(Echo(1)),
-        View(Cell::from_mut(observed)),
-    ))
+    fn queued(&mut self) -> u32 {
+        self.ring().submission().len().get()
+    }
+
+    /// Reserves the one observation allowed by native submit's `FnOnce` callback
+    /// before retirement can publish any native work.
+    fn try_retire(
+        &mut self,
+        observed: &mut Vec<Option<u64>>,
+    ) -> Result<task::Poll<iter::Empty<Infallible>>, alloc::Error> {
+        alloc::VecExt::try_reserve(observed, 1)?;
+        Ok(self.retire(
+            reclaim::Kind::Close(Echo(1)),
+            View(Cell::from_mut(observed)),
+        ))
+    }
 }

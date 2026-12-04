@@ -42,16 +42,8 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32, const G
             index += 1;
             match state {
                 Preparation::Reuse(slots) => slots,
-                Preparation::New {
-                    allocation: owned,
-                    capacity,
-                } if index == GROUPS => {
-                    state::Group::publish::<B>(&arena.groups, dir, owned, capacity)
-                }
-                Preparation::New {
-                    allocation: owned,
-                    capacity,
-                } => state::Group::publish::<()>(&arena.groups, dir, owned, capacity),
+                Preparation::New(owned) if index == GROUPS => arena.groups.publish::<B>(dir, owned),
+                Preparation::New(owned) => arena.groups.publish::<()>(dir, owned),
             }
         })
     }

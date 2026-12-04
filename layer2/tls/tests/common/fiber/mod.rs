@@ -1,16 +1,17 @@
+use dope_tls::config::keys::Identity;
 use dope_tls::tls::Tls;
-use dope_tls::tls::roles::Server;
-type Wire = Tls<Server>;
+use rustls::ServerConnection;
+type Wire = Tls<ServerConnection>;
 mod bound;
-pub use bound::Bound;
 use crate::common::native::{self, Error};
-use crate::common::state::{name, signing_key};
+use crate::common::state::{SEED, name};
+pub use bound::Bound;
 use dope::core::driver::route::KeyTag;
-use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::open;
+use dope::net::tcp::Tcp;
 use dope_fiber::net::server::Listener;
 use dope_test::harness::peer;
-use dope_tls::{config, tls::endpoint};
+use dope_tls::tls::endpoint;
 use std::{
     io::{self, BufRead as _, Write},
     sync::Arc,
@@ -38,7 +39,7 @@ pub struct Peer<'socket> {
 
 impl<'socket> Peer<'socket> {
     pub fn try_server() -> Result<(endpoint::Config, [u8; 32]), dope_tls::Error> {
-        let key = signing_key()?;
+        let key = Identity::from_seed(&SEED)?;
         let pubkey = key.public_key();
         let end = endpoint::Config::from(Arc::new(key.server()?));
         Ok((end, pubkey))
@@ -52,10 +53,7 @@ impl<'socket> Peer<'socket> {
         socket
             .read_wait(Some(Duration::from_secs(3)))
             .map_err(Error::Peer)?;
-        let mut peer = Self {
-            socket,
-            tls: Self::client(pubkey)?,
-        };
+        let mut peer = Self::try_new(socket, pubkey)?;
 
         for _ in 0..64 {
             native::write(&mut peer.tls, peer.socket)?;
@@ -71,13 +69,16 @@ impl<'socket> Peer<'socket> {
         Ok(peer)
     }
 
-    pub(super) fn client(pubkey: [u8; 32]) -> Result<rustls::Connection, Error> {
-        rustls::ClientConnection::new(
-            Arc::new(config::raw::Identity::client(pubkey).map_err(Error::Config)?),
-            name(),
-        )
-        .map(rustls::Connection::Client)
-        .map_err(Error::Tls)
+    pub(super) fn try_new(
+        socket: &'socket peer::Stream<'socket>,
+        pubkey: [u8; 32],
+    ) -> Result<Self, Error> {
+        let config = Arc::new(Identity::client(pubkey).map_err(Error::Config)?);
+        let client = rustls::ClientConnection::new(config, name()).map_err(Error::Tls)?;
+        Ok(Self {
+            socket,
+            tls: rustls::Connection::Client(client),
+        })
     }
 
     pub fn seal(&mut self, body: &[u8]) -> Result<Vec<u8>, Error> {

@@ -4,9 +4,9 @@ use std::{mem, slice};
 use o3::alloc::array;
 use o3::depot::capacity::{Count, Reason};
 
+use crate::conn::life::options::capacity;
 use crate::conn::{machine::storage, output::journals};
 use crate::wire::packet::header;
-use storage::capacity;
 
 mod growth;
 mod state;

@@ -32,14 +32,12 @@ pub enum Error {
 
 /// Selects the native ancillary encoding for a fixed datagram source.
 pub trait Source: socket::Prepare + addr::Source + gso::Source + Sized {
-    type Control: Copy + AsRef<[u8]>;
+    type Control: Copy + AsRef<[u8]> + From<Address>;
     /// Owns the selected source and exactly the optional segmentation capability supplied.
-    type Combined;
+    type Combined: AsRef<[u8]>;
 
-    fn control(source: Address) -> Self::Control;
     fn compose(source: Self::Control, gso: Option<<Self as gso::Source>::Mode>) -> Self::Combined;
     fn release(control: Self::Combined) -> (Self::Control, Option<<Self as gso::Source>::Mode>);
-    fn bytes(control: &mut Self::Combined) -> &[u8];
 
     /// Preserves an explicit source; resolves wildcard binds once on a separate socket.
     fn source(
@@ -72,6 +70,6 @@ pub trait Source: socket::Prepare + addr::Source + gso::Source + Sized {
         } else {
             Address(bind)
         };
-        Ok((local, Self::control(local)))
+        Ok((local, Self::Control::from(local)))
     }
 }

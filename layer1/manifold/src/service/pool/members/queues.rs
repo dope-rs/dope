@@ -1,6 +1,6 @@
 use dope_core::driver::schedule::clock;
 use o3::{
-    alloc::raw::Block,
+    alloc,
     depot::{arena::slab::key, capacity, heap, queue::round::set},
 };
 
@@ -9,12 +9,12 @@ use crate::service::{
     pool::members::{Idle, Member, Occupied, Ready, Target, Unlinked, Update},
 };
 
-type Heap<'d> = Block<
+type Heap<'d> = alloc::raw::Block<
     heap::raw::Capacity<(key::Handle<Member>, clock::Deadline<'d>), u32, (), capacity::Count, true>,
     u32,
 >;
 
-pub(super) struct Queue<'d> {
+pub(in crate::service::pool) struct Queue<'d> {
     retries: Heap<'d>,
 }
 
@@ -62,7 +62,7 @@ impl<'d> Queue<'d> {
         Update::Applied
     }
 
-    pub(super) fn release_retry<I, A>(&mut self, member: &mut Unlinked<'_, I, A>) -> Idle {
+    pub(super) fn release<I, A>(&mut self, member: &mut Unlinked<'_, I, A>) -> Idle {
         let idle = member.get().health.idle;
         if let Idle::Backoff = idle {
             let key = member.key();
@@ -88,7 +88,7 @@ impl<'d> Queue<'d> {
         match entry.state() {
             set::State::Ready(entry) => entry.remove(),
             set::State::Idle(mut entry) => {
-                self.release_retry(&mut entry);
+                self.release(&mut entry);
                 entry
             }
         }

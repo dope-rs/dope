@@ -1,14 +1,18 @@
 //! Runtime shutdown integration coverage.
 
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin, rc::Rc, thread, time};
+use std::{cell::Cell, convert::Infallible, marker, ops::ControlFlow, pin, rc::Rc, thread, time};
 
-use dope_core::driver::{life, schedule, schedule::clock, settings};
+use dope_core::driver::{
+    life::{self, finish},
+    route::KeyTag,
+    schedule,
+    schedule::clock,
+    settings,
+};
 use dope_core::executor;
 use dope_runtime::shutdown;
 use o3::base::cell::region;
-
-use crate::common::scenario::dispatch;
 
 pub mod budget;
 pub mod roots;
@@ -22,33 +26,46 @@ pub struct Count {
     pub root: Option<(Flag, Flag)>,
 }
 
-impl<'d> dispatch::Hooks<'d, ()> for Count {
-    type Park = dispatch::Off;
+impl<'d> executor::raw::Layout<'d> for Count {
+    type Scope = marker::PhantomData<KeyTag<0>>;
+    type ParkPlan = ();
+}
 
-    fn progress(
-        &self,
-        _: &(),
-        _: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
+/// SAFETY: this owner only observes its own progress, shutdown, and finalization.
+unsafe impl<'d> executor::raw::App<'d> for Count {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+
+    fn progress<const STOP: bool>(
+        app: pin::Pin<&Self>,
+        _: executor::raw::Progress<'_, '_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        if let Some((root, ordered)) = &self.root {
+        if let Some((root, ordered)) = &app.root {
             ordered.set(ordered.get() && root.get());
         }
         ControlFlow::Continue(())
     }
 
-    fn shutdown(&mut self, _: &mut ()) {
-        if let Some((root, ordered)) = &self.root {
+    fn shutdown(
+        app: pin::Pin<&mut Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) {
+        if let Some((root, ordered)) = &app.root {
             ordered.set(ordered.get() && root.get());
         }
-        self.stops
-            .set(self.stops.get().and_then(|stops| stops.checked_add(1)));
+        app.stops
+            .set(app.stops.get().and_then(|stops| stops.checked_add(1)));
     }
 
-    fn finish(&mut self, _: &mut ()) {
-        self.ends
-            .set(self.ends.get().and_then(|ends| ends.checked_add(1)));
+    fn finish(
+        app: pin::Pin<&mut Self>,
+        _: life::Install<'_, 'd>,
+        _: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
+    ) {
+        app.ends
+            .set(app.ends.get().and_then(|ends| ends.checked_add(1)));
     }
 }
 

@@ -1,5 +1,3 @@
-use std::ops::ControlFlow;
-
 use dope_core::driver::receive::credit;
 use o3::depot::queue::pool;
 
@@ -7,7 +5,7 @@ use crate::network::conn::event;
 use crate::network::conn::pool::recv::storage::queue;
 
 pub struct Loan<'a, 'd, R = ()> {
-    events: pool::raw::Lane<'a, event::Completion<'d, R>>,
+    pub(in crate::network) events: pool::raw::Lane<'a, event::Completion<'d, R>>,
     credit: credit::Slot<'a, 'd>,
 }
 
@@ -24,26 +22,16 @@ impl<'a, 'd, R> Loan<'a, 'd, R> {
     }
 }
 
-impl<'d, R> queue::Ops<'d, R> for Loan<'_, 'd, R> {
-    fn take_credit(&self) -> credit::Take {
-        self.credit.take()
-    }
-
-    fn prepare_pop(&mut self) -> Option<pool::Front<'_, event::Completion<'d, R>, ()>> {
-        self.events.front_mut()
+impl<'a, 'd: 'a, R: 'a> queue::Ops<'a, 'd, R> for Loan<'a, 'd, R> {
+    fn events(&mut self) -> Option<&mut pool::raw::Lane<'a, event::Completion<'d, R>>> {
+        Some(&mut self.events)
     }
 
     fn has_queued(&self) -> bool {
-        queue::Ops::has_queued(&self.events)
+        !self.events.is_empty()
     }
 
-    fn park<const CONTROL: bool>(&mut self, paused: bool, follows_queue: bool) -> ControlFlow<Result<queue::Vacant<'_, 'd, R>, event::ParkError>> {
-        queue::Ops::park::<CONTROL>(&mut self.events, paused, follows_queue)
-    }
-}
-
-impl<'d, R> queue::Write<'d, R> for Loan<'_, 'd, R> {
-    fn prepare_push(&mut self) -> Option<queue::Vacant<'_, 'd, R>> {
-        queue::Write::prepare_push(&mut self.events)
+    fn take_credit(&self) -> credit::Take {
+        self.credit.take()
     }
 }

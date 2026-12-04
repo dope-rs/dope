@@ -1,9 +1,11 @@
+use dope_core::dope_sys::engine::admit;
 use dope_core::dope_sys::io::reactor::event::Connect;
+use dope_core::{Backend, driver::result::poll};
 use std::time;
 
 use dope_core::{
     Errno,
-    driver::{result, retained::flight::cancel, schedule::clock},
+    driver::{result, retained::flight, schedule::clock},
     io::{socket, transfer},
 };
 use o3::base::time::Positive;
@@ -11,7 +13,7 @@ use o3::base::time::Positive;
 use crate::network::conn::oneshot::Cancellation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Error<C = cancel::Failure> {
+pub enum Error<C = <Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>> {
     Submit(result::SubmitError),
     Socket(socket::Create),
     Option(Errno),
@@ -35,7 +37,15 @@ pub enum Error<C = cancel::Failure> {
 
 const _: () = assert!(
     std::mem::size_of::<Error>()
-        == std::mem::size_of::<Result<clock::Range, (Cancellation, cancel::Failure)>>()
+        == std::mem::size_of::<
+            Result<
+                clock::Range,
+                (
+                    Cancellation,
+                    <Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>
+                ),
+            >,
+        >()
 );
 
 impl<C: Copy> From<(Cancellation, &C)> for Error<C> {

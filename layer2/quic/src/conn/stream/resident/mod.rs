@@ -11,7 +11,12 @@ use std::{marker, num};
 
 use o3::{base::marker::ThreadBound, depot::map::resident};
 
-use crate::wire::stream;
+use crate::{
+    conn::{scope::Access, stream::state},
+    stream::Recv,
+    wire::stream,
+};
+use state::resident::{hash::Hash, node, table};
 
 pub(in crate::conn::stream) const MAX_GENERATION: u32 = u32::MAX >> 1;
 
@@ -64,6 +69,12 @@ impl Local {
     }
 }
 
+impl From<Local> for stream::Id {
+    fn from(local: Local) -> Self {
+        local.id
+    }
+}
+
 /// Resident stream auth branded to one lexical connection scope.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,6 +98,113 @@ impl<'conn> Handle<'conn> {
     #[doc(hidden)]
     pub const fn local(self) -> Local {
         self.local
+    }
+
+    pub fn try_attach<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
+        self,
+        conn: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+    ) -> Result<Attach, Stale> {
+        let mut entry = conn.machine.streams.state.resident.exact(self.local)?;
+        if entry.get().binding != node::BINDING_NONE {
+            return Ok(Attach::Present);
+        }
+        entry.get_mut().binding = node::BINDING_UNBOUND;
+        Ok(Attach::Added)
+    }
+
+    pub fn try_slot<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
+        self,
+        conn: &Access<'conn, 'd, DOMAIN, B, TRACKED>,
+    ) -> Result<Option<u32>, Stale> {
+        let node = conn.machine.streams.state.resident.try_node(self.local)?;
+        Ok(match node.binding {
+            node::BINDING_NONE | node::BINDING_UNBOUND => None,
+            slot => Some(slot),
+        })
+    }
+
+    pub fn try_bind<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
+        self,
+        conn: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        slot: u32,
+    ) -> Result<Bind, Fault> {
+        if slot >= node::BINDING_UNBOUND {
+            return Err(Fault::Slot { slot });
+        }
+        let mut entry = conn
+            .machine
+            .streams
+            .state
+            .resident
+            .exact(self.local)
+            .map_err(Fault::Stale)?;
+        match entry.get().binding {
+            node::BINDING_NONE | node::BINDING_UNBOUND => {
+                entry.get_mut().binding = slot;
+                Ok(Bind::Added)
+            }
+            actual if actual == slot => Ok(Bind::Present),
+            actual => Err(Fault::Bound {
+                local: self.local,
+                expected: slot,
+                actual,
+            }),
+        }
+    }
+
+    pub fn try_release<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
+        self,
+        conn: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+    ) -> Result<Release, Stale> {
+        let mut entry = conn.machine.streams.state.resident.exact(self.local)?;
+        let result = match entry.get().binding {
+            node::BINDING_NONE => return Ok(Release::Vacant),
+            node::BINDING_UNBOUND => Release::Unbound,
+            slot => Release::Bound(slot),
+        };
+        entry.get_mut().binding = node::BINDING_NONE;
+        table::retire_idle(entry);
+        Ok(result)
+    }
+}
+
+pub struct Bound<'a> {
+    entry: resident::Occupied<'a, node::Node, Hash, MAX_GENERATION>,
+}
+
+impl<'a> Bound<'a> {
+    pub fn try_new<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
+        conn: &'a mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        handle: Handle<'conn>,
+        slot: u32,
+    ) -> Result<Self, Fault> {
+        let local = handle.local();
+        let entry = conn
+            .machine
+            .streams
+            .state
+            .resident
+            .exact(local)
+            .map_err(Fault::Stale)?;
+        match entry.get().binding {
+            node::BINDING_NONE => Err(Fault::Vacant(local)),
+            node::BINDING_UNBOUND => Err(Fault::Unbound(local)),
+            actual if actual == slot => Ok(Self { entry }),
+            actual => Err(Fault::Bound {
+                local,
+                expected: slot,
+                actual,
+            }),
+        }
+    }
+
+    pub fn unbind(mut self) {
+        self.entry.get_mut().binding = node::BINDING_UNBOUND;
+    }
+
+    pub fn retire(mut self) {
+        self.entry.get_mut().binding = node::BINDING_NONE;
+        table::retire_idle(self.entry);
     }
 }
 

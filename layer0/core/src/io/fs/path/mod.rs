@@ -6,7 +6,7 @@ use std::{os::unix, path::Path};
 pub use error::Error;
 use o3::{alloc, alloc::VecExt, mem::rc};
 
-use crate::io::fs;
+use crate::io::fs::{self, metadata::Metadata};
 
 const MAX_COMPONENT_BYTES: usize = 255;
 const _: () = assert!(MAX_COMPONENT_BYTES == u8::MAX as usize);
@@ -49,7 +49,6 @@ pub trait CStrExt: Sized {
 }
 
 impl CStrExt for Box<std::ffi::CStr> {
-    #[inline]
     fn try_copy(path: &Path) -> Result<Self, CopyError> {
         let bytes = unix::ffi::OsStrExt::as_bytes(path.as_os_str());
         if let Ok(prefix) = std::ffi::CStr::from_bytes_until_nul(bytes) {
@@ -129,7 +128,6 @@ impl<'a> Component<'a> {
 }
 
 /// Callers have rejected interior NULs before copying the admitted path bytes.
-#[inline]
 fn try_copy(base: &[u8], suffix: &[u8], len: usize) -> Result<Box<std::ffi::CStr>, alloc::Error> {
     let mut bytes: Vec<u8> = VecExt::try_new(len)?;
     bytes.extend_from_slice(base);
@@ -180,13 +178,13 @@ impl<'a> Entry<'a> {
     }
 
     /// Reads this entry's metadata synchronously without following a final symlink.
-    pub fn symlink_metadata(self) -> Result<fs::metadata::Metadata, crate::Errno> {
+    pub fn metadata(self) -> Result<Metadata, crate::Errno> {
         use std::os::fd::AsFd as _;
 
         use dope_sys::io::file::File as _;
 
         crate::Backend::metadata_at(Some(self.directory.as_fd()), self.name.as_c_str())
-            .map(fs::metadata::Metadata::new)
+            .map(Metadata::new)
     }
 }
 

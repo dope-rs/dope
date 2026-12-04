@@ -12,4 +12,5 @@ type File<C> = Id<<<C as read::Context>::Slots as change::raw::Slots>::Physical>
 
 mod poll;
 
-mod raw;
+mod drain;
+use drain::Drain;

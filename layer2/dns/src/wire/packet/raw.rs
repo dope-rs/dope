@@ -1,5 +1,6 @@
 use std::{convert::Infallible, marker};
 
+use crate::wire::response::aliases::Chain;
 use o3::base::cell::region;
 
 use crate::wire::packet::{
@@ -67,7 +68,10 @@ impl Mode for Checked {
 
     fn label(position: Offset, value: u8) -> Result<(), Self::Error> {
         if value & 0xc0 != 0 {
-            return Err(error::Packet::Label { offset: position.get(), value });
+            return Err(error::Packet::Label {
+                offset: position.get(),
+                value,
+            });
         }
         Ok(())
     }
@@ -271,7 +275,7 @@ impl<'packet, 'id> Cursor<'packet, 'id> {
     pub(in crate::wire) fn records(
         &mut self,
         count: u16,
-        chain: &mut crate::wire::response::aliases::Chain<'id>,
+        chain: &mut Chain<'id>,
     ) -> Result<Records<'packet, 'id>, error::Packet> {
         let start = *self;
         for _ in 0..count {

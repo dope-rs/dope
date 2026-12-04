@@ -11,7 +11,7 @@ const V6: usize = unsafe { libc::CMSG_SPACE(mem::size_of::<libc::in6_pktinfo>() 
 /// Precomputed source selection retained through each datagram submission.
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(8))]
-pub struct Control {
+pub struct Source {
     bytes: [u8; V6],
 }
 
@@ -20,7 +20,7 @@ pub struct Control {
 pub struct Combined(Kind);
 
 enum Kind {
-    Source(Control),
+    Source(Source),
     Segmented(Segmented),
 }
 
@@ -28,18 +28,59 @@ enum Kind {
 #[repr(C)]
 struct Segmented {
     gso: controls::Control,
-    source: Control,
+    source: Source,
 }
 
-impl source::Source for Backend {
-    type Control = Control;
-    type Combined = Combined;
+impl AsRef<[u8]> for Combined {
+    fn as_ref(&self) -> &[u8] {
+        match &self.0 {
+            Kind::Source(source) => source.as_ref(),
+            Kind::Segmented(control) => {
+                let length = mem::size_of::<controls::Control>() + control.source.as_ref().len();
+                // SAFETY: this repr(C) payload, excluding the enclosing enum, keeps
+                // the initialized GSO message and padding immediately before the
+                // source message. Its final CMSG_LEN bounds this exact owner.
+                unsafe { slice::from_raw_parts(ptr::from_ref(control).cast(), length) }
+            }
+        }
+    }
+}
 
-    fn control(source: source::Address) -> Self::Control {
+impl AsRef<[u8]> for Source {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: the private constructor writes this aligned header's length
+        // once, bounded by the initialized native message storage. A final
+        // control message does not need trailing CMSG_SPACE padding.
+        unsafe {
+            let length = (*self.bytes.as_ptr().cast::<libc::cmsghdr>()).cmsg_len;
+            slice::from_raw_parts(self.bytes.as_ptr(), length)
+        }
+    }
+}
+
+const _: () = {
+    assert!(V4 <= V6);
+    assert!(mem::size_of::<libc::in_pktinfo>() == 12);
+    assert!(mem::size_of::<libc::in6_pktinfo>() == 20);
+    assert!(mem::align_of::<Source>() >= mem::align_of::<libc::cmsghdr>());
+    assert!(mem::align_of::<Source>() >= mem::align_of::<libc::in_pktinfo>());
+    assert!(mem::align_of::<Source>() >= mem::align_of::<libc::in6_pktinfo>());
+    assert!(mem::size_of::<Source>() == 40);
+    assert!(mem::offset_of!(Segmented, gso) == 0);
+    assert!(mem::offset_of!(Segmented, source) == mem::size_of::<controls::Control>());
+    assert!(
+        mem::size_of::<Segmented>()
+            == mem::size_of::<controls::Control>() + mem::size_of::<Source>()
+    );
+    assert!(mem::align_of::<Segmented>() == mem::align_of::<Source>());
+};
+
+impl From<source::Address> for Source {
+    fn from(source: source::Address) -> Self {
         let address = source.get();
-        let mut control = Control { bytes: [0; V6] };
+        let mut control = Source { bytes: [0; V6] };
         let header = control.bytes.as_mut_ptr().cast::<libc::cmsghdr>();
-        // SAFETY: Control owns aligned, zero-initialized storage for either
+        // SAFETY: Source owns aligned, zero-initialized storage for either
         // complete native message. Both packet-info layouts have no padding.
         unsafe {
             let payload = libc::CMSG_DATA(header);
@@ -74,60 +115,23 @@ impl source::Source for Backend {
         }
         control
     }
+}
 
-    fn compose(source: Control, gso: Option<controls::Control>) -> Combined {
+impl source::Source for Backend {
+    type Control = Source;
+    type Combined = Combined;
+
+    fn compose(source: Source, gso: Option<controls::Control>) -> Combined {
         Combined(match gso {
             Some(gso) => Kind::Segmented(Segmented { gso, source }),
             None => Kind::Source(source),
         })
     }
 
-    fn release(control: Combined) -> (Control, Option<controls::Control>) {
+    fn release(control: Combined) -> (Source, Option<controls::Control>) {
         match control.0 {
             Kind::Source(source) => (source, None),
             Kind::Segmented(control) => (control.source, Some(control.gso)),
         }
     }
-
-    fn bytes(control: &mut Combined) -> &[u8] {
-        match &control.0 {
-            Kind::Source(source) => source.as_ref(),
-            Kind::Segmented(control) => {
-                let length = mem::size_of::<controls::Control>() + control.source.as_ref().len();
-                // SAFETY: this repr(C) payload, excluding the enclosing enum, keeps
-                // the initialized GSO message and padding immediately before the
-                // source message. Its final CMSG_LEN bounds this exact owner.
-                unsafe { slice::from_raw_parts(ptr::from_ref(control).cast(), length) }
-            }
-        }
-    }
 }
-
-impl AsRef<[u8]> for Control {
-    fn as_ref(&self) -> &[u8] {
-        // SAFETY: the private constructor writes this aligned header's length
-        // once, bounded by the initialized native message storage. A final
-        // control message does not need trailing CMSG_SPACE padding.
-        unsafe {
-            let length = (*self.bytes.as_ptr().cast::<libc::cmsghdr>()).cmsg_len;
-            slice::from_raw_parts(self.bytes.as_ptr(), length)
-        }
-    }
-}
-
-const _: () = {
-    assert!(V4 <= V6);
-    assert!(mem::size_of::<libc::in_pktinfo>() == 12);
-    assert!(mem::size_of::<libc::in6_pktinfo>() == 20);
-    assert!(mem::align_of::<Control>() >= mem::align_of::<libc::cmsghdr>());
-    assert!(mem::align_of::<Control>() >= mem::align_of::<libc::in_pktinfo>());
-    assert!(mem::align_of::<Control>() >= mem::align_of::<libc::in6_pktinfo>());
-    assert!(mem::size_of::<Control>() == 40);
-    assert!(mem::offset_of!(Segmented, gso) == 0);
-    assert!(mem::offset_of!(Segmented, source) == mem::size_of::<controls::Control>());
-    assert!(
-        mem::size_of::<Segmented>()
-            == mem::size_of::<controls::Control>() + mem::size_of::<Control>()
-    );
-    assert!(mem::align_of::<Segmented>() == mem::align_of::<Control>());
-};

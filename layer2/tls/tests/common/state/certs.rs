@@ -1,12 +1,13 @@
+use dope_tls::config::keys::Identity;
 use std::sync::Arc;
 
 use dope_test::harness::peer;
-use dope_tls::config::{self, Ext as _};
+use dope_tls::config::Ext as _;
 use rustls::pki_types::CertificateDer;
 use rustls::{CertificateError, ClientConfig, RootCertStore, ServerConfig, ServerConnection};
 
 use crate::common::{Signer, native};
-pub use native::Error;
+use native::Error;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -18,11 +19,9 @@ impl Kind {
     pub fn configs(self) -> Result<(ClientConfig, ServerConfig), Error> {
         match self {
             Self::Raw => {
-                let expected =
-                    config::raw::Identity::from_seed(&[0x71; 32]).map_err(Error::Config)?;
-                let client =
-                    config::raw::Identity::client(expected.public_key()).map_err(Error::Config)?;
-                let server = config::raw::Identity::from_seed(&[0x72; 32])
+                let expected = Identity::from_seed(&[0x71; 32]).map_err(Error::Config)?;
+                let client = Identity::client(expected.public_key()).map_err(Error::Config)?;
+                let server = Identity::from_seed(&[0x72; 32])
                     .map_err(Error::Config)?
                     .server()
                     .map_err(Error::Config)?;

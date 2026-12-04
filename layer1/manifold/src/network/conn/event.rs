@@ -189,6 +189,7 @@ pub enum SendOutcome {
     Queued,
     WriteShutdown,
     Terminal,
+    Deferred,
     Rejected {
         failure: SendFailure<result::SubmitError>,
     },

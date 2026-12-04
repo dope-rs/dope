@@ -6,16 +6,8 @@ use crate::app::{
 };
 
 pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::TokenStream {
-    let [vtarget, vapp, vdriver, vfinish, vinstall, vroute, vturn] = [
-        "__target",
-        "__app",
-        "__driver",
-        "__finish",
-        "__install",
-        "__route",
-        "__turn",
-    ]
-    .map(|name| app.brand.ident(name));
+    let [vtarget, vapp, vdriver, vroute, vturn] =
+        ["__target", "__app", "__driver", "__route", "__turn"].map(|name| app.brand.ident(name));
     let name = &app.name;
     let core = &app.core;
     let report = quote::quote!(#core::dope_sys::io::reactor::event::Report<Event =
@@ -52,18 +44,8 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
         quote::quote!(false #( || <#children as #core::executor::raw::App<#life>>::PARK )*)
     };
     let progress = progress::generate(app);
-    let park = match (app.coordinate, app.owners.as_slice()) {
-        (true, _) => Some(ctl.park()),
-        (false, [owner]) => {
-            let inner = owner.inner();
-            Some(Project::new(owner, app).map(TokenStream::new(), |recv| quote::quote! {
-                // SAFETY: this unchanged pinned child shares the root's park authority.
-                unsafe { <#inner as #core::executor::raw::App<#life>>::park(#recv, #vturn, #vdriver) };
-            }))
-        }
-        _ => None,
-    };
-    let park = park.map(|body| {
+    let park = app.coordinate.then(|| {
+        let body = ctl.park();
         quote::quote! {
             unsafe fn park<#app_life, #driver, #turn>(
                 mut #vapp: ::core::pin::Pin<&#app_life mut Self>,
@@ -77,6 +59,81 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
         }
     });
     let visit = traversal(app, &report);
+    let stages = stages(app, &report);
+
+    quote::quote! {
+        #members
+
+        impl #params #core::executor::raw::Layout<#life>
+            for #name #args #bounds
+        {
+            type ParkPlan = #plan;
+            type Scope = #scope;
+        }
+
+        /// SAFETY: each lifecycle operation visits all declared owners once,
+        /// through the same pinned projections and presence in the declared lifecycle order.
+        /// The root stays pinned through finish and retains each operation's authority.
+        unsafe impl #head #core::executor::raw::App<#life>
+            for #name #args #clause
+        {
+            const WAKE_ROUTES: #core::driver::settings::Routes = #wake_set;
+
+            #stages
+
+            #dispatch
+
+            #progress
+
+            const PARK: ::core::primitive::bool = #parks;
+
+            #park
+
+            #visit
+
+            /// # Safety
+            /// The operation and selected route belong to this exact installed pinned root.
+            unsafe fn activate<#app_life, #driver, #turn>(
+                mut #vapp: ::core::pin::Pin<&#app_life mut Self>,
+                #vtarget: #core::driver::route::Erased<#life, #core::driver::route::kind::Any>,
+                mut #vturn: #core::driver::schedule::Turn<#turn, #life>,
+                #vdriver: &#driver mut #core::driver::life::Lifecycle<#life, impl #report>,
+            ) -> ::core::ops::ControlFlow<()>
+            where
+                #life: #driver + #turn,
+            {
+                let #vroute = #vtarget.route();
+                #wcall
+                ::core::ops::ControlFlow::Continue(())
+            }
+        }
+    }
+}
+
+fn stages(app: &Spec, report: &TokenStream) -> TokenStream {
+    let [vapp, vdriver, vfinish, vinstall, vturn] =
+        ["__app", "__driver", "__finish", "__install", "__turn"].map(|name| app.brand.ident(name));
+    let life = app.brand.lifetime();
+    let core = &app.core;
+    match app.owners.as_slice() {
+        [] => return TokenStream::new(),
+        [owner] => {
+            let field = owner.name();
+            let child = if owner.is_optional() {
+                quote::quote!(::core::option::Option::as_pin_mut(#vapp.project().#field))
+            } else {
+                quote::quote!(::core::option::Option::Some(#vapp.project().#field))
+            };
+            return quote::quote! {
+                fn child(#vapp: ::core::pin::Pin<&mut Self>) -> ::core::option::Option<
+                    ::core::pin::Pin<&mut impl #core::executor::raw::App<#life>>
+                > {
+                    #child
+                }
+            };
+        }
+        _ => {}
+    }
     let mut setup = proc_macro2::TokenStream::new();
     let mut shutdown = proc_macro2::TokenStream::new();
     let mut finish = proc_macro2::TokenStream::new();
@@ -123,77 +180,33 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
     }
 
     quote::quote! {
-        #members
-
-        impl #params #core::executor::raw::Layout<#life>
-            for #name #args #bounds
-        {
-            type ParkPlan = #plan;
-            type Scope = #scope;
+        unsafe fn released(
+            mut #vapp: ::core::pin::Pin<&mut Self>,
+        ) {
+            #released
         }
 
-        /// SAFETY: each lifecycle operation visits all declared owners once,
-        /// through the same pinned projections and presence in the declared lifecycle order.
-        /// The root stays pinned through finish and retains each operation's authority.
-        unsafe impl #head #core::executor::raw::App<#life>
-            for #name #args #clause
-        {
-            const WAKE_ROUTES: #core::driver::settings::Routes = #wake_set;
+        fn install(
+            mut #vapp: ::core::pin::Pin<&mut Self>,
+            mut #vinstall: #core::driver::life::Install<'_, #life>,
+        ) {
+            #setup
+        }
 
-            unsafe fn released(
-                mut #vapp: ::core::pin::Pin<&mut Self>,
-            ) {
-                #released
-            }
+        fn shutdown(
+            mut #vapp: ::core::pin::Pin<&mut Self>,
+            mut #vturn: #core::driver::schedule::Turn<'_, #life>,
+            #vdriver: &mut #core::driver::life::Lifecycle<#life, impl #report>,
+        ) {
+            #shutdown
+        }
 
-            fn install(
-                mut #vapp: ::core::pin::Pin<&mut Self>,
-                mut #vinstall: #core::driver::life::Install<'_, #life>,
-            ) {
-                #setup
-            }
-
-            #dispatch
-
-            #progress
-
-            const PARK: ::core::primitive::bool = #parks;
-
-            #park
-
-            #visit
-
-            fn shutdown(
-                mut #vapp: ::core::pin::Pin<&mut Self>,
-                mut #vturn: #core::driver::schedule::Turn<'_, #life>,
-                #vdriver: &mut #core::driver::life::Lifecycle<#life, impl #report>,
-            ) {
-                #shutdown
-            }
-
-            fn finish(
-                mut #vapp: ::core::pin::Pin<&mut Self>,
-                mut #vinstall: #core::driver::life::Install<'_, #life>,
-                #vfinish: &mut #core::driver::life::finish::Finish<'_, #life, impl #report>,
-            ) {
-                #finish
-            }
-
-            /// # Safety
-            /// The operation and selected route belong to this exact installed pinned root.
-            unsafe fn activate<#app_life, #driver, #turn>(
-                mut #vapp: ::core::pin::Pin<&#app_life mut Self>,
-                #vtarget: #core::driver::route::Erased<#life, #core::driver::route::kind::Any>,
-                mut #vturn: #core::driver::schedule::Turn<#turn, #life>,
-                #vdriver: &#driver mut #core::driver::life::Lifecycle<#life, impl #report>,
-            ) -> ::core::ops::ControlFlow<()>
-            where
-                #life: #driver + #turn,
-            {
-                let #vroute = #vtarget.route();
-                #wcall
-                ::core::ops::ControlFlow::Continue(())
-            }
+        fn finish(
+            mut #vapp: ::core::pin::Pin<&mut Self>,
+            mut #vinstall: #core::driver::life::Install<'_, #life>,
+            #vfinish: &mut #core::driver::life::finish::Finish<'_, #life, impl #report>,
+        ) {
+            #finish
         }
     }
 }

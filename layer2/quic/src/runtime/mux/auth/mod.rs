@@ -7,6 +7,7 @@ use crate::{
 use conn::{id, life};
 use life::{accept, initial, options, tls};
 use mux::router;
+use o3::mem::{Lease, lease, quota};
 use router::routing::issuer;
 use std::{convert::Infallible, marker, mem};
 use tls::{clients, servers};
@@ -18,6 +19,8 @@ pub(crate) use boundary::Boundary;
 /// Admission creates the transport and its capacity lease as one transition.
 type Accepted<'d, const DOMAIN: u8, B, T> =
     Result<(conn::Machine<'d, DOMAIN, B>, Option<T>), errors::Connect>;
+
+type Permit<'tls> = Lease<quota::Return<'tls>, lease::Open>;
 
 /// Connection-owned TLS selected statically by [`router::Router`].
 #[doc(hidden)]
@@ -57,12 +60,7 @@ pub trait Mode<'d, const DOMAIN: u8>: Boundary {
     type Random: issuer::Source;
 
     fn config(server: &Self::Server) -> ConfigRef<'_>;
-    fn reconfigure(
-        server: &Self::Server,
-        config: rustls::ServerConfig,
-    ) -> Result<(), errors::Connect>;
-
-    fn reject_early(server: &Self::Server);
+    fn authority(server: &Self::Server) -> &accept::Authority<DOMAIN>;
 
     fn accept<B: stream::Recv>(
         server: &Self::Server,
@@ -86,15 +84,8 @@ where
         ConfigRef(server.options())
     }
 
-    fn reconfigure(
-        server: &Self::Server,
-        config: rustls::ServerConfig,
-    ) -> Result<(), errors::Connect> {
-        server.reconfigure(config)
-    }
-
-    fn reject_early(server: &Self::Server) {
-        server.reject_early();
+    fn authority(server: &Self::Server) -> &accept::Authority<DOMAIN> {
+        server
     }
 
     fn accept<B: stream::Recv>(
@@ -114,7 +105,7 @@ where
     G: issuer::Binding,
 {
     type Identity = G::Identity;
-    type Session = tls::Permit<'tls>;
+    type Session = Permit<'tls>;
     type Server = PooledServer<'tls, DOMAIN>;
     type LocalRoute = R;
     type Random = G::Authority;
@@ -123,15 +114,8 @@ where
         ConfigRef(&server.config)
     }
 
-    fn reconfigure(
-        server: &Self::Server,
-        config: rustls::ServerConfig,
-    ) -> Result<(), errors::Connect> {
-        server.pool.reconfigure(config)
-    }
-
-    fn reject_early(server: &Self::Server) {
-        server.pool.authority().reject_early();
+    fn authority(server: &Self::Server) -> &accept::Authority<DOMAIN> {
+        server.pool.authority()
     }
 
     fn accept<B: stream::Recv>(
@@ -179,17 +163,14 @@ impl<'auth, T> Admission<T> for &'auth clients::Authority {
     }
 }
 
-impl<'tls> Admission<conn::life::tls::Permit<'tls>> for &'tls clients::Pool {
+impl<'tls> Admission<Permit<'tls>> for &'tls clients::Pool {
     type Authority = &'tls clients::Authority;
 
     fn matches(&self, auth: &clients::Authority) -> bool {
         self.authority().matches(auth)
     }
 
-    #[inline]
-    fn reserve(
-        self,
-    ) -> Result<(Self::Authority, Option<conn::life::tls::Permit<'tls>>), errors::Preflight> {
+    fn reserve(self) -> Result<(Self::Authority, Option<Permit<'tls>>), errors::Preflight> {
         Ok((self.authority(), Some(clients::Pool::reserve(self)?)))
     }
 }

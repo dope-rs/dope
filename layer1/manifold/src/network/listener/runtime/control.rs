@@ -1,4 +1,9 @@
 use crate::network::conn::slot::types::Readiness;
+use crate::network::listener::conn::deadline::Kind;
+use crate::network::wire::{
+    self,
+    receive::{Policy, reserve},
+};
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::{ops::ControlFlow, pin};
 
@@ -21,11 +26,7 @@ use crate::{
         },
         listener::{
             self, conn, handler,
-            writer::{
-                self,
-                deadline::{Event, Kind},
-                phase,
-            },
+            writer::{self, phase, timers::Event},
         },
     },
 };
@@ -64,9 +65,12 @@ pub(in crate::network::listener) fn admit<'watch, 'w, 'd: 'w, ID, A, E>(
             break;
         };
         let _ = permit.into_parts();
-        let Some((mut resident, mut recv)) =
-            tail::Slot::at::<input::Ingress<A::Wire, A::Input>, _>(slab, **keys, index)
-        else {
+        let Some((mut resident, mut recv)) = tail::Slot::at::<
+            <<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as reserve::Kind<
+                A::Wire,
+            >>::Store<<A::Input as input::Mode<A::Wire>>::Storage>,
+            _,
+        >(slab, **keys, index) else {
             continue;
         };
         let key = recv.rearm.key();
@@ -139,9 +143,12 @@ pub(in crate::network::listener) fn shutdown<'watch, 'w, 'd: 'w, ID, A, E>(
             break;
         };
         let _ = permit.into_parts();
-        let Some((resident, recv)) =
-            tail::Slot::at::<input::Ingress<A::Wire, A::Input>, _>(slab, **keys, index)
-        else {
+        let Some((resident, recv)) = tail::Slot::at::<
+            <<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as reserve::Kind<
+                A::Wire,
+            >>::Store<<A::Input as input::Mode<A::Wire>>::Storage>,
+            _,
+        >(slab, **keys, index) else {
             continue;
         };
         let (output, queue) = egress.lanes.bind_mut(recv.rearm.key());
@@ -179,7 +186,7 @@ pub(in crate::network::listener) fn expire<'watch, 'w, 'd: 'w, ID, A, E>(
         let Some(permit) = turn.reborrow().maint().lease() else {
             break;
         };
-        let Some(event) = root.as_mut().project().owner.deadlines.pop(now) else {
+        let Some(event) = root.as_mut().project().owner.deadlines.roots.pop(now) else {
             break;
         };
         let _ = permit.into_parts();
@@ -240,7 +247,7 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
                 let conn::State { conn: app_conn, .. } = state;
                 let mut schedule = source.io().has_owner().then_some(&mut *timers);
                 if let Some(schedule) = schedule.as_deref_mut() {
-                    schedule.ensure_drain(source, now, drain);
+                    schedule.ensure(source.key(), Kind::Drain, now, drain);
                 }
                 let scope = conn::Ctx {
                     source: &mut *source,
@@ -294,7 +301,7 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
                         false
                     }
                     handler::Timeout::Continue(update) => match schedule {
-                        Some(schedule) => match schedule.apply(source, update, now) {
+                        Some(schedule) => match schedule.apply(source.key(), update, now) {
                             Ok(()) => false,
                             Err(cause) => {
                                 output.fail(conn::Failure::Deadline(cause));
@@ -354,6 +361,7 @@ where
     root.project_ref()
         .owner
         .deadlines
+        .roots
         .earliest()
         .is_some_and(|at| at <= now)
         .then_some(now)
@@ -383,7 +391,7 @@ where
         let Ok(mut entry) = pool.slab.access().try_occupied(key.parts()) else {
             return ControlFlow::Continue(());
         };
-        if !timers.is_due(&mut entry.get_mut().control, now) {
+        if !timers.roots.is_due(entry.get_mut().control.key(), now) {
             return ControlFlow::Continue(());
         }
     }
@@ -395,7 +403,7 @@ where
     } = root.project().owner;
     if let Ok(mut entry) = pool.slab.access().try_occupied(key.parts()) {
         let conn = &mut **entry.get_mut();
-        if timers.is_due(&mut conn.control, now) {
+        if timers.roots.is_due(conn.control.key(), now) {
             return ControlFlow::Break(conn.io().wake_target());
         }
     }

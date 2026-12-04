@@ -1,7 +1,10 @@
-use dope_manifold::client::close::{Directive, LocalOrigin, Policy, Reason};
-use o3::{
-    alloc,
-    buffer::resident::{staging::reserve, write},
+use {
+    dope_manifold::client::close::{Directive, LocalOrigin, Policy, Reason},
+    o3::{
+        alloc,
+        buffer::resident::{staging::reserve, write},
+    },
+    std::num::NonZero,
 };
 
 const POLICIES: [Policy; 4] = [
@@ -12,7 +15,7 @@ const POLICIES: [Policy; 4] = [
 ];
 
 #[test]
-fn directives_preserve_reason_and_policy() {
+fn preserves_directives() {
     let reason = Reason::Local(LocalOrigin::ApiRequest);
     for (value, policy) in [
         (Directive::reconnect(reason), Policy::Reconnect),
@@ -30,7 +33,7 @@ fn retains_spill_cause() {
     use dope_manifold::app::receive;
     use o3::buffer::{resident, write::consume};
 
-    let capacity = consume::Error::check(9, 4).expect_err("capacity");
+    let capacity = consume::Error::new(NonZero::<usize>::MIN.saturating_add(8), 4);
     let source = write::Cause::Shared(capacity);
     let error = resident::AllocError::Exhausted(alloc::Exhausted);
     let cause = reserve::Error::Spill { source, error };

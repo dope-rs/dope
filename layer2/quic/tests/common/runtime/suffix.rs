@@ -4,7 +4,6 @@ use std::{cell::Cell, marker::PhantomData, net::SocketAddr, ops::ControlFlow, pi
 
 use dope::core::{
     driver::{
-        self,
         life::{self, finish::Finish},
         route::{self, KeyTag, Tag as _, kind},
         schedule, settings,

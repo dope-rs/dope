@@ -5,13 +5,21 @@ use o3::mem::Rejected;
 use std::{ops, pin};
 
 use crate::client;
-use crate::client::auth;
+use crate::client::life::Table;
 use crate::client::protocol;
-use crate::conn::{id, life::options, scope};
+use crate::conn::{
+    id,
+    life::{options, tls::clients},
+    scope,
+};
 use crate::errors;
 use crate::proto::datagram;
-use crate::runtime::endpoint::{control, owner};
-use crate::runtime::mux::{auth::Mode, handler::writable, router};
+use crate::runtime::endpoint::{self, SendError, owner};
+use crate::runtime::mux::{
+    auth::Mode,
+    handler::{Delivery, writable},
+    router,
+};
 use crate::runtime::routing;
 
 /// One-pointer coordination view retaining the owner and TLS lifetimes.
@@ -23,15 +31,14 @@ pub struct Control<
     const ID: u8,
     P,
     B,
-    A = auth::Owned,
+    A = clients::Authority,
     C = options::Options,
     R = routing::Plain,
 > where
     'd: 'step,
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
+    A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
@@ -44,8 +51,7 @@ where
     'd: 'step,
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
+    A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
@@ -68,7 +74,7 @@ impl<S> Sender<S> {
 }
 
 type Pooled<'a, 'pool, 'd, const ID: u8, P, B, M> = Sender<
-    control::Sender<
+    endpoint::Sender<
         'a,
         'd,
         'pool,
@@ -95,7 +101,7 @@ where
         slot: client::SlotId,
         packet: datagram::Packet<'pool>,
     ) -> Result<(), Rejected<Self, errors::SendFailure<datagram::Packet<'pool>>>> {
-        let Some(handle) = self.0.handler().lifecycle().handle(slot) else {
+        let Some(handle) = self.0.handler().lifecycle().endpoints.handle(slot) else {
             return Err(Rejected::new(self, errors::SendFailure::Closed(packet)));
         };
         match self.0.try_send(handle, packet) {
@@ -116,8 +122,7 @@ where
     'd: 'step,
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
+    A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
@@ -130,14 +135,8 @@ where
     pub fn connections<'view>(
         &'view mut self,
     ) -> (
-        &'view client::Lifecycle<'d, ID, B>,
-        &'view mut router::State<
-            'd,
-            <A::Binding as owner::Binding<'d, ID>>::Mode,
-            (),
-            ID,
-            P::Receive,
-        >,
+        &'view Table<'d, ID>,
+        &'view mut router::State<'d, A::Mode, (), ID, P::Receive>,
     ) {
         let mux = self
             .inner
@@ -148,7 +147,7 @@ where
             .mux
             .project();
         let (bridge, state) = (mux.handler, mux.state);
-        (bridge.into_ref().get_ref().lifecycle(), state)
+        (&bridge.into_ref().get_ref().lifecycle().endpoints, state)
     }
 
     /// Consumes the coalesced retry hint without granting send capacity.
@@ -178,18 +177,25 @@ where
         data: Vec<u8>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
         let now = now.into_raw();
-        let mux = self.inner.as_mut().project().endpoint.project().mux.project();
-        let Some(handle) = mux.handler.as_ref().get_ref().lifecycle().handle(slot) else {
+        let mux = self
+            .inner
+            .as_mut()
+            .project()
+            .endpoint
+            .project()
+            .mux
+            .project();
+        let Some(handle) = mux
+            .handler
+            .as_ref()
+            .get_ref()
+            .lifecycle()
+            .endpoints
+            .handle(slot)
+        else {
             return Err(errors::SendFailure::Closed(data));
         };
-        let state = mux.state;
-        match state.try_datagram(handle, data, now) {
-            Err(errors::SendFailure::Closed(data)) => {
-                let _ = state.try_close(handle, now);
-                Err(errors::SendFailure::Closed(data))
-            }
-            result => result,
-        }
+        router::Set::new(mux.state, now).try_datagram(handle, data)
     }
 
     pub fn with_conn<T>(
@@ -197,7 +203,7 @@ where
         now: clock::Moment<'d>,
         slot: client::SlotId,
         op: impl for<'scope> FnOnce(
-            Result<scope::Access<'scope, 'd, ID, P::Receive>, errors::Access>,
+            Result<(&'scope mut (), scope::Access<'scope, 'd, ID, P::Receive>), errors::Access>,
         ) -> T,
     ) -> T {
         let endpoint = self.inner.as_mut().project().endpoint;
@@ -206,16 +212,13 @@ where
             .get_ref()
             .handler()
             .lifecycle()
+            .endpoints
             .handle(slot)
         else {
             return op(Err(errors::Access::Closed));
         };
-        endpoint
-            .project()
-            .mux
-            .project()
-            .state
-            .with_conn(handle, now.into_raw(), op)
+        let state = endpoint.project().mux.project().state;
+        router::Set::new(state, now.into_raw()).run(handle, op)
     }
 
     /// Consumes at most one datagram; Push, empty, or closing returns `Ok(None)`.
@@ -225,7 +228,7 @@ where
         &mut self,
         now: clock::Moment<'d>,
     ) -> Result<Option<(client::AttemptId, P::Receive)>, errors::Access> {
-        if P::DATAGRAMS == protocol::Datagrams::Push {
+        if P::DATAGRAMS == Delivery::Push {
             return Ok(None);
         }
         let mux = self
@@ -249,7 +252,7 @@ where
         &mut self,
         now: clock::Moment<'d>,
     ) -> Result<Option<(client::AttemptId, protocol::Stream<P::Receive>)>, errors::Access> {
-        if P::STREAMS == protocol::Streams::Push {
+        if P::STREAMS == Delivery::Push {
             return Ok(None);
         }
         let mux = self
@@ -270,16 +273,9 @@ where
     pub fn try_sender<'view>(
         &'view mut self,
         now: clock::Moment<'d>,
-    ) -> Result<
-        Pooled<'view, 'pool, 'd, ID, P, B, <A::Binding as owner::Binding<'d, ID>>::Mode>,
-        control::SendError,
-    > {
-        let inner = self
-            .inner
-            .as_mut()
-            .project()
-            .endpoint
-            .try_sender(now.into_raw())?;
+    ) -> Result<Pooled<'view, 'pool, 'd, ID, P, B, A::Mode>, SendError> {
+        let inner =
+            endpoint::Sender::try_new(self.inner.as_mut().project().endpoint, now.into_raw())?;
         Ok(Sender::new(inner))
     }
 
@@ -291,16 +287,24 @@ where
     ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>> {
         let now = now.into_raw();
         let mut endpoint = self.inner.as_mut().project().endpoint;
-        let Some(handle) = endpoint.as_ref().get_ref().handler().lifecycle().handle(slot) else {
+        let Some(handle) = endpoint
+            .as_ref()
+            .get_ref()
+            .handler()
+            .lifecycle()
+            .endpoints
+            .handle(slot)
+        else {
             return Err(errors::SendFailure::Closed(packet));
         };
-        let sender = match endpoint.as_mut().try_sender(now) {
+        let sender = match endpoint::Sender::try_new(endpoint.as_mut(), now) {
             Ok(sender) => Sender::new(sender),
-            Err(control::SendError::Full) => {
+            Err(SendError::Full) => {
                 return Err(errors::SendFailure::Full(packet));
             }
-            Err(control::SendError::Closed) => {
-                let _ = endpoint.project().mux.project().state.try_close(handle, now);
+            Err(SendError::Closed) => {
+                let state = endpoint.project().mux.project().state;
+                let _ = router::Set::new(state, now).try_close(handle);
                 return Err(errors::SendFailure::Closed(packet));
             }
         };
@@ -313,8 +317,7 @@ where
     'd: 'step,
     P: client::raw::Control<'d>,
     B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
+    A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
@@ -322,14 +325,8 @@ where
         &'view mut self,
     ) -> (
         <P as client::raw::Control<'d>>::View<'view>,
-        &'view client::Lifecycle<'d, ID, B>,
-        &'view mut router::State<
-            'd,
-            <A::Binding as owner::Binding<'d, ID>>::Mode,
-            (),
-            ID,
-            P::Receive,
-        >,
+        &'view Table<'d, ID>,
+        &'view mut router::State<'d, A::Mode, (), ID, P::Receive>,
     ) {
         let mux = self
             .inner

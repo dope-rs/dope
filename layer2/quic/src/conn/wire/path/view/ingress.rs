@@ -21,7 +21,7 @@ impl Credit<'_> {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::conn) struct Ingress<'a> {
+pub struct Ingress<'a> {
     path: &'a path::State,
 }
 
@@ -70,39 +70,28 @@ impl<'a> Ingress<'a> {
     }
 
     pub(in crate::conn) fn has_reset(&self, source: Option<Peer>, token: reset::Token) -> bool {
-        let source = source.or_else(|| self.path.address.ingress.map(|ingress| ingress.address));
-        let cid = if source.is_none() || self.path.address.active == source {
-            Some(&self.path.peer.active)
+        let paths = &self.path.address;
+        let source = source.or_else(|| paths.ingress.map(|packet| packet.address));
+        let cid = if source.is_none() || paths.active == source {
+            &self.path.peer.active
         } else {
-            match self.path.peer.spare.selected() {
-                peer::Selection::Candidate(cid)
-                    if self
-                        .path
-                        .address
-                        .candidate
-                        .and_then(|route| self.path.address.get(route.path()))
-                        .is_some_and(|route| Some(route.address) == source) =>
-                {
-                    Some(cid)
-                }
-                peer::Selection::Previous(cid)
-                    if self
-                        .path
-                        .address
-                        .previous
-                        .and_then(|route| self.path.address.get(route.path()))
-                        .is_some_and(|route| Some(route.address) == source) =>
-                {
-                    Some(cid)
-                }
-                _ => None,
+            let (cid, path) = match self.path.peer.spare.selected() {
+                peer::Selection::Candidate(cid) => (cid, paths.candidate),
+                peer::Selection::Previous(cid) => (cid, paths.previous),
+                peer::Selection::Idle => return false,
+            };
+            let Some(route) = path.and_then(|item| paths.get(item.path())) else {
+                return false;
+            };
+            if Some(route.address) != source {
+                return false;
             }
+            cid
         };
-        cid.and_then(peer::Cid::token)
-            .is_some_and(|known| token.matches(known))
+        cid.token().is_some_and(|known| token.matches(*known))
     }
 
-    pub(in crate::conn) fn peer(&self) -> Option<Peer> {
+    pub fn peer(&self) -> Option<Peer> {
         self.path.address.active
     }
 }

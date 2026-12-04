@@ -27,10 +27,9 @@ impl Streak {
         pn: header::Number,
         sent: time::Instant,
         elicits: bool,
-        ack_after: bool,
+        acked: bool,
         limit: time::Duration,
     ) -> Finding {
-        // Out-of-order losses cannot move this retained run backwards.
         if pn.get() < self.next_pn {
             return Finding::Pending;
         }
@@ -46,13 +45,11 @@ impl Streak {
         } else {
             Finding::Pending
         };
-        if ack_after {
-            // For this owner p, its ACK a and any later loss q across a,
-            // p < a < q < largest_acked forces p out first by threshold 3.
+        if acked {
             self.first = None;
         }
         finding
     }
 }
 
-const _: () = assert!(crate::proto::recovery::rtt::PACKET_THRESHOLD <= 3);
+const _: () = assert!(crate::proto::recovery::PACKET_THRESHOLD <= 3);

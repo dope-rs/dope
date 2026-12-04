@@ -1,4 +1,4 @@
-use std::{mem, num::NonZero};
+use std::{mem, num::NonZero, ops::ControlFlow};
 
 use o3::depot::queue::indexed::keyed;
 
@@ -56,13 +56,13 @@ impl<Side> Core<Side> {
     fn link<Value, Auxiliary>(
         &mut self,
         entry: &mut slot::Occupied<'_, Side, Value, Auxiliary>,
-    ) -> bool {
+    ) -> ControlFlow<()> {
         if let Ok(vacant) = keyed::Slot::try_vacant(slot::Activity::new(entry, &mut self.queue)) {
             vacant.push::<false>();
             self.length += 1;
-            true
+            ControlFlow::Break(())
         } else {
-            false
+            ControlFlow::Continue(())
         }
     }
 }
@@ -75,7 +75,7 @@ impl<Side> Policy<Side> for HeadOnly {
         active: bool,
     ) {
         if active {
-            if core.link(entry) {
+            if core.link(entry).is_break() {
                 self.dirty = true;
             }
             return;
@@ -108,7 +108,7 @@ impl<Side> Policy<Side> for RoundRobin<Side> {
         let key = entry.handle();
         if active {
             let first = core.length == 0;
-            core.link(entry);
+            let _ = core.link(entry);
             if first {
                 self.cursor = Some(key);
             }

@@ -1,8 +1,10 @@
-use o3::buffer::storage;
-use dope::manifold::network::conn::egress::{self, reserve::exact};
+use dope::manifold::network::conn::egress;
+use dope::manifold::network::conn::egress::reserve::exact;
 use dope::manifold::network::conn::pool::send;
+use dope::net::link::egress::load;
 use o3::buffer::resident;
-
+use o3::buffer::storage;
+use o3::mem::Rejected;
 #[must_use]
 pub enum Write<'d> {
     PortShuttingDown {
@@ -21,6 +23,6 @@ pub enum Write<'d> {
         payload: Option<storage::Shared<resident::State<'d>>>,
     },
     Rejected(send::Rejected<storage::Shared<resident::State<'d>>>),
-    Invalid(o3::mem::Rejected<storage::Shared<resident::State<'d>>, dope::net::link::egress::load::Error>),
-    Admission(o3::mem::Rejected<egress::NonEmpty<storage::Shared<resident::State<'d>>>, exact::Failure>),
+    Invalid(Rejected<storage::Shared<resident::State<'d>>, load::Error>),
+    Admission(Rejected<egress::NonEmpty<storage::Shared<resident::State<'d>>>, exact::Failure>),
 }

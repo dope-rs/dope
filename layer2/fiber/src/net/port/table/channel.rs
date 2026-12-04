@@ -1,19 +1,22 @@
+use crate::core::driver::schedule::ready::wake;
+use crate::core::io::transfer;
+use crate::manifold::network::conn::identity;
+use crate::manifold::network::wire::terminal;
+use crate::net::error;
+use crate::net::error::read;
+use crate::net::port;
+use crate::net::port::entry;
+use crate::net::port::result;
+use crate::net::port::state;
+use crate::net::port::table::Table;
+use crate::net::port::table::queues;
+use dope::core::driver::route;
+use dope::manifold::client::{app, conn};
+use dope::manifold::network::conn::egress;
+use dope::manifold::network::conn::event;
+use o3::base::cell::region;
+use o3::buffer::resident;
 use o3::buffer::storage;
-use dope::manifold::network::conn::{egress, event};
-use o3::{base::cell::region, buffer::resident};
-
-use crate::{
-    core::{driver::schedule::ready::wake, io::transfer},
-    manifold::{app::receive, network::conn::identity},
-    net::{
-        error::{self, read},
-        port::{
-            self, entry, result, state,
-            table::{Table, queues},
-        },
-    },
-};
-
 pub(crate) struct Channel<'a, 'd, R, E, I: identity::Identity> {
     pub(super) port: &'a Table<'d, R, E, I>,
 }
@@ -69,11 +72,11 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
         }
     }
 
-    pub(crate) fn end(self, token: I, end: receive::End) {
+    pub(crate) fn end(self, token: I, end: terminal::End) {
         if let Some(entry) = queues::Bound::get(&self.port.entries, token) {
             match end {
-                receive::End::Read => entry.state.eof(),
-                receive::End::Both => entry.state.begin_close(),
+                terminal::End::Read => entry.state.eof(),
+                terminal::End::Both => entry.state.begin_close(),
             }
         }
     }
@@ -179,12 +182,6 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
         }
     }
 
-    pub(crate) fn clear_send(self, token: I) {
-        if let Some(entry) = queues::Bound::get(&self.port.entries, token) {
-            entry.state.send.clear();
-        }
-    }
-
     pub(crate) fn try_send(
         self,
         token: I,
@@ -272,5 +269,14 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
                 .push(&self.port.entries, &bound, |entry| &entry.cleanup);
         }
         self.port.deferred.notify(&self.port.entries, &bound);
+    }
+}
+
+impl<'d, R, E, ID: route::Identity + 'd>
+    app::Prepare<'d, (), storage::Shared<resident::State<'d>>, ID>
+    for Channel<'_, 'd, R, E, conn::Id<'d, ID>>
+{
+    fn prepare(self, out: app::Output<'_, 'd, (), storage::Shared<resident::State<'d>>, ID>) {
+        self.sync_send(out.id, out.queue.pending());
     }
 }

@@ -1,9 +1,12 @@
-use std::{cell::Cell, ops::ControlFlow, rc::Rc};
+use std::{cell::Cell, marker, ops::ControlFlow, pin, rc::Rc};
 
-use dope_core::driver::{schedule, schedule::clock};
-use o3::base::cell::region;
-
-use crate::common::scenario::dispatch;
+use dope_core::dope_sys::io::reactor::event::Report;
+use dope_core::driver::{
+    life::{self, finish},
+    route::KeyTag,
+    schedule, settings,
+};
+use dope_core::executor;
 
 pub struct Stall {
     pub done: Rc<Cell<bool>>,
@@ -11,24 +14,33 @@ pub struct Stall {
     pub out: Rc<Cell<bool>>,
 }
 
-impl<'d> dispatch::Hooks<'d, ()> for Stall {
-    type Park = dispatch::Off;
+impl<'d> executor::raw::Layout<'d> for Stall {
+    type Scope = marker::PhantomData<KeyTag<0>>;
+    type ParkPlan = ();
+}
 
-    fn progress(
-        &self,
-        _: &(),
-        region: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
+/// SAFETY: the installed owner observes its own finalization before output destruction.
+unsafe impl<'d> executor::raw::App<'d> for Stall {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+
+    fn progress<const STOP: bool>(
+        _: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         if let Some(waits) = state {
-            waits.event(region.proof());
+            waits.event(view.regions().0.proof());
         }
         ControlFlow::Continue(())
     }
 
-    fn finish(&mut self, _: &mut ()) {
-        self.done.set(!self.out.get());
+    fn finish(
+        app: pin::Pin<&mut Self>,
+        _: life::Install<'_, 'd>,
+        _: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
+    ) {
+        app.done.set(!app.out.get());
     }
 }
 

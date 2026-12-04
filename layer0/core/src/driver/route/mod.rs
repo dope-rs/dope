@@ -1,17 +1,19 @@
 pub mod indices;
-use core::{convert::Infallible, hash, marker, mem, num};
+use core::{convert::Infallible, hash, marker, mem};
 
+pub use erased::Erased;
 use indices::SlotIndex;
 use o3::base::num::Epoch;
 pub(crate) use token::Brand;
-pub use token::Token;
+pub use token::{Token, control::Control};
 
 use dope_sys::io::reactor::event::kind::{
     Accept, Connect, Open, Read, Recv, Send, Socket, Sync, Tuning, Write,
 };
 
-use crate::driver::{retained::flight::Echo, route};
+use crate::driver::route;
 
+mod erased;
 pub mod lease;
 pub(in crate::driver) mod queues;
 pub mod raw;
@@ -329,75 +331,6 @@ impl<T: Tag, C: kind::Class> hash::Hash for Operation<'_, T, C> {
     }
 }
 
-/// Logical operation target with its native flight identity when submitted.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct Erased<'d, C, S: Selection = Route> {
-    pub(in crate::driver) token: Token,
-    pub(in crate::driver) flight: Option<Echo>,
-    pub(in crate::driver) driver: super::Invariant<'d>,
-    pub(in crate::driver) class: marker::PhantomData<(C, S)>,
-}
-
-impl<'d> Erased<'d, kind::Any> {
-    pub(in crate::driver) const fn new(token: Token, driver: super::Invariant<'d>) -> Self {
-        Self {
-            token,
-            flight: None,
-            driver,
-            class: marker::PhantomData,
-        }
-    }
-}
-
-impl<'d, C, S: Selection> Erased<'d, C, S> {
-    pub fn matches(self, target: Self) -> bool {
-        self.token == target.token
-    }
-
-    pub(crate) fn is_flight(self, target: Erased<'d, C, impl Selection>) -> bool {
-        self.flight.is_some() && self.flight == target.flight
-    }
-
-    pub const fn route(self) -> Route {
-        match S::FIXED {
-            Some(route) => route,
-            None => self.token.route(),
-        }
-    }
-
-    pub const fn erase_route(self) -> Erased<'d, C> {
-        self.with_marker(Route::FRAMEWORK)
-    }
-
-    pub(crate) const fn with_marker<N: Selection>(self, _: N) -> Erased<'d, C, N> {
-        Erased {
-            token: self.token,
-            flight: self.flight,
-            driver: self.driver,
-            class: marker::PhantomData,
-        }
-    }
-
-    pub const fn slot(self) -> SlotIndex {
-        self.token.slot()
-    }
-
-    pub const fn epoch(self) -> Epoch {
-        self.token.epoch()
-    }
-
-    pub(crate) const fn into_token(self) -> Token {
-        self.token
-    }
-}
-
-impl<C, S: Selection> From<Erased<'_, C, S>> for Token {
-    fn from(target: Erased<'_, C, S>) -> Self {
-        target.token
-    }
-}
-
 /// A class-typed operation that belongs to another route.
 pub struct Mismatch<'d, T: Tag, C: kind::Class> {
     target: Erased<'d, C>,
@@ -405,13 +338,6 @@ pub struct Mismatch<'d, T: Tag, C: kind::Class> {
 }
 
 impl<'d, T: Tag, C: kind::Class> Mismatch<'d, T, C> {
-    const fn new(target: Erased<'d, C>) -> Self {
-        Self {
-            target,
-            tag: marker::PhantomData,
-        }
-    }
-
     pub fn into_target(self) -> Erased<'d, C> {
         self.target
     }
@@ -422,11 +348,6 @@ pub mod kind;
 pub const SHUTDOWN: Control = Control::new(<kind::Shutdown as kind::Class>::CODE, SlotIndex::ZERO);
 
 const _: () = {
-    assert!(
-        mem::size_of::<Erased<'static, Send>>()
-            == mem::size_of::<Token>() + mem::size_of::<usize>()
-    );
-    assert!(mem::align_of::<Erased<'static, Send>>() == mem::align_of::<Token>());
     assert!(
         mem::size_of::<Mismatch<'static, KeyTag<1>, Send>>()
             == mem::size_of::<Erased<'static, Send>>()
@@ -439,50 +360,6 @@ const _: () = {
     assert!(mem::align_of::<Operation<'static, KeyTag<1>>>() == mem::align_of::<Token>());
 };
 
-/// One framework control decoded without manufacturing a keyed identity.
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
-#[repr(transparent)]
-pub struct Control(num::NonZero<u64>);
-
-impl From<Control> for num::NonZero<u64> {
-    fn from(control: Control) -> Self {
-        control.0
-    }
-}
-
-impl Control {
-    pub(crate) const fn new(kind: kind::Code, slot: indices::SlotIndex) -> Self {
-        let raw = ((route::FRAMEWORK as u64) << route::SHIFT)
-            | ((kind.raw() as u64) << route::KIND_SHIFT)
-            | slot.raw() as u64;
-        // SAFETY: the nonzero framework route occupies the high byte.
-        Self(unsafe { num::NonZero::<u64>::new_unchecked(raw) })
-    }
-
-    pub const fn slot(self) -> indices::SlotIndex {
-        indices::SlotIndex::from_field(self.0.get())
-    }
-}
-
-impl TryFrom<u64> for Control {
-    type Error = u64;
-
-    fn try_from(raw: u64) -> Result<Self, Self::Error> {
-        if (raw >> route::SHIFT) as u8 != route::FRAMEWORK {
-            return Err(raw);
-        }
-        // SAFETY: a framework-tagged high byte makes the complete word nonzero.
-        Ok(Self(unsafe { num::NonZero::<u64>::new_unchecked(raw) }))
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Token>() == 2 * mem::size_of::<u64>());
-    assert!(mem::size_of::<Option<Token>>() == mem::size_of::<Token>());
-    assert!(mem::size_of::<Control>() == mem::size_of::<u64>());
-    assert!(mem::size_of::<Option<Control>>() == mem::size_of::<Control>());
-};
-
 /// Zero-sized constructor branding table identities with one driver.
 #[derive(Clone, Copy)]
 pub struct Space<'d, Tag: route::Tag> {
@@ -491,7 +368,10 @@ pub struct Space<'d, Tag: route::Tag> {
 
 impl<'d, Tag: route::Tag> Space<'d, Tag> {
     pub const fn bind(self, slot: indices::SlotIndex, epoch: Epoch) -> route::Target<'d, Tag> {
-        route::Target::from_parts(table::Parts::new(slot, epoch), self.driver)
+        route::Target {
+            parts: table::Parts::new(slot, epoch),
+            driver: self.driver,
+        }
     }
 
     pub fn parse<C: kind::Class>(
@@ -502,7 +382,10 @@ impl<'d, Tag: route::Tag> Space<'d, Tag> {
         Tag: route::Select<C>,
     {
         if target.route() != Tag::ROUTE {
-            return Err(route::Mismatch::new(target.erase_route()));
+            return Err(Mismatch {
+                target: target.erase_route(),
+                tag: marker::PhantomData,
+            });
         }
         Ok(route::Operation::new(target.into_token(), self.driver))
     }
@@ -520,13 +403,6 @@ pub struct Target<'d, Tag: route::Tag> {
 }
 
 impl<'d, Tag: route::Tag> Target<'d, Tag> {
-    pub(in crate::driver::route) const fn from_parts(
-        parts: table::Parts<Tag>,
-        driver: route::Brand<'d, Tag>,
-    ) -> Self {
-        Self { parts, driver }
-    }
-
     pub const fn parts(self) -> table::Parts<Tag> {
         self.parts
     }
@@ -540,7 +416,10 @@ impl<'d, Tag: route::Tag> Target<'d, Tag> {
     }
 
     pub const fn bind<T>(self, value: T) -> route::Bound<'d, Tag, T> {
-        route::Bound::new(self, value)
+        Bound {
+            target: self,
+            value,
+        }
     }
 
     pub const fn operation<C: kind::Class>(self) -> route::Operation<'d, Tag, C>
@@ -596,10 +475,6 @@ pub struct Bound<'d, Tag: route::Tag, T> {
 }
 
 impl<'d, Tag: route::Tag, T> Bound<'d, Tag, T> {
-    pub(in crate::driver::route) const fn new(target: route::Target<'d, Tag>, value: T) -> Self {
-        Self { target, value }
-    }
-
     pub(crate) fn into_parts(self) -> (route::Target<'d, Tag>, T) {
         (self.target, self.value)
     }

@@ -1,10 +1,11 @@
-use crate::common::suite::{mux::dispatch::Capture, peers::tls::Authentication};
-use dope_quic::{
-    client::{self, auth},
-    runtime::endpoint::Endpoint,
+use crate::common::{
+    receive::client::Pull, retry::traces::Immediate, suite::mux::dispatch::Capture,
 };
-
-use super::traces::Immediate;
+use dope_quic::{
+    client::Dialer,
+    runtime::{endpoint::Endpoint, receive::Copied},
+};
+use std::marker::PhantomData;
 
 pub const PAYLOAD: &[u8] = b"same sender after another connection is full";
 
@@ -17,6 +18,5 @@ pub struct App<'events, 'd, 'pool> {
     pub server: Endpoint<'d, 0, Capture<'d>>,
     #[pin]
     #[app(control)]
-    pub client:
-        client::Dialer<'pool, 'd, 1, &'events mut Authentication<'d, 1>, Immediate, auth::Owned>,
+    pub client: Dialer<'pool, 'd, 1, &'events mut Pull<PhantomData<Copied>>, Immediate>,
 }

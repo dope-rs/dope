@@ -1,15 +1,14 @@
-use std::task;
-
-use dope::core::driver::route::{Identity, KeyTag};
+use crate::Fiber;
+use crate::context;
+use crate::manifold::network::listener;
+use crate::manifold::network::listener::conn;
+use crate::net;
+use crate::net::server;
+use crate::wait;
+use dope::core::driver::route::Identity;
+use dope::core::driver::route::KeyTag;
 use dope::manifold::network::wire;
-
-use crate::{
-    abi, context,
-    manifold::network::listener::{self, conn},
-    net::{self, server},
-    wait,
-};
-
+use std::task;
 /// Exact waiter admission or terminal listener admission failure.
 pub enum Error<'d> {
     Wait(wait::Error<'d>),
@@ -33,7 +32,7 @@ impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> Accept<'scope, 'w, 'd
     }
 }
 
-impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> abi::Fiber<'d>
+impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> Fiber<'d>
     for Accept<'scope, 'w, 'd, W, ID>
 {
     type Output = Result<net::Io<'scope, 'w, 'd, W, conn::Id<'d, ID>>, Error<'d>>;

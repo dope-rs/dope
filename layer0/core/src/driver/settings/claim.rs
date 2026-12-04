@@ -10,7 +10,7 @@ pub struct Claim {
     files: demands::Files,
     receive: demands::Receive,
     resident_domains: settings::Domain,
-    schedule: demands::Schedule,
+    schedule: settings::Schedule,
 }
 
 impl Claim {
@@ -20,7 +20,7 @@ impl Claim {
             files: demands::Files::ZERO,
             receive: demands::Receive::ZERO,
             resident_domains: settings::Domain::ZERO,
-            schedule: demands::Schedule::ZERO,
+            schedule: settings::Schedule::ZERO,
         }
     }
 
@@ -46,7 +46,7 @@ impl Claim {
     }
 
     #[must_use]
-    pub const fn schedule(mut self, schedule: demands::Schedule) -> Self {
+    pub const fn schedule(mut self, schedule: settings::Schedule) -> Self {
         self.schedule = schedule;
         self
     }

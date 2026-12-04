@@ -1,12 +1,13 @@
-use o3::base::num::Epoch;
-use dope::manifold::timing::Throughput;
 use dope::core::executor::Build as _;
+use dope::manifold::timing::Throughput;
+use dope_test::reclaim::Events;
+use o3::base::num::Epoch;
 use std::{cell::Cell, mem::MaybeUninit, pin::pin, time::Instant};
 
 use dope::core::driver::{
-    settings::Config,
     route::{KeyTag, indices::SlotIndex},
     schedule::{self, clock::Sample},
+    settings::Config,
 };
 use dope::core::executor::task::{
     Ready,
@@ -21,11 +22,12 @@ pub mod common;
 fn transfers_one_credit() {
     {
         let config = Config::for_profile::<Throughput>();
+        let mut reports = Events::default();
         ().run(
             config,
             (),
             (),
-            &mut (),
+            &mut reports,
             |(), _, core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
@@ -75,6 +77,7 @@ fn transfers_one_credit() {
                 result.expect("driver lifecycle");
             },
         );
+        reports.assert_empty();
     }
 }
 
@@ -86,11 +89,12 @@ fn seed_failure_drops() {
 
     {
         let config = Config::for_profile::<Tight>();
+        let mut reports = Events::default();
         ().run(
             config,
             (),
             (),
-            &mut (),
+            &mut reports,
             |(), _, core| {
                 let driver = core.driver();
                 let core = driver.driver_ref();
@@ -149,6 +153,7 @@ fn seed_failure_drops() {
                 result.expect("driver lifecycle");
             },
         );
+        reports.assert_empty();
     }
 }
 
@@ -160,11 +165,12 @@ fn seed_partial_drop() {
 
     {
         let config = Config::for_profile::<Throughput>();
+        let mut reports = Events::default();
         ().run(
             config,
             (),
             (),
-            &mut (),
+            &mut reports,
             |(), _, core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
@@ -253,5 +259,6 @@ fn seed_partial_drop() {
                 result.expect("driver lifecycle");
             },
         );
+        reports.assert_empty();
     }
 }

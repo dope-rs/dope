@@ -1,14 +1,15 @@
 use crate::proto::datagram;
 use crate::runtime::endpoint::owner;
-use std::{net, pin};
+use std::net;
 
 use dope::core::driver;
 use dope::manifold::network::datagram::Source;
+use o3::depot::capacity;
 
+use crate::conn::id;
 use crate::conn::life::{accept, options};
-use crate::conn::{id, wire::ingress::events};
 use crate::errors;
-use crate::runtime::endpoint::{self, config};
+use crate::runtime::endpoint::{self, config, udp};
 use crate::runtime::mux::{handler, manage};
 use crate::runtime::receive;
 use crate::{
@@ -23,16 +24,30 @@ pub struct Plan<
     const ID: u8,
     R: receive::Policy = receive::Retained,
     L: routing::LocalRoute = routing::Plain,
+    U = udp::Off,
 > {
+    udp: U,
     bind: Source<'g>,
     route: L,
     source: rustls::ServerConfig,
     connection: options::Options,
-    early: Option<early::ReplayCap>,
+    early: Option<capacity::Limit<{ early::CAPACITY }>>,
     endpoint: endpoint::Plan<ID, R>,
 }
 
 impl<'g, const ID: u8, R: receive::Policy> Plan<'g, ID, R> {
+    pub fn with_udp<U: udp::Protocol>(self, udp: U) -> Plan<'g, ID, R, routing::Plain, U> {
+        Plan {
+            udp,
+            bind: self.bind,
+            route: self.route,
+            source: self.source,
+            connection: self.connection,
+            early: self.early,
+            endpoint: self.endpoint,
+        }
+    }
+
     pub fn new(
         bind: net::SocketAddr,
         source: rustls::ServerConfig,
@@ -65,7 +80,7 @@ impl<'g, const ID: u8, R: receive::Policy> Plan<'g, ID, R> {
         bind: net::SocketAddr,
         source: rustls::ServerConfig,
         opts: options::Options,
-        cap: early::ReplayCap,
+        cap: capacity::Limit<{ early::CAPACITY }>,
         config: config::Config,
     ) -> Result<Self, endpoint::PlanError> {
         let mut plan = Self::new(bind, source, opts, config)?;
@@ -110,12 +125,6 @@ impl<'g, const ID: u8, R: receive::Policy> Plan<'g, ID, R> {
 }
 
 impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, R, L> {
-    /// Enables segmentation before this server admits traffic; the default is off.
-    pub fn enable_gso(mut self) -> Result<Self, manage::GsoError> {
-        self.endpoint.config.capacity.gso = Some(manage::gso_limits()?);
-        Ok(self)
-    }
-
     fn from_parts(
         bind: Source<'g>,
         route: L,
@@ -125,6 +134,7 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
     ) -> Self {
         opts.cap_udp(ep.packet());
         Self {
+            udp: udp::Off,
             bind,
             route,
             source,
@@ -133,17 +143,25 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
             endpoint: ep,
         }
     }
+}
+
+impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Protocol>
+    Plan<'g, ID, R, L, U>
+{
+    /// Enables segmentation before this server admits traffic; the default is off.
+    pub fn enable_gso(mut self) -> Result<Self, manage::GsoError> {
+        self.endpoint.config.capacity.gso = Some(manage::gso_limits()?);
+        Ok(self)
+    }
 
     pub fn bind<'pool, 'd, H>(
         self,
         events: H,
         driver: &mut driver::Local<'d>,
-    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, owner::Owned<L>, datagram::Sealed<'pool>>
+    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, owner::Owned<L>, datagram::Sealed<'pool>, U>
     where
         'g: 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        for<'h, 'peer> pin::Pin<&'h mut H>:
-            events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer net::SocketAddr>,
     {
         let socket = self.prepare(driver)?;
         Ok(endpoint::Endpoint::new(
@@ -161,7 +179,7 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
         self,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        owner::Socket<'d, ID, H, R::Buffer<'d>, owner::Owned<L>, datagram::Sealed<'pool>>,
+        owner::Socket<'d, ID, H, R::Buffer<'d>, owner::Owned<L>, datagram::Sealed<'pool>, U>,
         endpoint::BindError,
     >
     where
@@ -170,13 +188,18 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
     {
         let auth = accept::Authority::from_parts(self.source, self.connection, self.early)
             .map_err(endpoint::BindError::Connection)?;
-        self.endpoint
-            .open::<H, owner::Owned<L>, _>(self.bind, driver, self.route, Some(auth))
+        self.endpoint.open::<H, owner::Owned<L>, _, _>(
+            self.bind,
+            self.udp,
+            driver,
+            self.route,
+            Some(auth),
+        )
     }
 }
 
-impl<const ID: u8, R: receive::Policy, L: routing::LocalRoute> AsRef<endpoint::Plan<ID, R>>
-    for Plan<'_, ID, R, L>
+impl<const ID: u8, R: receive::Policy, L: routing::LocalRoute, U> AsRef<endpoint::Plan<ID, R>>
+    for Plan<'_, ID, R, L, U>
 {
     fn as_ref(&self) -> &endpoint::Plan<ID, R> {
         &self.endpoint

@@ -5,7 +5,8 @@ use o3::buffer::{pool, pool::state};
 
 use crate::store::buffer::Buffer;
 
-mod raw;
+mod context;
+pub(crate) use context::Context;
 
 #[repr(transparent)]
 pub struct Pool<L> {
@@ -16,7 +17,7 @@ pub struct Pool<L> {
 impl<L: memory::raw::Layout> buffer::Pool for Pool<L> {
     type Layout = L;
     type Buffer = Buffer;
-    type Context = raw::Context<L>;
+    type Context = Context<L>;
 
     fn try_new(layout: L) -> Result<(Self, Self::Context), pool::CreateError> {
         let entries = usize::from(layout.entries().get());
@@ -27,7 +28,7 @@ impl<L: memory::raw::Layout> buffer::Pool for Pool<L> {
                 inner,
                 layout: marker::PhantomData,
             },
-            raw::Context(layout),
+            Context(layout),
         ))
     }
 

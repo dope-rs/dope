@@ -1,14 +1,17 @@
-use dope_core::io::transfer;
-use dope_manifold::network::conn::egress;
-use dope_net::link::egress::data;
-use dope_manifold::network::conn::egress::pair;
-use dope_net::link::egress::data::raw::Payload as _;
-use dope_test::alloc::Tracker;
-use o3::buffer::{
-    self, pool,
-    raw::Scatter,
-    resident::{self, bound},
-    storage,
+use {
+    dope_core::io::transfer,
+    dope_manifold::network::conn::egress::{self, pair},
+    dope_net::link::egress::{
+        Charge,
+        data::{self, raw::Payload as _},
+    },
+    dope_test::alloc::Tracker,
+    o3::buffer::{
+        self, pool,
+        raw::Scatter,
+        resident::{self, bound},
+        storage,
+    },
 };
 
 pub mod common;
@@ -43,22 +46,31 @@ fn retains_empty_owners() {
 #[test]
 fn remeasures_empty_owners() {
     let pool = pool::Pool::try_new(1, 16).expect("prefix pool");
-    let mut body =
-        storage::Shared::<resident::State<'_>>::from(storage::Shared::try_copy(b"body").expect("body storage"));
-    buffer::raw::Store::restrict(buffer::raw::Input::try_select(&mut body, 0..0).expect("empty body range"));
+    let mut body = storage::Shared::<resident::State<'_>>::from(
+        storage::Shared::try_copy(b"body").expect("body storage"),
+    );
+    buffer::raw::Store::restrict(
+        buffer::raw::Input::try_select(&mut body, 0..0).expect("empty body range"),
+    );
     for (head, body, logical, owners) in [
-        (&b""[..], storage::Shared::<resident::State<'_>>::from(&b"body"[..]), 0, 1),
+        (
+            &b""[..],
+            storage::Shared::<resident::State<'_>>::from(&b"body"[..]),
+            0,
+            1,
+        ),
         (&b"head"[..], body, 4, 2),
     ] {
         let mut prefix = pool.cursor().expect("prefix slot");
         prefix.try_append(head).expect("prefix bytes").commit();
+        let resident = buffer::Residency::resident(&prefix) + buffer::Residency::resident(&body);
         let pair = pair::Source::try_new(prefix, body).ok().expect("pair");
         let charge = pair.as_inner().charge();
         assert_eq!(charge.logical_bytes, logical);
         assert_eq!(charge.owners, owners);
-        assert_eq!(dope_net::link::egress::Charge::of(pair.as_inner()), pair.charge());
-        let pair = egress::NonEmpty::try_new(pair.into_inner()).ok().expect("remeasured pair");
-        assert!(pair.try_bound::<bound::AtMost<0>>().is_err());
+        assert_eq!(charge.resident_bytes, resident);
+        assert_eq!(Charge::of(pair.as_inner()), pair.charge());
+        assert!(egress::NonEmpty::<_, bound::AtMost<0>>::try_bound(pair.into_inner()).is_err());
     }
 }
 
@@ -75,7 +87,7 @@ fn resumes_split_edges() {
         let body = storage::Shared::<resident::State<'_>>::from(&bytes[split..]);
         let head_ptr = prefix.as_ref().as_ptr();
         let body_ptr = body.as_ref().as_ptr();
-        let ((), allocations) = Tracker::usage(|| {
+        let ((), activity) = Tracker::usage(|| {
             let pair = pair::Source::try_new(prefix, body)
                 .map_err(|rejected| rejected.into_parts().2)
                 .expect("pair");
@@ -107,7 +119,7 @@ fn resumes_split_edges() {
                 assert_eq!(used, bytes.len());
             }
         });
-        assert_eq!(allocations, (0, 0));
+        assert_eq!(activity, (0, 0));
         assert_eq!(pool.available(), 1);
     }
 }

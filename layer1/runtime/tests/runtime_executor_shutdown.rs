@@ -1,4 +1,3 @@
-use dope_core::driver::route::KeyTag;
 use dope_core::{
     executor::{Build as _, Requested, session::Session},
     platform::thread,
@@ -18,7 +17,7 @@ use dope_runtime::{
 
 use crate::common::{
     runtime::{executor::shutdown::*, topology},
-    scenario::{app::Empty, dispatch, rt::Configured},
+    scenario::{app::Empty, rt::Configured},
 };
 
 #[test]
@@ -65,12 +64,11 @@ fn run_stops_once() {
                 assert!(trig.fire().is_ok(), "fire runtime shutdown");
                 let request = Session::run(
                     sess,
-                    dispatch::Builder::new(Count {
+                    Count {
                         stops: Rc::clone(&stops),
                         ends: Rc::clone(&ends),
                         root: None,
-                    })
-                    .probe::<KeyTag<0>>(),
+                    },
                     |app| app.run(()),
                 );
                 request
@@ -138,7 +136,7 @@ fn quiescent_precedes_park() {
 #[test]
 fn ready_install_shutdown() {
     let (main, worker) = control::Main::try_pair().expect("ready shutdown pair");
-    let ((ready, stopped), outcome) = thread::raw::scope(
+    let ((ready, stopped), outcome) = thread::Join::scope(
         move || {
             worker.run(|source| {
                 let mut reports = Events::default();
@@ -298,12 +296,11 @@ fn drop_finishes_once() {
             let before = clock.now();
             let result = Session::run(
                 sess,
-                dispatch::Builder::new(Count {
+                Count {
                     stops: Rc::clone(&stops),
                     ends: Rc::clone(&ends),
                     root: None,
-                })
-                .probe::<KeyTag<0>>(),
+                },
                 |_| {
                     assert!(clock.now() >= before);
                     Err::<(), _>(19u8)
@@ -360,12 +357,11 @@ fn shutdown_ignores_timers() {
             assert!(
                 Session::run_for(
                     sess,
-                    dispatch::Builder::new(Count {
+                    Count {
                         stops: Rc::clone(&stops),
                         ends: Rc::clone(&ends),
                         root: None
-                    })
-                    .probe::<KeyTag<0>>(),
+                    },
                     TIMEOUT,
                     |_| assert!(clock.now() >= now)
                 )

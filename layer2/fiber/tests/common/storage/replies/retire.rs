@@ -5,13 +5,14 @@ use dope::core::executor::task::{Fiber, context::PollCall};
 use dope_fiber::{
     reply,
     reply::order::{Depth, Front},
+    reply::usage::Usage,
 };
 
 use crate::common::storage::replies::support::{Counted, Drops};
 
 pub struct Step<'a, 's, 'region> {
     pub(crate) drops: &'a Drops,
-    pub(crate) lane: reply::Lane<'s, 'region, Counted<'a>, reply::usage::Usage>,
+    pub(crate) lane: reply::raw::Lane<'s, 'region, Counted<'a>, Usage>,
 }
 
 impl<'region> Fiber<'region> for Step<'_, '_, 'region> {
@@ -26,8 +27,8 @@ impl<'region> Fiber<'region> for Step<'_, '_, 'region> {
         let token = context.region_token();
         Poll::Ready((
             step.drops.count(),
-            step.lane.select(token).front(),
-            step.lane.complete(token),
+            reply::raw::Push::new(step.lane, token).front(),
+            reply::raw::Push::new(step.lane, token).complete(),
         ))
     }
 }

@@ -19,7 +19,7 @@ struct Limit {
 }
 
 /// Connection-wide ownership accounting and edge-triggered retry wakeup.
-pub(in crate::conn::stream::state::transmit) struct Budget {
+pub(in crate::conn::stream) struct Budget {
     pub(super) used: stream::Charge,
     limit: Limit,
     wake: bounded::raw::U32<0, 1>,
@@ -62,11 +62,11 @@ impl Budget {
         }
     }
 
-    pub(super) fn block(&mut self) {
+    pub(in crate::conn::stream) fn block(&mut self) {
         self.wake = bounded::raw::U32::exact::<1>();
     }
 
-    pub(super) fn check(&self, charge: stream::Charge) -> Result<(), Denied> {
+    pub(in crate::conn::stream) fn check(&self, charge: stream::Charge) -> Result<(), Denied> {
         if !self.fits_limit(charge) {
             return Err(Denied::TooLarge);
         }
@@ -80,7 +80,11 @@ impl Budget {
     }
 
     /// The queue retains this exact budget unchanged between admission and publication.
-    pub(super) fn commit(&mut self, charge: stream::Charge, buffers: &mut outbound::BufferCache) {
+    pub(in crate::conn::stream) fn commit(
+        &mut self,
+        charge: stream::Charge,
+        buffers: &mut outbound::BufferCache,
+    ) {
         self.used.wire_bytes += charge.wire_bytes;
         self.used.resident_bytes += charge.resident_bytes;
         self.used.segments += charge.segments;

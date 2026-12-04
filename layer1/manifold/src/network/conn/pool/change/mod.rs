@@ -17,19 +17,6 @@ where
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w> Prepare<'w, 'd, ID, W>
-    for domain::Endpoint<'w, W, ID>
-where
-    W::Bootstrap: domain::Bootstrap<W>,
-{
-    fn try_runtime(
-        self,
-        limits: domain::Limits,
-    ) -> Result<W::Runtime<'w, 'd, ID>, dope_net::Resource> {
-        self.try_init(limits)
-    }
-}
-
-impl<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w> Prepare<'w, 'd, ID, W>
     for domain::Local<W::Runtime<'w, 'd, ID>, W>
 {
     fn try_runtime(self, _: domain::Limits) -> Result<W::Runtime<'w, 'd, ID>, dope_net::Resource> {

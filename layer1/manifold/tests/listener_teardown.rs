@@ -1,62 +1,67 @@
-use dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
-use dope_core::executor::Build as _;
-use dope_core::{dope_sys::io::socket::option::Source as _, executor::session::Session};
-use dope_test::harness::peer::Error;
-pub mod common;
-
-use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
-
-use common::{
-    manifold::{
-        Pattern,
-        listener::{
-            coupled::QUEUED_BODY,
-            egress::{self, Event},
-            finish::{
-                close::host,
-                drain::Drain,
-                teardown::{App, Teardown, try_config},
+use {
+    common::{
+        manifold::{
+            Pattern,
+            listener::{
+                coupled::QUEUED_BODY,
+                egress::{self, Event},
+                finish::{
+                    Drain,
+                    close::host,
+                    teardown::{App, Teardown},
+                },
+                trace::One,
             },
-            trace::One,
+        },
+        scenario::{app::Empty, case::Listener},
+    },
+    dope_core::{
+        Backend, Errno,
+        dope_sys::io::{
+            reactor::{complete::flags::Flow, event::Reclaimed},
+            socket::{accept::Source, option::Source as _},
+        },
+        driver::{
+            route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
+            schedule,
+            settings::Receive,
+        },
+        executor::{
+            Build as _, drive,
+            session::{self, Session},
+        },
+        io::{
+            event::net::accept::Failure,
+            socket::{Backlog, option},
         },
     },
-    scenario::{app::Empty, case::Listener},
-};
-use dope_core::executor::{drive, session};
-use dope_core::{
-    Backend,
-    dope_sys::io::socket::accept::Source,
-    driver::{
-        route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
-        schedule,
-        settings::Receive,
+    dope_manifold::{
+        app::env::Bundle,
+        network::{
+            listener::{self, Domain, config, handler},
+            wire::Identity,
+        },
+        timing::Throughput,
     },
-    io::{
-        event::net::accept::Failure,
-        socket::{Backlog, option},
+    dope_net::{
+        link::egress::{Config, Credit},
+        tcp::{self, Tcp},
     },
-};
-use dope_manifold::network::wire::Identity;
-use dope_manifold::{
-    app::env::Bundle,
-    network::listener::{self, Domain, config, handler},
-    timing::Throughput,
-};
-use dope_net::{
-    link::egress::{Config, Credit},
-    tcp::{self, Tcp},
-};
-use dope_runtime::random;
-use dope_test::{
-    fibers,
-    harness::{
-        GUARD,
-        observe::Trace,
-        peer::Peer,
-        signals::{Gate, LocalGate, Progress as _},
+    dope_runtime::random,
+    dope_test::{
+        fibers,
+        harness::{
+            GUARD,
+            observe::Trace,
+            peer::{Error, Peer},
+            signals::{Gate, LocalGate, Progress as _},
+        },
+        reclaim::Reports,
     },
-    reclaim::Reports,
+    std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration},
 };
+
+pub mod common;
 
 #[test]
 fn forced_releases_owner() {
@@ -73,16 +78,17 @@ fn forced_releases_owner() {
         transport: Default::default(),
         egress: Config::shared(Credit::fixed::<0, 0>()),
     };
-    let driver = try_config(cfg.connections()).expect("listener settings");
+    let driver = Teardown::try_config(cfg.connections()).expect("listener settings");
     let admitted = Gate::new();
     let released = Gate::new();
     let returned = Gate::new();
     let events = Rc::new(Trace::new());
+    let mut reports = Reports::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     ().run(
         driver,
         (),
         (),
-        &mut (),
+        &mut reports,
         |(), _, session| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
@@ -131,6 +137,30 @@ fn forced_releases_owner() {
         },
         |native| native.expect("native lifecycle"),
     );
+    assert!(
+        reports
+            .events()
+            .expect("reclaimed events")
+            .iter()
+            .all(|report| match report {
+                Reclaimed::Send { result: Ok(_), .. } => true,
+                Reclaimed::Send {
+                    result: Err(error), ..
+                }
+                | Reclaimed::Recv {
+                    result: Err(error),
+                    flow: Flow::Last,
+                    ..
+                }
+                | Reclaimed::Accept {
+                    result: Err(Failure::Syscall(error)),
+                    flow: Flow::Last,
+                    ..
+                } => error.is_canceled(),
+                _ => false,
+            }),
+        "unexpected forced retirement: {reports:?}"
+    );
     assert_eq!((returned.hits(), released.hits()), (1, 1));
     assert!(matches!(&*events.values().expect("release events"), [
         Event::Chunk(_, _),
@@ -154,7 +184,8 @@ fn forced_detaches_credit() {
     let pending = (cfg.connections().nonzero().get() - 1)
         .min(<Backend as Source>::MAX_IN_FLIGHT.get())
         .min(schedule::LIMIT);
-    let driver = try_config(cfg.connections()).expect("retained-credit listener settings");
+    let driver =
+        Teardown::try_config(cfg.connections()).expect("retained-credit listener settings");
     let accepted = LocalGate::new();
     let retained = LocalGate::new();
     let retained = retained.handle();
@@ -480,18 +511,19 @@ fn buffers_resume_peer() {
         transport: Default::default(),
         egress: Default::default(),
     };
-    let driver = try_config(cfg.connections())
+    let driver = Teardown::try_config(cfg.connections())
         .expect("listener settings")
         .with_receive(Receive::fixed::<2, 4096>());
     let accepted = LocalGate::new();
     let received = LocalGate::new();
     let accepted = accepted.handle();
     let received = received.handle();
+    let mut reports = Reports::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     ().run(
         driver,
         (),
         (),
-        &mut (),
+        &mut reports,
         |(), _, session| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
@@ -558,5 +590,19 @@ fn buffers_resume_peer() {
             .expect("retire every native receive");
         },
         |native| native.expect("native lifecycle"),
+    );
+    assert!(
+        reports
+            .events()
+            .expect("reclaimed events")
+            .iter()
+            .all(|event| {
+                matches!(event, Reclaimed::RecvRoute {
+                result: Err(error),
+                flow: Flow::Last,
+                ..
+            } if *error == Errno::NO_BUFFER_SPACE)
+            }),
+        "unexpected reclaimed operations: {reports:?}"
     );
 }

@@ -1,44 +1,45 @@
-use std::{convert::Infallible, rc::Rc, task};
-
-use dope_core::driver::{
-    self,
-    route::{KeyTag, table::conn::Capacity},
-    schedule::{app::Work, ready},
-    settings::{self, claim, errors::Claim},
-    storage,
-};
-use dope_manifold::{
-    app::receive,
-    client::{
-        app::{self, connect::Full, failure::Observed, request, resume},
-        attempt,
-        close::{self, Reason},
-        conn,
-        open::Exhaustion,
-        session::{self, response::work},
-        side::{self, registry},
+use dope_manifold::app::{Maintain, Park};
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
+use {
+    crate::common::{
+        contract::codec,
+        manifold::client::{self, Report},
     },
-    network::{conn::egress, wire},
-};
-use dope_net::link::egress::data::Inline;
-use dope_test::harness::{
-    observe::Trace,
-    signals::{LocalGateRef, Progress as _},
-};
-use o3::{
-    alloc,
-    base::cell::region,
-    buffer::{
-        resident,
-        storage::{AllocError, Shared},
+    dope_core::driver::{
+        self,
+        route::{KeyTag, table::conn::Capacity},
+        schedule::ready,
+        settings::{self, claim, errors::Claim},
+        storage,
     },
-    depot::map::direct,
-    mem::slot,
-};
-
-use crate::common::{
-    contract::codec,
-    manifold::client::{self, Report},
+    dope_manifold::{
+        app::receive,
+        client::{
+            app::{self, connect::Full, failure::Observed, request, resume},
+            attempt,
+            close::{self, Reason},
+            conn::{self, open::Exhaustion},
+            session::{self, response::work},
+            side::{self, registry},
+        },
+        network::wire,
+    },
+    dope_test::harness::{
+        observe::Trace,
+        signals::{LocalGateRef, Progress as _},
+    },
+    o3::{
+        alloc,
+        base::cell::region,
+        buffer::{
+            resident,
+            storage::{AllocError, Shared, inline},
+        },
+        depot::map::direct,
+        mem::slot,
+    },
+    std::{convert::Infallible, rc::Rc, task},
 };
 
 mod limited;
@@ -100,105 +101,8 @@ pub struct Session<'test, 'life, 'd, const EAGER: bool> {
     pub(crate) events: &'test Trace<Result<(), side::Error>, 4>,
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd, W>
-    for Session<'_, '_, 'd, EAGER>
-{
-    type ConnState = ();
-    type Continuation = resume::Retained;
-    type Receipt = ();
-    type Connect = Full;
-    type Failure = Observed;
-    type Send = Inline<16>;
-    type Requests = request::Disabled;
-
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        queue: egress::Queue<'_, 'd, Inline<16>>,
-        _: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &W::Connection<'w, KeyTag<0>>,
-    ) {
-        let conn = self.conn.hits();
-        let empty = queue.is_empty();
-        if conn != 1 || !empty {
-            self.audit.faults.record(client::Error::Side(Error::Flush {
-                connected: conn,
-                empty,
-            }));
-        }
-    }
-
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.record_sent();
-    }
-
-    fn cancel(
-        &mut self,
-        _: slot::Occupied<'_, Inline<16>>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.cancelled();
-    }
-
-    fn io_fail(
-        &mut self,
-        error: dope_core::Errno,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Inline<16>>,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Receive(error));
-    }
-
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        let conn = self.conn.hits();
-        if conn != 1 {
-            self.audit
-                .faults
-                .record(client::Error::Side(Error::Quarantine(conn)));
-        }
-    }
-
-    fn disconnect(
-        &mut self,
-        _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
-        _: &Reason,
-        _: &mut Option<conn::Transmit>,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.closed.hit();
-    }
-
-    fn park(
-        &mut self,
-        _: Work<'_, 'd>,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
+impl<'d, const EAGER: bool> Maintain<'d> for &mut Session<'_, '_, 'd, EAGER> {
+    fn park(self, _: Park<'_, '_, 'd>) {
         let Some(target) = self.pending else {
             return;
         };
@@ -228,8 +132,25 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd,
             }
         }
     }
+}
 
-    fn shutdown(&mut self) {
+impl<'d, const EAGER: bool> app::Prepare<'d, (), inline::Bytes<16, u16>>
+    for &mut Session<'_, '_, 'd, EAGER>
+{
+    fn prepare(self, out: app::Output<'_, 'd, (), inline::Bytes<16, u16>>) {
+        let conn = self.conn.hits();
+        let empty = out.queue.is_empty();
+        if conn != 1 || !empty {
+            self.audit.faults.record(client::Error::Side(Error::Flush {
+                connected: conn,
+                empty,
+            }));
+        }
+    }
+}
+
+impl<const EAGER: bool> app::Stop for &mut Session<'_, '_, '_, EAGER> {
+    fn stop(self) {
         let pending = self.pending.is_some();
         let done = self.done.hits();
         if pending || done != 1 {
@@ -237,6 +158,57 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd,
                 .faults
                 .record(client::Error::Side(Error::Shutdown { pending, done }));
         }
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd, W>
+    for Session<'_, '_, 'd, EAGER>
+{
+    type ConnState = ();
+    type Continuation = resume::Retained;
+    type Connect = Full;
+    type Failure = Observed;
+    type Send = inline::Bytes<16, u16>;
+    type Requests = request::Disabled;
+
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
+        Some(self)
+    }
+
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self.audit.send_counts::<false>())
+    }
+
+    fn io_fail(
+        &mut self,
+        error: dope_core::Errno,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: Queue<'_, 'd, inline::Bytes<16, u16>>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(client::Error::Receive(error));
+    }
+
+    fn disconnect(
+        &mut self,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
+        _: &Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.closed.hit();
+    }
+
+    fn maintenance(&mut self) -> Option<impl Maintain<'d>> {
+        Some(self)
+    }
+
+    fn stopping(&mut self) -> Option<impl app::Stop> {
+        Some(self)
     }
 }
 
@@ -248,7 +220,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W
         opened: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Inline<16>>,
+        _: Queue<'_, 'd, inline::Bytes<16, u16>>,
         _: &mut driver::Local<'d>,
     ) {
         let (_, _, lifetime, _) = opened.into_parts();
@@ -320,6 +292,25 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Exhausted<'w, 'd, W
 impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> session::Parser<'w, 'd, W>
     for Session<'_, '_, 'd, EAGER>
 {
+    fn quarantine(
+        &self,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: Reason,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        let conn = self.conn.hits();
+        if conn != 1 {
+            self.audit
+                .faults
+                .record(client::Error::Side(Error::Quarantine(conn)));
+        }
+    }
+
+    type Observation = ();
     type Codec = codec::Pending;
     type Pending = Infallible;
 
@@ -335,15 +326,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> session::Parser<'w, 'd, 
         work: &mut A,
         _: &conn::Closing,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Inline<16>>,
+        _: Queue<'_, 'd, inline::Bytes<16, u16>>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.next(work, false)? {
-            return Ok(false);
-        }
-        let next = input.wait(None);
-        input.direct();
-        next
+        codec::Pending::try_decode(input, work)
     }
 
     fn decode_eof<A: work::Admission>(
@@ -354,16 +340,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> session::Parser<'w, 'd, 
         work: &mut A,
         close: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Inline<16>>,
+        _: Queue<'_, 'd, inline::Bytes<16, u16>>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
-            return Ok(false);
-        }
-        if !input.parts().0.as_ref().is_empty() {
-            close.request(close::Directive::reconnect(Reason::Protocol));
-        }
-        input.clear(&codec::Pending);
-        Ok(true)
+        Ok(codec::Pending.poll_eof(input, work, close).is_ready())
     }
 }

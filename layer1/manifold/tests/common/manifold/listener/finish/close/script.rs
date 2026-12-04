@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::{convert, mem::MaybeUninit, pin::Pin};
 
 use dope_core::{
@@ -10,7 +11,7 @@ use dope_manifold::{
         conn::egress::{self, exec::Fallible},
         listener::{
             conn::{self, deadline, write, write::error},
-            handler::{self, Application, failures},
+            handler::{self, Application, events, failures},
         },
     },
 };
@@ -47,16 +48,18 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(0)
     }
 
@@ -118,25 +121,6 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
         handler::Drain::Complete
     }
 
-    fn close(self: Pin<&mut Self>, state: &mut u8, _: conn::Id<'d, ID>) {
-        if *state > 1 {
-            self.faults.record(Failure::Close(*state));
-        }
-        self.as_ref().get_ref().close.hit();
-    }
-
-    fn retired(self: Pin<&mut Self>, _: &mut u8, conn: conn::Retired<'_, 'd, ID>) {
-        if let Some(expected) = self.timeout {
-            let actual = match conn.failure() {
-                Some(conn::Failure::Timeout(kind)) => Some(*kind),
-                _ => None,
-            };
-            if actual != Some(expected) {
-                self.faults.record(Failure::Expiry { expected, actual });
-            }
-        }
-    }
-
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut u8,
@@ -195,6 +179,30 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
             }
         } else {
             Outcome::CloseAfter
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App<'_> {
+    fn closing(self: Pin<&mut Self>, state: &mut u8, end: events::End<'_, 'd, ID>) {
+        match end {
+            events::End::Closing(_) => {
+                if *state > 1 {
+                    self.faults.record(Failure::Close(*state));
+                }
+                self.as_ref().get_ref().close.hit();
+            }
+            events::End::Retired(conn) => {
+                if let Some(expected) = self.timeout {
+                    let actual = match conn.failure() {
+                        Some(conn::Failure::Timeout(kind)) => Some(*kind),
+                        _ => None,
+                    };
+                    if actual != Some(expected) {
+                        self.faults.record(Failure::Expiry { expected, actual });
+                    }
+                }
+            }
         }
     }
 }

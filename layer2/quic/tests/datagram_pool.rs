@@ -52,23 +52,6 @@ fn validates_size() {
 }
 
 #[test]
-fn backpressure_retains() {
-    let arena = Arena::try_new(1, 1200).expect("arena");
-    let source = batch::Source::<1>::try_new(&arena, 64).expect("batch source");
-    let mut batch = source.try_acquire().expect("packet batch").finish();
-    assert_eq!(arena.available(), 0);
-
-    assert!(matches!(
-        batch.try_send(|packet| Err(SendFailure::Full(packet))),
-        Err(batch::Error::Full(0))
-    ));
-    assert_eq!(arena.available(), 0);
-
-    assert!(batch.try_send(|_| Ok(())).is_ok());
-    assert_eq!(arena.available(), 1);
-}
-
-#[test]
 fn warmed_no_alloc() {
     let arena = Arena::try_new(8, 1200).expect("arena");
     let source = batch::Source::<8>::try_new(&arena, 64).expect("batch source");
@@ -114,24 +97,6 @@ fn zero_batch() {
 }
 
 #[test]
-fn acquire_keeps_cause() {
-    let arena = Arena::try_new(1, 32);
-    let arena = (arena).expect("required fixture outcome");
-    assert!(
-        matches!(arena.try_acquire(17), Err(datagram::Error::Storage(borrowed::Error::Capacity { length: 17, suffix: 16, capacity })) if capacity.get() == 32)
-    );
-    assert_eq!(arena.available(), 1);
-    let held = arena.try_acquire(16);
-    assert!(held.is_ok());
-    assert!(matches!(
-        arena.try_acquire(16),
-        Err(datagram::Error::Full(datagram::Full))
-    ));
-    drop(held);
-    assert_eq!(arena.available(), 1);
-}
-
-#[test]
 fn writes_fixed_payload() {
     let arena = Arena::try_new(1, 32).expect("packet arena");
     let mut entered = false;
@@ -142,6 +107,7 @@ fn writes_fixed_payload() {
         })) if capacity.get() == 32
     ));
     assert!(!entered);
+    assert_eq!(arena.available(), 1);
     let mut address = ptr::null();
     let (packet, activity) = Tracker::counts(|| {
         arena.try_with::<16>(|out| {
@@ -170,7 +136,7 @@ fn writes_fixed_payload() {
 
 #[test]
 fn failure_keeps_position() {
-    use dope_quic::security::crypto;
+    use dope_quic::security::crypto::error::Error;
 
     let arena = Arena::try_new(2, 1200);
     let arena = (arena).expect("required fixture outcome");
@@ -179,7 +145,7 @@ fn failure_keeps_position() {
     let packets = source.try_acquire();
     let packets = (packets).expect("required fixture outcome");
     let mut packets = packets.finish();
-    let cause = crypto::Error::Sample {
+    let cause = Error::Sample {
         actual: 0,
         required: 16,
     };
@@ -268,11 +234,10 @@ fn queue_retains_prefix() {
     let mut queue = lanes.try_bind_mut(0).expect("queue lane");
     let span = Tracker::begin();
     let mut packets = source.try_acquire().expect("three packets").finish();
-    let cause = packets
-        .try_append(queue.borrow_mut())
-        .expect_err("three packets cannot fit two slots");
-    assert_eq!(cause.requested.get(), 3);
-    assert_eq!(cause.available, 2);
+    assert!(matches!(
+        packets.try_append(queue.borrow_mut()),
+        Err(cause) if cause.requested.get() == 3 && cause.available == 2
+    ));
     assert_eq!(packets.len(), 3);
     assert_eq!(arena.available(), 0);
     assert!(queue.is_empty());

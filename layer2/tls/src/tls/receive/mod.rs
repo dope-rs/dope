@@ -1,33 +1,27 @@
-use dope::core::driver::{
-    receive::credit,
-    route::{self, table::conn},
+use dope::core::driver::route;
+use dope::manifold::network::wire::{
+    receive::{self, reserve},
+    send,
 };
-use dope::manifold::network::wire::{receive::reserve, send, terminal};
-use o3::{
-    buffer::{pool, pool::owners, storage},
-    depot::queue::tagged::entry,
-};
+use o3::buffer::bytes;
+use o3::buffer::{pool, pool::owners, storage};
+use reserve::{Resource, Resources as _};
+use std::num;
 
 use crate::{
-    error,
     state::buffers,
-    tls::{self, endpoint, roles},
+    tls::{self, Buffered, endpoint, roles},
 };
 
-mod raw;
 #[doc(hidden)]
 pub mod stream;
 #[doc(hidden)]
 pub mod waiters;
 
 pub struct Batch<'a> {
-    owned: Option<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'a>>>>>,
-    plain: Option<&'a [u8]>,
-}
-
-pub struct Blocked<'a, 'd, ID: route::Identity> {
-    waiters: &'a mut waiters::Queue<'d, ID>,
-    kind: waiters::Resource,
+    pub(super) owned:
+        Option<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'a>>>>>,
+    pub(super) plain: Option<&'a [u8]>,
 }
 
 /// Holds the admitted receive slot and any handshake output loan through processing.
@@ -35,132 +29,63 @@ pub struct Transaction<'a, 'w, 'd, R: roles::Protocol + 'w, ID: route::Identity 
 where
     'd: 'w,
 {
-    wire: &'a mut tls::Connection<'w, R, ID>,
-    send: Option<tls::Buffered<'a, 'w>>,
-    run: &'a mut endpoint::Runtime<'w, 'd, R, ID>,
-    recv: buffers::Reserve<'w>,
+    pub(super) wire: &'a mut tls::Connection<'w, R, ID>,
+    pub(super) send: Option<Buffered<'a, 'w>>,
+    pub(super) run: &'a mut endpoint::Runtime<'w, 'd, R, ID>,
+    pub(super) recv: buffers::Reserve<'w>,
 }
 
 pub(in crate::tls) fn release<'w, 'd: 'w, R: roles::Protocol + 'w, ID: route::Identity + 'w>(
-    send: Option<tls::Buffered<'_, 'w>>,
+    send: Option<Buffered<'_, 'w>>,
     run: &mut endpoint::Runtime<'w, 'd, R, ID>,
     released: bool,
 ) {
     if released {
-        run.waiters.wake(waiters::Resource::Recv);
+        run.waiters.wake(Resource::Recv);
     }
-    if send.is_some_and(|send| send.complete() == send::Availability::Released) {
-        run.waiters.wake(waiters::Resource::HandshakeEgress);
+    if let Some(send) = send {
+        let (owner, cursor) = send.into_parts();
+        if owner.restore(cursor) == send::Availability::Released {
+            run.waiters.wake(Resource::Send);
+        }
     }
 }
 
-impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w> reserve::Completion
-    for Transaction<'_, 'w, 'd, R, ID>
+impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w> Transaction<'_, 'w, 'd, R, ID>
 where
     'd: 'w,
 {
-    fn complete(self) {
+    pub fn complete(self) {
         drop(self.recv);
         release(self.send, self.run, true);
     }
 }
-impl<R: roles::Protocol> reserve::Try<tls::Tls<R>> for tls::Tls<R> {
-    type Block<'a, 'w, 'd, ID: route::Identity + 'w>
-        = Blocked<'a, 'd, ID>
-    where
-        tls::Tls<R>: 'w,
-        'd: 'w,
-        'w: 'a;
-    type Transaction<'a, 'w, 'd, ID: route::Identity + 'w>
-        = Transaction<'a, 'w, 'd, R, ID>
-    where
-        tls::Tls<R>: 'w,
-        'd: 'w,
-        'w: 'a;
+impl<'a> Iterator for Batch<'a> {
+    type Item =
+        bytes::Source<'a, storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'a>>>>>;
 
-    /// Submitted ciphertext keeps its send owner until completion; receiving
-    /// defers new native TLS output to after_send, preserving wire order.
-    fn try_reserve<'a, 'w, 'd, ID: route::Identity + 'w>(
-        wire: &'a mut tls::Connection<'w, R, ID>,
-        send: Option<&'a mut tls::SendState<'w>>,
-        run: &'a mut endpoint::Runtime<'w, 'd, R, ID>,
-    ) -> reserve::Outcome<
-        Self::Transaction<'a, 'w, 'd, ID>,
-        Self::Block<'a, 'w, 'd, ID>,
-        terminal::Error<'w, tls::Tls<R>>,
-    >
-    where
-        tls::Tls<R>: 'w,
-        'd: 'w,
-        'w: 'a,
-    {
-        let recv = match wire.buffers.recv.try_reserve() {
-            Ok(Some(recv)) => recv,
-            Ok(None) => {
-                return reserve::Outcome::Blocked(Blocked {
-                    waiters: &mut run.waiters,
-                    kind: waiters::Resource::Recv,
-                });
-            }
-            Err(cause) => {
-                wire.failed = true;
-                return reserve::Outcome::Failed(terminal::Error::from_cause(
-                    error::Error::Allocation(cause.into()),
-                ));
-            }
-        };
-        let send = if let (true, Some(send)) = (wire.native.is_handshaking(), send) {
-            let Some(send) = send.reserve(&wire.buffers.send) else {
-                drop(recv);
-                run.waiters.wake(waiters::Resource::Recv);
-                return reserve::Outcome::Blocked(Blocked {
-                    waiters: &mut run.waiters,
-                    kind: waiters::Resource::HandshakeEgress,
-                });
-            };
-            Some(send)
-        } else {
-            None
-        };
-        reserve::Outcome::Ready(Transaction {
-            wire,
-            send,
-            run,
-            recv,
-        })
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(owned) = self.owned.take() {
+            return Some(bytes::Source::Owned(owned));
+        }
+        let plain = self.plain.take()?;
+        Some(bytes::Source::Borrowed(plain))
     }
-    fn cancel<'w, 'd, ID: route::Identity + 'w>(
-        run: &mut endpoint::Runtime<'w, 'd, R, ID>,
-        target: credit::Id<'d, ID>,
-    ) where
-        tls::Tls<R>: 'w,
-        'd: 'w,
-    {
-        run.waiters.cancel(target);
-    }
-    fn release_recv<'w, 'd, ID: route::Identity + 'w>(run: &mut endpoint::Runtime<'w, 'd, R, ID>)
-    where
-        tls::Tls<R>: 'w,
-        'd: 'w,
-    {
-        run.waiters.wake(waiters::Resource::Recv);
-    }
-    fn release_send<'w, 'd, ID: route::Identity + 'w>(run: &mut endpoint::Runtime<'w, 'd, R, ID>)
-    where
-        tls::Tls<R>: 'w,
-        'd: 'w,
-    {
-        run.waiters.wake(waiters::Resource::HandshakeEgress);
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
     }
 }
-impl<'a, 'd, R: roles::Protocol, ID: route::Identity> reserve::Wait<'d, ID, tls::Tls<R>>
-    for Blocked<'a, 'd, ID>
-{
-    type Registration = waiters::Registration<'a, 'd, ID>;
-    fn register(
-        self,
-        credit: credit::Pending<'d, ID>,
-    ) -> Result<Self::Registration, entry::Error<conn::Capacity>> {
-        self.waiters.register(self.kind, credit)
+
+impl ExactSizeIterator for Batch<'_> {
+    fn len(&self) -> usize {
+        usize::from(self.owned.is_some()) + usize::from(self.plain.is_some())
     }
+}
+
+// SAFETY: next takes each of the two optional owners once; len counts those
+// same owners, and every yielded slice retains its authenticated lifetime.
+unsafe impl receive::raw::Batch for Batch<'_> {
+    const MAX_ITEMS: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(1);
 }

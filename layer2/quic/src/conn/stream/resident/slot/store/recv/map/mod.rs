@@ -1,32 +1,34 @@
 use crate::conn::stream::Count;
-use crate::conn::stream::event::queue::{self, readable};
+use crate::conn::stream::event::queue::readable;
 use crate::conn::stream::resident::slot::store::recv;
 use crate::conn::stream::resident::{
     self,
     slot::{self, plane, store},
 };
 use crate::conn::stream::state::receive::credits;
-use crate::conn::stream::state::resident::Table;
-use crate::conn::wire::ingress::frames::record::{self, sources};
+use crate::conn::stream::state::resident::events;
+use crate::conn::stream::state::resident::table::Table;
 use crate::conn::{self, id, life::options};
-use crate::errors::detail;
 use crate::stream::{Projection, Recv};
+use crate::wire::varint::VarInt;
 use crate::wire::{ranges::inserts, stream};
+use o3::depot::index::Initialized;
 use o3::{alloc, depot};
-use std::{mem, ops};
+use std::mem;
 
 pub(in crate::conn) use active::Active;
 pub(in crate::conn) use entries::{Occupied, Resolved, Slot, Vacant};
-pub(in crate::conn) use loan::{Credit, Held, Merge};
+pub(in crate::conn) use loans::{Credit, Held, Merge};
 pub(in crate::conn) use slots::Slots;
+pub(in crate::conn) use storage::Storage;
 
 mod active;
 mod entries;
-mod loan;
-pub(crate) mod ready;
+mod loans;
+pub(crate) mod raw;
 mod recycle;
-pub(in crate::conn) mod scope;
 mod slots;
+mod storage;
 pub(crate) mod views;
 
 pub(super) const MAX_INDEX: u32 = (1 << 30) - 2;
@@ -41,18 +43,8 @@ pub(in crate::conn) enum Delivery {
 }
 
 #[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(in crate::conn) struct Id(slot::Id<Side>);
-
-impl Id {
-    pub(in crate::conn) fn new(id: stream::Id) -> Self {
-        Self(slot::Id::new(id))
-    }
-}
-
-#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::conn) struct Handle(id::Local<slot::Handle<Side>>);
+pub(in crate::conn) struct Handle(pub(in crate::conn::stream) id::Local<slot::Handle<Side>>);
 
 impl Handle {
     fn from_storage(handle: slot::Handle<Side>) -> Self {
@@ -71,9 +63,10 @@ impl Limit {
 }
 
 pub(in crate::conn) struct Map<B: Recv> {
-    core: store::Pool<Side, recv::Entry<B>, Option<readable::Handle>, plane::HeadOnly>,
-    ranges: depot::raw::Arena<Node<B>, Tag>,
-    meta: credits::Meta,
+    pub(in crate::conn::stream) core:
+        store::Pool<Side, recv::Entry<B>, Option<readable::Handle>, plane::HeadOnly>,
+    pub(in crate::conn::stream) ranges: depot::raw::Arena<Node<B>, Tag>,
+    pub(in crate::conn::stream) meta: credits::Meta,
 }
 
 impl<B: Recv> Map<B> {
@@ -104,14 +97,6 @@ impl<B: Recv> Map<B> {
         }
     }
 
-    pub(in crate::conn) fn mark_streams(&mut self, dir: stream::Direction) {
-        self.meta.mark_streams(dir);
-    }
-
-    pub(in crate::conn) fn clear_stream(&mut self, dir: stream::Direction) {
-        self.meta.clear_stream(dir);
-    }
-
     pub(in crate::conn) fn parts(&mut self) -> Slots<'_, B> {
         Slots {
             core: &mut self.core,
@@ -120,43 +105,19 @@ impl<B: Recv> Map<B> {
     }
 
     pub(in crate::conn) fn publish(
-        live: depot::raw::Proof<(&mut Self, Handle), depot::index::Initialized<()>>,
-        limit: crate::wire::varint::VarInt,
+        live: depot::raw::Proof<(&mut Self, Handle), Initialized<()>>,
+        limit: VarInt,
     ) {
         let (map, handle) = live.into_inner();
         // SAFETY: the proof retains this same receive pool and live generation.
         let live = unsafe {
-            depot::raw::Proof::<_, depot::index::Initialized<()>>::new((&mut map.core, *handle.0.value()))
+            depot::raw::Proof::<_, Initialized<()>>::new((&mut map.core, *handle.0.value()))
         };
         let mut slot = live.into();
         slot.get_mut().state.credit.publish(limit);
     }
 
-    pub(in crate::conn) fn find(&self, id: Id, registry: &Table) -> Option<Resolved<'_, B>> {
-        let (_, slot) = registry.find::<false>(id.0.id())?;
-        self.current(slot)
-    }
-
-    pub(in crate::conn) fn find_key(
-        &self,
-        key: resident::Key,
-        registry: &Table,
-    ) -> Option<Resolved<'_, B>> {
-        let slot = registry.slot::<false>(key)?;
-        self.current(slot)
-    }
-
-    pub(in crate::conn) fn try_find(
-        &self,
-        local: resident::Local,
-        registry: &Table,
-    ) -> Result<Option<Resolved<'_, B>>, resident::Stale> {
-        Ok(registry
-            .try_slot::<false>(local)?
-            .and_then(|slot| self.current(slot)))
-    }
-
-    fn current(&self, slot: u32) -> Option<Resolved<'_, B>> {
+    pub(in crate::conn) fn current(&self, slot: u32) -> Option<Resolved<'_, B>> {
         self.core.current(slot).map(|entry| Resolved {
             entry,
             arena: &self.ranges,
@@ -173,22 +134,18 @@ impl<B: Recv> Map<B> {
         let Some(slot) = registry.slot::<false>(key) else {
             return Delivery::Stale;
         };
-        let Some(entry) = self.core.bind_at(slot) else {
+        let Some(mut entry) = self.core.bind_at(slot) else {
             return Delivery::Stale;
         };
-        let mut occupied = Occupied {
-            entry,
-            arena: &self.ranges,
-        };
-        if occupied.entry.id() != id {
+        if entry.id() != id {
             return Delivery::Stale;
         }
-        let position = occupied.entry.position_mut();
+        let position = entry.position_mut();
         if *position != Some(event) {
             return Delivery::Stale;
         }
         *position = None;
-        let Some(event) = registry.event::<false>().held(key, id) else {
+        let Some(event) = events::State::<false>::new(registry).held(key, id) else {
             return Delivery::Stale;
         };
         event.release();
@@ -202,34 +159,11 @@ impl<B: Recv> Map<B> {
     pub(in crate::conn) fn wake(&mut self) {
         self.core.wake();
     }
-
-    pub(in crate::conn) fn has_work(&self) -> bool {
-        self.core.has_work()
-    }
-
-    pub(in crate::conn) fn work(&mut self) -> usize {
-        self.core.work()
-    }
-
-    pub(in crate::conn) fn receive<'wire, BK: sources::Backing<B>>(
-        &mut self,
-        table: &mut Table,
-        storage: &mut scope::Storage,
-        records: &record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
-        backing: &BK,
-        segs: &mut Vec<ops::Range<u64>>,
-        parts: &mut Vec<inserts::Part>,
-        events: &mut queue::Permit<'_>,
-    ) -> Result<(), detail::Streams> {
-        table.scope(|table| {
-            scope::receive(self, table, storage, records, backing, segs, parts, events)
-        })
-    }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Id>() == mem::size_of::<u64>());
-    assert!(!mem::needs_drop::<Id>());
+    assert!(mem::size_of::<slot::Id<Side>>() == mem::size_of::<u64>());
+    assert!(!mem::needs_drop::<slot::Id<Side>>());
     assert!(mem::size_of::<Handle>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Option<Handle>>() == mem::size_of::<u64>());
     assert!(!mem::needs_drop::<Handle>());
@@ -246,35 +180,24 @@ pub enum Tag {}
 
 pub struct Node<B> {
     start: u64,
-    pub(in crate::conn::stream::resident::slot::store::recv::map) bytes: B,
+    bytes: B,
 }
 
 impl<B: Recv> Node<B> {
-    pub(in crate::conn::stream::resident::slot::store::recv::map) fn piece(
-        part: inserts::Part,
-        bytes: Projection<B>,
-    ) -> Self {
+    fn piece(part: inserts::Part, bytes: Projection<B>) -> Self {
         Self {
             start: part.start(),
             bytes: bytes.into_inner(),
         }
     }
 
-    pub(in crate::conn::stream::resident::slot::store::recv::map) fn ready(bytes: B) -> Self {
+    fn ready(bytes: B) -> Self {
         Self { start: 0, bytes }
     }
 
-    pub(in crate::conn::stream::resident::slot::store::recv::map) const fn start(&self) -> u64 {
-        self.start
-    }
-
     /// The owning projection retains Part's bounded width; ready nodes start at zero.
-    pub(in crate::conn::stream::resident::slot::store::recv::map) fn end(&self) -> u64 {
+    fn end(&self) -> u64 {
         self.start + self.bytes.as_ref().len() as u64
-    }
-
-    pub(in crate::conn::stream::resident::slot::store::recv::map) fn into_bytes(self) -> B {
-        self.bytes
     }
 }
 

@@ -12,8 +12,7 @@ use dope_net::{Transport, link::egress::data};
 use crate::{
     app::env,
     client::{
-        app::{self, resume},
-        attempt,
+        app, attempt,
         close::{LocalOrigin, Reason},
         conn::engine::{
             self, liveness,
@@ -43,7 +42,7 @@ fn settle<'d, I: data::raw::StableOwner<'d> + 'd, ID: Identity + 'd>(
 }
 
 pub(crate) trait Drain<'d> {
-    fn begin(self: pin::Pin<&mut Self>);
+    fn stop(self: pin::Pin<&mut Self>);
     fn drain(
         self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
@@ -55,7 +54,6 @@ impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, F> Drain<'d>
     for engine::Machine<'w, 'd, ID, A, S, E, side::Disabled, F>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
-    A::Continuation: resume::Mode<'w, 'd, E::Wire, A, ID>,
     A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, A, S::Receipt>,
@@ -63,13 +61,8 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
 {
-    fn begin(mut self: pin::Pin<&mut Self>) {
-        let state::Start::Started = self.as_mut().project().state.shutdown.begin() else {
-            return;
-        };
-        let mut this = self.as_mut().project();
-        this.drive.as_mut().stop();
-        this.state.app.shutdown();
+    fn stop(self: pin::Pin<&mut Self>) {
+        self.project().drive.stop();
     }
 
     fn drain(
@@ -83,9 +76,10 @@ where
             };
             let step = {
                 let this = self.as_mut().project();
-                this.state
+                this.peers
+                    .state
                     .shutdown
-                    .next_lane(this.links.pool.slab.capacity())
+                    .next_lane(this.peers.links.pool.slab.capacity())
             };
             let Some(step) = step else {
                 return;
@@ -103,7 +97,6 @@ impl<'r, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
     for engine::Machine<'w, 'd, ID, A, S, E, side::Enabled<&'r registry::Registry<'d, I, ID>>, F>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
-    A::Continuation: resume::Mode<'w, 'd, E::Wire, A, ID>,
     A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, A, S::Receipt>,
@@ -112,16 +105,12 @@ where
     E::Wire: wire::Spec + 'd,
     I: data::raw::StableOwner<'d> + 'd,
 {
-    fn begin(mut self: pin::Pin<&mut Self>) {
-        let state::Start::Started = self.as_mut().project().state.shutdown.begin() else {
-            return;
-        };
+    fn stop(self: pin::Pin<&mut Self>) {
         let target = self.as_ref().get_ref().drive.target();
-        let mut this = self.as_mut().project();
-        this.drive.as_mut().stop();
-        this.state.liveness.resume_retry(target);
-        this.state.side.registry.close_intake();
-        this.state.app.shutdown();
+        let mut this = self.project();
+        this.drive.stop();
+        this.peers.state.liveness.resume_retry(target);
+        this.peers.state.side.registry.close_intake();
     }
 
     fn drain(
@@ -135,19 +124,26 @@ where
             };
             let lane = {
                 let this = self.as_mut().project();
-                let queue = this.state.side.registry.pending().intake();
-                let Some(plan) = this.state.shutdown.plan(queue, this.links.primary.into()) else {
+                let queue = this.peers.state.side.registry.pending().intake();
+                let Some(plan) = this
+                    .peers
+                    .state
+                    .shutdown
+                    .plan(queue, this.peers.links.primary.into())
+                else {
                     return;
                 };
                 match plan {
-                    state::Plan::Intake(cursor) => match this.state.side.registry.reject() {
-                        registry::Rejection::Settled => {
-                            cursor.intake();
-                            let _ = permit.into_parts();
-                            continue;
+                    state::Plan::Intake(cursor) => {
+                        match this.peers.state.side.registry.reject() {
+                            registry::Rejection::Settled => {
+                                cursor.intake();
+                                let _ = permit.into_parts();
+                                continue;
+                            }
+                            registry::Rejection::Empty => return,
                         }
-                        registry::Rejection::Empty => return,
-                    },
+                    }
                     state::Plan::Lane(cursor, lane, next) => {
                         cursor.advance(next);
                         lane
@@ -158,8 +154,15 @@ where
             retire(self.as_mut(), lane, turn.reborrow(), driver);
             let this = self.as_mut().project();
             let mut cursor = lane.index().get();
-            if let Some(done) = this.state.liveness.io.io.cancel_next(&mut cursor, driver) {
-                settle(this.state.side.registry, done);
+            if let Some(done) = this
+                .peers
+                .state
+                .liveness
+                .io
+                .io
+                .cancel_next(&mut cursor, driver)
+            {
+                settle(this.peers.state.side.registry, done);
             }
         }
     }
@@ -175,7 +178,6 @@ fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
@@ -183,7 +185,7 @@ fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
     let this = machine.project();
-    let pool = &mut *this.links.pool;
+    let pool = &mut *this.peers.links.pool;
     let Some(key) = pool.slab.key_at(lane) else {
         return;
     };
@@ -192,7 +194,7 @@ fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
         return;
     };
     drop(close::close_entry::<true, _, _, _, _, _, _>(
-        this.state,
+        &mut this.peers.state,
         this.drive.target(),
         resident,
         recv,

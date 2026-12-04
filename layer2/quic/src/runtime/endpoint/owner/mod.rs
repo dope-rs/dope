@@ -1,11 +1,11 @@
-use crate::runtime::endpoint::Payload;
+use crate::runtime::endpoint::{Payload, udp};
 use crate::wire::packet::long::retry;
 use dope::core::driver::route;
 pub mod pool;
 
 use std::{marker, mem};
 
-use crate::conn::id;
+use crate::conn::{id, life::tls::clients};
 use crate::runtime::mux::{auth, handler, router};
 use crate::runtime::routing;
 use crate::stream;
@@ -37,17 +37,27 @@ where
     type Mode = auth::Pooled<'tls, R, id::Driver<'d>>;
 }
 
+impl<'d, const ID: u8> Binding<'d, ID> for clients::Authority {
+    type Mode = <Owned as Binding<'d, ID>>::Mode;
+}
+
+impl<'d, 'tls, const ID: u8> Binding<'d, ID> for &'tls clients::Pool {
+    type Mode = <Pooled<'tls> as Binding<'d, ID>>::Mode;
+}
+
 const _: () = assert!(mem::size_of::<Pooled<'static>>() == 0);
 
 use crate::proto::{cid, datagram::Size};
 use dope::manifold::network::datagram::socket;
 
-pub struct Socket<'d, const ID: u8, H, B: stream::Recv, M, Q>
+pub struct Socket<'d, const ID: u8, H, B: stream::Recv, M, Q, U: udp::Protocol = udp::Off>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     M: Binding<'d, ID>,
 {
-    pub(super) datagram: socket::raw::State<'d, route::KeyTag<ID>, Payload<Q>>,
+    pub(super) datagram:
+        socket::raw::State<'d, route::KeyTag<ID>, Payload<Q, U::Buffer, U::Receipt>>,
+    pub(super) udp: U,
     pub(super) rotation: cid::Schedule,
     pub(super) packet: Size,
     pub(super) state: router::State<'d, M::Mode, H::Connection, ID, B>,

@@ -242,7 +242,7 @@ impl<'d> TaskKey<'d> {
         self,
         slots: &'d ready::Slots,
     ) -> Detached<'d> {
-        let root = ready::Topology::detach(slots, &self);
+        let root = ready::Root::detach(slots, &self);
         let task = slots.untask(self);
         Detached { task, root }
     }

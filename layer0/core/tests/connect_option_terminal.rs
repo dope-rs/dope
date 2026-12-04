@@ -1,8 +1,9 @@
+use dope_core::driver::settings::Config;
 pub mod common;
 
 use common::{
     driver::{support::Targets as _, tuning::Connected},
-    rt,
+    rt::profile,
     wake::Seen,
 };
 use dope_core::{
@@ -29,7 +30,7 @@ fn completed_connect_cancel() {
     let address = Inet::from(&peer);
     let buffer = option::Buffer::try_from(4096_usize).expect("buffer size");
     let options = option::Set::new(Some(buffer), Some(buffer), None, None, None, None, None);
-    let config = rt::quic::<2, 8>();
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     ().run(
         config,
@@ -123,7 +124,7 @@ fn matches_native_flight() {
     let dest = UdpSocket::bind(common::LOCALHOST).expect("dest");
     let address = Inet::from(&dest.local_addr().expect("dest address"));
     let options = option::Set::default();
-    let config = rt::quic::<2, 8>();
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     ().run(
         config,

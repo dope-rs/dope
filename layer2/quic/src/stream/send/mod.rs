@@ -122,3 +122,5 @@ impl From<&Buffer<'_>> for hold::Charge {
         }
     }
 }
+
+const _: () = assert!(size_of::<Option<Buffer<'static>>>() == size_of::<Buffer<'static>>());

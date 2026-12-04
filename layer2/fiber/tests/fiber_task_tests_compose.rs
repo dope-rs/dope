@@ -17,9 +17,8 @@ use dope::core::driver::{
 };
 use dope::core::executor::Build as _;
 use dope::core::executor::task::{
-    Fiber, Join, PollFn, Ready, Task,
+    Fiber, Join, PollFn, Race, Ready, Task,
     context::{Context, PollResult},
-    race::Race,
 };
 use dope::manifold::timing::Throughput;
 use dope_test::{alloc, alloc::Tracker};

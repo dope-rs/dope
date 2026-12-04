@@ -1,4 +1,5 @@
 use crate::common::runtime::relay;
+use dope_quic::runtime::mux::handler::Delivery;
 use dope_quic::runtime::mux::handler::writable;
 use dope_quic::stream::release;
 use dope_quic::{
@@ -22,8 +23,8 @@ pub struct Client<'d> {
 impl<'d> handler::Handler<'d, 1, Vec<u8>, id::Driver<'d>> for Client<'d> {
     type Connection = ();
     type Writable = writable::Off;
-    const PULL_STREAMS: bool = true;
-    const PULL_DATAGRAMS: bool = true;
+    const STREAMS: Delivery = Delivery::Pull;
+    const DATAGRAMS: Delivery = Delivery::Pull;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,

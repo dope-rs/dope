@@ -4,10 +4,7 @@ use dope::core::driver::schedule::clock;
 use o3::{
     alloc::VecExt as _,
     base::time::{Nanos, Unix},
-    depot::{
-        self,
-        index::{Initialized, set},
-    },
+    depot::{self, index::set},
     mem::{Lease, Return, lease::Open},
 };
 
@@ -15,7 +12,7 @@ use crate::{
     config,
     query::family,
     storage,
-    storage::queries::{index, state, stream, tx},
+    storage::queries::{Bound, Index, index, state, stream, tx},
     wire::tx::Id,
 };
 
@@ -26,8 +23,6 @@ pub(in crate::storage::queries) mod waiting;
 
 pub(in crate::storage::queries) use registry::Registry;
 pub(in crate::storage::queries) use slot::Slot;
-
-pub(in crate::storage::queries) type Lane<Q> = depot::raw::Proof<(Q, index::Lane), Initialized<()>>;
 
 pub(in crate::storage::queries) enum Filter {
     Id(Id),
@@ -88,8 +83,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         let mut slots = Vec::try_new(LANES).map_err(storage::Error::Allocation)?;
         for lane in 0..LANES {
             slots.push(
-                Slot::try_new(store, index::Lane::new(lane as u16))
-                    .map_err(storage::Error::Entries)?,
+                Slot::try_new(store, Index::new(lane as u16)).map_err(storage::Error::Entries)?,
             );
         }
         Ok(Self {
@@ -142,7 +136,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
 
     pub(in crate::storage::queries) fn claim(
         &mut self,
-        lane: index::Lane,
+        lane: Index,
         family: family::Version,
         filter: Filter,
     ) -> Option<waiting::State<'_, 's, N>> {
@@ -156,7 +150,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
 
     pub(in crate::storage::queries) fn rollback(
         &mut self,
-        lane: index::Lane,
+        lane: Index,
         family: family::Version,
         id: Id,
     ) {
@@ -165,14 +159,14 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         }
     }
 
-    pub(in crate::storage::queries) fn complete(&mut self, lane: index::Lane, now: time::Instant) {
+    pub(in crate::storage::queries) fn complete(&mut self, lane: Index, now: time::Instant) {
         if let Some(slot) = self.slots.get_mut(usize::from(lane.raw())) {
             slot.complete(now);
         }
     }
 
     pub(in crate::storage::queries) fn read<'a>(
-        lane: Lane<&'a Self>,
+        lane: Bound<&'a Self>,
     ) -> (&'a Slot<'s, N>, &'a Registry<'s>) {
         let (owner, lane) = lane.into_inner();
         // SAFETY: the proof retains this initialized lane in this exact immutable allocation.
@@ -181,7 +175,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
     }
 
     pub(in crate::storage::queries) fn write<'a>(
-        lane: Lane<&'a mut Self>,
+        lane: Bound<&'a mut Self>,
     ) -> (&'a mut Slot<'s, N>, &'a mut Registry<'s>) {
         let (owner, lane) = lane.into_inner();
         // SAFETY: the proof retains this initialized lane under the exclusive ledger loan.
@@ -189,7 +183,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         (slot, &mut owner.reg)
     }
 
-    pub(in crate::storage::queries) fn retire_lane(lane: Lane<&mut Self>) {
+    pub(in crate::storage::queries) fn retire_lane(lane: Bound<&mut Self>) {
         let (slot, reg) = Self::write(lane);
         slot.retire(reg);
         *slot = Slot::Idle {
@@ -199,7 +193,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
     }
 
     pub(in crate::storage::queries) fn start<'d>(
-        lane: Lane<&mut Self>,
+        lane: Bound<&mut Self>,
         reason: crate::lookup::Reason,
         unix: Unix<Nanos>,
         now: clock::Moment<'d>,

@@ -1,12 +1,23 @@
 use core::{mem, mem::ManuallyDrop, pin, task::Poll};
 
-use crate::{
-    executor::task as abi,
-    executor::task::context,
-    executor::task::storage::slots::{self, State, Task},
-};
+use crate::{executor::task::Fiber, executor::task::context, executor::task::storage::slots};
 
-pub(super) union Value<F, O> {
+/// Exact phase of the value retained by one task slot.
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+enum State {
+    Live,
+    Staged,
+    Vacant,
+}
+
+/// One pinned task that retains its completed output until consumption.
+pub(crate) struct Entry<F, O> {
+    state: State,
+    value: Value<F, O>,
+}
+
+union Value<F, O> {
     vacant: (),
     fiber: ManuallyDrop<F>,
     output: ManuallyDrop<O>,
@@ -24,13 +35,13 @@ impl<F, O> Value<F, O> {
 /// Exclusive proof that one task slot retains its live pinned fiber.
 #[repr(transparent)]
 pub(crate) struct Live<'a, F, O> {
-    slot: pin::Pin<&'a mut Task<F, O>>,
+    slot: pin::Pin<&'a mut Entry<F, O>>,
 }
 
 impl<'a, F, O> Live<'a, F, O> {
     /// # Safety
     /// This exact exclusive slot must retain its live pinned fiber.
-    pub(crate) unsafe fn exact(slot: pin::Pin<&'a mut Task<F, O>>) -> Self {
+    pub(crate) unsafe fn exact(slot: pin::Pin<&'a mut Entry<F, O>>) -> Self {
         Self { slot }
     }
 
@@ -64,13 +75,13 @@ impl<'a, F, O> Live<'a, F, O> {
 /// Exclusive proof that one task slot is in its terminal output phase.
 #[repr(transparent)]
 pub(crate) struct Done<'a, F, O> {
-    slot: pin::Pin<&'a mut Task<F, O>>,
+    slot: pin::Pin<&'a mut Entry<F, O>>,
 }
 
 impl<'a, F, O> Done<'a, F, O> {
     /// # Safety
     /// This exact slot must contain its initialized terminal output.
-    pub(in crate::executor::task) unsafe fn exact(slot: pin::Pin<&'a mut Task<F, O>>) -> Self {
+    pub(in crate::executor::task) unsafe fn exact(slot: pin::Pin<&'a mut Entry<F, O>>) -> Self {
         Self { slot }
     }
 
@@ -86,14 +97,14 @@ impl<'a, F, O> Done<'a, F, O> {
     }
 }
 
-impl<F, O> Task<F, O> {
+impl<F, O> Entry<F, O> {
     pub(crate) fn poll<'a, 'd>(
         self: pin::Pin<&'a mut Self>,
         context: &mut context::Context<'_, 'd>,
         first: &mut bool,
     ) -> Option<Done<'a, F, O>>
     where
-        F: abi::Fiber<'d, Output = O>,
+        F: Fiber<'d, Output = O>,
     {
         match self.state {
             State::Vacant => None,
@@ -152,7 +163,7 @@ impl<F, O> Task<F, O> {
     }
 }
 
-impl<F, O> Drop for Task<F, O> {
+impl<F, O> Drop for Entry<F, O> {
     fn drop(&mut self) {
         match self.state {
             State::Vacant => {}
@@ -167,7 +178,7 @@ impl<F, O> Drop for Task<F, O> {
 /// Exclusive access to one entry with no initialized fiber or output.
 #[repr(transparent)]
 pub(in crate::executor::task) struct Vacant<'a, F, O> {
-    slot: &'a mut Task<F, O>,
+    slot: &'a mut Entry<F, O>,
 }
 
 impl<'a, F, O> Vacant<'a, F, O> {
@@ -186,7 +197,7 @@ impl<'a, F, O> Vacant<'a, F, O> {
 
     pub(in crate::executor::task) fn insert(self, fiber: F) {
         self.slot.value.fiber = ManuallyDrop::new(fiber);
-        self.slot.state = slots::State::Live;
+        self.slot.state = State::Live;
     }
 }
 

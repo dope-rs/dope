@@ -2,14 +2,14 @@ use std::num;
 
 pub use config::Config;
 pub(crate) use config::plan::{Plan, Ready};
-pub use demands::Schedule;
+use demands::slots;
 use o3::{base::num::bounded, depot, depot::capacity};
 pub use receive::Receive;
 pub use resource::Resource;
-pub use routes::{RouteSpan, Routes};
+pub use routes::Routes;
 
 use crate::{
-    driver::route::{SLOT_MASK, indices::SlotIndex, table},
+    driver::route::{self, SLOT_MASK, indices::SlotIndex, table},
     io::{datagram::payload, socket::option, transfer},
 };
 
@@ -349,5 +349,72 @@ unsafe impl depot::raw::Count for Completion {
 
     fn count(self) -> capacity::Count {
         capacity::Count::new(self.0.get())
+    }
+}
+
+/// The inclusive bounds of a contiguous, nonempty set of application routes.
+#[derive(Clone, Copy)]
+pub struct RouteSpan {
+    first: u8,
+    last: u8,
+}
+
+impl RouteSpan {
+    pub const fn has_route(self, route: route::Route) -> bool {
+        self.first <= route.raw() && route.raw() <= self.last
+    }
+}
+
+/// Ready and timer slot counts, added for claims and resolved against a baseline.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct Schedule {
+    ready: slots::Slots,
+    timers: slots::Slots,
+}
+
+impl Schedule {
+    pub const ZERO: Self = Self::new(slots::Slots::ZERO, slots::Slots::ZERO);
+    pub const DEFAULT: Self = Self::fixed::<1024, 1024>();
+
+    pub const fn new(ready: slots::Slots, timers: slots::Slots) -> Self {
+        Self { ready, timers }
+    }
+
+    pub const fn fixed<const READY: u32, const TIMERS: u32>() -> Self {
+        Self::new(
+            slots::Slots::fixed::<READY>(),
+            slots::Slots::fixed::<TIMERS>(),
+        )
+    }
+
+    #[must_use]
+    pub const fn resolve(self, need: Self) -> Self {
+        Self {
+            ready: self.ready.max(need.ready),
+            timers: self.timers.max(need.timers),
+        }
+    }
+
+    #[must_use]
+    pub const fn ready(self) -> slots::Slots {
+        self.ready
+    }
+
+    #[must_use]
+    pub const fn timers(self) -> slots::Slots {
+        self.timers
+    }
+
+    pub(in crate::driver::settings) fn merge(self, next: Self) -> Result<Self, errors::Claim> {
+        let ready = self
+            .ready
+            .checked_add(next.ready)
+            .map_err(errors::Claim::SchedulerReadyOverflow)?;
+        let timers = self
+            .timers
+            .checked_add(next.timers)
+            .map_err(errors::Claim::SchedulerTimersOverflow)?;
+        Ok(Self::new(ready, timers))
     }
 }

@@ -1,14 +1,8 @@
-use crate::network::listener::conn::write;
+use crate::network::{conn::egress, listener::conn::write};
 
 #[derive(Debug)]
 pub enum Admission {
     Deferred(write::Deferred),
     Closed,
-    Rejected(write::Reject),
-}
-
-#[derive(Debug)]
-pub enum Cause {
-    Payload(dope_net::link::egress::load::Error),
-    Wire(dope_net::link::egress::WireError),
+    Rejected(egress::Reject),
 }

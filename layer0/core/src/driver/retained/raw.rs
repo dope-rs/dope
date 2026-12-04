@@ -8,7 +8,7 @@ use dope_sys::{
 use crate::{
     Backend, Engine, driver,
     driver::{
-        life::native::{self, host::Host, request},
+        life::native::{self, host::Host},
         retained::flight,
     },
     io::{fd::handles, socket::msg},
@@ -50,7 +50,7 @@ impl<'a, 'd> Admission<'a, 'd> {
         unsafe {
             admit::raw::Retain::<Host<Backend>>::send_msg(
                 self.native,
-                <Backend as Source<request::Context>>::target(fd.slot()),
+                <Backend as Source<native::Context>>::target(fd.slot()),
                 message,
                 key,
             );

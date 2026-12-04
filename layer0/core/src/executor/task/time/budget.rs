@@ -5,7 +5,7 @@ use std::{mem, time};
 
 use crate::{
     driver::schedule::clock::{self, timer},
-    executor::task::{self as abi, context},
+    executor::task::{Fiber, context},
 };
 
 /// Failure to construct an absolute budget in one driver time domain.
@@ -126,7 +126,7 @@ impl<'d> Budget<'d> {
     /// Runs one fiber under this budget's absolute deadline.
     pub fn timeout<'scope, F>(&'scope mut self, fiber: F) -> Timeout<'scope, 'd, F>
     where
-        F: abi::Fiber<'d> + 'scope,
+        F: Fiber<'d> + 'scope,
     {
         Timeout::new(&mut self.alarm, self.deadline, Elapsed::Budget, None, fiber)
     }
@@ -138,7 +138,7 @@ impl<'d> Budget<'d> {
         fiber: F,
     ) -> Timeout<'scope, 'd, F>
     where
-        F: abi::Fiber<'d> + 'scope,
+        F: Fiber<'d> + 'scope,
     {
         Timeout::new(
             &mut self.alarm,
@@ -164,7 +164,7 @@ impl<'budget, 'd: 'budget> Scope<'budget, 'd> {
     /// Runs one fiber under this scope's absolute deadline.
     pub fn timeout<'scope, F>(&'scope mut self, fiber: F) -> Timeout<'scope, 'd, F>
     where
-        F: abi::Fiber<'d> + 'scope,
+        F: Fiber<'d> + 'scope,
     {
         Timeout::new(&mut *self.alarm, self.deadline, self.elapsed, None, fiber)
     }
@@ -190,7 +190,7 @@ impl<'scope, 'd> Sleep<'scope, 'd> {
     }
 }
 
-impl<'d> abi::Fiber<'d> for Sleep<'_, 'd> {
+impl<'d> Fiber<'d> for Sleep<'_, 'd> {
     type Output = Result<(), Elapsed>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
@@ -247,9 +247,9 @@ impl<'scope, 'd, F> Timeout<'scope, 'd, F> {
     }
 }
 
-impl<'d, F> abi::Fiber<'d> for Timeout<'_, 'd, F>
+impl<'d, F> Fiber<'d> for Timeout<'_, 'd, F>
 where
-    F: abi::Fiber<'d>,
+    F: Fiber<'d>,
 {
     type Output = Result<F::Output, Elapsed>;
 

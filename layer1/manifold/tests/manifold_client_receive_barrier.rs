@@ -200,11 +200,13 @@ runtime.driver(),
                             } else {
                                 &duplex
                             };
-                            fibers::TEST.try_wait(&mut *running, gate, 1).expect("progress");
+                            let progress = fibers::TEST.try_wait(&mut *running, gate, 1);
+                            assert!(progress.is_ok(), "{behavior:?} {:?} staged={staged}: {progress:?}; audit={:?}", bytes.expected, audit.values());
                             assert_eq!(bytes.snapshot().as_slice(), bytes.expected);
                         }
                         Mode::Yield | Mode::Blocked => {
-                            fibers::TEST.try_wait(&mut *running, &retired, 1).expect("progress");
+                            let progress = fibers::TEST.try_wait(&mut *running, &retired, 1);
+                            assert!(progress.is_ok(), "{behavior:?} {:?} staged={staged}: {progress:?}; audit={:?}", bytes.expected, audit.values());
                             assert_eq!(duplex.hits(), 0);
                         }
                     }

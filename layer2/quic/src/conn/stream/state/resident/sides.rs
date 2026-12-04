@@ -66,7 +66,7 @@ pub(in crate::conn) struct State<'a, const SEND: bool> {
 }
 
 impl<'a, const SEND: bool> State<'a, SEND> {
-    pub(in crate::conn::stream::state::resident) fn new(table: &'a mut table::Table) -> Self {
+    pub(in crate::conn) fn new(table: &'a mut table::Table) -> Self {
         Self { table }
     }
 
@@ -101,7 +101,11 @@ impl<'a, const SEND: bool> State<'a, SEND> {
     }
 
     pub(in crate::conn) fn remove(self, key: Key, id: stream::Id, slot: u32) -> Option<Removed> {
-        let mut entry = self.table.core.exact(key.0, bounded::U64::mask(id.get())).ok()?;
+        let mut entry = self
+            .table
+            .core
+            .exact(key.0, bounded::U64::mask(id.get()))
+            .ok()?;
         let word = entry.get_mut().word_mut::<SEND>();
         if *word & node::SLOT_MASK != slot {
             return None;

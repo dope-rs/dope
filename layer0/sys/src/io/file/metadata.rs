@@ -8,8 +8,6 @@ pub struct Identity {
     pub inode: u64,
 }
 
-pub type Value = (Kind, super::Offset, Option<Identity>);
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Missing(NonZero<u32>),

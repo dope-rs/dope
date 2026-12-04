@@ -59,7 +59,7 @@ impl<ID: Identity> Plan<ID> {
                 capacity::Count::new(self.sockets.get()),
             )))
             .domains(self.config.domains())
-            .schedule(demands::Schedule::fixed::<1, 1>())
+            .schedule(settings::Schedule::fixed::<1, 1>())
     }
 
     /// Binds the listener and distinct ephemeral member sockets before activation.

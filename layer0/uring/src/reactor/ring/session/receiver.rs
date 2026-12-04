@@ -1,3 +1,4 @@
+use crate::reactor::register::owned;
 use std::{marker, os::fd};
 
 use dope_sys::{
@@ -15,7 +16,6 @@ use dope_sys::{
 use crate::{
     reactor::{
         buffers::Payload,
-        register,
         ring::{
             Recover, Released, Session, session,
             session::{Fault, GROUP, Identity, Inspect, Inspected, Update},
@@ -25,8 +25,8 @@ use crate::{
     sockets::probe::Pair,
 };
 
-type Occupied<T, L> = Session<T, L, register::raw::Occupied>;
-type Pending<T, L> = session::Pending<T, L, register::raw::Occupied>;
+type Occupied<T, L> = Session<T, L, owned::Occupied>;
+type Pending<T, L> = session::Pending<T, L, owned::Occupied>;
 type Stage<T, L> = probe::State<Occupied<T, L>, Pending<T, L>>;
 type Failure<T, L, P, R> =
     Rejection<Result<P, Recover<T, L, P>>, Result<(R, sq::Fixed), Released<T, L, R>>>;

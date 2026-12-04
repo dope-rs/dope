@@ -1,3 +1,4 @@
+use dope_core::dope_sys::io::socket::record;
 use std::{mem, net, ops, os::fd, time};
 
 use dope_core::{
@@ -16,12 +17,12 @@ use dope_core::{
     io::socket::install::adopt,
     platform::thread,
 };
-use dope_runtime::process::{
-    failure::bus,
-    control::{Control, Main},
-};
+use dope_runtime::process::control::{Control, Main};
 use fd::AsFd as _;
-use o3::{base::marker::ThreadBound, depot::array::{self, init}};
+use o3::{
+    base::marker::ThreadBound,
+    depot::array::{self, init},
+};
 use scripts::Script;
 
 mod finish;
@@ -43,7 +44,7 @@ pub enum Exchange {
 #[derive(Debug)]
 pub enum Spawn {
     Io(Error),
-    Control(bus::Create),
+    Control(record::Error),
     Thread(thread::Error),
 }
 
@@ -86,7 +87,11 @@ impl Peer {
     }
 
     pub fn try_connect<'a>(self) -> Result<Stream<'a>, Error> {
-        Stream::connect(self.addr, None)
+        Stream::connect(self.addr, None, None)
+    }
+
+    pub fn connect_from<'a>(self, source: net::SocketAddr) -> Result<Stream<'a>, Error> {
+        Stream::connect(self.addr, Some(source), None)
     }
 
     pub fn try_read<'a>(self, timeout: time::Duration) -> Result<Stream<'a>, Error> {
@@ -112,7 +117,7 @@ impl Peer {
         let addr = self.addr;
         Script::with(
             addr,
-            move |control| fixed(|| Stream::connect(addr, Some(control)), script),
+            move |control| fixed(|| Stream::connect(addr, None, Some(control)), script),
             |inner| run(TcpScript { inner }),
         )
     }
@@ -297,7 +302,10 @@ impl<'a> TcpAcceptor<'a> {
                 return Err(Error::TimedOut);
             }
             let mut address = addr::Storage::empty();
-            match <Backend as socket::raw::Source>::accept::<Errno>(self.listener.as_fd(), Some(&mut address)) {
+            match <Backend as socket::raw::Source>::accept::<Errno>(
+                self.listener.as_fd(),
+                Some(&mut address),
+            ) {
                 Ok(stream) => {
                     let peer = address.to_std().map_err(Error::Address)?;
                     if !peer.ip().is_loopback() {

@@ -47,14 +47,14 @@ fn sends_selected_source() {
         let peer = receiver.local_addr().expect("peer");
         let (selected, source) =
             Backend::source(sender.local_addr().expect("bind"), peer).expect("source selection");
-        let mut control = Backend::compose(source, None);
+        let control = Backend::compose(source, None);
         let address = addr::Internet::from_std::<Backend>(&peer);
         let bytes = [1u8];
         let input = [msg::Iovec::from_slice(&bytes)];
         let mut message = msg::Header::new();
         message.name(address.as_addr());
         message.bind(&input);
-        message.control(Backend::bytes(&mut control));
+        message.control(control.as_ref());
         // SAFETY: the input, address and aligned control remain alive at their
         // initialized addresses until this synchronous send completes.
         unsafe { <Backend as socket::raw::Source>::sendmsg::<Errno>(sender.as_fd(), &message, 0) }
@@ -110,7 +110,7 @@ fn unix_path_extent() {
 }
 
 #[test]
-fn unix_abstract_unsupported() {
+fn rejects_abstract_unix() {
     assert!(matches!(
         addr::Unix::from_name::<Backend>(b"name\0tail"),
         Err(addr::PathError::Unsupported)

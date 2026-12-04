@@ -1,3 +1,4 @@
+use crate::reactor::register::owned;
 use std::{os::fd, time};
 
 use dope_sys::{
@@ -8,8 +9,8 @@ use dope_sys::{
     kernel, memory,
     memory::buffer::{provided, provided::Producer as _},
     ring::{
-        Access as _, Source, enter,
-        enter::{Enter as _, Poll},
+        Access as _, Source,
+        enter::{Enter as _, Poll, Progress},
         ready,
         ready::Error,
         register::{Registered as _, Registry as _},
@@ -19,11 +20,11 @@ use dope_sys::{
 use o3::base::num::bounded;
 
 use crate::{
-    Ring, Backend, error,
+    Backend, Ring, error,
     reactor::{
         buffers::{self, Producer},
         cq, register, ring,
-        ring::enter::Timeout,
+        ring::enter::{self, Timeout},
         sq,
     },
 };
@@ -32,7 +33,7 @@ const GROUP: u16 = <Backend as provided::Source>::PROVIDED;
 
 #[repr(transparent)]
 pub struct Ready<T, L: memory::raw::Receive> {
-    pub(crate) owner: register::raw::Buffered<Producer<L>, GROUP, register::raw::Registered<T>>,
+    pub(crate) owner: owned::Buffered<Producer<L>, GROUP, owned::Registered<T>>,
 }
 
 type Failure<T, L> = Error<
@@ -40,7 +41,7 @@ type Failure<T, L> = Error<
     Producer<L>,
     <Producer<L> as provided::Producer>::Error,
     register::Attempt<T>,
-    register::raw::Registered<T>,
+    owned::Registered<T>,
     kernel::Errno<error::Register<22>>,
 >;
 
@@ -76,17 +77,19 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Complete for Ready
 
 impl<T: complete::raw::Token, L: memory::raw::Receive> Ready<T, L> {
     fn prepare(&mut self) -> (&mut sq::raw::State, ring::ffi::Binding<'_>) {
-        let register::raw::Buffered { owner, storage } = &mut self.owner;
+        let owned::Buffered { owner, storage } = &mut self.owner;
         owner.publish();
         storage.flush();
         (
-            owner.ring.mapped.sq(),
+            &mut owner.ring.mapped.sq,
             ring::ffi::Binding::registered(&owner.auth),
         )
     }
 
     /// Retains the idle queue's exclusive admitted submission vacancy.
-    pub fn try_idle(&mut self) -> Result<Option<sq::raw::Vacancy<'_, T>>, <Backend as Source>::Poll> {
+    pub fn try_idle(
+        &mut self,
+    ) -> Result<Option<sq::raw::Vacancy<'_, T>>, <Backend as Source>::Poll> {
         let (queue, binding) = self.prepare();
         sq::raw::Queue::new(queue)
             .try_idle(binding)
@@ -99,7 +102,7 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Ready for Ready<T,
     type Context = buffers::raw::Context<L>;
     type Producer = Producer<L>;
     type Registration = register::Attempt<T>;
-    type Registered = register::raw::Registered<T>;
+    type Registered = owned::Registered<T>;
     type Error = kernel::Errno<error::Enter>;
     type BufferError = kernel::Errno<error::Register<22>>;
     type InstallError = kernel::Errno<error::Register<6>>;
@@ -135,13 +138,13 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Ready for Ready<T,
     }
 
     fn commit(&mut self) -> Result<(), Poll<Self::Error, Self::CancelError>> {
-        if matches!(self.advance()?, enter::Progress::Entered) {
+        if matches!(self.advance()?, Progress::Entered) {
             self.submission().refresh();
         }
         Ok(())
     }
 
-    fn advance(&mut self) -> Result<enter::Progress, Poll<Self::Error, Self::CancelError>> {
+    fn advance(&mut self) -> Result<Progress, Poll<Self::Error, Self::CancelError>> {
         self.enter().try_commit().map_err(Poll::Submit)
     }
 
@@ -154,8 +157,8 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Ready for Ready<T,
             None => None,
         };
         let (queue, binding) = self.prepare();
-        let submit = ring::enter::publish(queue);
-        match ring::enter::wait(binding, submit, wait) {
+        let submit = enter::publish(queue);
+        match enter::wait(binding, submit, wait) {
             Ok(()) => Ok(()),
             Err(errno)
                 if errno.code().get() == libc::ETIME
@@ -182,11 +185,13 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Ready for Ready<T,
 }
 
 impl<T, L: memory::raw::Receive> Close for Ready<T, L> {
-    type State = register::raw::Closing<Producer<L>, GROUP, register::raw::Retained<T>>;
+    type State = owned::Closing<Producer<L>, GROUP, owned::Retained<T>>;
 
     fn try_close(self) -> Result<(), Self::State> {
         self.owner.try_close()
     }
 }
 
-mod raw;
+mod bind;
+mod create;
+mod wait;

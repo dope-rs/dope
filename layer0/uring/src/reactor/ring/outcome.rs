@@ -19,7 +19,7 @@ pub struct Outcome<T, P> {
 
 impl<T: complete::raw::Token, P: Copy> probe::Outcome for Outcome<T, P> {
     type Parts = complete::Parts<T, cq::Outcome, cq::Flags>;
-    type Value = cq::Value;
+    type Value = <cq::Outcome as complete::Outcome>::Value;
     type Meta = cq::Meta;
     type Probe = P;
     type Observation = Observed<T>;
@@ -40,7 +40,7 @@ impl<T: complete::raw::Token, P: Copy> probe::Outcome for Outcome<T, P> {
         })
     }
 
-    fn success(&self) -> Result<cq::Value, Failure<P, Observed<T>>> {
+    fn success(&self) -> Result<Self::Value, Failure<P, Observed<T>>> {
         match self.outcome.decode() {
             Decode::Value(value) => Ok(value),
             Decode::Error(_) => Err(Failure::new(self.probe, Check::Rejected(self.observed()))),

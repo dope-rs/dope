@@ -11,7 +11,7 @@ pub(super) mod storage;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub(in crate::conn) struct ControlKey(NonZero<u64>);
+pub(in crate::conn) struct Key(NonZero<u64>);
 
 /// A position selected in an original ready prefix; publication retains its owner.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -39,7 +39,7 @@ pub(super) enum Sent {
 
 #[derive(Clone, Copy)]
 pub(super) struct Challenge {
-    pub(super) key: ControlKey,
+    pub(super) key: Key,
     pub(super) data: [u8; 8],
     pub(super) control: Option<owner::Key<kind::Challenge>>,
     pub(super) sent: Sent,
@@ -48,7 +48,7 @@ pub(super) struct Challenge {
 
 #[derive(Clone, Copy)]
 pub(super) struct Reply {
-    pub(super) key: ControlKey,
+    pub(super) key: Key,
     pub(super) data: [u8; 8],
     pub(super) control: Option<owner::Key<kind::PathResponse>>,
     pub(super) path: Option<path::Key>,
@@ -83,7 +83,7 @@ impl Flags {
     }
 }
 
-pub(in crate::conn) struct State {
+pub struct State {
     pub(super) challenges: storage::Split<Challenge, { conn::MAX_PATH_TOKENS }>,
     pub(super) response_controls: storage::Split<Reply, { conn::MAX_PATH_TOKENS }>,
     pub(super) retirements: storage::Split<
@@ -107,8 +107,8 @@ impl State {
         }
     }
 
-    fn key(next: NonZero<u64>) -> Option<(ControlKey, NonZero<u64>)> {
-        Some((ControlKey(next), next.checked_add(1)?))
+    fn key(next: NonZero<u64>) -> Option<(Key, NonZero<u64>)> {
+        Some((Key(next), next.checked_add(1)?))
     }
 
     /// Ready-prefix admission already installed this retirement's owner.
@@ -310,7 +310,7 @@ impl State {
         self.retired
     }
 
-    pub(in crate::conn) fn is_reset(&self) -> bool {
+    pub fn is_reset(&self) -> bool {
         self.flags.is_reset()
     }
 
@@ -335,6 +335,6 @@ impl State {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<ControlKey>() == 8);
+const _: () = assert!(std::mem::size_of::<Key>() == 8);
 const _: () = assert!(std::mem::size_of::<State>() == 248);
 const _: () = assert!(std::mem::size_of::<Flags>() == 1);

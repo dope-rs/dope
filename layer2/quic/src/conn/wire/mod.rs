@@ -7,7 +7,7 @@ pub mod ingress;
 pub(crate) mod packet;
 pub mod path;
 pub(in crate::conn) mod scratch;
-pub(crate) mod tls;
+pub mod tls;
 
 #[derive(Clone, Debug)]
 pub struct Handshake {

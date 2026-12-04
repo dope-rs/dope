@@ -2,7 +2,8 @@ use crate::wire::packet::header;
 use std::{num, time};
 
 use crate::{
-    proto::recovery::pacer, proto::recovery::pmtud, proto::recovery::reno, proto::recovery::rtt,
+    proto::recovery::INITIAL_RTT, proto::recovery::pacer, proto::recovery::pmtud,
+    proto::recovery::reno,
 };
 
 /// Application-space packet number encoded as nonzero `pn + 1`.
@@ -23,7 +24,7 @@ impl Packet {
 }
 
 /// Couples one path's congestion, pacing, and discovered MTU transitions.
-pub(in crate::conn) struct State {
+pub struct State {
     cc: reno::NewReno,
     pacer: pacer::Pacer,
     pmtud: pmtud::Pmtud,
@@ -33,14 +34,14 @@ pub(in crate::conn) struct State {
 
 /// Read-only proto metrics projected from one path's congestion state.
 #[derive(Clone, Copy)]
-pub(in crate::conn) struct Metrics<'a> {
+pub struct Metrics<'a> {
     state: &'a State,
 }
 
 impl State {
     pub(in crate::conn) fn new(max_pmtu: pmtud::Maximum) -> Self {
         let cc = reno::NewReno::new(pmtud::BASE_PMTU);
-        let pacer = pacer::Pacer::new(cc.window(), rtt::INITIAL_RTT, cc.mtu());
+        let pacer = pacer::Pacer::new(cc.window(), INITIAL_RTT, cc.mtu());
         Self {
             cc,
             pacer,
@@ -132,13 +133,13 @@ impl State {
         self.pmtud = pmtud::Pmtud::new(self.packet_ceiling);
     }
 
-    pub(in crate::conn) const fn metrics(&self) -> Metrics<'_> {
+    pub const fn metrics(&self) -> Metrics<'_> {
         Metrics { state: self }
     }
 }
 
 impl Metrics<'_> {
-    pub(in crate::conn) fn current_mtu(&self) -> u64 {
+    pub fn current_mtu(&self) -> u64 {
         self.state.cc.mtu()
     }
 
@@ -153,7 +154,7 @@ impl Metrics<'_> {
         self.state.packet_ceiling.get() as usize
     }
 
-    pub(in crate::conn) const fn window(&self) -> u64 {
+    pub const fn window(&self) -> u64 {
         self.state.cc.window()
     }
 }

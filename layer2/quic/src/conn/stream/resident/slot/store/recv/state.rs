@@ -15,7 +15,7 @@ pub(in crate::conn) struct State {
     pub(in crate::conn) credit: credits::Window,
     pub(in crate::conn::stream::resident::slot::store::recv) control_flags: u8,
     pub(in crate::conn) max_stream_data: Option<owner::Key<kind::StreamLimit>>,
-    pub(in crate::conn) stop_sending: owner::Signal<kind::StopSending>,
+    pub(in crate::conn) stop_sending: owner::Signal,
 }
 
 impl State {
@@ -107,7 +107,7 @@ impl State {
         self.has_credit() || self.stop_sending.is_deferred()
     }
 
-    pub(in crate::conn) fn retire(&mut self, ctrl: &mut control::Pending) {
+    pub(in crate::conn) fn retire(&mut self, ctrl: &mut control::State) {
         ctrl.storage.remove(&mut self.max_stream_data);
         ctrl.storage.clear(&mut self.stop_sending);
         self.control_flags = 0;

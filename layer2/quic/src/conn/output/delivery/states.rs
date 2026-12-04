@@ -1,10 +1,13 @@
+use crate::conn::stream::state::transmit::log::NodeTag;
+use crate::conn::wire::crypto::tx::stores;
+use o3::depot::arena::slab::key;
 use std::mem;
 
 use o3::base::num::bounded;
 
 use crate::{
     conn,
-    conn::output::control::probe::ControlKey,
+    conn::output::control::probe::Key,
     conn::stream::resident::slot::store::recv::map,
     conn::wire::path::local,
     errors,
@@ -24,14 +27,14 @@ pub(in crate::conn) enum Control {
         stream::Direction,
         bounded::U64<0, { conn::MAX_STREAM_COUNT }>,
     ),
-    PathResponse(ControlKey),
-    PathChallenge(ControlKey),
+    PathResponse(Key),
+    PathChallenge(Key),
     /// Candidate-path probe, replaced with fresh entropy by the path deadline.
-    PathValidation(ControlKey),
+    PathValidation(Key),
     DataBlocked(varint::VarInt),
     StreamDataBlocked(stream::Id, varint::VarInt),
 }
 
 const _: () = assert!(mem::size_of::<Control>() == 4 * mem::size_of::<u64>());
-const _: () = assert!(mem::size_of::<Option<super::StreamKey>>() == mem::size_of::<u64>());
-const _: () = assert!(mem::size_of::<Option<super::CryptoKey>>() == mem::size_of::<u64>());
+const _: () = assert!(mem::size_of::<Option<key::Handle<NodeTag>>>() == mem::size_of::<u64>());
+const _: () = assert!(mem::size_of::<Option<stores::Key>>() == mem::size_of::<u64>());

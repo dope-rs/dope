@@ -1,3 +1,4 @@
+use dope_core::driver::settings::Config;
 pub mod common;
 
 use std::{cell, net, time};
@@ -10,13 +11,13 @@ use dope_core::{
 use dope_test::reclaim::Reports;
 use o3::base::num::Epoch;
 
-use crate::common::{contract::reclaim::Canceled, rt};
+use crate::common::{contract::reclaim::Canceled, rt::profile};
 
 #[test]
 fn forgotten_account() {
     use common::{contract::provided::Forgotten, wake::Seen};
 
-    let config = rt::quic::<2, 8>();
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::new::<route::Route>(config, []);
     ().run(
         config,
@@ -72,7 +73,9 @@ fn forgotten_account() {
                     let (budget, resident) = owner
                         .account
                         .as_ref()
-                        .expect("receive account must survive owner leaks");
+                        .expect("receive account must survive owner leaks")
+                        .as_ref()
+                        .expect("retained receive accounting");
                     assert_eq!(budget.resident(), *resident);
                 },
             )

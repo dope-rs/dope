@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::{cell::Cell, convert, mem, pin::Pin, rc::Rc};
 
 use dope_core::driver::{self, Seed, route};
@@ -7,7 +8,7 @@ use dope_manifold::{
         conn::egress::exec,
         listener::{
             conn::{self, write},
-            handler::{self, failures},
+            handler::{self, events, failures},
         },
         wire::Identity,
     },
@@ -45,26 +46,24 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::Unbounded>;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(State {
             body: self
                 .body
                 .take()
                 .map(storage::Shared::<resident::State<'_>>::from),
         })
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut State<'d>, _: conn::Id<'d, ID>) {
-        self.as_ref().get_ref().closed.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -140,9 +139,17 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
             }
         }
     }
+}
 
-    fn retired(self: Pin<&mut Self>, _: &mut State<'d>, _: conn::Retired<'_, 'd, ID>) {
-        self.as_ref().get_ref().retired.hit();
+impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> events::Closing<'w, 'd, ID, Self>
+    for Direct<F>
+{
+    fn closing(self: Pin<&mut Self>, _: &mut State<'d>, end: events::End<'_, 'd, ID>) {
+        let gate = match end {
+            events::End::Closing(_) => &self.closed,
+            events::End::Retired(_) => &self.retired,
+        };
+        gate.hit();
     }
 }
 
@@ -160,62 +167,21 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(State {
             body: Some(storage::Shared::<resident::State<'_>>::from(RESPONSE)),
         })
-    }
-
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        state: &mut State<'d>,
-        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        let this = self.as_ref().get_ref();
-        if this.called.get() {
-            return;
-        }
-        let event = 'write: {
-            let mut place = mem::MaybeUninit::uninit();
-            let mut output = match write::raw::Output::try_new(&mut conn, driver, &mut place) {
-                Ok(output) => output,
-                Err(cause) => {
-                    break 'write Event::Activated {
-                        body: None,
-                        result: Err(cause),
-                    };
-                }
-            };
-            let mut prefix = output.get_mut().header();
-            this.called.set(true);
-            let body = Some(state.body.as_ref().map(|body| body.as_ref().len()));
-            if let Err(cause) = prefix.write_byte(0xc5) {
-                break 'write Event::Header(cause);
-            }
-            write::raw::Output::finish(output, write::End::Close);
-            Event::Activated {
-                body,
-                result: Ok(()),
-            }
-        };
-        if matches!(&event, Event::Header(_)) {
-            conn.close_after();
-        }
-        (this.observe)(event);
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut State<'d>, _: conn::Id<'d, ID>) {
-        self.as_ref().get_ref().closed.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -288,9 +254,72 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
         });
         Outcome::Continue
     }
+}
 
-    fn retired(self: Pin<&mut Self>, _: &mut State<'d>, _: conn::Retired<'_, 'd, ID>) {
-        self.as_ref().get_ref().retired.hit();
+impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> events::Activity<'w, 'd, ID, Self>
+    for Bounded<F>
+{
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut State<'d>,
+        mut conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            exec::Guaranteed<bound::AtMost<0>>,
+        >,
+        driver: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Activate = reason {
+            let this = self.as_ref().get_ref();
+            if this.called.get() {
+                return;
+            }
+            let event = 'write: {
+                let mut place = mem::MaybeUninit::uninit();
+                let mut output = match write::raw::Output::try_new(&mut conn, driver, &mut place) {
+                    Ok(output) => output,
+                    Err(cause) => {
+                        break 'write Event::Activated {
+                            body: None,
+                            result: Err(cause),
+                        };
+                    }
+                };
+                let mut prefix = output.get_mut().header();
+                this.called.set(true);
+                let body = Some(state.body.as_ref().map(|body| body.as_ref().len()));
+                if let Err(cause) = prefix.write_byte(0xc5) {
+                    break 'write Event::Header(cause);
+                }
+                write::raw::Output::finish(output, write::End::Close);
+                Event::Activated {
+                    body,
+                    result: Ok(()),
+                }
+            };
+            if matches!(&event, Event::Header(_)) {
+                conn.close_after();
+            }
+            (this.observe)(event);
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> events::Closing<'w, 'd, ID, Self>
+    for Bounded<F>
+{
+    fn closing(self: Pin<&mut Self>, _: &mut State<'d>, end: events::End<'_, 'd, ID>) {
+        let gate = match end {
+            events::End::Closing(_) => &self.closed,
+            events::End::Retired(_) => &self.retired,
+        };
+        gate.hit();
     }
 }
 
@@ -326,17 +355,19 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Store
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = Release<storage::Shared<resident::State<'d>>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<Boxed>;
     type Input = receive::Borrowed;
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(())
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
     }
 
     fn receive<'call, R: TryRetain>(
@@ -410,8 +441,12 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Store
         }
         Outcome::Continue
     }
+}
 
-    fn retired(self: Pin<&mut Self>, _: &mut (), _: conn::Retired<'_, 'd, ID>) {
-        self.retired.hit();
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Stored<'_> {
+    fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
+        if let events::End::Retired(_) = end {
+            self.retired.hit();
+        }
     }
 }

@@ -1,9 +1,8 @@
 use std::{ops::ControlFlow, time};
 
-use crate::{
-    Budget,
-    io::reactor::ready::{Backend, Driver, delivery::Decoded, store::Exec},
-};
+use o3::mem::quota;
+
+use crate::io::reactor::ready::{Backend, Driver, delivery::Decoded, store::Exec};
 
 pub trait Decode: Exec {
     /// # Safety
@@ -17,9 +16,9 @@ pub trait Poll<C: Driver>: Backend<C> {
     ///
     /// # Safety
     /// Registered operations retain their submitted storage and admitted layouts.
-    unsafe fn resume<'a>(
+    unsafe fn resume<'a, Tag>(
         &'a mut self,
-        budget: &mut impl Budget,
+        budget: &mut quota::Lease<'_, Tag>,
     ) -> Result<ControlFlow<()>, Self::Failure>
     where
         C::Context: 'a;
@@ -27,11 +26,11 @@ pub trait Poll<C: Driver>: Backend<C> {
     /// # Safety
     /// Registered operations retain their submitted storage and admitted layouts.
     /// Kernel identities belong to this driver's live or retired flights.
-    unsafe fn wait<'a>(
+    unsafe fn wait<'a, Changes, Done>(
         &'a mut self,
         timeout: Option<time::Duration>,
-        changes: &mut impl Budget,
-        done: &mut impl Budget,
+        changes: &mut quota::Lease<'_, Changes>,
+        done: &mut quota::Lease<'_, Done>,
     ) -> Result<(), Self::Failure>
     where
         C::Context: 'a;

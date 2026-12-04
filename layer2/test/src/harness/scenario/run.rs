@@ -1,6 +1,6 @@
+use dope_core::dope_sys::io::socket::record;
 use dope_core::{Errno, platform::thread};
-use dope_runtime::process::{failure::bus, control};
-
+use dope_runtime::process::{control, failure::bus};
 
 use crate::harness::scenario::process::deadline;
 
@@ -9,7 +9,7 @@ use crate::harness::scenario::process::deadline;
 pub enum Error<E> {
     Deadline(deadline::Error),
     Start(thread::Error),
-    ShutdownCreate(bus::Create),
+    ShutdownCreate(record::Error),
     ShutdownFire(Errno),
     Readiness(control::WaitError),
     Server {

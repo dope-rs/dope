@@ -19,12 +19,12 @@ use o3::base::num::bounded;
 
 use crate::common::{
     cleanup::Host,
-    message::{PREFIX, prefix},
-    packets::{flags, outcome, rejected, token},
+    packets::{Rejected as _, Word as _},
 };
 
 type Entry = <Backend as Source>::Entry<()>;
 type Flags = <Entry as complete::Entry>::Flags;
+const PREFIX: usize = 16;
 type Output<'a, const NAME: usize, const CONTROL: usize> =
     <Backend as Source>::Message<'a, NAME, CONTROL>;
 type Payload = <Backend as probe::Source>::Payload;
@@ -61,7 +61,7 @@ fn control_word() {
 fn retains_buffers_and_flow() {
     for buffer in 0..=u16::MAX {
         for bits in 0..8 {
-            let flags = flags((u32::from(buffer) << 16) | bits);
+            let flags = Flags::new((u32::from(buffer) << 16) | bits);
             match flags.decode() {
                 Ok(meta) => {
                     assert!(bits & 1 != 0 || buffer == 0);
@@ -80,7 +80,7 @@ fn retains_buffers_and_flow() {
 fn retains_unknown_bits() {
     for bit in 3..16 {
         for known in [0, 1, 2, 3, 4, 5, 6, 7, 0xffff_0007] {
-            let flags = flags(known | (1 << bit));
+            let flags = Flags::new(known | (1 << bit));
             let invalid = flags.decode().err().expect("unknown flag");
             assert!(Flags::from(invalid) == flags);
         }
@@ -90,13 +90,10 @@ fn retains_unknown_bits() {
 #[test]
 fn rejects_control_cut() {
     let mut storage = [0; PREFIX + 4 + 4 + 8];
-    prefix(
-        storage.first_chunk_mut().expect("message prefix"),
-        0,
-        5,
-        0,
-        0,
-    );
+    storage
+        .first_chunk_mut::<PREFIX>()
+        .expect("message prefix")
+        .copy_from_slice([0, 5, 0, 0].map(u32::to_ne_bytes).as_flattened());
     assert!(matches!(
         Output::<4, 4>::parse(&storage),
         Err(Error::MissingTruncation {
@@ -113,13 +110,14 @@ fn rejects_control_cut() {
 #[test]
 fn binds_payload_cut() {
     let mut storage = [0; PREFIX + 4 + 4 + 3];
-    prefix(
-        storage.first_chunk_mut().expect("message prefix"),
-        0,
-        0,
-        9,
-        libc::MSG_TRUNC as u32,
-    );
+    storage
+        .first_chunk_mut::<PREFIX>()
+        .expect("message prefix")
+        .copy_from_slice(
+            [0, 0, 9, libc::MSG_TRUNC as u32]
+                .map(u32::to_ne_bytes)
+                .as_flattened(),
+        );
     let parsed = Output::<4, 4>::parse(&storage);
 
     let output = parsed.expect("flag proves payload truncation");
@@ -133,13 +131,10 @@ fn verifies_probe_payload() {
     assert_eq!(Payload::bytes(b"a", b"b"), Err(Corrupt));
 
     let mut storage = [0; PREFIX + 4 + 1];
-    prefix(
-        storage.first_chunk_mut().expect("message prefix"),
-        4,
-        0,
-        1,
-        0,
-    );
+    storage
+        .first_chunk_mut::<PREFIX>()
+        .expect("message prefix")
+        .copy_from_slice([4, 0, 1, 0].map(u32::to_ne_bytes).as_flattened());
     storage[PREFIX..PREFIX + 4].copy_from_slice(b"peer");
     storage[PREFIX + 4] = b'a';
     let local = |name: &[u8]| {
@@ -162,13 +157,14 @@ fn verifies_probe_payload() {
         Err(Failure::Address(7))
     ));
 
-    prefix(
-        storage.first_chunk_mut().expect("message prefix"),
-        4,
-        0,
-        2,
-        libc::MSG_TRUNC as u32,
-    );
+    storage
+        .first_chunk_mut::<PREFIX>()
+        .expect("message prefix")
+        .copy_from_slice(
+            [4, 0, 2, libc::MSG_TRUNC as u32]
+                .map(u32::to_ne_bytes)
+                .as_flattened(),
+        );
     let calls = Cell::new(0);
     let reject = |_: &[u8]| {
         calls.set(calls.get() + 1);
@@ -189,7 +185,7 @@ fn verifies_probe_payload() {
 fn rejects_cancel_overflow() {
     use dope_sys::table::token::{Codec as _, Decoded};
 
-    let token = token((249_u64 << 56) | (1_u64 << 24));
+    let token = ((249_u64 << 56) | (1_u64 << 24)).native();
     assert!(matches!(token.decode(), Decoded::Invalid));
 }
 
@@ -203,12 +199,12 @@ fn keeps_exact_results() {
         (1, false),
         (i32::MAX, false),
     ] {
-        let value = outcome(raw);
+        let value = i32::native(raw);
         assert_eq!(value.is_error(), error);
         match value.bytes() {
             Err(returned) => {
                 assert_eq!(raw, i32::MIN);
-                assert_eq!(rejected(returned), raw);
+                assert_eq!(returned.word(), raw);
             }
             Ok(Err(code)) => assert_eq!(code.code().get(), -raw),
             Ok(Ok(bytes)) => {
@@ -218,7 +214,7 @@ fn keeps_exact_results() {
         match value.unit() {
             Err(returned) => {
                 assert!(raw == i32::MIN || raw > 0);
-                assert_eq!(rejected(returned), raw);
+                assert_eq!(returned.word(), raw);
             }
             Ok(Err(code)) => assert_eq!(code.code().get(), -raw),
             Ok(Ok(())) => assert_eq!(raw, 0),
@@ -240,16 +236,16 @@ fn keeps_cancel_classes() {
         (-libc::EIO, false, false),
         (i32::MIN, false, false),
     ] {
-        let value = outcome(raw);
+        let value = i32::native(raw);
         for (result, expected) in [(value.canceled(), canceled), (value.aborted(), aborted)] {
             assert_eq!(result.is_ok(), expected);
             if let Err(returned) = result {
-                assert_eq!(rejected(returned), raw);
+                assert_eq!(returned.word(), raw);
             }
         }
     }
     assert!(matches!(
-        outcome(-libc::ECANCELED).unit(),
+        (-libc::ECANCELED).native().unit(),
         Ok(Err(Errno::CANCELED))
     ));
 }
@@ -264,7 +260,7 @@ fn keeps_shutdown_mask() {
         libc::POLLIN | libc::POLLRDHUP,
         libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP,
     ] {
-        let value = outcome(i32::from(bits));
+        let value = i32::from(bits).native();
         assert!(value.shutdown().is_ok());
         assert!(value.stopped().is_ok());
     }
@@ -277,12 +273,12 @@ fn keeps_shutdown_mask() {
         -libc::EIO,
         -libc::ECANCELED,
     ] {
-        let value = outcome(raw);
-        let returned = value.shutdown().expect_err("invalid shutdown completion");
-        assert_eq!(rejected(returned), raw);
+        let value = i32::native(raw);
+        let returned = value.shutdown().err().expect("invalid shutdown completion");
+        assert_eq!(returned.word(), raw);
         assert_eq!(value.stopped().is_ok(), raw == -libc::ECANCELED);
         if let Err(returned) = value.stopped() {
-            assert_eq!(rejected(returned), raw);
+            assert_eq!(returned.word(), raw);
         }
     }
 }

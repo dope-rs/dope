@@ -1,6 +1,9 @@
 use std::{marker, mem};
 
-use crate::client::{app::connect, conn, open};
+use crate::client::{
+    app::connect,
+    conn::{self, open},
+};
 use crate::network::conn::event::ConnectError;
 use crate::network::{
     conn::{pool::outbound::AddressTable, slot::types},
@@ -189,17 +192,6 @@ pub struct Completion<'source, 'd, ID: Identity = KeyTag<0>, R = ()> {
 }
 
 impl<'source, 'd, ID: Identity, R> Completion<'source, 'd, ID, R> {
-    pub(in crate::client) fn reported<C: Contract<'d, ID, Receipt = R>>(
-        key: Id<'d, ID>,
-        control: &'source C,
-    ) -> Self {
-        Self {
-            key,
-            source: control.receipt(),
-            owner: marker::PhantomData,
-        }
-    }
-
     pub const fn id(&self) -> Id<'d, ID> {
         self.key
     }

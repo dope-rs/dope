@@ -1,7 +1,6 @@
-use std::{alloc::Layout, cell, marker, mem, num, ptr};
+use std::{cell, marker, mem, num, ptr};
 
 use o3::{
-    alloc,
     base::num::Epoch,
     depot::arena::slab,
     mem::{Lease, slot},
@@ -11,7 +10,10 @@ use crate::driver::route::indices::SlotIndex;
 
 use crate::driver::retained::flight::{
     self, GENERATION_BITS, INDEX_BITS, Target,
-    storage::{Echo, generation_max, index_limit},
+    storage::{
+        Echo, generation_max,
+        pool::{Cell, Group, LEASED},
+    },
 };
 
 const ATTACHED: usize = 1;
@@ -19,59 +21,18 @@ const PENDING: usize = 2;
 const BOUND: usize = 4;
 const FLAGS: usize = ATTACHED | PENDING | BOUND;
 const RETIRED: usize = ATTACHED | BOUND;
-const LEASED: u64 = 1 << 63;
-const EMPTY: u64 = 1 << 62;
-
 #[repr(C, align(8))]
 pub(in crate::driver::retained::flight) struct Entry<T: Copy, const I: u32, const G: u32> {
     value: cell::Cell<mem::MaybeUninit<T>>,
-    word: cell::UnsafeCell<Word<T, I, G>>,
+    word: cell::Cell<*mut Group<T, I, G>>,
     index: u32,
     generation: cell::Cell<num::NonZero<u32>>,
-}
-
-union Word<T: Copy, const I: u32, const G: u32> {
-    free: mem::ManuallyDrop<Option<Link<T, I, G>>>,
-    occupied: *mut Header<T, I, G>,
-}
-
-#[repr(transparent)]
-struct Link<T: Copy, const I: u32, const G: u32>(ptr::NonNull<Entry<T, I, G>>);
-
-#[repr(align(8))]
-pub(super) struct Header<T: Copy, const I: u32, const G: u32> {
-    free: cell::Cell<Option<Link<T, I, G>>>,
-    admission: cell::Cell<u64>,
-}
-
-#[repr(C)]
-pub(in crate::driver::retained::flight) struct Cell<T: Copy, B, const I: u32, const G: u32> {
-    native: Entry<T, I, G>,
-    backing: cell::UnsafeCell<mem::MaybeUninit<B>>,
-}
-
-#[repr(C)]
-pub(super) struct Group<T: Copy, const I: u32, const G: u32> {
-    header: Header<T, I, G>,
-    next: Option<Allocation<T, I, G>>,
-    layout: Layout,
-    extent: usize,
-}
-
-pub(super) struct Allocation<T: Copy, const I: u32, const G: u32>(
-    pub(super) ptr::NonNull<Group<T, I, G>>,
-);
-
-#[repr(C)]
-struct Inline<T: Copy, B, const I: u32, const G: u32> {
-    group: Group<T, I, G>,
-    cells: [Cell<T, B, I, G>; 0],
 }
 
 #[repr(C)]
 pub(super) struct Vacant<'a, T: Copy, const I: u32, const G: u32> {
     entry: ptr::NonNull<Entry<T, I, G>>,
-    owner: &'a Header<T, I, G>,
+    owner: &'a Group<T, I, G>,
 }
 
 pub(in crate::driver::retained::flight) struct Front<
@@ -97,33 +58,37 @@ pub(super) struct Bound<'a, T: Copy, const I: u32, const G: u32> {
 }
 
 impl<T: Copy, const I: u32, const G: u32> Entry<T, I, G> {
-    const fn new(index: u32) -> Self {
+    pub(super) const fn new(index: u32, next: *mut Self) -> Self {
         Self {
             value: cell::Cell::new(mem::MaybeUninit::uninit()),
-            word: cell::UnsafeCell::new(Word {
-                free: mem::ManuallyDrop::new(None),
-            }),
+            word: cell::Cell::new(next.cast()),
             index,
             generation: cell::Cell::new(num::NonZero::<u32>::MIN),
         }
     }
 
-    fn pointer(&self) -> *mut Header<T, I, G> {
-        // SAFETY: both union fields have the nullable-pointer representation.
-        unsafe { (*self.word.get()).occupied }
+    pub(super) fn is_free(&self) -> bool {
+        self.word.get().addr() & FLAGS == 0
     }
 
-    fn set(&self, pointer: *mut Header<T, I, G>) {
-        // SAFETY: the live capability owns this occupied union variant.
-        unsafe { (*self.word.get()).occupied = pointer };
+    pub(super) fn is_retired(&self) -> bool {
+        self.word.get().addr() == RETIRED
+    }
+
+    /// # Safety
+    /// The unoccupied entry belongs to this group and may be issued again.
+    pub(super) unsafe fn return_free(entry: ptr::NonNull<Self>, owner: &Group<T, I, G>) {
+        // SAFETY: the original cell pointer remains valid and its native word is free.
+        unsafe { entry.as_ref() }.word.set(owner.free.get().cast());
+        owner.free.set(entry.as_ptr());
     }
 
     pub(super) fn is_pending(&self) -> bool {
-        self.pointer().addr() & PENDING != 0
+        self.word.get().addr() & PENDING != 0
     }
 
     fn is_attached(&self) -> bool {
-        let address = self.pointer().addr();
+        let address = self.word.get().addr();
         address != RETIRED && address & ATTACHED != 0
     }
 
@@ -141,12 +106,12 @@ impl<T: Copy, const I: u32, const G: u32> Entry<T, I, G> {
     ) -> Option<Bound<'a, T, I, G>> {
         // SAFETY: the directory retains the original cell owned for 'a.
         let value = unsafe { entry.as_ref() };
-        let pointer = value.pointer();
+        let pointer = value.word.get();
         let address = pointer.addr();
         if address & (PENDING | BOUND) != PENDING || value.generation.get() != expected {
             return None;
         }
-        value.set(pointer.map_addr(|address| address | BOUND));
+        value.word.set(pointer.map_addr(|address| address | BOUND));
         Some(Bound {
             live: Live {
                 entry,
@@ -156,195 +121,11 @@ impl<T: Copy, const I: u32, const G: u32> Entry<T, I, G> {
     }
 }
 
-impl<T: Copy, const I: u32, const G: u32> Group<T, I, G> {
-    fn layout<B>(extent: usize) -> Result<Layout, alloc::Overflow> {
-        let cells = Layout::array::<Cell<T, B, I, G>>(extent).map_err(|_| alloc::Overflow)?;
-        let (layout, _) = Layout::new::<Self>()
-            .extend(cells)
-            .map_err(|_| alloc::Overflow)?;
-        Ok(layout.pad_to_align())
-    }
-
-    pub(super) fn try_new<B>(
-        start: usize,
-        extent: usize,
-    ) -> Result<Allocation<T, I, G>, alloc::Error> {
-        let end = start.checked_add(extent).ok_or(alloc::Overflow)?;
-        if end > index_limit::<I>() {
-            return Err(alloc::Error::Overflow);
-        }
-        let layout = Self::layout::<B>(extent)?;
-        let pointer = alloc::raw::LayoutExt::try_allocate::<Self>(layout)?;
-        // SAFETY: the checked layout contains Group and exactly extent cells.
-        // Only native metadata is initialized; backing is initialized on admission.
-        unsafe {
-            pointer.as_ptr().write(Self {
-                header: Header {
-                    free: cell::Cell::new(None),
-                    admission: cell::Cell::new(0),
-                },
-                next: None,
-                layout,
-                extent,
-            });
-            let cells = Self::cells::<B>(pointer);
-            for offset in 0..extent {
-                cells.add(offset).write(Cell {
-                    native: Entry::new((start + offset) as u32),
-                    backing: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
-                });
-            }
-        }
-        Ok(Allocation(pointer))
-    }
-
-    unsafe fn cells<B>(base: ptr::NonNull<Self>) -> *mut Cell<T, B, I, G> {
-        // SAFETY: typed acquisition admitted this layout. Keep the original
-        // owned pointer while projecting the disjoint cell tail.
-        unsafe {
-            base.cast::<u8>()
-                .add(mem::offset_of!(Inline<T, B, I, G>, cells))
-                .cast()
-                .as_ptr()
-        }
-    }
-
-    pub(super) fn select<'a, B>(
-        groups: &'a cell::UnsafeCell<Option<Allocation<T, I, G>>>,
-        capacity: usize,
-    ) -> Option<Slots<'a, T, I, G>> {
-        // SAFETY: preparation exclusively owns topology and group admission.
-        let mut next = unsafe { &*groups.get() }.as_ref().map(|group| group.0);
-        let mut selected = None;
-        let mut best = usize::MAX;
-        'groups: while let Some(pointer) = next {
-            // SAFETY: the arena owns each linked owned until destruction.
-            let group = unsafe { pointer.as_ref() };
-            next = group.next.as_ref().map(|group| group.0);
-            if group.extent < capacity
-                || group.header.admission.get() & LEASED != 0
-                || Self::layout::<B>(group.extent).ok() != Some(group.layout)
-            {
-                continue;
-            }
-            let mut count = 0;
-            // SAFETY: the layout comparison proves this complete cell stride.
-            let cells = unsafe { Self::cells::<B>(pointer) };
-            for index in 0..group.extent {
-                let address = unsafe { &(*cells.add(index)).native }.pointer().addr();
-                if address & FLAGS == 0 {
-                    count += 1;
-                } else if address != RETIRED {
-                    continue 'groups;
-                }
-            }
-            if count >= capacity && count < best {
-                selected = Some(pointer);
-                best = count;
-                if count == capacity {
-                    break;
-                }
-            }
-        }
-        // SAFETY: selection admitted the exact layout, no live backing and capacity.
-        Some(unsafe { Self::activate::<B>(selected?, capacity) })
-    }
-
-    unsafe fn activate<'a, B>(pointer: ptr::NonNull<Self>, capacity: usize) -> Slots<'a, T, I, G> {
-        // SAFETY: preparation owns this original group's admission until published.
-        let group = unsafe { pointer.as_ref() };
-        let header = &group.header;
-        let state = if capacity == 0 {
-            EMPTY
-        } else {
-            capacity as u64
-        };
-        header.admission.set(LEASED | state);
-        header.free.set(None);
-        let mut left = capacity;
-        let cells = unsafe { Self::cells::<B>(pointer) };
-        for index in (0..group.extent).rev() {
-            if left == 0 {
-                break;
-            }
-            // SAFETY: retain the original owned pointer, not a narrowed &Entry.
-            let entry: ptr::NonNull<Entry<T, I, G>> =
-                unsafe { ptr::NonNull::new_unchecked(cells.add(index).cast()) };
-            if unsafe { entry.as_ref() }.pointer().addr() & FLAGS == 0 {
-                Vacant {
-                    entry,
-                    owner: header,
-                }
-                .release();
-                left -= 1;
-            }
-        }
-        Slots {
-            group: pointer,
-            owner: marker::PhantomData,
-        }
-    }
-
-    pub(super) fn publish<'a, B>(
-        groups: &'a cell::UnsafeCell<Option<Allocation<T, I, G>>>,
-        dir: &mut Vec<ptr::NonNull<Entry<T, I, G>>>,
-        owned: Allocation<T, I, G>,
-        capacity: usize,
-    ) -> Slots<'a, T, I, G> {
-        let pointer = owned.0;
-        // SAFETY: preparation owns topology and reserved the entire directory
-        // growth. Cells keep the original owned provenance through every reuse.
-        unsafe {
-            let group = pointer.as_ptr();
-            let extent = (*group).extent;
-            (*group).next = (*groups.get()).take();
-            *groups.get() = Some(owned);
-            let cells = Self::cells::<B>(pointer);
-            let len = dir.len();
-            for index in 0..extent {
-                dir.as_mut_ptr()
-                    .add(len + index)
-                    .write(ptr::NonNull::new_unchecked(cells.add(index).cast()));
-            }
-            dir.set_len(len + extent);
-            Self::activate::<B>(pointer, capacity)
-        }
-    }
-}
-
-impl<T: Copy, const I: u32, const G: u32> Drop for Allocation<T, I, G> {
-    fn drop(&mut self) {
-        // SAFETY: the arena unlinks next first; unpublished groups have no next.
-        // Typed backing destruction precedes release of its owning group.
-        unsafe {
-            let layout = self.0.as_ref().layout;
-            self.0.as_ptr().drop_in_place();
-            alloc::raw::LayoutExt::deallocate(layout, self.0);
-        }
-    }
-}
-
-pub(super) fn drop_groups<T: Copy, const I: u32, const G: u32>(
-    groups: &mut Option<Allocation<T, I, G>>,
-) {
-    while let Some(owned) = groups.take() {
-        // SAFETY: arena destruction exclusively owns each linked owned.
-        *groups = unsafe { &mut *owned.0.as_ptr() }.next.take();
-        drop(owned);
-    }
-}
-
-impl<T: Copy, const I: u32, const G: u32> Header<T, I, G> {
-    pub(super) fn release(&self) {
-        self.admission.set(self.admission.get() & !LEASED);
-    }
-}
-
 /// A leased group of reusable flight slots.
 #[repr(transparent)]
 pub struct Slots<'owner, T: Copy, const INDEX_BITS: u32 = 32, const GENERATION_BITS: u32 = 32> {
-    group: ptr::NonNull<Group<T, INDEX_BITS, GENERATION_BITS>>,
-    owner: marker::PhantomData<&'owner super::Flights<T, INDEX_BITS, GENERATION_BITS>>,
+    pub(super) group: ptr::NonNull<Group<T, INDEX_BITS, GENERATION_BITS>>,
+    pub(super) owner: marker::PhantomData<&'owner super::Flights<T, INDEX_BITS, GENERATION_BITS>>,
 }
 
 impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
@@ -365,16 +146,13 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Drop
     for Slots<'_, T, INDEX_BITS, GENERATION_BITS>
 {
     fn drop(&mut self) {
-        self.header().release();
+        // SAFETY: the lease owns group admission until it drops.
+        let group = unsafe { self.group.as_ref() };
+        group.admission.set(group.admission.get() & !LEASED);
     }
 }
 
 impl<'owner, T: Copy, const I: u32, const G: u32> Slots<'owner, T, I, G> {
-    pub(super) fn header(&self) -> &Header<T, I, G> {
-        // SAFETY: the group lease retains this original owned for 'owner.
-        unsafe { &self.group.as_ref().header }
-    }
-
     pub(in crate::driver::retained::flight) fn as_ptr(&self) -> *const () {
         self.group.as_ptr().cast()
     }
@@ -385,9 +163,8 @@ impl<'owner, T: Copy, const I: u32, const G: u32> Slots<'owner, T, I, G> {
         &'slot self,
     ) -> Result<Front<'slot, 'owner, T, I, G>, slab::Vacancy> {
         // SAFETY: the original group and header outlive the short exclusive claim.
-        let owner = unsafe { &self.group.as_ref().header };
-        let head = unsafe { &*owner.free.as_ptr() };
-        let Some(Link(pointer)) = head.as_ref() else {
+        let owner = unsafe { self.group.as_ref() };
+        let Some(pointer) = ptr::NonNull::new(owner.free.get()) else {
             return Err(if owner.admission.get() & !LEASED == 0 {
                 slab::Vacancy::IdentityExhausted
             } else {
@@ -396,19 +173,11 @@ impl<'owner, T: Copy, const I: u32, const G: u32> Slots<'owner, T, I, G> {
         };
         Ok(Front {
             vacancy: Vacant {
-                entry: *pointer,
+                entry: pointer,
                 owner,
             },
             slots: marker::PhantomData,
         })
-    }
-
-    pub(in crate::driver::retained::flight) unsafe fn tail<B>(
-        &mut self,
-    ) -> (*mut Cell<T, B, I, G>, usize) {
-        // SAFETY: only the private matching typed Prepared creates this owner.
-        let extent = unsafe { self.group.as_ref() }.extent;
-        (unsafe { Group::cells::<B>(self.group) }, extent)
     }
 }
 
@@ -416,9 +185,8 @@ impl<'slot, 'owner, T: Copy, const I: u32, const G: u32> Front<'slot, 'owner, T,
     fn detach(self) -> Vacant<'owner, T, I, G> {
         let vacancy = self.vacancy;
         // SAFETY: front exclusively retains this original free head.
-        let next =
-            unsafe { mem::ManuallyDrop::take(&mut (*vacancy.entry.as_ref().word.get()).free) };
-        vacancy.owner.free.set(next);
+        let next = unsafe { vacancy.entry.as_ref() }.word.get();
+        vacancy.owner.free.set(next.cast());
         vacancy
     }
 
@@ -468,7 +236,7 @@ impl<'a, T: Copy, const I: u32, const G: u32> Vacant<'a, T, I, G> {
         // SAFETY: the original owned remains exclusively vacant.
         let entry = unsafe { self.entry.as_ref() };
         entry.value.set(mem::MaybeUninit::new(value));
-        entry.set(
+        entry.word.set(
             ptr::from_ref(self.owner)
                 .cast_mut()
                 .map_addr(|address| address | ATTACHED | PENDING),
@@ -480,15 +248,8 @@ impl<'a, T: Copy, const I: u32, const G: u32> Vacant<'a, T, I, G> {
     }
 
     pub(super) fn release(self) {
-        let head = self.owner.free.as_ptr();
-        // SAFETY: native metadata and header are disjoint. The original full-cell
-        // pointer survives the free-list move without narrowing through &Entry.
-        unsafe {
-            self.entry.as_ref().word.get().write(Word {
-                free: mem::ManuallyDrop::new(head.read()),
-            });
-            head.write(Some(Link(self.entry)));
-        }
+        // SAFETY: this vacancy owns the original unoccupied slot for its group.
+        unsafe { Entry::return_free(self.entry, self.owner) };
     }
 }
 
@@ -511,33 +272,31 @@ impl<'a, T: Copy, const I: u32, const G: u32> Live<'a, T, I, G> {
         Echo::from_parts(self.get().index, self.get().generation.get())
     }
 
-    pub(super) fn detach(self) {
-        let pointer = self.get().pointer();
-        if pointer.addr() & FLAGS == ATTACHED {
-            self.recycle();
+    pub(super) fn release<const DETACH: bool>(self) {
+        let tag = self.get().word.get();
+        if DETACH {
+            self.clear::<ATTACHED>(tag, tag.addr() & FLAGS == ATTACHED);
         } else {
-            self.get()
-                .set(pointer.map_addr(|address| address & !ATTACHED));
+            self.clear::<{ ATTACHED | PENDING }>(tag, tag.addr() & BOUND == 0);
         }
     }
 
-    pub(super) fn release(self) {
-        let pointer = self.get().pointer();
-        if pointer.addr() & BOUND != 0 {
-            self.get()
-                .set(pointer.map_addr(|address| address & !(ATTACHED | PENDING)));
+    fn clear<const BITS: usize>(self, tagged: *mut Group<T, I, G>, recycle: bool) {
+        if recycle {
+            self.recycle(tagged);
         } else {
-            self.recycle();
+            self.get()
+                .word
+                .set(tagged.map_addr(|address| address & !BITS));
         }
     }
 
-    fn recycle(self) {
-        let owner = self.get().pointer().map_addr(|address| address & !FLAGS);
-        // SAFETY: this consuming capability retains its aligned owner until release.
-        let owner: &Header<T, I, G> = unsafe { &*owner };
+    fn recycle(self, tagged: *mut Group<T, I, G>) {
+        // SAFETY: this consuming capability retains its aligned group until release.
+        let owner = unsafe { &*tagged.map_addr(|address| address & !FLAGS) };
         let next = self.get().generation.get().checked_add(1);
         let Some(next) = next.filter(|next| next.get() <= generation_max::<G>()) else {
-            self.get().set(ptr::without_provenance_mut(RETIRED));
+            self.get().word.set(ptr::without_provenance_mut(RETIRED));
             owner.admission.set(owner.admission.get() - 1);
             return;
         };
@@ -559,16 +318,18 @@ impl<T: Copy, const I: u32, const G: u32> Bound<'_, T, I, G> {
     }
 
     pub(super) fn terminal(&self) {
-        let pointer = self.live.get().pointer();
+        let pointer = self.live.get().word.get();
         self.live
             .get()
+            .word
             .set(pointer.map_addr(|address| address & !PENDING));
     }
 
     pub(super) fn is_group(&self, header: *const ()) -> bool {
         self.live
             .get()
-            .pointer()
+            .word
+            .get()
             .map_addr(|address| address & !FLAGS)
             .cast_const()
             .cast::<()>()
@@ -584,25 +345,14 @@ impl<T: Copy, const I: u32, const G: u32> Bound<'_, T, I, G> {
     }
 
     pub(super) fn finish(self) {
-        let live = self.live;
-        let pointer = live.get().pointer();
-        if pointer.addr() & ATTACHED == 0 {
-            live.recycle();
-        } else {
-            live.get()
-                .set(pointer.map_addr(|address| address & !(PENDING | BOUND)));
-        }
+        let tag = self.live.get().word.get();
+        self.live
+            .clear::<{ PENDING | BOUND }>(tag, tag.addr() & ATTACHED == 0);
     }
 
     pub(super) fn retain(self) {
-        let pointer = self.live.get().pointer();
-        if pointer.addr() & PENDING == 0 {
-            self.live.recycle();
-        } else {
-            self.live
-                .get()
-                .set(pointer.map_addr(|address| address & !BOUND));
-        }
+        let tag = self.live.get().word.get();
+        self.live.clear::<BOUND>(tag, tag.addr() & PENDING == 0);
     }
 }
 
@@ -645,9 +395,10 @@ impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
             invariant: marker::PhantomData,
         };
         if COMPLETE {
-            live.recycle();
+            let tagged = live.get().word.get();
+            live.recycle(tagged);
         } else {
-            live.detach();
+            live.release::<true>();
         }
     }
 
@@ -706,7 +457,8 @@ impl<'a, B> Drain<'a, B> {
         slots: &'a mut Slots<'_, Target, INDEX_BITS, GENERATION_BITS>,
     ) -> Self {
         // SAFETY: the typed owner holds this layout and quiescent destruction.
-        let (next, extent) = unsafe { slots.tail::<B>() };
+        let extent = unsafe { slots.group.as_ref() }.extent;
+        let next = unsafe { Group::cells::<B>(slots.group) };
         Self {
             next,
             end: unsafe { next.add(extent) },
@@ -735,9 +487,7 @@ impl<'a, B> Iterator for Drain<'a, B> {
 
 const _: () = {
     assert!(mem::size_of::<Entry<u64, 32, 32>>() == 3 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Header<u64, 32, 32>>() == 2 * mem::size_of::<usize>());
     assert!(mem::align_of::<Entry<u64, 32, 32>>() == 8);
-    assert!(mem::align_of::<Header<u64, 32, 32>>() == 8);
     assert!(mem::size_of::<Vacant<'static, u64, 32, 32>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Live<'static, u64, 32, 32>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Live<'static, u64, 32, 32>>>() == mem::size_of::<usize>());

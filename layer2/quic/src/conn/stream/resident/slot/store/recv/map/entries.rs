@@ -9,7 +9,7 @@ use crate::conn::stream::resident::{
     self,
     slot::{self, plane, store},
 };
-use crate::conn::stream::state::resident::{Table, sides};
+use crate::conn::stream::state::resident::{events, sides, table::Table};
 use crate::errors::detail;
 use crate::stream::Recv;
 use crate::wire::ranges::{inserts, plan};
@@ -53,7 +53,7 @@ impl<'map, B: Recv> Slot<'map, B> {
         match self {
             Self::Occupied(occupied) => {
                 let slot = occupied.entry.handle().index();
-                match registry.side::<false>().claim(occupied.id()) {
+                match sides::State::<false>::new(registry).claim(occupied.id()) {
                     sides::Entry::Occupied(resident) if resident.slot() == slot => Some(occupied),
                     sides::Entry::Occupied(_) | sides::Entry::Unavailable => None,
                     sides::Entry::Vacant(vacant) => {
@@ -64,7 +64,8 @@ impl<'map, B: Recv> Slot<'map, B> {
             }
             Self::Vacant(vacant) => {
                 let id = vacant.entry.id();
-                let sides::Entry::Vacant(resident) = registry.side::<false>().claim(id) else {
+                let sides::Entry::Vacant(resident) = sides::State::<false>::new(registry).claim(id)
+                else {
                     return None;
                 };
                 let Some(occupied) = vacant.insert() else {
@@ -80,9 +81,9 @@ impl<'map, B: Recv> Slot<'map, B> {
 }
 
 pub(in crate::conn) struct Occupied<'map, B: Recv> {
-    pub(super) entry:
+    pub(in crate::conn::stream) entry:
         store::Occupied<'map, Side, recv::Entry<B>, Option<readable::Handle>, plane::HeadOnly>,
-    pub(super) arena: &'map depot::raw::Arena<Node<B>, Tag>,
+    pub(in crate::conn::stream) arena: &'map depot::raw::Arena<Node<B>, Tag>,
 }
 
 impl<'map, B: Recv> Occupied<'map, B> {
@@ -105,13 +106,24 @@ impl<'map, B: Recv> Occupied<'map, B> {
         }
     }
 
-    pub(in crate::conn) fn hold(&mut self) -> (Option<Held<B>>, bool) {
+    pub(in crate::conn) fn hold(
+        mut self,
+        control: &mut control::State,
+        registry: &mut Table,
+        events: &mut queue::Pending,
+    ) -> ((Option<Held<B>>, bool), Option<stream::Id>) {
         let held = self.borrow().read_buffer().map(|(buffer, bytes)| Held {
             buffer,
             handle: Handle::from_storage(self.entry.handle()),
             bytes,
         });
-        (held, self.entry.get().state.is_eof())
+        let eof = self.entry.get().state.is_eof();
+        let retired = if held.is_none() && eof {
+            self.finish(varint::VarInt::ZERO, 0, control, registry, events)
+        } else {
+            None
+        };
+        ((held, eof), retired)
     }
 
     pub(in crate::conn) fn observe(
@@ -127,7 +139,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
         self.entry.get_mut().state.reset(end);
     }
 
-    pub(in crate::conn) fn stop(&mut self, ctrl: &mut control::Pending, code: crate::errors::Code) {
+    pub(in crate::conn) fn stop(&mut self, ctrl: &mut control::State, code: crate::errors::Code) {
         let state = &mut self.entry.get_mut().state;
         if state.is_reset() {
             return;
@@ -148,7 +160,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
             return;
         };
         let position = self.entry.position_mut();
-        let Some((hold, event)) = registry.event::<false>().hold(key, id) else {
+        let Some((hold, event)) = events::State::<false>::new(registry).hold(key, id) else {
             return;
         };
         if matches!(
@@ -170,7 +182,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
             return;
         };
         let position = self.entry.position_mut();
-        let Some((hold, event)) = registry.event::<false>().hold(key, id) else {
+        let Some((hold, event)) = events::State::<false>::new(registry).hold(key, id) else {
             return;
         };
         if matches!(
@@ -193,7 +205,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
         let position = self.entry.position_mut();
         let pending = position.is_some();
         events.cancel_read(key, position, id);
-        if pending && let Some(event) = registry.event::<false>().held(key, id) {
+        if pending && let Some(event) = events::State::<false>::new(registry).held(key, id) {
             event.release();
         }
     }
@@ -215,7 +227,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
     /// Keeps the generation occupied while removing it from control topology.
     /// Outstanding receive capabilities use this terminal tombstone until the
     /// final capability returns its credit.
-    pub(in crate::conn) fn retain(mut self, ctrl: &mut control::Pending) {
+    pub(in crate::conn) fn retain(mut self, ctrl: &mut control::State) {
         self.entry.get_mut().state.retire(ctrl);
         self.borrow().clear();
         self.entry.set_active(false);
@@ -225,7 +237,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
         mut self,
         base: varint::VarInt,
         free: u64,
-        ctrl: &mut control::Pending,
+        ctrl: &mut control::State,
         table: &mut Table,
         events: &mut queue::Pending,
     ) -> Option<stream::Id> {
@@ -287,14 +299,17 @@ impl<B: Recv> Reclaim<'_, B> {
     }
 
     /// Only an epoch with no outstanding receive credit can be recycled.
-    pub(in crate::conn) fn remove(self, registry: &mut Table, ctrl: &mut control::Pending) {
+    pub(in crate::conn) fn remove(self, registry: &mut Table, ctrl: &mut control::State) {
         let Occupied { entry, arena } = self.slot;
         let id = entry.id();
         let Some(key) = registry.key(id) else {
             return;
         };
         let slot = entry.handle().index();
-        if registry.side::<false>().remove(key, id, slot).is_none() {
+        if sides::State::<false>::new(registry)
+            .remove(key, id, slot)
+            .is_none()
+        {
             return;
         }
         entry.retire(recycle::Recycle::new(ctrl, arena));

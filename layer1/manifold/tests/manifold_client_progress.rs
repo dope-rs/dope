@@ -14,7 +14,7 @@ use dope_core::{
     },
     io::socket::option,
 };
-use dope_manifold::client::open;
+use dope_manifold::client::conn::open;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::network::wire::domain::Local;
 use dope_manifold::{app::env::Bundle, timing::Throughput};
@@ -24,7 +24,7 @@ use dope_test::{
     harness::{
         GUARD,
         observe::Trace,
-        peer::{self, TcpScript},
+        peer,
         signals::{Gate, LocalGate, Progress as _},
     },
     reclaim::Reports,
@@ -44,93 +44,79 @@ use crate::common::{
 
 #[test]
 fn retained_input_progress() {
-    use dope_core::driver::settings::claim::Needs;
-    use dope_manifold::{
-        client::session::ingress,
-        network::client::topology::plan,
-        service::{self, bindings::failures, health, sync},
+    use crate::common::manifold::client::switch::terminal::plain::{Burst, Event, Plaintext};
+
+    let peer = peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("bind peer");
+    let retry = Duration::from_secs(1);
+    let setup = Connector::<1>::new(peer.local_addr().expect("peer address"), retry, retry);
+    let (config, plan, catalog) = setup
+        .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
+        .expect("client resources");
+    let conn = Gate::new();
+    let events = Rc::new(Trace::new());
+    let burst = Burst {
+        body: [b'x'],
+        ..Burst::default()
     };
-    use dope_runtime::random;
-
-    use crate::common::manifold::client::kind::Traffic;
-
-    TcpScript::with(
-        |stream| {
-            stream.write_all(b"x").expect("retained input");
-            let mut requests = Vec::new();
-            stream.read_to_end(&mut requests).expect("request drain");
-            assert_eq!(requests, vec![b'x'; 3 * schedule::LIMIT]);
+    let client = Plaintext {
+        mode: &burst,
+        conn: conn.clone(),
+        events: events.clone(),
+        parsed: None,
+        closed: Gate::new(),
+    };
+    let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
+    let stream = ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |(), _, core| {
+            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                plan,
+                catalog,
+                client,
+                core.driver(),
+            )
+            .expect("native preparation");
+            Session::run_for(core, host, Duration::from_secs(2), |app| {
+                fibers::TEST
+                    .try_wait(app, &conn, 1)
+                    .expect("client connected");
+                let stream = peer
+                    .accept_for(GUARD)
+                    .expect("accept")
+                    .expect("connected peer");
+                stream.write_all(b"x").expect("retained input");
+                fibers::TEST
+                    .try_wait(app, &burst.resumed.handle(), 1)
+                    .expect("input resume");
+                fibers::TEST
+                    .try_wait(app, &burst.drained.handle(), 1)
+                    .expect("remaining requests");
+                stream
+            })
+            .expect("application lifecycle")
         },
-        |server| {
-            let left = Rc::new(Cell::new(0));
-            let resume = Rc::new(Cell::new(0));
-            let resumed = Gate::new();
-            let drained = Gate::new();
-            let errors = Rc::new(Trace::new());
-            let spec = plan::Spec::new(Duration::from_secs(1), Duration::from_secs(1))
-                .expect("client retry policy");
-            let plan = plan::Plan::<KeyTag<0>, 1>::new(1, spec).expect("client layout");
-            let config = Needs::from_tree(&plan)
-                .expect("client layout")
-                .resolve::<Throughput>()
-                .expect("client resources");
-            let catalog = service::Snapshot::from_one(
-                service::Revision::new(1),
-                service::Endpoint::new(server.addr(), server.addr()),
-            );
-            let body = [b'x'];
-            let app = Traffic {
-                body: &body,
-                left: left.clone(),
-                at_resume: resume.clone(),
-                resumed: resumed.clone(),
-                drained: drained.clone(),
-                errors: errors.clone(),
-            };
-            let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-            ().run(
-                config,
-                (),
-                (),
-                &mut reports,
-                |(), _, core| {
-                    let hash = random::HashState::new(
-                        core.driver(),
-                        health::Domain::for_id(<KeyTag<0> as route::App>::ID.raw()),
-                    );
-                    let engine = plan
-                    .bind(Identity, hash)
-                    .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Throughput>, 1>(
-                        ingress::Plan::none(),
-                        failures::Root,
-                        app,
-                        catalog,
-                        core.driver(),
-                    )
-                    .expect("native preparation");
-                    Session::run_for(core, engine, Duration::from_secs(2), |app| {
-                        fibers::TEST
-                            .try_wait(app, &resumed, 1)
-                            .expect("input resume");
-                        fibers::TEST
-                            .try_wait(app, &drained, (3 * schedule::LIMIT) as u32)
-                            .expect("remaining requests");
-                    })
-                    .expect("application lifecycle");
-                },
-                |native| native.expect("native lifecycle"),
-            );
-            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
-            assert!(errors.values().expect("errors").is_empty());
-            assert!(
-                resume.get() != 0,
-                "input resumes before the producer is exhausted"
-            );
-            assert_eq!(left.get(), 0);
-            server.finish().expect("peer retirement");
-        },
-    )
-    .expect("native peer");
+        |native| native.expect("native lifecycle"),
+    );
+    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+    let events = events.values().expect("events");
+    assert!(
+        matches!(&*events, [Event::Head(b'x'), Event::Settled { byte: b'x', closing: false, .. }, rest @ ..]
+        if rest.iter().all(|event| matches!(event, Event::Quarantined | Event::Closed(_)))),
+        "{events:?}"
+    );
+    assert_ne!(
+        burst.at_resume.get(),
+        0,
+        "input resumes before the producer is exhausted"
+    );
+    assert_eq!(burst.left.get(), 0);
+    stream.read_wait(Some(GUARD)).expect("peer read deadline");
+    let mut sent = Vec::new();
+    stream.read_to_end(&mut sent).expect("request drain");
+    assert_eq!(sent, vec![b'x'; 3 * schedule::LIMIT]);
 }
 
 #[test]

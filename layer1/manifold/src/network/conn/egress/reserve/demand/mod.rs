@@ -56,7 +56,7 @@ impl<M: Mode> Setup<M> {
         self.routes
     }
 
-    pub(crate) fn into_parts(self) -> (egress::Config, lane::LaneCount, M) {
+    pub(crate) fn into_parts(self) -> (egress::Config, lane::Capacity, M) {
         (self.config, self.routes.into(), self.mode)
     }
 }

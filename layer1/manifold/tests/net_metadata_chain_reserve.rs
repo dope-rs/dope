@@ -1,17 +1,19 @@
 pub mod common;
 
-use std::num::NonZero;
-
-use dope_manifold::network::conn::egress::NonEmpty;
-use dope_manifold::network::conn::egress::metadata::{
-    arena::{Arena, Store},
-    batch,
+use {
+    crate::common::contract::chain::{A, B, D, Expected as _, Fill as _, LANE},
+    dope_manifold::network::conn::egress::{
+        NonEmpty,
+        metadata::{
+            arena::{Arena, Store},
+            batch,
+        },
+    },
+    dope_net::link::egress::{self, load},
+    dope_test::alloc::Tracker,
+    o3::{base::cell::region, buffer::pool},
+    std::num::NonZero,
 };
-use dope_net::link::egress::{self, load};
-use dope_test::alloc::Tracker;
-use o3::{base::cell::region, buffer::pool};
-
-use crate::common::chain::{A, B, D, Expected as _, Fill as _, LANE};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();

@@ -1,3 +1,4 @@
+use crate::reactor::register::owned;
 use dope_sys::{
     io::Close,
     kernel, memory,
@@ -6,7 +7,7 @@ use dope_sys::{
         session::Pending as _,
     },
     ring::{
-        Owner as _,
+        Owner,
         map::{Storage, Unmap},
     },
     table::{token, token::host},
@@ -15,7 +16,7 @@ use dope_sys::{
 use crate::{
     Observed, Ring, error,
     reactor::{
-        register, ring,
+        ring,
         ring::{Accepted, Outcome, Session},
     },
 };
@@ -36,7 +37,7 @@ pub struct Recover<T: token::Codec, L: memory::raw::Canary, P> {
 
 enum Pending<T: token::Codec, L: memory::raw::Canary> {
     Raw(ring::Closing<T>),
-    File(register::Closing<T>),
+    File(<Ring<T> as Owner>::Closing),
     Session(Closed<Session<T, L>>),
     Receive(Closed<Occupied<T, L>>),
     Socket(Closed<Direct<T, L>>),
@@ -94,15 +95,11 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Recover<T, L, P> {
         Self::closed(ring.try_close(), primary, Pending::Raw)
     }
 
-    pub fn file(ring: Ring<T>, primary: P, file: register::raw::Occupied) -> Result<P, Self> {
+    pub fn file(ring: Ring<T>, primary: P, file: owned::Occupied) -> Result<P, Self> {
         Self::closed(ring.close_file(file), primary, Pending::File)
     }
 
-    pub fn accept(
-        state: Accepted<T>,
-        primary: P,
-        file: register::raw::Occupied,
-    ) -> Result<P, Self> {
+    pub fn accept(state: Accepted<T>, primary: P, file: owned::Occupied) -> Result<P, Self> {
         Self::closed(state.try_close(file), primary, Pending::File)
     }
 

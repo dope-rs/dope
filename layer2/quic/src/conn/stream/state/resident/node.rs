@@ -2,13 +2,13 @@ pub(super) const EVENT: u32 = 1 << 31;
 pub(super) const SLOT_MASK: u32 = !EVENT;
 pub(super) const SLOT_NONE: u32 = SLOT_MASK;
 pub(super) const SLOT_CLAIMED: u32 = SLOT_NONE - 1;
-pub(super) const BINDING_NONE: u32 = u32::MAX;
-pub(super) const BINDING_UNBOUND: u32 = BINDING_NONE - 1;
+pub(in crate::conn::stream) const BINDING_NONE: u32 = u32::MAX;
+pub(in crate::conn::stream) const BINDING_UNBOUND: u32 = BINDING_NONE - 1;
 
-pub(super) struct Node {
+pub(in crate::conn::stream) struct Node {
     pub(super) send: u32,
     pub(super) receive: u32,
-    pub(super) binding: u32,
+    pub(in crate::conn::stream) binding: u32,
 }
 
 impl Node {

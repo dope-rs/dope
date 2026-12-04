@@ -1,29 +1,31 @@
-use std::{marker, mem};
+use std::{cell::Cell, marker, mem, task};
 
 use dope_core::driver::{
     result,
     route::{self, Identity, KeyTag, indices},
-    schedule::ready,
+    schedule::{clock, ready},
 };
+use dope_core::io::socket::{self, option};
 use o3::base::num::bounded;
 
 use crate::{
-    client::{attempt, close},
-    network::conn::{event, identity, pool, slot::transmit},
+    client::{app, attempt, close, session},
+    network::{
+        conn::{event, identity, pool, slot::transmit},
+        wire,
+    },
 };
 
 pub(in crate::client) mod claim;
-pub(in crate::client) mod closing;
 pub mod engine;
 mod lane;
 mod lifetime;
-pub(in crate::client) mod state;
+pub mod open;
+mod work;
 
-pub use closing::Closing;
 pub use lane::Lane;
 pub use lifetime::Lifetime;
-pub(crate) use state::State;
-pub use state::{Attached, Work};
+pub use work::Work;
 
 /// Driver- and route-branded connector identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -60,7 +62,7 @@ impl<ID: Identity> identity::Identity for Id<'_, ID> {
 #[must_use = "connection activation must be admitted or rejected"]
 pub struct Activation<'a, 'd, ID: Identity, R = ()> {
     attempt: attempt::Completion<'a, 'd, ID, R>,
-    peer: dope_core::io::socket::View<'a>,
+    peer: socket::View<'a>,
     lifetime: Lifetime<'d, ID>,
     ready: ready::Target<'d>,
 }
@@ -69,12 +71,12 @@ impl<'a, 'd, ID: Identity, R> Activation<'a, 'd, ID, R> {
     pub(crate) fn new<C: attempt::Contract<'d, ID, Receipt = R>>(
         owner: attempt::Id<'d, ID>,
         source: &'a C,
-        peer: dope_core::io::socket::View<'a>,
+        peer: socket::View<'a>,
         lifetime: Lifetime<'d, ID>,
         ready: ready::Target<'d>,
     ) -> Self {
         Self {
-            attempt: attempt::Completion::reported(owner, source),
+            attempt: source.reported(owner),
             peer,
             lifetime,
             ready,
@@ -109,13 +111,21 @@ impl<'a, 'd, ID: Identity, R> Activation<'a, 'd, ID, R> {
         self,
     ) -> (
         attempt::Completion<'a, 'd, ID, R>,
-        dope_core::io::socket::View<'a>,
+        socket::View<'a>,
         Lifetime<'d, ID>,
         ready::Target<'d>,
     ) {
         (self.attempt, self.peer, self.lifetime, self.ready)
     }
 }
+
+const _: () = assert!(
+    mem::size_of::<Activation<'_, 'static, KeyTag<0>>>()
+        == mem::size_of::<attempt::Completion<'_, 'static, KeyTag<0>>>()
+            + mem::size_of::<socket::View<'_>>()
+            + mem::size_of::<Lifetime<'static, KeyTag<0>>>()
+            + mem::size_of::<ready::Target<'static>>()
+);
 
 /// Move-only proof that one exact connection generation and application drained.
 #[must_use = "retired connection proof owns the final generation"]
@@ -125,9 +135,9 @@ pub struct Retired<'d, ID: Identity, N> {
 }
 
 impl<'d, ID: Identity, N> Retired<'d, ID, N> {
-    const fn new(connection: Id<'d, ID>) -> Self {
+    const fn new(conn: Id<'d, ID>) -> Self {
         Self {
-            connection,
+            connection: conn,
             source: marker::PhantomData,
         }
     }
@@ -176,3 +186,290 @@ impl CloseStatus {
 
 const _: () = assert!(mem::size_of::<Id<'static, KeyTag<0>>>() == mem::size_of::<route::Token>());
 const _: () = assert!(mem::align_of::<Id<'static, KeyTag<0>>>() == mem::align_of::<route::Token>());
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Packed {
+    pub(in crate::client) phase: ClosePhase,
+    pub(in crate::client) rule: close::Directive,
+    pub(in crate::client) transport: claim::Transport,
+    deferred: bool,
+}
+
+impl Packed {
+    const fn new(phase: ClosePhase, rule: close::Directive) -> Self {
+        Self {
+            phase,
+            rule,
+            transport: claim::Transport::Preserved,
+            deferred: false,
+        }
+    }
+
+    pub(in crate::client) fn apply(&mut self, rule: close::Directive) -> &mut Self {
+        if self.phase == ClosePhase::Withdrawing {
+            self.phase = ClosePhase::Requested;
+            self.rule = rule;
+        } else {
+            self.rule = self.rule.merge(rule);
+            if self.phase == ClosePhase::Claimed {
+                self.deferred = true;
+            }
+        }
+        self
+    }
+
+    pub(in crate::client) fn claim(&mut self) {
+        self.phase = ClosePhase::Claimed;
+        self.deferred = false;
+    }
+
+    pub(in crate::client) fn restore(&mut self) -> task::Poll<()> {
+        if mem::take(&mut self.deferred) {
+            self.phase = ClosePhase::Settled;
+            task::Poll::Ready(())
+        } else {
+            self.phase = ClosePhase::Finalized;
+            task::Poll::Pending
+        }
+    }
+
+    pub(in crate::client) fn take_urgency(&mut self) -> claim::Urgency {
+        if matches!(self.transport, claim::Transport::Discarded) {
+            return claim::Urgency::Deferred;
+        }
+        let urgency = self.discard();
+        if matches!(urgency, claim::Urgency::Immediate) && self.phase == ClosePhase::Claimed {
+            self.deferred = true;
+        }
+        urgency
+    }
+
+    fn discard(&mut self) -> claim::Urgency {
+        match self.rule.policy() {
+            close::Policy::ImmediateReconnect | close::Policy::ImmediatePermanent => {
+                self.rule = self.rule.resume();
+                self.transport = claim::Transport::Discarded;
+                claim::Urgency::Immediate
+            }
+            close::Policy::Reconnect | close::Policy::Permanent => claim::Urgency::Deferred,
+        }
+    }
+
+    pub(in crate::client) fn finalize(&mut self) -> claim::Urgency {
+        let urgency = if matches!(self.phase, ClosePhase::Finalized | ClosePhase::Claimed) {
+            claim::Urgency::Deferred
+        } else {
+            self.discard()
+        };
+        self.claim();
+        urgency
+    }
+
+    pub(in crate::client) fn complete(
+        &mut self,
+        rule: close::Directive,
+    ) -> (claim::Urgency, claim::Urgency) {
+        self.apply(rule);
+        self.phase = ClosePhase::Settled;
+        let before = self.take_urgency();
+        (before, self.finalize())
+    }
+
+    pub(in crate::client) const fn is_preserved(&self) -> bool {
+        matches!(self.transport, claim::Transport::Preserved)
+    }
+
+    pub(in crate::client) const fn status(self) -> CloseStatus {
+        CloseStatus::Closing(self.phase, self.rule)
+    }
+}
+
+pub struct Closing {
+    pub(in crate::client) state: Cell<Option<Packed>>,
+    pub(in crate::client) transmit: Option<Transmit>,
+    pub(in crate::client) transmit_pending: bool,
+}
+
+impl Closing {
+    pub(in crate::client) const fn new() -> Self {
+        Self {
+            state: Cell::new(None),
+            transmit: None,
+            transmit_pending: false,
+        }
+    }
+
+    pub(in crate::client) fn record(
+        transmit: &mut Option<Transmit>,
+        pending: &mut bool,
+        failure: Transmit,
+    ) {
+        if transmit.is_none() {
+            *transmit = Some(failure);
+            *pending = true;
+        }
+    }
+
+    pub(in crate::client) fn withdraw(&mut self) -> task::Poll<()> {
+        if self.state.get().is_some() {
+            return task::Poll::Pending;
+        }
+        *self.state.get_mut() = Some(Packed::new(
+            ClosePhase::Withdrawing,
+            close::Directive::reconnect(close::Reason::EndpointRetired),
+        ));
+        task::Poll::Ready(())
+    }
+
+    pub(in crate::client) fn is_withdrawn(&self) -> bool {
+        matches!(
+            self.state.get(),
+            Some(Packed {
+                phase: ClosePhase::Withdrawing,
+                ..
+            })
+        )
+    }
+
+    pub(in crate::client) fn apply(
+        slot: &mut Option<Packed>,
+        rule: close::Directive,
+    ) -> &mut Packed {
+        match slot {
+            Some(state) => state.apply(rule),
+            slot @ None => slot.insert(Packed::new(ClosePhase::Requested, rule)),
+        }
+    }
+
+    pub(in crate::client) fn failed(&mut self, reason: close::Reason) -> &mut Packed {
+        let state = match self.state.get_mut() {
+            Some(state) => state,
+            slot @ None => {
+                return slot.insert(Packed::new(
+                    ClosePhase::Requested,
+                    close::Directive::reconnect(reason),
+                ));
+            }
+        };
+        if state.phase == ClosePhase::Withdrawing {
+            state.phase = ClosePhase::Requested;
+            state.rule = close::Directive::reconnect(reason);
+        } else {
+            state.rule.reason = reason;
+            if state.phase == ClosePhase::Claimed {
+                state.deferred = true;
+            }
+        }
+        state
+    }
+
+    pub(in crate::client) fn take_urgency(&mut self) -> claim::Urgency {
+        self.state
+            .get_mut()
+            .as_mut()
+            .map_or(claim::Urgency::Deferred, Packed::take_urgency)
+    }
+
+    pub(in crate::client) fn reason(&self) -> Option<close::Reason> {
+        self.state.get().map(|state| state.rule.reason())
+    }
+}
+
+impl close::Request for Closing {
+    fn request(&self, rule: close::Directive) {
+        let mut state = self.state.get();
+        Self::apply(&mut state, rule);
+        self.state.set(state);
+    }
+
+    fn status(&self) -> CloseStatus {
+        match self.state.get() {
+            Some(state) => state.status(),
+            None => CloseStatus::Open,
+        }
+    }
+}
+
+impl close::Request for Cell<Packed> {
+    fn request(&self, rule: close::Directive) {
+        let mut state = self.get();
+        state.apply(rule);
+        self.set(state);
+    }
+
+    fn status(&self) -> CloseStatus {
+        self.get().status()
+    }
+}
+
+const _: () = {
+    let fields = mem::size_of::<Cell<Option<Packed>>>()
+        + mem::size_of::<Option<Transmit>>()
+        + mem::size_of::<bool>();
+    let align = mem::align_of::<Closing>();
+    assert!(mem::size_of::<Closing>() == fields.div_ceil(align) * align);
+};
+
+pub struct Attached<'d, C> {
+    pub(in crate::client) conn: C,
+    pub(in crate::client) last_recv: clock::Moment<'d>,
+}
+
+pub(crate) struct State<'d, C, O> {
+    pub(crate) owner: O,
+    pub(in crate::client) phase: Option<Attached<'d, C>>,
+    pub(in crate::client::conn) options: option::Set,
+    pub(in crate::client) closing: Closing,
+    pub(in crate::client) work: Work,
+}
+
+impl<'d, C, O> State<'d, C, O> {
+    pub(in crate::client) fn opening(owner: O, options: option::Set) -> Self {
+        Self {
+            owner,
+            phase: None,
+            options,
+            closing: Closing::new(),
+            work: Work::new(),
+        }
+    }
+
+    pub(in crate::client) const fn options(&self) -> option::Set {
+        self.options
+    }
+
+    pub(in crate::client) fn record_recv(&mut self, now: clock::Moment<'d>) {
+        if let Some(active) = self.phase.as_mut() {
+            active.last_recv = now;
+        }
+    }
+}
+
+const _: () = {
+    assert!(
+        mem::size_of::<Option<Attached<'_, ()>>>() == mem::size_of::<Option<clock::Moment<'_>>>()
+    );
+    assert!(mem::size_of::<Option<Transmit>>() == mem::size_of::<transmit::Invalid>());
+};
+
+impl<'w, 'd: 'w, ID, N, W, O> State<'d, session::Connection<'w, 'd, ID, N, W>, O>
+where
+    ID: Identity + 'd,
+    W: wire::Spec + 'd,
+    N: app::Application<'w, 'd, W, ID>,
+{
+    pub(crate) fn withdraw(&mut self, app: &mut N, key: pool::Key<'d, ID>) {
+        if self.closing.withdraw().is_ready() {
+            let fence = match &mut self.phase {
+                Some(active) => app.withdraw(Id::from_key(key), &mut active.conn.conn_state),
+                None => app::Fence::Ready,
+            };
+            if matches!(fence, app::Fence::Ready) {
+                Closing::apply(
+                    self.closing.state.get_mut(),
+                    close::Directive::reconnect(close::Reason::EndpointRetired),
+                );
+            }
+        }
+    }
+}

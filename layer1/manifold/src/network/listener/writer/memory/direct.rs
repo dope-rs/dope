@@ -1,4 +1,5 @@
 use o3::buffer::storage;
+use std::cell::UnsafeCell;
 use std::{
     mem::{self, MaybeUninit},
     pin,
@@ -140,7 +141,7 @@ const _: () = {
 };
 
 pub(in crate::network::listener) struct Direct<'d, B: data::raw::Payload<'d>, K: Copy> {
-    pub(in crate::network::listener) home: memory::raw::DirectSlot<'d, B, K>,
+    pub(in crate::network::listener) home: memory::DirectSlot<'d, B, K>,
     pub(in crate::network::listener) body: Option<transfer::NonZero>,
     pub(in crate::network::listener) progress: Progress,
 }
@@ -150,7 +151,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Direct<'d, B, K> {
         &mut self,
         arena: &'a mut memory::Arena<'d, ID, B, K>,
     ) -> (
-        Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>>,
+        Option<NonNull<UnsafeCell<memory::Flight<B, K, B::Position>>>>,
         Option<slot::Occupied<'a, (B, MaybeUninit<K>)>>,
     ) {
         let body = match self.body.take() {
@@ -216,7 +217,7 @@ where
         Some(body) => {
             let body = transfer::Len::from_nonzero(body);
             let (mut sent, offset, mut count) =
-                if let Some(sent) = progress::State::before_suffix(left, body) {
+                if let Some(sent) = progress::State::from_tail(left, body) {
                     let prefix = header(sent.len());
                     // SAFETY: the Flight pins the initialized prefix through native retirement.
                     flight.iovecs[0].write(unsafe { msg::raw::Iovec::retain(prefix.as_slice()) });

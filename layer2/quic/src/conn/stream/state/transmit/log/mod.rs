@@ -1,12 +1,10 @@
 use crate::conn::output::control::encode::Transaction;
 use crate::{
-    conn::{
-        machine::storage,
-        stream::state::transmit::{self, log, queue},
-    },
+    conn::stream::state::transmit::{self, log, queue},
     proto::recovery::pmtud,
     stream::outbound,
 };
+use o3::depot::arena::slab::key;
 use o3::depot::queue::links::{self, Hook, Index};
 use std::{mem, num};
 
@@ -30,6 +28,14 @@ struct RetryLedger {
 }
 
 impl RetryLedger {
+    fn remove(&mut self, frames: u16, bytes: u32) {
+        self.frames -= frames;
+        self.wire_bytes -= bytes;
+        if self.frames == 0 {
+            self.wire_ceiling = 0;
+        }
+    }
+
     fn is_empty(self) -> bool {
         self == Self::default()
     }
@@ -47,7 +53,7 @@ impl RetryLedger {
         }
         let prior = minimum - 1;
         self.wire_bytes as usize > bytes.saturating_mul(prior)
-            || self.frames as usize > crate::conn::PACKET_STREAM_CAPACITY.saturating_mul(prior)
+            || self.frames as usize > crate::conn::RECOVERY_STREAM_LIMIT.saturating_mul(prior)
     }
 }
 
@@ -69,9 +75,94 @@ pub(in crate::conn) struct RetryWork<'turn> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Position {
-    group: storage::Key<GroupTag>,
-    node: storage::Key<NodeTag>,
+    group: key::Handle<GroupTag>,
+    node: key::Handle<NodeTag>,
 }
+
+struct Scan<'a, const PROBE: bool> {
+    journal: &'a journal::Journal,
+    group: links::Index,
+    node: links::Index,
+}
+
+impl<'a, const PROBE: bool> Scan<'a, PROBE> {
+    fn first(journal: &'a journal::Journal) -> Option<Self> {
+        let group = (if PROBE {
+            &journal.queues.probe.chain
+        } else {
+            &journal.queues.retry
+        })
+        .first()?;
+        Some(unsafe { Self::head(journal, group) })
+    }
+
+    fn bind(journal: &'a journal::Journal, position: Position) -> Option<Self> {
+        let group = journal
+            .groups
+            .get(position.group.index(), position.group.generation())?;
+        let group_at = raw::index(position.group);
+        if !(if PROBE { &group.probe } else { &group.retry }).is_linked(group_at.get()) {
+            return None;
+        }
+        let node = journal
+            .nodes
+            .get(position.node.index(), position.node.generation())?;
+        let node_at = raw::index(position.node);
+        if !node.delivery.is_linked(node_at.get()) || node.group != position.group {
+            return None;
+        }
+        Some(Self {
+            journal,
+            group: group_at,
+            node: node_at,
+        })
+    }
+
+    unsafe fn head(journal: &'a journal::Journal, group: links::Index) -> Self {
+        let state = unsafe { raw::group_ref(&journal.groups, group) }.1;
+        let node = unsafe {
+            (if PROBE {
+                &state.nodes.inflight
+            } else {
+                &state.nodes.retry
+            })
+            .front_key()
+        };
+        Self {
+            journal,
+            group,
+            node,
+        }
+    }
+
+    fn get(&self) -> (Position, &'a Group, &'a Node) {
+        let (group, parent) = unsafe { raw::group_ref(&self.journal.groups, self.group) };
+        let (node, value) = unsafe { raw::node_ref(&self.journal.nodes, self.node) };
+        (Position { group, node }, parent, value)
+    }
+
+    fn next(mut self) -> Option<Self> {
+        let (_, group, node) = self.get();
+        if let Some(next) = node.delivery.next_index() {
+            self.node = next;
+            Some(self)
+        } else {
+            let group = (if PROBE { &group.probe } else { &group.retry }).next_index()?;
+            Some(unsafe { Self::head(self.journal, group) })
+        }
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Scan<'static, false>>() <= 48);
+    assert!(
+        std::mem::size_of::<Option<Scan<'static, false>>>()
+            == std::mem::size_of::<Scan<'static, false>>()
+    );
+    assert!(
+        std::mem::size_of::<Scan<'static, true>>() == std::mem::size_of::<Scan<'static, false>>()
+    );
+};
 
 enum Cursor {
     Start,
@@ -107,7 +198,7 @@ const _: () = {
 };
 
 struct Node {
-    group: storage::Key<GroupTag>,
+    group: key::Handle<GroupTag>,
     range: outbound::Range,
     wire_len: num::NonZero<u16>,
     carriers: u16,
@@ -115,9 +206,9 @@ struct Node {
     delivery: Hook,
 }
 
-impl From<(Index, (storage::Key<GroupTag>, &outbound::Written))> for Node {
+impl From<(Index, (key::Handle<GroupTag>, &outbound::Written))> for Node {
     fn from(
-        (index, (group, written)): (Index, (storage::Key<GroupTag>, &outbound::Written)),
+        (index, (group, written)): (Index, (key::Handle<GroupTag>, &outbound::Written)),
     ) -> Self {
         Self {
             group,
@@ -134,7 +225,7 @@ impl Node {
     /// An acknowledged node remains in its stream-order list until every
     /// preceding node is acknowledged. Its existing link state is the tag, so
     /// retaining an ACK hole costs no extra storage in the fixed node pool.
-    fn is_acked(&self, key: storage::Key<NodeTag>) -> bool {
+    fn is_acked(&self, key: key::Handle<NodeTag>) -> bool {
         self.carriers == 0 && !self.delivery.is_linked(key.index() as usize)
     }
 
@@ -203,11 +294,11 @@ pub(in crate::conn) mod acks;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
-pub(in crate::conn) struct Retry(storage::Key<log::NodeTag>);
+pub(in crate::conn) struct Retry(key::Handle<log::NodeTag>);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::conn) struct Probe {
-    key: storage::Key<log::NodeTag>,
+    key: key::Handle<log::NodeTag>,
     carriers: num::NonZero<u16>,
 }
 
@@ -224,8 +315,8 @@ pub(in crate::conn) unsafe fn retry<'d, W: Transaction>(
     loop {
         let retired = 'scan: {
             let mut next = match work.cursor {
-                Cursor::Start => raw::Scan::<false>::first(&state.deliveries),
-                Cursor::At(position) => raw::Scan::<false>::bind(&state.deliveries, position),
+                Cursor::Start => Scan::<false>::first(&state.deliveries),
+                Cursor::At(position) => Scan::<false>::bind(&state.deliveries, position),
                 Cursor::End => None,
             };
             while let Step::Taken = work.take() {
@@ -282,7 +373,7 @@ pub(in crate::conn) unsafe fn probe<'d, W: Transaction>(
             let Some(cursor) = work.cursor else {
                 return Ok(None);
             };
-            let mut next = raw::Scan::<true>::bind(&state.deliveries, cursor);
+            let mut next = Scan::<true>::bind(&state.deliveries, cursor);
             while let Some(scan) = next {
                 let (position, group, node) = scan.get();
                 next = scan.next();

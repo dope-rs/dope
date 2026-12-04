@@ -1,5 +1,8 @@
 use crate::conn::wire::crypto::tx;
-use crate::conn::wire::crypto::tx::stores::{Entry, Key, Probe, table::Slots};
+use crate::conn::wire::crypto::tx::stores::{
+    Entry, Key,
+    table::{Probe, Slots},
+};
 use o3::depot::{self, arena, index::Initialized, queue::links};
 use std::{mem, num::NonZero};
 
@@ -49,7 +52,9 @@ impl<'a> InFlight<'a> {
         // SAFETY: the retained Probe names the original slot, whose active
         // InFlight payload cannot change during the shared Set loan.
         let (probe, index) = live.into_inner();
-        let live = unsafe { depot::raw::Proof::<_, Initialized<tx::Flights>>::new((&probe.owner.slots, index)) };
+        let live = unsafe {
+            depot::raw::Proof::<_, Initialized<tx::Flights>>::new((&probe.owner.slots, index))
+        };
         let (key, entry) = Slots::project(live);
         (key, Self(entry))
     }

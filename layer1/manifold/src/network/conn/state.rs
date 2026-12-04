@@ -1,6 +1,9 @@
 use std::cell;
 
-use dope_core::driver::schedule::ready;
+use dope_core::driver::{
+    result::{SubmitCause, SubmitError},
+    schedule::ready,
+};
 use crate::network::conn::Receive;
 use crate::network::wire::terminal;
 
@@ -207,6 +210,10 @@ impl Close {
     pub(in crate::network::conn) fn is_shutting(&self) -> bool {
         self.flags.contains(Fact::WriteShutdownRequested)
             && !self.flags.contains(Fact::WriteShutdownComplete)
+    }
+
+    pub(in crate::network::conn) fn can_retry(&self, error: SubmitError) -> bool {
+        error.cause() == SubmitCause::Full && self.is_shutting()
     }
 
     pub(in crate::network::conn) fn has_shutdown(&self) -> bool {

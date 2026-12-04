@@ -1,3 +1,4 @@
+use crate::client::attempt::Contract as _;
 use crate::network::{conn::event, wire};
 use app::failure::{self, Controlled, Observed};
 use dope_core::driver::{self, route::Identity};
@@ -5,12 +6,12 @@ use dope_core::driver::{self, route::Identity};
 use crate::{
     client::{
         app,
-        attempt::{self, queue},
+        attempt::{self, queue::mailbox},
     },
     service::{self, discover, sync},
 };
 
-pub(in crate::client) trait Fail<'w, 'd: 'w, W, ID: Identity, A, S, T>:
+pub(in crate::client) trait Fail<'w, 'd: 'w, W, ID: Identity + 'd, A, S, T>:
     failure::Mode + Sized
 where
     W: wire::Spec + 'd,
@@ -72,7 +73,7 @@ where
         ctrl.fail(owner, cause, now);
         app::Failed::failed(
             app,
-            attempt::Completion::reported(owner, ctrl),
+            ctrl.reported(owner),
             attempt::ConnectFault::Transport(cause),
             driver,
         );
@@ -80,15 +81,15 @@ where
 }
 
 impl<'source, 'w, 'd: 'w, W, ID: Identity + 'd, A, T, C, O>
-    Fail<'w, 'd, W, ID, A, &'source queue::mailbox::Domain<'d, T, C, O, ID>, T> for Observed
+    Fail<'w, 'd, W, ID, A, &'source mailbox::Domain<'d, T, C, O, ID>, T> for Observed
 where
     W: wire::Spec + 'd,
     A: app::Application<'w, 'd, W, ID, Failure = Self>
-        + app::Failed<'w, 'd, W, ID, &'source queue::mailbox::Domain<'d, T, C, O, ID>>,
+        + app::Failed<'w, 'd, W, ID, &'source mailbox::Domain<'d, T, C, O, ID>>,
     T: dope_net::Transport,
 {
     fn fail(
-        ctrl: &mut &'source queue::mailbox::Domain<'d, T, C, O, ID>,
+        ctrl: &mut &'source mailbox::Domain<'d, T, C, O, ID>,
         app: &mut A,
         owner: attempt::Id<'d, ID>,
         cause: event::ConnectError,
@@ -104,11 +105,6 @@ where
                 (owner, cause)
             }
         };
-        app::Failed::failed(
-            app,
-            attempt::Completion::reported(owner, ctrl),
-            cause,
-            driver,
-        );
+        app::Failed::failed(app, ctrl.reported(owner), cause, driver);
     }
 }

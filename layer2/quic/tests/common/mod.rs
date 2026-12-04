@@ -5,6 +5,7 @@ pub mod retry;
 pub mod receive;
 
 pub mod peer;
+pub mod protocol;
 pub mod suite;
 
 pub mod routing;

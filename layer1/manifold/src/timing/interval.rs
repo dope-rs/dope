@@ -6,7 +6,7 @@ use dope_core::{
         self, life,
         route::{self, Identity, KeyTag, kind},
         schedule::{self, clock},
-        settings::{self, claim, demands, errors},
+        settings::{self, claim, errors},
     },
     executor,
     topology::lending,
@@ -31,7 +31,7 @@ impl<ID: Identity> settings::Resource for Component<ID> {
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         needs.include(
             claim::Claim::new(settings::Routes::singleton::<ID>())
-                .schedule(demands::Schedule::fixed::<1, 1>()),
+                .schedule(settings::Schedule::fixed::<1, 1>()),
         )
     }
 }
@@ -105,7 +105,7 @@ const _: () = {
 };
 
 // SAFETY: Control only consumes a coalesced tick and keeps the owner pinned.
-unsafe impl<'d, ID: Identity> control::Control<'d> for Interval<'d, ID> {
+unsafe impl<'d, ID: Identity> control::raw::Project<'d> for Interval<'d, ID> {
     type View<'step>
         = Control<'step, 'd, ID>
     where

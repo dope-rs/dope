@@ -1,3 +1,8 @@
+use crate::{
+    conn::{self, output::Activity, wire::packet::Destination as _},
+    proto::recovery::{numbers, pmtud},
+    wire::packet::cid,
+};
 use std::{mem, num, time};
 
 use o3::depot::{array::copy, capacity};
@@ -12,17 +17,9 @@ use address::policy;
 use path::Address;
 
 #[derive(Clone, Copy)]
-pub(in crate::conn::wire::path) struct Ingress {
-    pub(in crate::conn::wire::path) address: Peer,
-    pub(in crate::conn::wire::path) bytes: usize,
-    pub(in crate::conn::wire::path) outer_bytes: usize,
-    pub(in crate::conn::wire::path) challenge: Option<[[u8; 8]; 2]>,
-}
-
-#[derive(Clone, Copy)]
 pub(in crate::conn::wire::path) struct Candidate {
     path: path::Key,
-    deadline: time::Instant,
+    pub(in crate::conn::wire::path) deadline: time::Instant,
     attempt: Attempt,
     proof: Proof,
 }
@@ -45,10 +42,6 @@ enum Proof {
 }
 
 impl Attempt {
-    const fn can_retry(self) -> bool {
-        matches!(self, Self::Expanded | Self::First | Self::Second)
-    }
-
     const fn left(self) -> u32 {
         match self {
             Self::Expanded => 3,
@@ -108,18 +101,6 @@ impl Candidate {
         self.path
     }
 
-    pub(in crate::conn::wire::path) const fn deadline(self) -> Option<time::Instant> {
-        if self.proof.is_validated() || self.is_stopped() {
-            None
-        } else {
-            Some(self.deadline)
-        }
-    }
-
-    pub(in crate::conn::wire::path) fn is_retry_due(self, now: time::Instant) -> bool {
-        !self.proof.is_validated() && now >= self.deadline && self.attempt.can_retry()
-    }
-
     pub(in crate::conn::wire::path) fn is_expired(
         self,
         now: time::Instant,
@@ -135,11 +116,8 @@ impl Candidate {
     }
 
     pub(in crate::conn::wire::path) fn retry(&mut self, pto: time::Duration) -> Option<Retried> {
-        if self.proof.is_validated() || !self.attempt.can_retry() {
-            return None;
-        }
-        let deadline = self.deadline.checked_add(pto)?;
         let attempt = self.attempt.advance()?;
+        let deadline = self.deadline.checked_add(pto)?;
         self.deadline = deadline;
         self.attempt = attempt;
         Some(Retried)
@@ -190,9 +168,40 @@ pub(in crate::conn::wire::path) struct Observed {
     pub(in crate::conn::wire::path) validated: bool,
 }
 
-pub(in crate::conn) struct State {
+impl Observed {
+    pub(in crate::conn::wire::path) fn packet_limit(
+        &self,
+        ceiling: usize,
+        cid: &cid::Id,
+        packet: &numbers::Packet,
+    ) -> Option<usize> {
+        let mut limit = ceiling.min(usize::from(self.address.max_payload().get()));
+        let mut expanded = self.validated;
+        if !self.validated {
+            let inner = Activity::credit(false, self.received, self.sent);
+            let outer = Activity::credit(false, self.outer_received, self.outer_sent)
+                .saturating_sub(self.address.overhead() as u64);
+            let room = inner.min(outer).min(usize::MAX as u64) as usize;
+            expanded = room >= pmtud::BASE_PMTU as usize;
+            limit = limit.min(room);
+        }
+        let minimum = 1usize
+            .saturating_add(cid.len())
+            .saturating_add(usize::from(packet.encoded_len()))
+            .saturating_add(9)
+            .saturating_add(conn::TAG_LEN);
+        let minimum = if expanded {
+            minimum.max(pmtud::BASE_PMTU as usize)
+        } else {
+            minimum
+        };
+        (limit >= minimum).then_some(limit)
+    }
+}
+
+pub struct State {
     pub(in crate::conn::wire::path) active: Option<Peer>,
-    pub(in crate::conn::wire::path) ingress: Option<Ingress>,
+    pub(in crate::conn::wire::path) ingress: Option<address::Ingress>,
     pub(in crate::conn::wire::path) candidate: Option<Candidate>,
     pub(in crate::conn::wire::path) previous: Option<Candidate>,
     pub(in crate::conn::wire::path) highest_non_probing: Option<header::Number>,
@@ -219,14 +228,18 @@ impl State {
         self.policy.allows(active, source)
     }
 
-    pub(in crate::conn::wire::path) fn validation(&self) -> Option<(Validation, Candidate)> {
+    pub(in crate::conn::wire::path) fn validation(&self) -> Option<(Validation, &Candidate)> {
         self.candidate
+            .as_ref()
             .map(|item| (Validation::Candidate, item))
             .into_iter()
-            .chain(self.previous.map(|item| (Validation::Previous, item)))
-            .filter_map(|(kind, item)| item.deadline().map(|deadline| (kind, item, deadline)))
-            .min_by_key(|(_, _, deadline)| *deadline)
-            .map(|(kind, item, _)| (kind, item))
+            .chain(
+                self.previous
+                    .as_ref()
+                    .map(|item| (Validation::Previous, item)),
+            )
+            .filter(|(_, item)| !item.proof.is_validated() && !item.is_stopped())
+            .min_by_key(|(_, item)| item.deadline)
     }
 
     pub(in crate::conn::wire::path) fn key_for(&self, address: Peer) -> Option<path::Key> {
@@ -315,7 +328,7 @@ impl State {
         outer: usize,
         token: Option<[[u8; 8]; 2]>,
     ) {
-        self.ingress = Some(Ingress {
+        self.ingress = Some(address::Ingress {
             address,
             bytes,
             outer_bytes: outer,
@@ -346,18 +359,18 @@ impl State {
     }
 
     pub(in crate::conn) fn deadline(&self) -> Option<time::Instant> {
-        self.validation().and_then(|(_, item)| item.deadline())
+        self.validation().map(|(_, item)| item.deadline)
     }
 
-    pub(in crate::conn) fn is_retry_due(&self, now: time::Instant) -> bool {
+    pub fn is_retry_due(&self, now: time::Instant) -> bool {
         self.validation()
-            .is_some_and(|(_, item)| item.is_retry_due(now))
+            .is_some_and(|(_, item)| now >= item.deadline && item.attempt.left() != 0)
     }
 
-    pub(in crate::conn) fn overhead(&self) -> usize {
+    pub fn overhead(&self) -> usize {
         self.active
-            .into_iter()
-            .chain(self.observed.iter().map(|path| path.address))
+            .iter()
+            .chain(self.observed.iter().map(|path| &path.address))
             .map(Peer::overhead)
             .max()
             .unwrap_or(0)

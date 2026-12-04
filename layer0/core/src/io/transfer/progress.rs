@@ -109,9 +109,12 @@ impl State {
 
     /// Counts the nonempty prefix before `suffix` as consumed, when one exists.
     #[must_use]
-    pub const fn before_suffix(limit: transfer::Len, suffix: transfer::Len) -> Option<Self> {
+    pub const fn from_tail(limit: transfer::Len, suffix: transfer::Len) -> Option<Self> {
         if limit.is_greater(suffix) {
-            Some(Self { limit, remaining: suffix })
+            Some(Self {
+                limit,
+                remaining: suffix,
+            })
         } else {
             None
         }

@@ -1,6 +1,6 @@
-use o3::alloc;
+use o3::{alloc, mem::quota};
 
-use crate::{Budget, table::change};
+use crate::table::change;
 
 pub trait Changes: Sized {
     type Slots: super::raw::Slots;
@@ -35,6 +35,6 @@ pub trait Changes: Sized {
     ) -> Result<Self::Deletion<'_>, change::Index<<Self::Slots as super::raw::Slots>::Index>>;
     fn is_empty(&self) -> bool;
     fn len(&self) -> usize;
-    fn batch(&mut self, budget: &mut impl Budget) -> Self::Tail<'_>;
+    fn batch<Tag>(&mut self, budget: &mut quota::Lease<'_, Tag>) -> Self::Tail<'_>;
     fn tail(&mut self, limit: usize) -> Self::Tail<'_>;
 }

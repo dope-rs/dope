@@ -85,6 +85,17 @@ impl From<ready::Cause> for Cause {
     }
 }
 
+impl From<change::Index<indices::SlotIndex>> for Cause {
+    fn from(error: change::Index<indices::SlotIndex>) -> Self {
+        let (index, filter) = error.into_parts();
+        Self::Backing {
+            operation: Operation::Changes,
+            index,
+            filter,
+        }
+    }
+}
+
 impl ready::Failure for Cause {
     type Index = indices::SlotIndex;
     type Missing = Missing;
@@ -95,15 +106,6 @@ impl ready::Failure for Cause {
             descriptor: fd,
             filter,
             errno,
-        }
-    }
-
-    fn backing(error: change::Index<Self::Index>) -> Self {
-        let (index, filter) = error.into_parts();
-        Self::Backing {
-            operation: Operation::Changes,
-            index,
-            filter,
         }
     }
 

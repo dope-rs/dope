@@ -30,7 +30,7 @@ pub enum Error {
 }
 
 /// Records a native unmap attempt and returns its scheduled error, if any.
-pub fn intercept(
+pub(crate) fn intercept(
     address: *mut std::ffi::c_void,
     length: usize,
 ) -> Option<NonZero<std::ffi::c_int>> {
@@ -50,20 +50,22 @@ pub fn intercept(
         .unwrap_or(None)
 }
 
-/// Injects two ordered unmap failures on the current owning thread.
-pub fn try_run(run: impl FnOnce()) -> Result<[Failure; 2], Error> {
-    ACTIVE.with(|state| {
-        if state.get().is_some() {
-            return Err(Error::Active);
-        }
-        state.set(Some([None; 2]));
-        run();
-        let Some(failures) = state.take() else {
-            unreachable!("active")
-        };
-        match failures {
-            [Some(first), Some(second)] => Ok([first, second]),
-            failures => Err(Error::Missing(failures)),
-        }
-    })
+impl Failure {
+    /// Injects two ordered unmap failures on the current owning thread.
+    pub fn try_inject(run: impl FnOnce()) -> Result<[Self; 2], Error> {
+        ACTIVE.with(|state| {
+            if state.get().is_some() {
+                return Err(Error::Active);
+            }
+            state.set(Some([None; 2]));
+            run();
+            let Some(failures) = state.take() else {
+                unreachable!("active")
+            };
+            match failures {
+                [Some(first), Some(second)] => Ok([first, second]),
+                failures => Err(Error::Missing(failures)),
+            }
+        })
+    }
 }

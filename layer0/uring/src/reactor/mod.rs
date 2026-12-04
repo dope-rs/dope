@@ -1,11 +1,12 @@
+use crate::reactor::register::owned;
 pub(crate) mod buffers;
 pub(crate) mod cq;
-pub(crate) mod mappings;
+pub mod mappings;
 pub(crate) mod op;
 pub(crate) mod register;
 pub(crate) mod ring;
 pub(crate) mod sq;
-pub(crate) mod types;
+pub mod types;
 
 use dope_sys::{
     io::{Close, Retry},
@@ -54,7 +55,7 @@ impl<S: map::Unmap, K> map::Unmap for Held<S, K> {
     }
 }
 
-impl<S: map::Unmap> session::Closed for Held<S, register::raw::Occupied> {
+impl<S: map::Unmap> session::Closed for Held<S, owned::Occupied> {
     type Target = sq::Fixed;
 
     fn slot(&self) -> Self::Target {

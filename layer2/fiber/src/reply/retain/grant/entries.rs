@@ -1,9 +1,7 @@
 //! Registration capacity ownership.
 
-use std::mem::size_of;
-
 use o3::mem;
-
+use std::mem::size_of;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::reply) struct Unit;
 

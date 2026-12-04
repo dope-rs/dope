@@ -8,6 +8,7 @@ pub mod security;
 pub mod stream;
 pub mod wire;
 
+pub use aws_lc_rs;
 pub use dope_tls;
 pub use dope_tls::config;
 pub use rustls;

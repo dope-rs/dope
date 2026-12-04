@@ -29,61 +29,11 @@ impl Flow {
         }
     }
 
-    pub(in crate::network::listener) fn observe<
-        'w,
-        'd: 'w,
-        ID: Identity + 'w,
-        W: wire::Spec + 'w,
-    >(
-        self,
-        sending: &Status<'_, 'w, 'd, ID, W>,
-    ) -> Self {
-        match self {
-            Self::Clear | Self::Deferred if sending.retention() == outcome::Retention::Held => {
-                Self::Held
-            }
-            Self::Stalled if sending.retention() == outcome::Retention::Held => Self::Plain,
-            other => other,
-        }
-    }
-
     pub(super) fn retry(self) -> Self {
         match self {
             Self::Stalled => Self::Plain,
             other => other,
         }
-    }
-}
-
-pub(in crate::network::listener) fn unheld<
-    'w,
-    'd: 'w,
-    ID: Identity + 'w,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
->(
-    sending: &Status<'_, 'w, 'd, ID, W>,
-    send: &state::Send<'d, B, K>,
-    pending: egress::Pending,
-) -> Flow {
-    if sending.is_inflight() {
-        return Flow::Inflight;
-    }
-    match send.motion() {
-        Motion::Empty => {}
-        Motion::Done => return Flow::Done,
-        Motion::Consumed => return Flow::Plain,
-        Motion::Waiting => return Flow::Stalled,
-        Motion::Ready if W::Reclaim::RETAINS_DIRECT_INPUT => {
-            return Flow::Plain;
-        }
-        Motion::Ready => return Flow::Stalled,
-    }
-    if matches!(pending, egress::Pending::Present) || sending.is_closing() {
-        Flow::Deferred
-    } else {
-        Flow::Clear
     }
 }
 
@@ -99,5 +49,22 @@ pub(in crate::network::listener) fn current<
     send: &state::Send<'d, B, K>,
     pending: egress::Pending,
 ) -> Flow {
-    unheld(sending, send, pending).observe(sending)
+    if sending.is_inflight() {
+        return Flow::Inflight;
+    }
+    match send.motion() {
+        Motion::Done => Flow::Done,
+        Motion::Consumed => Flow::Plain,
+        Motion::Ready if W::Reclaim::RETAINS_DIRECT_INPUT => Flow::Plain,
+        Motion::Waiting | Motion::Ready => match sending.retention() {
+            outcome::Retention::Held => Flow::Plain,
+            outcome::Retention::Clear => Flow::Stalled,
+        },
+        Motion::Empty if pending == egress::Pending::Absent && sending.is_closing() => {
+            Flow::Deferred
+        }
+        Motion::Empty if sending.retention() == outcome::Retention::Held => Flow::Held,
+        Motion::Empty if pending == egress::Pending::Present => Flow::Deferred,
+        Motion::Empty => Flow::Clear,
+    }
 }

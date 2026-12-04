@@ -28,7 +28,7 @@ use dope_test::{
 use crate::common::{
     fixture,
     refresh::{
-        self, ADDRESSES, Advance, BOTH, FIRST, LANES, NEXT, OUTBOUND, Resolution, Run, Until,
+        self, ADDRESSES, Advance, BOTH, FIRST, LANES, NEXT, OUTBOUND, Resolution, Run,
         server::{Failure, Server, Stub},
     },
 };
@@ -154,7 +154,7 @@ fn refresh_cases() {
         };
         let delay = delay.map(Duration::from_millis);
         let allow = dropped != 0;
-        let server = Server::new(stub).expect("refresh peer");
+        let server = Server::try_from(stub).expect("refresh peer");
         let servers = config::Servers::try_new([server.addr()]).expect("refresh servers");
         let mut config = fixture::configure(servers, 1);
         let timeout = match delay {
@@ -214,10 +214,7 @@ fn refresh_cases() {
                         let mut now = Deadline::from(now);
                         while run.resolved.len() < run.stop_after {
                             let fixed = app
-                                .drive_on(
-                                    (now, scenario::TIMEOUT),
-                                    Until::new(&run.changes, &mut server),
-                                )
+                                .drive_on((now, scenario::TIMEOUT), run.until(&mut server))
                                 .map_err(Advance::Drive)?;
                             if let Some(error) = run.fault.take() {
                                 return Err(error);

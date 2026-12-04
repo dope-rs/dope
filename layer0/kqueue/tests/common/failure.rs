@@ -35,13 +35,16 @@ impl ready::Failure for Failure {
     fn revoke(fd: usize, filter: Filter, errno: Errno) -> Self {
         Self::Revoke { fd, filter, errno }
     }
-    fn backing(error: change::Index<Index>) -> Self {
-        Self::Backing(error)
-    }
     fn missing((): (), cause: Missing) -> Self {
         Self::Missing(cause)
     }
     fn system((): (), errno: Errno) -> Self {
         Self::System(errno)
+    }
+}
+
+impl From<change::Index<Index>> for Failure {
+    fn from(error: change::Index<Index>) -> Self {
+        Self::Backing(error)
     }
 }

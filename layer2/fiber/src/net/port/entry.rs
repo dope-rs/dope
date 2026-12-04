@@ -1,21 +1,19 @@
-use o3::buffer::storage;
-use std::cell;
-
+use crate::context::wake;
+use crate::manifold::client::app::request;
+use crate::manifold::network::conn::identity;
+use crate::net::error;
+use crate::net::port::result;
+use crate::net::port::state;
+use crate::net::port::table::queues;
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::ready::wake::store;
 use dope::manifold::network::conn::egress;
 use dope::manifold::network::conn::egress::reserve::exact;
 use o3::buffer::resident;
-
-use crate::{
-    context::wake,
-    manifold::{client::app::request, network::conn::identity},
-    net::{
-        error,
-        port::{result, state, table::queues},
-    },
-};
-
+use o3::buffer::storage;
+use std::cell;
+use std::mem::align_of;
+use std::mem::size_of;
 pub(in crate::net) enum Request<'d> {
     Idle,
     Staged(egress::NonEmpty<storage::Shared<resident::State<'d>>>),
@@ -231,8 +229,8 @@ impl<'d> Staged<'_, 'd> {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Presence>() == std::mem::size_of::<bool>());
-    assert!(std::mem::align_of::<Presence>() == std::mem::align_of::<bool>());
+    assert!(size_of::<Presence>() == size_of::<bool>());
+    assert!(align_of::<Presence>() == align_of::<bool>());
 };
 
 impl<E, I: identity::Identity> Default for Entry<'_, E, I> {

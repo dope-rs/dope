@@ -1,10 +1,10 @@
-use o3::buffer::write::consume;
-use std::{mem::MaybeUninit, num};
-
-use o3::buffer::{self, hold, resident, storage};
-use receive::mode;
-
-use crate::network::wire::{self, receive};
+use dope_core::io::transfer;
+use o3::buffer::{
+    self,
+    write::consume::{self, scope},
+};
+use std::num::NonZero;
+use std::{num, option};
 
 /// # Safety
 /// Len is exact, at most MAX_ITEMS, and decreases only through next.
@@ -14,70 +14,38 @@ pub unsafe trait Batch: ExactSizeIterator {
 }
 
 // SAFETY: the option iterator contains at most one item and consumes it once.
-unsafe impl<T> Batch for std::option::IntoIter<T> {}
+unsafe impl<T> Batch for option::IntoIter<T> {}
 
-impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> buffer::Residency
-    for receive::Chunk<'w, 'd, W, C>
+/// # Safety
+/// Heads keep their backing and contents; lengths are exact, with None only for an empty head.
+/// Successor finishes the head; partial consumption preserves its exact suffix. Errors and terminal None retain valid ownership.
+pub unsafe trait Cursor<'d>:
+    consume::Consume + buffer::raw::Consume + transfer::Length
 {
-    fn resident(&self) -> usize {
-        buffer::Residency::resident(&self.inner.0)
+    /// Admits the exact positive extent exposed by the current view.
+    fn head_len(&self) -> Result<Option<transfer::NonZero>, scope::Error> {
+        let Some(count) = NonZero::new(self.as_ref().len()) else {
+            return Ok(None);
+        };
+        let len = transfer::NonZero::try_new(count.get()).ok_or(scope::Error::Maximum {
+            count,
+            maximum: transfer::MAX_BYTES as u32,
+        })?;
+        Ok(Some(len))
+    }
+
+    /// Commits a whole head and selects its successor. A terminal cursor is released by its owner.
+    fn successor(&mut self) -> Result<Option<transfer::NonZero>, scope::Error> {
+        Ok(None)
     }
 }
 
-// SAFETY: the view borrows the unchanged range of this chunk's original cursor.
-unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> hold::raw::Retain<'d>
-    for receive::Chunk<'w, 'd, W, C>
-{
-    fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
-        view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        let chunk = view.source();
-        // SAFETY: the inner cursor exposes this view's unchanged range.
-        let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, &chunk.inner.0) };
-        <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::try_copy(
-            view, budget, place,
-        )
-    }
-
-    fn try_retain<T: From<storage::Shared<hold::Owner<'d>>> + From<storage::Owned<resident::Budget<'d>>>>(
-        view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        let chunk = view.source();
-        // SAFETY: the inner cursor exposes this view's unchanged range.
-        let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, &chunk.inner.0) };
-        <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::try_retain(
-            view, budget, place,
-        )
-    }
-
-    fn try_share<T: From<storage::Shared<hold::Owner<'d>>>>(
-        view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        limit: usize,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<bool, hold::Error> {
-        let chunk = view.source();
-        // SAFETY: the inner cursor exposes this view's unchanged range.
-        let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, &chunk.inner.0) };
-        <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::try_share(
-            view, budget, limit, place,
-        )
+// SAFETY: native Length and prefix consumption describe the same current Shared slice.
+unsafe impl<'d> Cursor<'d> for crate::Shared<'d> {
+    fn head_len(&self) -> Result<Option<transfer::NonZero>, scope::Error> {
+        Ok(transfer::Length::len(self).nonzero())
     }
 }
 
-// SAFETY: the inner cursor retains the same exclusive source and admitted prefix.
-unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> buffer::raw::Consume
-    for receive::Chunk<'w, 'd, W, C>
-{
-    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, consume::scope::Prefix<MAX>>) {
-        let (chunk, end) = prefix.into_parts();
-        // SAFETY: this projects the original owner's unchanged prefix to its inner field.
-        <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as buffer::raw::Consume>::consume(
-            unsafe { buffer::raw::Input::from_parts(&mut chunk.inner.0, end) },
-        );
-    }
-}
+// SAFETY: the default admits the current Lease slice; consumption keeps its exact suffix.
+unsafe impl<'d> Cursor<'d> for crate::Received<'d> {}

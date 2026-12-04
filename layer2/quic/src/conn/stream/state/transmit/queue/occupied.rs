@@ -1,4 +1,4 @@
-use crate::conn::machine::storage;
+use o3::depot::arena::slab::key;
 use o3::{
     base::num::bounded,
     buffer::segments::scatter,
@@ -18,30 +18,30 @@ use conn::{
 };
 use control::{encode::Transaction, kind::StreamBlock};
 use log::journal;
-use outbound::chunk;
-use queue::{Data, Handle, Side, budget};
-use release::Batch;
+
+use queue::{Data, Handle, Phase, Side, budget};
+use release::{Batch, Observer};
 use resident::slot::{plane, store};
 use send::admit;
 use std::num::NonZero;
 
 #[derive(Default)]
-pub(in crate::conn::stream::state::transmit) struct Cursor {
-    pub(in crate::conn::stream::state::transmit) index: Option<linked::raw::Index>,
-    pub(in crate::conn::stream::state::transmit) start: u64,
-    pub(in crate::conn::stream::state::transmit) segments: scatter::raw::Position,
+pub(in crate::conn::stream) struct Cursor {
+    pub(in crate::conn::stream) index: Option<linked::raw::Index>,
+    pub(in crate::conn::stream) start: u64,
+    pub(in crate::conn::stream) segments: scatter::raw::Position,
 }
 
 impl Cursor {
-    pub(in crate::conn::stream::state::transmit) fn clear(&mut self) {
+    pub(in crate::conn::stream) fn clear(&mut self) {
         self.index = None;
     }
 }
 
 impl<'d, P> Occupied<'_, 'd, P> {
-    pub(in crate::conn::stream::state::transmit) fn mark_fin(&mut self) {
+    pub(in crate::conn::stream) fn mark_fin(&mut self) {
         if self.entry.get().open().is_ok() {
-            self.entry.get_mut().finish = outbound::Finish::Marked;
+            self.entry.get_mut().phase = Phase::Marked;
             self.refresh(true);
         }
     }
@@ -53,11 +53,11 @@ impl<'d, P> Occupied<'_, 'd, P> {
         take: usize,
         out: &mut W,
         limit: usize,
-    ) -> Result<Option<(Handle, outbound::Written)>, W::ExactError> {
+    ) -> Result<Option<outbound::Written>, W::ExactError> {
         use conn::stream::state::transmit::Prepared;
 
         let id = self.id();
-        let (handle, entry, chunks, _, _, _) = self.split();
+        let (_, entry, chunks, _, _, _) = self.split();
         let (prefix, pending) = entry.pending.split_prefix(take as u64);
         let range = outbound::Range::new(prefix, entry.boundary(prefix.len() as usize));
         let before = out.as_ref().len();
@@ -84,15 +84,12 @@ impl<'d, P> Occupied<'_, 'd, P> {
         // room minus the maximum STREAM header; FIN-only was admitted above.
         unsafe { source.write(id, out)? };
         let wire_len = NonZero::<u16>::MIN.saturating_add((out.as_ref().len() - before - 1) as u16);
-        Ok(Some((
-            handle,
-            outbound::Written {
-                pending,
-                wire_len,
-                bytes: range.len_usize() as u16,
-                boundary: range.boundary(),
-            },
-        )))
+        Ok(Some(outbound::Written {
+            pending,
+            wire_len,
+            bytes: range.len_usize() as u16,
+            boundary: range.boundary(),
+        }))
     }
 
     fn discard<M: release::Mode>(&mut self, log: &mut journal::Journal) -> Batch<M> {
@@ -123,12 +120,14 @@ impl<'d, P> Occupied<'_, 'd, P> {
         identity: I,
     ) {
         self.data.budget.release(released.budget, events, effects);
-        evidence.release(
-            identity,
-            released.proof,
-            admit::Source::new(self.id()),
-            cause,
-        );
+        if let Some(observer) = evidence.receipts() {
+            observer.release(
+                identity,
+                released.proof,
+                admit::Source::new(self.id()),
+                cause,
+            );
+        }
     }
 
     pub(in crate::conn::stream) fn stop_reset<
@@ -138,7 +137,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
     >(
         &mut self,
         log: &mut journal::Journal,
-        control: &mut control::Pending,
+        control: &mut control::State,
         code: errors::Code,
         events: &mut Pending,
         effects: &mut conn::Effects<TRACKED>,
@@ -149,7 +148,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
         let released = self.discard::<E::Mode>(log);
         let reset = !self.entry.get().is_reset();
         if reset {
-            self.entry.get_mut().defer(code);
+            self.entry.get_mut().phase = Phase::Deferred(code);
         }
         control
             .storage
@@ -163,12 +162,14 @@ impl<'d, P> Occupied<'_, 'd, P> {
             identity,
         );
         if reset {
-            evidence.release(
-                identity,
-                Default::default(),
-                admit::Source::new(self.id()),
-                release::Cause::Reset,
-            );
+            if let Some(observer) = evidence.receipts() {
+                observer.release(
+                    identity,
+                    Default::default(),
+                    admit::Source::new(self.id()),
+                    release::Cause::Reset,
+                );
+            }
             self.refresh(true);
         }
     }
@@ -176,7 +177,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
     pub(in crate::conn) fn reset<I: Copy, E: release::Sink<I>, const TRACKED: usize>(
         &mut self,
         log: &mut journal::Journal,
-        control: &mut control::Pending,
+        control: &mut control::State,
         code: errors::Code,
         events: &mut Pending,
         effects: &mut conn::Effects<TRACKED>,
@@ -186,7 +187,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
         if self.entry.get().is_reset() {
             return;
         }
-        self.entry.get_mut().defer(code);
+        self.entry.get_mut().phase = Phase::Deferred(code);
         let released = self.discard::<E::Mode>(log);
         control
             .storage
@@ -202,11 +203,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
         self.refresh(true);
     }
 
-    pub(in crate::conn::stream::state::transmit) fn close<
-        I: Copy,
-        E: release::Sink<I>,
-        const TRACKED: usize,
-    >(
+    pub(in crate::conn::stream) fn close<I: Copy, E: release::Sink<I>, const TRACKED: usize>(
         &mut self,
         log: &mut journal::Journal,
         cause: release::Cause,
@@ -220,23 +217,28 @@ impl<'d, P> Occupied<'_, 'd, P> {
         self.release(released, cause, events, effects, evidence, identity);
     }
 
-    pub(in crate::conn::stream::state::transmit) fn reject_early(
+    pub(in crate::conn::stream) fn reject_early(
         &mut self,
         log: &mut journal::Journal,
-        control: &mut control::Pending,
+        control: &mut control::State,
     ) -> Result<(), conn::Error> {
         use crate::wire::varint;
         let (_, entry, _, pending, _, _) = self.split();
-        if let Some(code) = entry.reset_error() {
-            entry.reset_stream.defer(control, code);
+        let reset = match entry.phase() {
+            Phase::Deferred(code) => Some(*code),
+            Phase::Reset { code, owner } => {
+                control.storage.remove(&mut Some(*owner));
+                Some(*code)
+            }
+            _ => None,
+        };
+        if let Some(code) = reset {
+            entry.phase = Phase::Deferred(code);
             entry.front = 0;
             entry.base_offset = varint::VarInt::ZERO;
             entry.pending = varint::Span::ZERO;
-            entry.finish = outbound::Finish::More;
         } else {
-            if entry.base_offset != varint::VarInt::ZERO
-                || matches!(entry.finish, outbound::Finish::Acked)
-            {
+            if entry.base_offset != varint::VarInt::ZERO || matches!(entry.phase(), Phase::Acked) {
                 return Err(conn::Error::ProtocolViolation);
             }
             let bytes = entry.buffered_len() - entry.pending.len() as usize;
@@ -245,8 +247,8 @@ impl<'d, P> Occupied<'_, 'd, P> {
                 log.cancel(group);
             }
             entry.pending = varint::Span::from_zero(entry.pending.end());
-            if matches!(entry.finish, outbound::Finish::Sent) {
-                entry.finish = outbound::Finish::Marked;
+            if matches!(entry.phase(), Phase::Sent) {
+                entry.phase = Phase::Marked;
             }
             *pending = next;
         }
@@ -255,20 +257,20 @@ impl<'d, P> Occupied<'_, 'd, P> {
 }
 
 impl<'d> Occupied<'_, 'd, journal::Insert> {
-    pub(in crate::conn::stream::state::transmit) fn group(
+    pub(in crate::conn::stream) fn group(
         &mut self,
-    ) -> (Handle, &mut Option<storage::Key<log::GroupTag>>) {
+    ) -> (Handle, &mut Option<key::Handle<log::GroupTag>>) {
         (
             Handle::from_storage(self.entry.handle()),
             &mut self.entry.get_mut().delivery_group,
         )
     }
 
-    pub(in crate::conn::stream::state::transmit) fn publish(mut self, written: outbound::Written) {
+    pub(in crate::conn::stream) fn publish(mut self, written: outbound::Written) {
         let entry = self.entry.get_mut();
         entry.pending = written.pending;
         if matches!(written.boundary, send::Boundary::End) {
-            entry.finish = outbound::Finish::Sent;
+            entry.phase = Phase::Sent;
         }
         self.refresh(false);
     }
@@ -283,14 +285,14 @@ pub(in crate::conn) struct Occupied<'map, 'd, P = ()> {
 type Parts<'a, 'd> = (
     Handle,
     &'a mut queue::Entry,
-    pool::raw::Lane<'a, chunk::Node<'d>>,
+    pool::raw::Lane<'a, send::Buffer<'d>>,
     &'a mut usize,
     &'a mut budget::Budget,
     &'a mut outbound::BufferCache,
 );
 
 impl<'map, 'd, P> Occupied<'map, 'd, P> {
-    pub(in crate::conn::stream::state::transmit) fn split(&mut self) -> Parts<'_, 'd> {
+    pub(in crate::conn::stream) fn split(&mut self) -> Parts<'_, 'd> {
         use o3::depot;
 
         let handle = Handle::from_storage(self.entry.handle());
@@ -329,6 +331,6 @@ impl<P> Occupied<'_, '_, P> {
                     && matches!(entry.phase(), queue::Phase::Open | queue::Phase::Marked)
         };
         self.entry.set_active(active);
-        self.data.dirty |= changed && active;
+        self.data.schedule.dirty |= changed && active;
     }
 }

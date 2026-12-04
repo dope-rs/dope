@@ -5,7 +5,7 @@ use dope_core::{
     driver::{
         route::{KeyTag, indices::SlotIndex},
         schedule::{self, ready},
-        settings::{self, demands, demands::slots::Slots},
+        settings::{self, demands::slots::Slots},
     },
     executor::{
         Build as _,
@@ -110,7 +110,7 @@ fn reports_timer_errors() {
         let mut reports = Events::default();
         let config = settings::Config::default();
         let schedule = settings::Schedule::fixed::<0, 0>()
-            .resolve(demands::Schedule::new(config.schedule().ready(), timers));
+            .resolve(settings::Schedule::new(config.schedule().ready(), timers));
         ().run(
             config.set_schedule(schedule),
             (),

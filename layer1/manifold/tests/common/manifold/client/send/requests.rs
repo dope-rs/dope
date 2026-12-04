@@ -1,3 +1,5 @@
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, net::SocketAddr, rc::Rc};
 
 use dope_core::driver::{self, route::KeyTag, schedule::ready};
@@ -7,8 +9,7 @@ use dope_manifold::{
         app::{self, Application, connect::Full, failure::Observed, request, resume},
         attempt::{self, queue::mailbox},
         close::{self, Reason},
-        conn,
-        open::Exhaustion,
+        conn::{self, open::Exhaustion},
         session,
     },
     network::{
@@ -37,36 +38,15 @@ pub struct Lane<'d> {
     pub(crate) conn: Gate,
     pub(crate) moved: Gate,
     pub(crate) sent: Gate,
-    pub(crate) settled: Gate,
 }
 
 impl Lane<'_> {
     const REQUESTS: [usize; 4] = [5, 5, 8, 5];
 }
 
-impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
-    type Connect = Full;
-    type ConnState = ();
-    type Continuation = resume::Complete;
-    type Failure = Observed;
-    type Receipt = ();
-    type Requests = request::Enabled;
-    type Send = Shared;
-
-    fn settled(
-        &mut self,
-        conn: conn::Id<'d, KeyTag<0>>,
-        payload: slot::Occupied<'_, Self::Send>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        let index = conn.index().into_usize();
-        assert!(matches!(self.requests.peers[index], Some((id, _)) if id == conn));
-        assert_eq!(payload.as_ref().first().copied(), Some(b'0' + index as u8));
-        self.settled.hit();
-    }
-
+impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Lane<'d> {
     fn sent(
-        &mut self,
+        self,
         _: conn::Id<'d, KeyTag<0>>,
         pending: egress::Pending,
         _: &mut region::Token<region::Identity<'d, 1>>,
@@ -78,12 +58,25 @@ impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
     }
 
     fn cancel(
-        &mut self,
-        payload: slot::Occupied<'_, Self::Send>,
+        self,
+        payload: slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
         self.audit.cancelled();
+    }
+}
+
+impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
+    type Connect = Full;
+    type ConnState = ();
+    type Continuation = resume::Complete;
+    type Failure = Observed;
+    type Requests = request::Enabled;
+    type Send = Shared;
+
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self)
     }
 
     fn io_fail(
@@ -93,28 +86,16 @@ impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));
     }
 
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-    }
-
     fn disconnect(
         &mut self,
         proof: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         _: &Reason,
         _: &mut Option<conn::Transmit>,
         driver: &mut driver::Local<'d>,
@@ -145,7 +126,6 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Lane<'d> {
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
         chunk: Chunk<'w, 'd, Identity>,
-        _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         drop(chunk);
@@ -232,7 +212,7 @@ impl<'source, 'w, 'd: 'w>
         opened: conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         let (done, peer, lifetime, _) = opened.into_parts();

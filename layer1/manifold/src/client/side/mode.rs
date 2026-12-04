@@ -3,6 +3,7 @@ use dope_core::{
     driver::{route::Identity, schedule::clock},
     io::socket,
 };
+use dope_net::link::egress::data;
 
 use crate::client::{
     conn::engine::Attempts,
@@ -36,7 +37,7 @@ impl<'d, ID: Identity> Mode<'d, ID> for side::Disabled {
 
 impl<'d, ID: Identity + 'd, I> Mode<'d, ID> for side::Enabled<&registry::Registry<'d, I, ID>>
 where
-    I: dope_net::link::egress::data::raw::StableOwner<'d> + 'd,
+    I: data::raw::StableOwner<'d> + 'd,
 {
     type Transport<P: socket::Prepared> =
         Transport<'d, oneshot::Pool<'d, ID, side::Ticket<'d, ID>, P, I>>;

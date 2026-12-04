@@ -1,3 +1,5 @@
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, convert::Infallible, rc::Rc};
 
 use dope_core::driver::{self, route::KeyTag, schedule::ready};
@@ -8,8 +10,8 @@ use dope_manifold::{
         app::{self, connect::Full, failure::Observed, request, resume},
         attempt,
         close::{self, Reason},
-        conn, deadline,
-        open::Exhaustion,
+        conn::{self, open::Exhaustion},
+        deadline,
         session::{self, response::work},
     },
     network::{conn::egress, wire},
@@ -72,42 +74,9 @@ impl<'a> Flight<'a> {
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> {
-    type Connect = Full;
-    type ConnState = ();
-    type Continuation = resume::Retained;
-    type Failure = Observed;
-    type Receipt = ();
-    type Requests = request::Disabled;
-    type Send = Shared;
-
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        close: &conn::Closing,
-        _: ready::Target<'d>,
-        sink: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-        input: session::Input,
-        _: &W::Connection<'w, KeyTag<0>>,
-    ) {
-        if let Some(payload) = &self.payload {
-            self.audit
-                .faults
-                .record(Send(Error::FlushPayload(payload.len())));
-        }
-        if let Some(blocked) = self.blocked
-            && matches!(input, session::Input::Blocked)
-            && matches!(close.status(), conn::CloseStatus::Open)
-        {
-            assert!(!sink.is_empty(), "native send retains the payload");
-            blocked.hit();
-        }
-    }
-
+impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Flight<'_> {
     fn sent(
-        &mut self,
+        self,
         _: conn::Id<'d, KeyTag<0>>,
         _: egress::Pending,
         _: &mut region::Token<region::Identity<'d, 1>>,
@@ -120,7 +89,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> 
     }
 
     fn cancel(
-        &mut self,
+        self,
         payload: slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
@@ -132,6 +101,40 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> 
         }
         self.canceled.hit();
     }
+}
+
+impl<'d> app::Prepare<'d, (), Shared> for &mut Flight<'_> {
+    fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
+        if let Some(payload) = &self.payload {
+            self.audit
+                .faults
+                .record(Send(Error::FlushPayload(payload.len())));
+        }
+        if let Some(blocked) = self.blocked
+            && matches!(out.input, session::Input::Blocked)
+            && matches!(out.close.status(), conn::CloseStatus::Open)
+        {
+            assert!(!out.queue.is_empty(), "native send retains the payload");
+            blocked.hit();
+        }
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> {
+    type Connect = Full;
+    type ConnState = ();
+    type Continuation = resume::Retained;
+    type Failure = Observed;
+    type Requests = request::Disabled;
+    type Send = Shared;
+
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
+        Some(self)
+    }
+
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self)
+    }
 
     fn io_fail(
         &mut self,
@@ -140,7 +143,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> 
         _: &mut (),
         close: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));
@@ -156,33 +159,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> 
         }
     }
 
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        reason: Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        let expected = self.closing.map(|(_, retired, shutdown)| {
-            retired.hit();
-            Reason::Local(if shutdown {
-                close::LocalOrigin::RuntimeShutdown
-            } else {
-                close::LocalOrigin::ApiRequest
-            })
-        });
-        if reason != Reason::Timeout(deadline::Kind::Send) && Some(reason) != expected {
-            self.audit.faults.record(Send(Error::Quarantine(reason)));
-        }
-    }
-
     fn disconnect(
         &mut self,
         _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         reason: &Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -200,7 +180,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Flight<'_> {
         _: conn::Activation<'_, 'd, KeyTag<0>>,
         _: &mut (),
         close: &conn::Closing,
-        sink: egress::Queue<'_, 'd, Shared>,
+        sink: Queue<'_, 'd, Shared>,
         driver: &mut driver::Local<'d>,
     ) {
         let Some(payload) = self.payload.take() else {
@@ -226,6 +206,30 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Flight<'_> {
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Flight<'_> {
+    fn quarantine(
+        &self,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        reason: Reason,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        let expected = self.closing.map(|(_, retired, shutdown)| {
+            retired.hit();
+            Reason::Local(if shutdown {
+                close::LocalOrigin::RuntimeShutdown
+            } else {
+                close::LocalOrigin::ApiRequest
+            })
+        });
+        if reason != Reason::Timeout(deadline::Kind::Send) && Some(reason) != expected {
+            self.audit.faults.record(Send(Error::Quarantine(reason)));
+        }
+    }
+
+    type Observation = ();
     type Codec = codec::Pending;
     type Pending = Infallible;
 
@@ -241,19 +245,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Flight<'_> {
         work: &mut A,
         _: &conn::Closing,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if self.blocked.is_some() {
             input.parts().3.block();
             return Ok(false);
         }
-        if !input.next(work, false)? {
-            return Ok(false);
-        }
-        let next = input.wait(None);
-        input.direct();
-        next
+        codec::Pending::try_decode(input, work)
     }
 
     fn decode_eof<A: work::Admission>(
@@ -264,17 +263,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Flight<'_> {
         work: &mut A,
         close: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.admit(work) {
-            return Ok(false);
-        }
-        if !input.parts().0.as_ref().is_empty() {
-            close.request(close::Directive::reconnect(Reason::Protocol));
-        }
-        input.clear(&codec::Pending);
-        Ok(true)
+        Ok(codec::Pending.poll_eof(input, work, close).is_ready())
     }
 }
 

@@ -7,7 +7,7 @@ pub mod storage;
 
 use std::mem::{align_of, size_of};
 
-use o3::{mem, mem::lease};
+use o3::{depot, mem, mem::lease};
 
 use crate::{
     driver,
@@ -271,5 +271,18 @@ impl<'d> mem::Return for Notify<'d> {
         lease.release_with(Wake::Returned, |owner, target| {
             owner.credit_ready(Proof::new(target, self.driver));
         });
+    }
+}
+
+// SAFETY: the returned slot retains the exact active storage loan and driver generation.
+unsafe impl<'a, 'd> depot::raw::Project<usize> for &'a Storage<'d> {
+    type Output = Slot<'a, 'd>;
+
+    unsafe fn project(self, index: usize) -> Self::Output {
+        Slot {
+            // SAFETY: the caller proves this logical index belongs to these active slots.
+            entry: unsafe { depot::raw::Project::project(&self.entries, index) },
+            driver: self.driver,
+        }
     }
 }

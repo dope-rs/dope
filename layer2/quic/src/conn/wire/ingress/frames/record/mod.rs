@@ -1,8 +1,12 @@
 use crate::errors::{self, detail};
+use events::Packet;
 use std::ops;
 
-use self::crypto as chunks;
-use crate::conn::stream::resident;
+use crate::conn::{
+    self,
+    stream::resident,
+    wire::ingress::{events, frames},
+};
 use crate::wire::ranges::plan;
 use crate::{
     proto::recovery::pmtud,
@@ -11,16 +15,18 @@ use crate::{
 use frame::{ack::ranges, close, decode};
 use plan::Record;
 
+mod apply;
+mod build;
 mod check;
-pub(super) mod commit;
-mod crypto;
+pub(in crate::conn::wire::ingress) mod commit;
 pub(in crate::conn) mod sources;
+mod spaces;
 mod storage;
-pub(in crate::conn) use crypto::{Scratch, Spaces};
+mod streams;
+pub(in crate::conn) use spaces::{Scratch, Spaces};
 
 pub(in crate::conn) use storage::Records;
-use storage::SendGroup;
-pub(in crate::conn) use storage::{Group, Index, Storage};
+pub(in crate::conn) use storage::{Group, Storage};
 
 #[derive(Clone, Copy, Default)]
 #[repr(transparent)]
@@ -74,7 +80,7 @@ enum Kind<'wire> {
         retire: decode::Retire,
     },
     RetireConnectionId {
-        sequence_number: varint::VarInt,
+        number: varint::VarInt,
     },
     PathChallenge {
         data: [u8; 8],
@@ -83,15 +89,15 @@ enum Kind<'wire> {
         data: [u8; 8],
     },
     MaxData {
-        maximum_data: varint::VarInt,
+        limit: varint::VarInt,
     },
     MaxStreamData {
-        maximum_stream_data: varint::VarInt,
+        limit: varint::VarInt,
     },
     StreamDataBlocked,
     MaxStreams {
         direction: stream::Direction,
-        max_streams: varint::VarInt,
+        count: varint::VarInt,
     },
     Datagram(Datagram),
     Stream(StreamRecord),
@@ -137,7 +143,7 @@ struct StopRecord {
 struct CryptoRecord {
     offset: varint::VarInt,
     data: ops::Range<usize>,
-    step: chunks::Kind,
+    step: spaces::Kind,
 }
 
 pub(super) struct Impact {
@@ -158,49 +164,7 @@ impl Impact {
     }
 }
 
-/// Parsing accounts for payloads while the initialized record owner admits rows.
-pub(super) struct Build<'slots> {
-    pub(super) bytes: usize,
-    dgrams: usize,
-    max: Option<u64>,
-    pub(super) close: Option<Index<'slots>>,
-}
-
-impl<'slots> Build<'slots> {
-    pub(super) fn try_bytes(current: usize, add: usize) -> Result<usize, detail::Plan> {
-        let limit = u16::MAX as usize;
-        let Some(total) = current.checked_add(add) else {
-            return Err(detail::Plan::Bytes {
-                current,
-                additional: add,
-                limit,
-            });
-        };
-        if total > limit {
-            return Err(detail::Plan::Bytes {
-                current,
-                additional: add,
-                limit,
-            });
-        }
-        Ok(total)
-    }
-
-    pub(super) fn new(dgrams: usize, max: Option<u64>) -> Self {
-        Self {
-            bytes: 0,
-            dgrams,
-            max,
-            close: None,
-        }
-    }
-}
-
 impl<'wire> FrameRecord<'wire> {
-    pub(in crate::conn) fn id(&self) -> stream::Id {
-        self.id
-    }
-
     pub(super) fn datagram(&self) -> Option<(&ops::Range<usize>, PayloadPlan)> {
         let Kind::Datagram(record) = &self.kind else {
             return None;
@@ -208,15 +172,11 @@ impl<'wire> FrameRecord<'wire> {
         Some((&record.data, record.payload?))
     }
 
-    pub(in crate::conn) fn stored_stream(&self) -> Option<&StreamRecord> {
+    pub(in crate::conn) fn stream(&self) -> Option<&StreamRecord> {
         match &self.kind {
             Kind::Stream(stream) if stream.admission == Status::Stream => Some(stream),
             _ => None,
         }
-    }
-
-    fn is_receive_stream(&self) -> bool {
-        matches!(&self.kind, Kind::Stream(record) if record.admission != Status::Drop)
     }
 
     pub(super) fn stored_dgram(&mut self) -> Option<(&ops::Range<usize>, &mut PayloadPlan)> {
@@ -228,3 +188,16 @@ impl<'wire> FrameRecord<'wire> {
 }
 
 const _: () = assert!(pmtud::MAX_PMTU <= u16::MAX as u64);
+
+fn reject<I, F: Copy, E: events::Sink<I, F>>(
+    error: detail::Plan,
+    hooks: &mut E,
+    from: F,
+    wire_len: usize,
+) -> Result<frames::Disposition, conn::Error> {
+    let code = error.close_code();
+    if let Some(sink) = hooks.packets() {
+        sink.packet(from, wire_len, &detail::Diagnostic::Plan(error));
+    }
+    code.map_or(Ok(frames::Disposition::Drop), Err)
+}

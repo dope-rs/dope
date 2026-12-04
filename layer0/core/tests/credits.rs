@@ -58,7 +58,7 @@ fn allocation_reuses_group() {
 }
 
 #[test]
-fn best_fit_survives_failed_growth() {
+fn failed_growth_keeps_best() {
     let owner = storage::Owner::<NonZero<u64>, NonZero<u8>, _>::new(());
     let small = NonZero::<u32>::MIN.saturating_add(8);
     let large = NonZero::<u32>::MIN.saturating_add(16);

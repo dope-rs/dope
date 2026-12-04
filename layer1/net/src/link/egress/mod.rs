@@ -190,14 +190,11 @@ impl Entries {
         self.0
     }
 
-    const fn floor(self, lanes: lane::LaneCount) -> Self {
+    const fn floor(self, lanes: lane::Capacity) -> Self {
         Self(self.0 / lanes.position().get())
     }
 
-    pub const fn checked_sub(
-        self,
-        removed: Self,
-    ) -> Result<Self, Deficit<Self>> {
+    pub const fn checked_sub(self, removed: Self) -> Result<Self, Deficit<Self>> {
         match self.0.checked_sub(removed.0) {
             Some(rest) => Ok(Self(rest)),
             None => Err(Deficit::new(self, removed)),
@@ -302,7 +299,7 @@ impl Credit {
         self.resident
     }
 
-    pub const fn floor(self, lanes: lane::LaneCount) -> Self {
+    pub const fn floor(self, lanes: lane::Capacity) -> Self {
         Self::new(self.entries.floor(lanes), self.resident.floor(lanes))
     }
 }

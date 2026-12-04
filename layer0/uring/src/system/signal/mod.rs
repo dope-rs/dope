@@ -1,1 +1,2 @@
-pub(crate) mod raw;
+mod receiver;
+pub(crate) use receiver::Receiver;

@@ -1,4 +1,5 @@
 use dope_core::io::transfer;
+use dope_net::link::egress;
 
 use crate::network::conn::event;
 
@@ -9,6 +10,6 @@ pub enum Invalid {
         maximum: transfer::Len,
         source: event::SendSource,
     },
-    Egress(dope_net::link::egress::Invalid),
+    Egress(egress::Invalid),
     SettleStale,
 }

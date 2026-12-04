@@ -2,17 +2,17 @@ use std::{cell, marker, mem::size_of};
 
 use o3::{base::marker::ThreadBound, depot::arena::linked::fifo::ends};
 
-use super::pool::store::index::Index;
+use crate::network::conn::egress::metadata::pool::store::index::Index;
 
-pub(in crate) struct Lane<'d> {
-    pub(in crate) links: ends::Cell<Option<Index<'d>>>,
-    pub(in crate) reserve: [u32; 2],
-    pub(in crate) held: cell::Cell<[u32; 2]>,
+pub(crate) struct Lane<'d> {
+    pub(crate) links: ends::Cell<Option<Index<'d>>>,
+    pub(crate) reserve: [u32; 2],
+    pub(crate) held: cell::Cell<[u32; 2]>,
     thread: marker::PhantomData<ThreadBound>,
 }
 
 impl Lane<'_> {
-    pub(in crate) fn new(reserve: [u32; 2]) -> Self {
+    pub(crate) fn new(reserve: [u32; 2]) -> Self {
         Self {
             links: ends::Cell::empty(),
             reserve,
@@ -21,7 +21,7 @@ impl Lane<'_> {
         }
     }
 
-    pub(in crate) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.links.is_empty()
     }
 }

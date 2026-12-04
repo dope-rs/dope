@@ -1,16 +1,20 @@
+use dope_core::dope_sys::engine::admit;
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::{mem::ManuallyDrop, task::Poll};
 
 use crate::network::conn::event::Completion;
 use crate::network::wire;
-use crate::network::wire::receive::{Policy, Reserve, reserve::Kind as _};
+use crate::network::wire::receive::{
+    Policy,
+    reserve::{self, Kind as _},
+};
 use dope_core::driver::{
     life::{self, finish},
     receive::{
         Absent, Registration,
         credit::{Id, Slot, Take},
     },
-    retained::flight::cancel::{self, Outcome},
+    retained::flight::cancel::Outcome,
     route::Identity,
 };
 use dope_core::{Errno, io::transfer::Len};
@@ -34,8 +38,18 @@ pub(crate) enum Kind {
 
 pub(crate) fn prepare<'a, 'w, 'd: 'w, ID, W, M, C: 'a>(
     control: &mut types::Control<'w, 'd, ID, W>,
-    tail: <input::Tail<'w, 'd, W, M> as tail::Store>::Borrow<'_>,
-    recv: &mut recv::Borrow<'a, 'd, ID, input::Ingress<W, M>, C>,
+    tail: <<<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd> as tail::Store>::Borrow<
+        '_,
+    >,
+    recv: &mut recv::Borrow<
+        'a,
+        'd,
+        ID,
+        <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
+            <M as input::Mode<W>>::Storage,
+        >,
+        C,
+    >,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -53,9 +67,9 @@ where
                 break 'prepare None;
             }
             Registration::clear(control.engine.ready_handle().target());
-            control.engine.recv.exhaustion().cancel();
+            control.engine.recv.arm.cancel();
         }
-        Reserve::<W>::cancel::<ID, C, M::Storage>(
+        <<W as wire::Spec>::Receive as Policy<W>>::Reserve::cancel::<ID, C, M::Storage>(
             &recv.storage,
             runtime,
             Id::new(key.target().dispatch()),
@@ -70,16 +84,18 @@ where
         {
             Ok(Poll::Ready(())) => {}
             Ok(Poll::Pending) => break 'prepare None,
-            Err(cancel::Error::Full(_)) => {
+            Err(admit::Error::Full(_)) => {
                 break 'prepare Some(control.io().wake_target());
             }
-            Err(cancel::Error::Rejected(ref cause)) => {
+            Err(admit::Error::Rejected(ref cause)) => {
                 driver.rejected(cause);
                 break 'prepare None;
             }
         }
-        match <input::Ingress<W, M> as storage::raw::Mode>::credit::<C>(&recv.storage)
-            .map(Slot::take)
+        match <<<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
+            <M as input::Mode<W>>::Storage,
+        > as storage::raw::Mode>::credit::<C>(&recv.storage)
+        .map(Slot::take)
         {
             Some(Take::Ready(wake)) => {
                 let rearm = control
@@ -87,7 +103,7 @@ where
                     .recv
                     .resume(true)
                     .is_some_and(Rearm::is_needed);
-                Reserve::<W>::returned::<ID>(wake, runtime);
+                <<W as wire::Spec>::Receive as Policy<W>>::Reserve::returned::<ID>(wake, runtime);
                 if rearm {
                     recv.rearm.queue();
                 }
@@ -157,7 +173,7 @@ pub(crate) fn release_send<'w, 'd: 'w, ID, W>(
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
 {
-    if pending.has_waiting() && W::has_send_capacity(runtime) {
+    if pending.has_waiting() && W::has_capacity(runtime) {
         pending.release_send();
     }
 }
@@ -167,9 +183,17 @@ pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M, C: 'a>(
         'a,
         ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
         ID,
-        input::Tail<'w, 'd, W, M>,
+        <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
     >,
-    recv: &mut recv::Borrow<'a, 'd, ID, input::Ingress<W, M>, C>,
+    recv: &mut recv::Borrow<
+        'a,
+        'd,
+        ID,
+        <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
+            <M as input::Mode<W>>::Storage,
+        >,
+        C,
+    >,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
 ) where
@@ -179,7 +203,11 @@ pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M, C: 'a>(
 {
     let key = recv.rearm.key();
     let target = Id::new(key.target().dispatch());
-    Reserve::<W>::cancel::<ID, C, M::Storage>(&recv.storage, runtime, target);
+    <<W as wire::Spec>::Receive as Policy<W>>::Reserve::cancel::<ID, C, M::Storage>(
+        &recv.storage,
+        runtime,
+        target,
+    );
     while let Some(front) = recv.storage.prepare_pop() {
         match front.pop() {
             Completion::Data(..) => {}
@@ -206,6 +234,6 @@ pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M, C: 'a>(
     let target = conn.control.engine.ready_handle().target();
     match Registration::try_acquire(target) {
         Ok(entry) => entry.retire(),
-        Err(Absent) => conn.control.engine.recv.exhaustion().cancel(),
+        Err(Absent) => conn.control.engine.recv.arm.cancel(),
     }
 }

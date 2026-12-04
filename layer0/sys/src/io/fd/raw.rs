@@ -4,11 +4,9 @@ use crate::{Errno, kernel};
 
 /// Fallible descriptor decoding preserving the standard ownership contract.
 pub trait Adopt: fd::FromRawFd + Sized {
-    /// Decode a syscall that transfers one descriptor or returns minus one.
-    ///
     /// # Safety
-    /// `raw` is -1 or transfers ownership of one live nonnegative descriptor.
-    /// On failure, `S` reads this call's positive, unchanged errno.
+    /// `raw` is -1 or transfers one live descriptor; failure leaves this thread's
+    /// positive errno unchanged for `S` to read.
     unsafe fn try_adopt<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
         raw: fd::RawFd,
     ) -> Result<Self, E> {
@@ -32,11 +30,9 @@ impl Pair {
         Self(raw)
     }
 
-    /// Adopts both fresh descriptors one successful native pair call wrote.
-    ///
     /// # Safety
-    /// `raw` is that call's unchanged return and this is its exact destination.
-    /// On failure, `S` reads this call's positive, unchanged errno.
+    /// `raw` is the native pair call's unchanged return and this is its destination.
+    /// Success owns both fresh descriptors; failure leaves positive errno unchanged for `S`.
     pub unsafe fn try_adopt<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
         self,
         raw: libc::c_int,

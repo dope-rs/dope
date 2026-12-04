@@ -1,6 +1,9 @@
 use std::{cell::RefCell, sync::Arc};
 
+use crate::conn::life::initial;
+use crate::{conn, stream};
 use o3::base::marker::ThreadBound;
+use o3::depot::capacity;
 use rustls::{
     ServerConfig,
     server::{NoServerSessionStorage, ServerSessionMemoryCache},
@@ -74,7 +77,7 @@ impl Ids {
 pub struct Authority<const DOMAIN: u8 = 0> {
     options: options::Options,
     config: RefCell<Arc<ServerConfig>>,
-    capacity: early::ReplayCap,
+    capacity: capacity::Limit<{ early::CAPACITY }>,
     _bound: ThreadBound,
 }
 
@@ -86,7 +89,7 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
     pub fn with_early(
         config: ServerConfig,
         opts: options::Options,
-        capacity: early::ReplayCap,
+        capacity: capacity::Limit<{ early::CAPACITY }>,
     ) -> Result<Self, errors::Connect> {
         Self::from_parts(config, opts, Some(capacity))
     }
@@ -117,7 +120,7 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
     pub(crate) fn from_parts(
         mut config: ServerConfig,
         opts: options::Options,
-        cap: Option<early::ReplayCap>,
+        cap: Option<capacity::Limit<{ early::CAPACITY }>>,
     ) -> Result<Self, errors::Connect> {
         let capacity = match cap {
             Some(cap) => {
@@ -127,7 +130,7 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
                 }
                 cap
             }
-            None => early::ReplayCap::fixed::<256>(),
+            None => capacity::Limit::<{ early::CAPACITY }>::fixed::<256>(),
         };
         Ok(Self {
             options: opts,
@@ -140,7 +143,7 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
     /// Bounds native session retention by the admitted replay quota.
     fn prepare(
         mut config: ServerConfig,
-        capacity: early::ReplayCap,
+        capacity: capacity::Limit<{ early::CAPACITY }>,
     ) -> Result<Arc<ServerConfig>, errors::Connect> {
         if !matches!(config.max_early_data_size, 0 | u32::MAX) || config.ticketer.enabled() {
             return Err(errors::Connect::InvalidConfig);
@@ -155,11 +158,10 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
 }
 
 impl<const DOMAIN: u8> Authority<DOMAIN> {
-    pub fn accept<'d, B: crate::stream::Recv>(
+    pub fn accept<'d, B: stream::Recv>(
         &self,
         ids: Ids,
-    ) -> Result<crate::conn::Machine<'d, DOMAIN, B, 0>, errors::Connect> {
-        super::initial::Acceptor::new(ids, &self.options)
-            .try_owned::<DOMAIN, B, 0>(self.config(), None)
+    ) -> Result<conn::Machine<'d, DOMAIN, B, 0>, errors::Connect> {
+        initial::Acceptor::new(ids, &self.options).try_owned::<DOMAIN, B, 0>(self.config(), None)
     }
 }

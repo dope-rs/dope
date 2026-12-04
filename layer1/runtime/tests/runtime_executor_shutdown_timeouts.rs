@@ -1,4 +1,3 @@
-use dope_core::driver::route::KeyTag;
 use dope_core::executor::{Build as _, session::Session};
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 pub mod common;
@@ -9,7 +8,7 @@ use dope_core::executor::{drive, session::Error};
 
 use crate::common::{
     runtime::executor::shutdown::timeouts::*,
-    scenario::{app::Empty, dispatch, rt::Configured},
+    scenario::{app::Empty, rt::Configured},
 };
 
 #[test]
@@ -30,12 +29,11 @@ fn timeout_reuses_session() {
             {
                 let error = Session::run_for(
                     sess,
-                    dispatch::Builder::new(Stall {
+                    Stall {
                         done: Rc::clone(&done),
                         gone: Rc::clone(&gone),
                         out: Rc::clone(&out),
-                    })
-                    .probe::<KeyTag<0>>(),
+                    },
                     time::Duration::ZERO,
                     |_| {
                         assert!(clock.now() >= start);

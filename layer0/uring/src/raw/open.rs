@@ -1,8 +1,11 @@
 use std::os::fd;
 
-use dope_sys::io::{
-    file,
-    reactor::complete::{Decode, Outcome as _},
+use dope_sys::{
+    Errno,
+    io::{
+        file,
+        reactor::complete::{Decode, Outcome as _},
+    },
 };
 
 use crate::{
@@ -16,7 +19,7 @@ unsafe impl file::raw::Completion for Backend {
     type Outcome = Outcome;
     type Invalid = Invalid;
 
-    unsafe fn open(raw: Self::Outcome) -> Result<file::Opened, Self::Invalid> {
+    unsafe fn open(raw: Self::Outcome) -> Result<Result<fd::OwnedFd, Errno>, Self::Invalid> {
         match raw.decode() {
             Decode::Value(value) => {
                 // SAFETY: the caller owns this successful open completion exactly once.

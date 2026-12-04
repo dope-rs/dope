@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::{convert, mem::MaybeUninit, pin::Pin, rc::Rc};
 
 use dope_core::driver::{self, Seed, route};
@@ -6,11 +7,8 @@ use dope_manifold::{
     network::{
         conn::egress::{self, exec::Fallible},
         listener::{
-            conn::{
-                self,
-                write::{body, error},
-            },
-            handler::{self, failures},
+            conn::{self, write::error},
+            handler::{self, events, failures},
         },
         wire::Identity,
     },
@@ -75,8 +73,8 @@ pub enum Event {
     Retired(usize, u32, u32),
     Storage(storage::AllocError),
     Output(error::Admission),
-    Measured(Charge, Result<(), body::Failure>),
-    Published(Result<(), body::Failure>),
+    Measured(Charge, Result<(), egress::Failure>),
+    Published(Result<(), egress::Failure>),
     Stored(usize, u32, egress::Pending),
     Header(consume::Error),
     Resident(Option<ResidentSize>),
@@ -97,6 +95,8 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = Release<&'body [u8]>;
     type EgressTag = ();
     type EgressMode = Fallible;
@@ -120,26 +120,12 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID
         this.returned.hit();
     }
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(())
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
-        self.get_mut().closed.hit();
-    }
-
-    fn retired(self: Pin<&mut Self>, _: &mut (), conn: conn::Retired<'_, 'd, ID>) {
-        let this = self.get_mut();
-        this.events.record(Event::Retired(
-            conn.id().index().into_usize(),
-            this.released.hits(),
-            this.returned.hits(),
-        ));
-        this.retired.hit();
     }
 
     fn receive<'call, R: TryRetain>(
@@ -187,6 +173,25 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID
             Outcome::Failed(Failure::Contract)
         } else {
             Outcome::Continue
+        }
+    }
+}
+
+impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for App<'body> {
+    fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
+        match end {
+            events::End::Closing(_) => {
+                self.get_mut().closed.hit();
+            }
+            events::End::Retired(conn) => {
+                let this = self.get_mut();
+                this.events.record(Event::Retired(
+                    conn.id().index().into_usize(),
+                    this.released.hits(),
+                    this.returned.hits(),
+                ));
+                this.retired.hit();
+            }
         }
     }
 }

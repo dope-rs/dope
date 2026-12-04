@@ -1,4 +1,5 @@
 use dope::core::executor::{Build as _, session::Session};
+use rustls::ServerConnection;
 use std::{mem::MaybeUninit, num::NonZero, time::Duration};
 
 use dope::core::driver::{
@@ -22,7 +23,7 @@ use dope_test::{
     harness::{peer, scenario::TIMEOUT},
     reclaim::Reports,
 };
-use dope_tls::tls::{Tls, endpoint::layout::Staged, roles::Server};
+use dope_tls::tls::{Tls, endpoint::layout::Staged};
 use o3::buffer::{self, hold, resident, storage::Shared, write::consume::Consume};
 
 use crate::common::{
@@ -33,7 +34,7 @@ use crate::common::{
 
 pub mod common;
 
-type Wire = Tls<Server>;
+type Wire = Tls<ServerConnection>;
 const AFTER_RELEASE: &[u8] = b"after-release";
 const INDEPENDENT: &[u8] = b"independent";
 const READY: &[u8] = b"ready";

@@ -1,5 +1,6 @@
+use crate::reactor::register::owned;
 use dope_sys::{
-    io::{Close as _, Retry as _},
+    io::{Close, Retry as _},
     kernel, memory,
     memory::{Failure as _, buffer::provided},
     probe::cleanup,
@@ -50,7 +51,7 @@ struct Closed<T, P> {
 
 struct Provided<T, L: memory::raw::Canary, P> {
     primary: P,
-    current: register::raw::Retained<T>,
+    current: owned::Retained<T>,
     buffers: Producer<L>,
 }
 
@@ -75,7 +76,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
     type Context = buffers::raw::Context<L>;
     type Producer = Producer<L>;
     type Registration = register::Attempt<T>;
-    type Registered = register::raw::Registered<T>;
+    type Registered = owned::Registered<T>;
     type BufferError = kernel::Errno<error::Register<22>>;
 
     fn probe(state: Recover<T, L, P>) -> Self {
@@ -291,7 +292,10 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
         }
     }
 
-    fn buffers(primary: P, closed: Result<(), mappings::Cleanup>) -> Result<P, Self> {
+    fn buffers(
+        primary: P,
+        closed: Result<(), <mappings::Region as Close>::State>,
+    ) -> Result<P, Self> {
         match closed {
             Ok(()) => Ok(primary),
             Err(current) => {

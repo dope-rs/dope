@@ -1,16 +1,13 @@
 use std::{cell::Cell, marker, mem, ptr::NonNull};
 
-use dope_core::{
-    driver::{
-        route::{
-            Identity, KeyTag, indices,
-            table::{self, conn},
-        },
-    },
+use crate::client::conn::open;
+use dope_core::driver::route::{
+    Identity, KeyTag, indices,
+    table::{self, conn},
 };
-use crate::client::open as opening;
+use dope_net::tcp::Tcp;
 use o3::{
-    alloc,
+    alloc::{self, array},
     depot::{arena::slab::key, capacity},
 };
 
@@ -18,7 +15,7 @@ use crate::{
     client::attempt,
     service::{
         self,
-        pool,
+        pool::{self, members::Update},
     },
 };
 
@@ -57,7 +54,7 @@ pub(super) struct Held<'d, ID: Identity, T: dope_net::Transport> {
 pub(super) enum Queue<'d, ID: Identity, T: dope_net::Transport> {
     Open(Option<Chain<'d, ID>>),
     Deferred(Held<'d, ID, T>),
-    Rejected(Option<(attempt::Id<'d, ID>, opening::Exhaustion)>),
+    Rejected(Option<(attempt::Id<'d, ID>, open::Exhaustion)>),
 }
 
 enum Tail<'a, 'd, ID: Identity> {
@@ -70,7 +67,7 @@ pub(super) struct Dials<'d, ID: Identity, T: dope_net::Transport> {
     pub(super) active: u32,
     depleted: Option<attempt::Id<'d, ID>>,
     pub(super) needs_poll: bool,
-    records: alloc::array::raw::Block<Dial<'d, ID>, usize>,
+    records: array::raw::Block<Dial<'d, ID>, usize>,
 }
 
 impl<ID: Identity> Default for Dial<'_, ID> {
@@ -103,11 +100,26 @@ impl<'d, ID: Identity> Dial<'d, ID> {
         self.generation.get() == key.generation()
     }
 
-    fn active(&self) -> Option<pool::MemberKey> {
+    pub(super) fn active(&self) -> Option<pool::Target> {
         let (State::Submitted(target) | State::Connected(target)) = self.state.get() else {
             return None;
         };
-        Some(target.member)
+        Some(target)
+    }
+}
+
+impl<'d, ID: Identity, T: dope_net::Transport> Held<'d, ID, T> {
+    pub(super) fn released(&self, update: Update) -> Queue<'d, ID, T> {
+        let front = self.chain.front.0;
+        if let Update::Exhausted = update {
+            let dial = unsafe { front.as_ref() };
+            let key = attempt::Id::from_epoch(dial.slot, dial.generation.get());
+            return Queue::Rejected(Some((key, open::Exhaustion::Identity)));
+        }
+        Queue::Open(Some(Chain {
+            front: Ready(front),
+            back: self.chain.back,
+        }))
     }
 }
 
@@ -117,16 +129,13 @@ impl<T: dope_net::Transport, ID: Identity> Queue<'_, ID, T> {
     const LAYOUT: () = {
         assert!(
             mem::size_of::<Self>()
-                <= mem::size_of::<Held<'_, ID, T>>()
-                    + mem::align_of::<Held<'_, ID, T>>()
+                <= mem::size_of::<Held<'_, ID, T>>() + mem::align_of::<Held<'_, ID, T>>()
         );
         assert!(mem::align_of::<Self>() == mem::align_of::<Held<'_, ID, T>>());
     };
 }
 
-impl<'a, 'd, ID: Identity> From<&'a mut Option<Chain<'d, ID>>>
-    for Tail<'a, 'd, ID>
-{
+impl<'a, 'd, ID: Identity> From<&'a mut Option<Chain<'d, ID>>> for Tail<'a, 'd, ID> {
     fn from(chain: &'a mut Option<Chain<'d, ID>>) -> Self {
         match chain {
             Some(chain) => Self::Last(chain),
@@ -153,8 +162,8 @@ impl<'d, ID: Identity> Tail<'_, 'd, ID> {
 impl<'d, ID: Identity, T: dope_net::Transport> Dials<'d, ID, T> {
     pub(super) fn try_new(cap: conn::Capacity) -> Result<Self, alloc::Error> {
         let () = Queue::<ID, T>::LAYOUT;
-        let mut records = alloc::array::raw::Block::try_new(cap.entries().get(), ())?
-            .repeat_with(Dial::default);
+        let mut records =
+            array::raw::Block::try_new(cap.entries().get(), ())?.repeat_with(Dial::default);
         for (record, index) in records.iter_mut().zip(table::Capacity::from(cap)) {
             record.slot = index;
         }
@@ -177,20 +186,14 @@ impl<'d, ID: Identity, T: dope_net::Transport> Dials<'d, ID, T> {
     }
 
     pub(super) const fn capacity(&self) -> capacity::Count {
-        // The fixed slice retains the admitted connection capacity, bounded by SLOT_MASK.
         capacity::Count::new(*self.records.extent() as u32)
     }
 
     pub(super) fn active(&self, key: attempt::Id<'d, ID>) -> Option<pool::MemberKey> {
-        unsafe { self.get(key)?.as_ref() }.active()
+        Some(unsafe { self.get(key)?.as_ref() }.active()?.member)
     }
 
-
-
-    pub(super) fn connection(
-        &mut self,
-        key: attempt::Id<'d, ID>,
-    ) -> Option<Connect<'_, 'd, ID>> {
+    pub(super) fn connection(&mut self, key: attempt::Id<'d, ID>) -> Option<Connect<'_, 'd, ID>> {
         let dial = unsafe { self.get(key)?.as_ref() };
         let State::Submitted(target) = dial.state.get() else {
             return None;
@@ -198,10 +201,9 @@ impl<'d, ID: Identity, T: dope_net::Transport> Dials<'d, ID, T> {
         Some(Connect { dial, target })
     }
 
-
-
     /// Member admission has finished; every terminal attempt releases its own dial slot.
     pub(super) fn requeue(&mut self, dial: &Dial<'d, ID>, present: bool) {
+        self.active -= 1;
         let ready = match &mut self.ready {
             Queue::Open(chain) => Tail::from(chain),
             Queue::Deferred(held) => Tail::Last(&mut held.chain),
@@ -220,15 +222,11 @@ impl<'d, ID: Identity, T: dope_net::Transport> Dials<'d, ID, T> {
     /// Closing the dial does not depend on the continued existence of its member.
     pub(super) fn close(&mut self, key: attempt::Id<'d, ID>) -> Option<pool::Target> {
         let dial = unsafe { self.get(key)?.as_ref() };
-        let (State::Submitted(target) | State::Connected(target)) = dial.state.get() else {
-            return None;
-        };
+        let target = dial.active()?;
         dial.state.set(State::Closed);
         self.active -= 1;
         Some(target)
     }
-
-
 
     pub(super) fn refresh(&mut self, present: bool) {
         self.needs_poll = match self.ready {
@@ -240,34 +238,31 @@ impl<'d, ID: Identity, T: dope_net::Transport> Dials<'d, ID, T> {
             && let Some(key) = self.depleted
             && matches!(self.ready, Queue::Open(None))
         {
-            self.ready = Queue::Rejected(Some((key, opening::Exhaustion::Identity)));
+            self.ready = Queue::Rejected(Some((key, open::Exhaustion::Identity)));
             self.needs_poll = true;
         }
     }
 
-    pub(super) fn resume_active(&mut self) {
+    pub(super) fn resume(&mut self) {
         self.needs_poll = matches!(self.ready, Queue::Open(Some(_)) | Queue::Deferred(_));
     }
 
     /// Retain the first permanent opening failure until every issued connection retires.
 
-
     /// Takes one ready terminal notification without changing ordinary dial readiness.
     pub(super) fn terminal<E>(&mut self) -> service::Opening<'d, E, ID> {
-        let cause = match &mut self.ready {
-            Queue::Rejected(cause) if self.needs_poll => cause,
-            Queue::Rejected(_) | Queue::Open(_) | Queue::Deferred(_) => {
-                return service::Opening::Idle;
+        if let Queue::Rejected(cause) = &mut self.ready {
+            self.needs_poll = false;
+            if self.active == 0
+                && let Some((attempt, error)) = cause.take()
+            {
+                return service::Opening::Failed {
+                    attempt,
+                    error: error.into(),
+                };
             }
-        };
-        self.needs_poll = false;
-        match cause.take() {
-            Some((attempt, error)) => service::Opening::Failed {
-                attempt,
-                error: error.into(),
-            },
-            None => service::Opening::Idle,
         }
+        service::Opening::Idle
     }
 
     pub(super) fn is_deferred(&self) -> bool {
@@ -276,11 +271,12 @@ impl<'d, ID: Identity, T: dope_net::Transport> Dials<'d, ID, T> {
 }
 
 /// Retaining `Target` in active states does not enlarge this state machine.
-const _: [(); mem::size_of::<State>()] = [(); mem::size_of::<pool::Target>() + mem::size_of::<usize>()];
-const _: [(); mem::size_of::<Dial<'static, KeyTag<0>>>()] = [(); 40];
-const _: [(); mem::size_of::<Ready<'static, KeyTag<0>>>()] = [(); mem::size_of::<usize>()];
-const _: [(); mem::size_of::<Option<Ready<'static, KeyTag<0>>>>()] = [(); mem::size_of::<usize>()];
-const _: [(); mem::size_of::<Chain<'static, KeyTag<0>>>()] = [(); 2 * mem::size_of::<usize>()];
-const _: [(); mem::size_of::<Queue<'static, KeyTag<0>, dope_net::tcp::Tcp>>()] = [(); 96];
-const _: [(); mem::size_of::<Tail<'static, 'static, KeyTag<0>>>()] = [(); 2 * mem::size_of::<usize>()];
-const _: [(); mem::size_of::<Dials<'static, KeyTag<0>, dope_net::tcp::Tcp>>()] = [(); 128];
+const _: [(); mem::size_of::<State>()] =
+    [(); mem::size_of::<pool::Target>() + mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Dial<'_, KeyTag<0>>>()] = [(); 40];
+const _: [(); mem::size_of::<Ready<'_, KeyTag<0>>>()] = [(); mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Option<Ready<'_, KeyTag<0>>>>()] = [(); mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Chain<'_, KeyTag<0>>>()] = [(); 2 * mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Queue<'_, KeyTag<0>, Tcp>>()] = [(); 96];
+const _: [(); mem::size_of::<Tail<'_, '_, KeyTag<0>>>()] = [(); 2 * mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Dials<'_, KeyTag<0>, Tcp>>()] = [(); 128];

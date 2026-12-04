@@ -1,33 +1,35 @@
-use std::{cell::Cell, rc::Rc};
-
-use dope_core::{
-    driver::{
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
+use {
+    dope_core::driver::{
         self,
         route::{Identity, KeyTag},
         schedule::{app::Work, ready},
     },
-};
-use dope_manifold::client::close::Request as _;
-use dope_manifold::{
-    app::receive as received,
-    client::{
-        app::{self, connect::Full, failure::Observed, request, resume},
-        attempt::{self, queue::mailbox},
-        close, conn, open as opening, session,
-    },
-    network::{
-        conn::egress,
-        wire::{
-            self, failure, open,
-            receive::{self, eof, mode::Disabled, reserve},
-            send, terminal,
+    dope_manifold::{
+        app::receive::{self, limits::Retention},
+        client::{
+            app::{self, connect::Full, failure::Observed, request, resume},
+            attempt::{self, queue::mailbox},
+            close::{self, Request as _},
+            conn::{self, open::Exhaustion},
         },
+        network::{
+            conn::egress,
+            wire::{
+                self, failure, open,
+                receive::{Chunk, Policy, eof, mode::Disabled, publish, reserve},
+                send::reclaim,
+                terminal,
+            },
+        },
+        service::bindings::failures::end,
     },
-    service::bindings::failures::end,
+    dope_net::tcp::Tcp,
+    dope_test::harness::{observe::Trace, signals},
+    o3::{base::cell::region, buffer::storage::Shared, mem::slot},
+    std::{cell::Cell, option, rc::Rc},
 };
-use dope_net::tcp::Tcp;
-use dope_test::harness::{observe::Trace, signals};
-use o3::{base::cell::region, buffer::storage::Shared, mem::slot};
 
 pub mod outgoing;
 
@@ -47,24 +49,24 @@ pub struct State {
 
 pub struct Ingress;
 
-impl receive::Policy<Fault> for Ingress {
-    type Batch<'a> = std::option::IntoIter<&'a [u8]>;
+impl Policy<Fault> for Ingress {
+    type Batch<'a> = option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
         = crate::common::Shared<'d>
     where
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Fault, Disabled>
+        = Chunk<'w, 'd, Fault, Disabled>
     where
         'd: 'w;
     type Eof = eof::State;
     type Reserve = reserve::Borrowed;
     type Credit = Disabled;
     type Discard = Disabled;
-    type Publication = receive::publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Fault>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Fault>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Fault>>,
     ) -> Self::Batch<'input>
@@ -74,7 +76,6 @@ impl receive::Policy<Fault> for Ingress {
         'w: 'a + 'input,
     {
         let output = Some(&*bytes).into_iter();
-        let wire = txn.into_wire();
         if wire.failed {
             drop(end);
             return output;
@@ -86,7 +87,7 @@ impl receive::Policy<Fault> for Ingress {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Fault>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Fault>>::Transaction<'a, 'w, 'd, ID>,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Fault>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -96,15 +97,14 @@ impl receive::Policy<Fault> for Ingress {
         'w: 'a,
     {
         let output = Some(bytes.into());
-        let wire = txn.into_wire();
         if wire.failed {
             drop(end);
-            return output.map(receive::Chunk::from_raw);
+            return output.map(Chunk::from_raw);
         }
         wire.failed = true;
         let failure = terminal::Terminal::Failed(terminal::Error::from_cause(Cause::Receive));
         end.terminal(failure);
-        output.map(receive::Chunk::from_raw)
+        output.map(Chunk::from_raw)
     }
 }
 
@@ -146,7 +146,7 @@ impl wire::Spec for Fault {
 
     type Bootstrap = Self;
     type Receive = Ingress;
-    type Reclaim = send::reclaim::OnComplete;
+    type Reclaim = reclaim::OnComplete;
 }
 
 pub struct Failure {
@@ -165,37 +165,13 @@ pub enum Event {
     Cancelled,
     Flush,
     ConnectFault(attempt::ConnectFault),
-    Exhausted(opening::Exhaustion),
+    Exhausted(Exhaustion),
     Receive(dope_core::Errno),
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Failure {
-    type ConnState = ();
-    type Continuation = resume::Complete;
-    type Receipt = ();
-    type Connect = Full;
-    type Failure = Observed;
-    type Send = Shared;
-    type Requests = request::Disabled;
-
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        sink: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &W::Connection<'w, KeyTag<0>>,
-    ) {
-        if !sink.is_empty() {
-            self.events.record(Event::Flush);
-        }
-    }
-
+impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Failure {
     fn sent(
-        &mut self,
+        self,
         _: conn::Id<'d, KeyTag<0>>,
         _: egress::Pending,
         _: &mut region::Token<region::Identity<'d, 1>>,
@@ -204,12 +180,37 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Failure {
     }
 
     fn cancel(
-        &mut self,
-        payload: slot::Occupied<'_, Self::Send>,
+        self,
+        payload: slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
         self.events.record(Event::Cancelled);
+    }
+}
+
+impl<'d> app::Prepare<'d, (), Shared> for &mut Failure {
+    fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
+        if !out.queue.is_empty() {
+            self.events.record(Event::Flush);
+        }
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Failure {
+    type ConnState = ();
+    type Continuation = resume::Complete;
+    type Connect = Full;
+    type Failure = Observed;
+    type Send = Shared;
+    type Requests = request::Disabled;
+
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
+        Some(self)
+    }
+
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self)
     }
 
     fn io_fail(
@@ -219,22 +220,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Failure {
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         self.events.record(Event::Receive(error));
-    }
-
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
     }
 
     fn clear_recv(
@@ -254,7 +243,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Failure {
     fn disconnect(
         &mut self,
         _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         reason: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -265,15 +254,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Failure {
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Owned<'w, 'd, W> for Failure {
-    const RETENTION: received::limits::Retention = received::limits::Retention::NONE;
+    const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        chunk: receive::Chunk<'w, 'd, W>,
-        _: (),
+        chunk: Chunk<'w, 'd, W>,
         _: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), received::Failure> {
+    ) -> Result<(), receive::Failure> {
         drop(chunk);
         Ok(())
     }
@@ -302,14 +290,14 @@ impl<'source, 'w, 'd: 'w, W: wire::Spec + 'd>
 {
     fn connect(
         &mut self,
-        activation: conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, (), ()>>,
+        active: conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, (), ()>>,
         _: &mut (),
         close: &conn::Closing,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
-        let (completion, _, _, _) = activation.into_parts();
-        match completion.try_settle(()) {
+        let (done, _, _, _) = active.into_parts();
+        match done.try_settle(()) {
             Ok(((), Some(waiter))) => waiter.wake(),
             Ok(((), None)) | Err((_, ())) => {}
         }
@@ -330,16 +318,11 @@ impl<'source, 'w, 'd: 'w, W: wire::Spec + 'd>
 {
     fn failed(
         &mut self,
-        completion: attempt::Completion<
-            '_,
-            'd,
-            KeyTag<0>,
-            &'source mailbox::Domain<'d, Tcp, (), ()>,
-        >,
+        done: attempt::Completion<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, (), ()>>,
         error: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        match completion.try_settle(()) {
+        match done.try_settle(()) {
             Ok(((), Some(waiter))) => waiter.wake(),
             Ok(((), None)) | Err((_, ())) => {}
         }
@@ -352,16 +335,11 @@ impl<'source, 'w, 'd: 'w, W: wire::Spec + 'd>
 {
     fn exhaust(
         &mut self,
-        completion: attempt::Completion<
-            '_,
-            'd,
-            KeyTag<0>,
-            &'source mailbox::Domain<'d, Tcp, (), ()>,
-        >,
-        error: opening::Exhaustion,
+        done: attempt::Completion<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, (), ()>>,
+        error: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        match completion.try_settle(()) {
+        match done.try_settle(()) {
             Ok(((), Some(waiter))) => waiter.wake(),
             Ok(((), None)) | Err((_, ())) => {}
         }

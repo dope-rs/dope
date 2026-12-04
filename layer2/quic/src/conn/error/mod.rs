@@ -1,10 +1,10 @@
+use crate::security::crypto::error;
 pub(in crate::conn) mod timing;
 
 use crate::conn::{self, Timing, wire};
 use crate::proto::param;
-use crate::security::crypto;
 use crate::wire::{frame, packet, varint};
-use frame::decode::error;
+use frame::decode::error::Fault;
 use packet::{decode, long::retry, short};
 use wire::path;
 
@@ -22,13 +22,13 @@ const CRYPTO_BUFFER_EXCEEDED_ERROR: varint::VarInt = varint::VarInt::from_u8(0x0
 pub enum Error {
     Internal,
     Timing(Timing),
-    Crypto(crypto::Error),
+    Crypto(error::Error),
     Short(short::Reject),
     Long(decode::Error),
     Retry(retry::Fault),
     Path(path::Error),
     HeaderDecode,
-    Frame(error::Fault),
+    Frame(Fault),
     FrameBody(frame::Projection),
     FrameLimit { actual: usize, maximum: usize },
     Handshake(wire::Handshake),
@@ -76,27 +76,27 @@ impl Error {
             Self::CryptoBufferExceeded => Some(CRYPTO_BUFFER_EXCEEDED_ERROR),
             Self::KeyUpdate => Some(conn::KEY_UPDATE_ERROR),
             Self::AeadLimitReached => Some(conn::AEAD_LIMIT_REACHED),
-            Self::Crypto(crypto::Error::Limit) => Some(conn::AEAD_LIMIT_REACHED),
+            Self::Crypto(error::Error::Limit) => Some(conn::AEAD_LIMIT_REACHED),
             Self::Crypto(
-                crypto::Error::InitialSuite
-                | crypto::Error::KeyDimensions { .. }
-                | crypto::Error::TagDimensions { .. }
-                | crypto::Error::BodyDimensions { .. }
-                | crypto::Error::HeaderEncrypt(_)
-                | crypto::Error::HeaderDecrypt(_),
+                error::Error::InitialSuite
+                | error::Error::KeyDimensions { .. }
+                | error::Error::TagDimensions { .. }
+                | error::Error::BodyDimensions { .. }
+                | error::Error::HeaderEncrypt(_)
+                | error::Error::HeaderDecrypt(_),
             ) => Some(conn::INTERNAL_ERROR),
-            Self::Crypto(crypto::Error::ReservedBits { .. }) => Some(PROTOCOL_VIOLATION_ERROR),
+            Self::Crypto(error::Error::ReservedBits { .. }) => Some(PROTOCOL_VIOLATION_ERROR),
             Self::Handshake(error) => Some(match error.alert {
                 Some(alert) => varint::VarInt::from_u16(0x100 + u16::from(u8::from(alert))),
                 None => conn::INTERNAL_ERROR,
             }),
             Self::Tls(_) => Some(conn::INTERNAL_ERROR),
             Self::Crypto(
-                crypto::Error::Sample { .. }
-                | crypto::Error::Number { .. }
-                | crypto::Error::Allocation { .. }
-                | crypto::Error::Encrypt(_)
-                | crypto::Error::Decrypt(_),
+                error::Error::Sample { .. }
+                | error::Error::Number { .. }
+                | error::Error::Allocation { .. }
+                | error::Error::Encrypt(_)
+                | error::Error::Decrypt(_),
             )
             | Self::Short(_)
             | Self::Long(_)
@@ -118,8 +118,8 @@ impl From<param::Error> for Error {
     }
 }
 
-impl From<crypto::Error> for Error {
-    fn from(error: crypto::Error) -> Self {
+impl From<error::Error> for Error {
+    fn from(error: error::Error) -> Self {
         Self::Crypto(error)
     }
 }

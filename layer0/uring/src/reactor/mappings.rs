@@ -7,13 +7,13 @@ use crate::Backend;
 
 /// Thread-affine virtual storage whose writable pages were populated by the kernel.
 #[derive(Debug)]
-pub struct Mapping<T> {
+pub struct Buffer<T> {
     ptr: ptr::NonNull<T>,
     bytes: num::NonZero<usize>,
     thread: ThreadBound,
 }
 
-pub(crate) type Cleanup = Rejected<Region, Error>;
+type Cleanup = Rejected<Region, Error>;
 
 #[derive(Debug)]
 pub struct Region {
@@ -37,7 +37,7 @@ impl Open {
     }
 }
 
-impl<T> Mapping<T> {
+impl<T> Buffer<T> {
     pub(crate) fn allocate(len: usize) -> Result<Self, Open> {
         use kernel::raw::Status;
 
@@ -48,31 +48,34 @@ impl<T> Mapping<T> {
             })
         };
         let layout = Layout::array::<T>(len).map_err(|_| invalid())?;
-        let byte_len = num::NonZero::new(layout.size()).ok_or_else(invalid)?;
+        let bytes = num::NonZero::new(layout.size()).ok_or_else(invalid)?;
         let element = layout.align();
-        let supported = 4096;
-        if element > supported {
-            return Err(Open::Failure(Error::Alignment { element, supported }));
+        let page = 4096;
+        if element > page {
+            return Err(Open::Failure(Error::Alignment {
+                element,
+                supported: page,
+            }));
         }
-        let raw = Backend::try_map::<{ libc::MAP_NORESERVE }>(byte_len).map_err(|cause| {
+        let raw = Backend::try_map::<{ libc::MAP_NORESERVE }>(bytes).map_err(|cause| {
             Open::Failure(Error::Map {
-                bytes: byte_len,
+                bytes: bytes,
                 cause,
             })
         })?;
         let Some(ptr) = ptr::NonNull::new(raw.cast()) else {
             return Err(Open::close(
-                Error::Null { bytes: byte_len },
+                Error::Null { bytes: bytes },
                 Region {
                     ptr: raw,
-                    bytes: byte_len,
+                    bytes: bytes,
                     thread: ThreadBound::NEW,
                 },
             ));
         };
         let mapping = Self {
             ptr,
-            bytes: byte_len,
+            bytes: bytes,
             thread: ThreadBound::NEW,
         };
         // SAFETY: this constructor exclusively owns the complete writable mapping.
@@ -134,7 +137,7 @@ impl Close for Region {
     }
 }
 
-impl<T> Close for Mapping<T> {
+impl<T> Close for Buffer<T> {
     type State = Cleanup;
 
     fn try_close(self) -> Result<(), Self::State> {
@@ -143,6 +146,6 @@ impl<T> Close for Mapping<T> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Mapping<u8>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Buffer<u8>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Cleanup>() >= mem::size_of::<Region>());
 };

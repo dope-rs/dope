@@ -28,11 +28,10 @@ pub(in crate::storage::queries) struct Table<'s> {
     streams: u32,
     cursor: u64,
     epoch: Epoch,
-    cookies: cookies::Cookies,
+    pub(in crate::storage::queries) cookies: cookies::Cookies,
 }
 
 impl<'s> Table<'s> {
-    #[inline]
     pub(in crate::storage::queries) fn try_new(
         pool: &'s set::State<Id, u16, 2, set::Disjoint>,
     ) -> Result<Self, alloc::Error> {
@@ -108,10 +107,7 @@ impl<'s> Table<'s> {
 
     pub(in crate::storage::queries) fn release(&mut self, lease: tx::Lease<'s>) {
         match lease {
-            tx::Lease::Tcp {
-                id,
-                capacity: tx::Tcp,
-            } => self.clear_tcp(id),
+            tx::Lease::Tcp(id) => self.release_tcp(id),
             tx::Lease::Udp { removed, epoch, .. } => {
                 self.owners[usize::from(removed.index().raw())] = None;
                 let free = if epoch == self.epoch {
@@ -122,10 +118,6 @@ impl<'s> Table<'s> {
                 removed.insert(free);
             }
         }
-    }
-
-    pub(in crate::storage::queries) fn cancel(&mut self, cancel: tx::Cancel) {
-        self.clear_tcp(cancel.id());
     }
 
     pub(in crate::storage::queries) fn udp_owner(&self, id: Id) -> Option<index::Branch> {
@@ -140,17 +132,8 @@ impl<'s> Table<'s> {
         self.streams != 0
     }
 
-    pub(in crate::storage::queries) fn cache(
-        &mut self,
-        cookie: tx::Cookie,
-        server: index::Server,
-        value: Server,
-    ) -> bool {
-        self.cookies.cache(cookie, server, value)
-    }
-
-    fn clear_tcp(&mut self, id: Id) {
-        if self.owners[Id::CAPACITY + usize::from(id.wire())]
+    pub(in crate::storage::queries) fn release_tcp(&mut self, id: tx::Occupied) {
+        if self.owners[Id::CAPACITY + usize::from(id.id().wire())]
             .take()
             .is_some()
         {

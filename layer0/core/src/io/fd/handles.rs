@@ -3,7 +3,10 @@ use std::{
     ops, ptr,
 };
 
-use dope_sys::{engine::admit::Guard, io::reactor::event::kind::Socket};
+use dope_sys::{
+    engine::admit::{self, Guard},
+    io::reactor::event::kind::Socket,
+};
 
 use o3::buffer::{bytes::bounded::Value, storage::provided};
 
@@ -15,8 +18,8 @@ use crate::{
     Backend, driver,
     driver::{
         life::native::host::Host,
-        result,
-        retained::flight::{self, cancel},
+        result::{self, poll},
+        retained::flight,
         route,
         route::table,
         schedule::ready,
@@ -118,6 +121,12 @@ pub struct SocketSlot<'d> {
 impl<'d> Datagram<'d> {
     pub(crate) fn new(fd: Descriptor<'d>, _: receive::Capacity<'d>) -> Self {
         Self(fd)
+    }
+}
+
+impl From<&Datagram<'_>> for PhysicalSlot {
+    fn from(fd: &Datagram<'_>) -> Self {
+        fd.0.slot()
     }
 }
 
@@ -309,7 +318,13 @@ pub struct Creation<'d> {
 }
 
 impl<'d> Creation<'d> {
-    pub fn try_cancel(&mut self, driver: &mut driver::Local<'d>) -> Result<(), cancel::Error> {
+    pub fn try_cancel(
+        &mut self,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<
+        (),
+        admit::Error<<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>>,
+    > {
         self.flight.try_cancel(driver).map(|_| ())
     }
 

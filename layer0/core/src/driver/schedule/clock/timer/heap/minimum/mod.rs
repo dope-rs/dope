@@ -3,7 +3,7 @@ use std::{marker, mem};
 use fired::Fired;
 use o3::base::marker::ThreadBound;
 
-use crate::driver::schedule::clock::timer::heap::{core::Core, order};
+use crate::driver::schedule::clock::timer::heap::core::{Core, Root};
 
 pub(in crate::driver::schedule::clock::timer::heap) mod fired;
 
@@ -12,14 +12,14 @@ pub struct Minimum<'a, 'id, P: Ord, R, Tag = ()> {
     core: &'a mut Core<P, R>,
     brand: marker::PhantomData<fn(&'id Tag) -> &'id Tag>,
     thread: marker::PhantomData<ThreadBound>,
-    root: order::Root,
+    root: Root,
 }
 
 impl<'a, 'id, P: Ord, R, Tag> Minimum<'a, 'id, P, R, Tag> {
     pub(super) fn new(
         core: &'a mut Core<P, R>,
         brand: marker::PhantomData<fn(&'id Tag) -> &'id Tag>,
-        root: order::Root,
+        root: Root,
     ) -> Self {
         Self {
             core,
@@ -30,7 +30,7 @@ impl<'a, 'id, P: Ord, R, Tag> Minimum<'a, 'id, P, R, Tag> {
     }
 
     pub fn priority(&self) -> &P {
-        self.core.min_priority(self.root)
+        self.core.priority_at(self.root.position())
     }
 
     /// Removes the proven minimum and marks its resident as fired.

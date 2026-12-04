@@ -73,7 +73,8 @@ fn failed_start_drops_input() {
     builder.scope(|mut workers| {
         let (parent, _) = workers
             .start(NonZero::<usize>::MIN)
-            .expect_err("invalid stack");
+            .err()
+            .expect("invalid stack");
         assert_eq!(*parent, 13);
     });
     assert_eq!(drops, 1);
@@ -101,8 +102,8 @@ fn early_return_joins() {
 }
 
 #[test]
-fn drops_uncollected_outputs() {
-    for take_first in [false, true] {
+fn drops_uncollected() {
+    for take in [false, true] {
         let mut first = 0;
         let mut second = 0;
         let mut builder = Builder::try_new(2).expect("worker storage");
@@ -112,13 +113,13 @@ fn drops_uncollected_outputs() {
             .expect("second task");
         let output = builder.scope(|mut workers| {
             workers.start(STACK).expect("start workers");
-            if take_first {
+            if take {
                 Some(workers.finish().next().expect("first output"))
             } else {
                 None
             }
         });
         drop(output);
-        assert_eq!((first, second), (1, 1), "yield first: {take_first}");
+        assert_eq!((first, second), (1, 1), "yield first: {take}");
     }
 }

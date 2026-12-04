@@ -4,7 +4,10 @@ use o3::depot::index::Domain;
 
 use crate::{
     query::family,
-    storage::{self, queries::index},
+    storage::{
+        self,
+        queries::{Index, index},
+    },
     wire::tx,
 };
 
@@ -58,7 +61,7 @@ impl Layout {
 }
 
 const _: () = {
-    let lane = index::Lane::new(32_766);
+    let lane = Index::new(32_766);
     assert!(index::Branch::new(lane, family::Version::Four).raw() == 65_532);
     assert!(index::Branch::new(lane, family::Version::Six).raw() == 65_533);
     assert!(index::Branch::new(lane, family::Version::Six).raw() != u16::MAX);

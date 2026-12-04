@@ -1,10 +1,12 @@
+use std::convert::Infallible;
+
 use crate::Errno;
 
 use crate::executor::{InstallError, drive, session};
 
 /// Application output and the failure observed while releasing its session.
 #[derive(Debug)]
-pub enum Error<T, E = std::convert::Infallible> {
+pub enum Error<T, E = Infallible> {
     Drive(drive::Error),
     Quiesce {
         output: T,

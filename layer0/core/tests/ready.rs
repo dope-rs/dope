@@ -1,3 +1,4 @@
+use dope_core::executor::Build as _;
 pub mod common;
 
 #[global_allocator]
@@ -9,25 +10,20 @@ use std::{cell::Cell, time::Duration};
 use dope_core::driver::{
     route::{KeyTag, indices::SlotIndex},
     settings,
-    settings::demands::Schedule,
+    settings::Schedule,
 };
-use dope_test::{
-    alloc::Tracker,
-    reclaim::Events,
-    scope::{Driver, Run},
-};
+use dope_test::{alloc::Tracker, reclaim::Events};
 use settings::demands::slots;
 
 use crate::common::{
-    rt::{Runtime, finish},
+    rt::profile,
     wake::{Action, Ready, Seen},
 };
 use dope_core::executor::session;
 
 #[test]
 fn drains_empty() {
-    let config = Runtime::quic::<2, 8>()
-        .config()
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_domains(settings::Domain::ONE)
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
@@ -35,22 +31,31 @@ fn drains_empty() {
         config.schedule().timers(),
     )));
 
-    Runtime { config }.run(|scope| {
-        let (_, context, mut control) = scope.split();
-        let site = context.driver_ref();
-        let key = site
-            .targets::<KeyTag<0>>()
-            .bind(SlotIndex::ZERO, Epoch::INITIAL)
-            .dispatch();
-        assert!(matches!(site.ready().make_slot(key), Err(error) if error.available() == 0));
-        let ((), usage) = Tracker::usage(|| {
-            for _ in 0..4 {
-                let _turn = control.begin();
-                assert!(!site.ready().has_ready());
-            }
-        });
-        assert_eq!(usage, (0, 0));
-    });
+    let mut reports = Events(Vec::new());
+    ().run(
+        config,
+        (),
+        (),
+        &mut reports,
+        |_, _, core| {
+            let (_, context, control) = core.split();
+            let site = context.driver_ref();
+            let key = site
+                .targets::<KeyTag<0>>()
+                .bind(SlotIndex::ZERO, Epoch::INITIAL)
+                .dispatch();
+            assert!(matches!(site.ready().make_slot(key), Err(error) if error.available() == 0));
+            let ((), usage) = Tracker::usage(|| {
+                for _ in 0..4 {
+                    let _turn = control.begin();
+                    assert!(!site.ready().has_ready());
+                }
+            });
+            assert_eq!(usage, (0, 0));
+        },
+        |native| native.expect("native retirement"),
+    );
+    reports.assert_empty();
 }
 
 #[test]
@@ -68,8 +73,7 @@ fn preserves_sparse_rounds() {
         (settings::FileSlots::fixed::<0, 33_024>(), 40_964),
     ] {
         let capacity = slots::Slots::try_from(count + 1).expect("ready and root capacity");
-        let config = Runtime::quic::<2, 8>()
-            .config()
+        let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_domains(settings::Domain::ONE)
             .with_files(files);
         let config = config.set_schedule(
@@ -77,10 +81,13 @@ fn preserves_sparse_rounds() {
                 .resolve(Schedule::new(capacity, config.schedule().timers())),
         );
         let mut reports = Events(Vec::new());
-        Driver::new(config).run(
+        ().run(
+            config,
             (),
-            Run::new(|_, mut session| {
-                let site = session.driver().driver_ref();
+            (),
+            &mut reports,
+            |_, _, core| {
+                let site = core.driver().driver_ref();
                 let slots = (0..count)
                     .map(|index| {
                         let target = site
@@ -102,38 +109,37 @@ fn preserves_sparse_rounds() {
                 let expected = indices.len() + 1;
                 let mut seen = Vec::with_capacity(expected);
                 let count = Cell::new(0);
-                let mut place = session::Completion::new();
-                session
-                    .with_app(
-                        &mut place,
-                        Ready {
-                            slots,
-                            action: Action::Repeat,
-                            seen: &mut seen,
-                            count: &count,
-                        },
-                        |mut app| {
-                            for &index in &indices {
-                                let owner = app.inspect();
-                                let slot = owner.slots[index].as_ref().expect("installed slot");
-                                slot.activate();
-                                slot.activate();
-                            }
-                            let (_, usage) = Tracker::usage(|| {
-                                app.drive_on(
-                                    Duration::from_secs(5),
-                                    Seen {
-                                        count: &count,
-                                        expected,
-                                        first: None,
-                                    },
-                                )
-                                .expect("sparse ready traversal")
-                            });
-                            assert_eq!(usage, (0, 0));
-                        },
-                    )
-                    .expect("ready owner retirement");
+
+                session::Session::run(
+                    core,
+                    Ready {
+                        slots,
+                        action: Action::Repeat,
+                        seen: &mut seen,
+                        count: &count,
+                    },
+                    |app| {
+                        for &index in &indices {
+                            let owner = app.inspect();
+                            let slot = owner.slots[index].as_ref().expect("installed slot");
+                            slot.activate();
+                            slot.activate();
+                        }
+                        let (_, usage) = Tracker::usage(|| {
+                            app.drive_on(
+                                Duration::from_secs(5),
+                                Seen {
+                                    count: &count,
+                                    expected,
+                                    first: None,
+                                },
+                            )
+                            .expect("sparse ready traversal")
+                        });
+                        assert_eq!(usage, (0, 0));
+                    },
+                )
+                .expect("ready owner retirement");
                 indices.push(0);
                 assert_eq!(
                     seen,
@@ -143,14 +149,9 @@ fn preserves_sparse_rounds() {
                         .collect::<Vec<_>>()
                 );
                 assert!(!site.ready().has_ready());
-            }),
-            &mut reports,
-            finish,
+            },
+            |native| native.expect("native retirement"),
         );
-        let reports = reports.0;
-        assert!(
-            reports.is_empty(),
-            "unexpected reclaimed operations: {reports:?}"
-        );
+        reports.assert_empty();
     }
 }

@@ -1,17 +1,14 @@
-use o3::{
-    depot::arena::linked::{self, fifo::ends},
-    mem::{self, rc},
-};
-
-use crate::reply::{
-    Length, recv,
-    retain::{
-        grant::payload,
-        pool::{Acquire, Key, LeaseEdge},
-    },
-    usage,
-};
-
+use crate::reply::Length;
+use crate::reply::recv;
+use crate::reply::retain::grant::payload;
+use crate::reply::retain::pool::Key;
+use crate::reply::retain::pool::LeaseEdge;
+use crate::reply::usage;
+use crate::reply::usage::Acquire;
+use o3::depot::arena::linked;
+use o3::depot::arena::linked::fifo::ends;
+use o3::mem;
+use o3::mem::rc;
 pub(in crate::reply) struct Owner<const KINDS: usize = 1> {
     pub(in crate::reply) data: ends::Exclusive<linked::raw::Index>,
     pub(in crate::reply) acceptance: [Option<recv::Accepted>; KINDS],
@@ -60,10 +57,7 @@ impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
         let [items, values, bytes] = amount.get();
         let current = self.sum.usage();
         let next = current
-            .try_add(usage::Usage::new(
-                usage::Bytes::new(bytes),
-                usage::Values::new(values),
-            ))
+            .try_add(usage::Usage::new(usage::Bytes::new(bytes), values))
             .map_err(|cause| {
                 lanes.cancel_entry(self.key.state().lane(), key);
                 Acquire::Capacity(cause)
@@ -77,18 +71,13 @@ impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
                 lanes.cancel_entry(self.key.state().lane(), key);
                 return Err(Acquire::Capacity(usage::Capacity::Limit {
                     resource,
-                    current: usage::Current::new(current),
-                    added: usage::Added::new(added),
-                    limit: usage::Limit::new(limit),
+                    current,
+                    added,
+                    limit,
                 }));
             }
-            blocked.get_or_insert_with(|| {
-                usage::Backpressure::new(
-                    resource,
-                    usage::Required::new(added),
-                    usage::Available::new(limit - current),
-                )
-            });
+            blocked
+                .get_or_insert_with(|| usage::Backpressure::new(resource, added, limit - current));
             Ok(())
         };
         if items > limit.data().get() - held {
@@ -105,9 +94,9 @@ impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
         if next.values() > limit.values() {
             exceeded(
                 usage::Resource::Values,
-                current.values().get(),
+                current.values(),
                 values,
-                limit.values().get(),
+                limit.values(),
             )?;
         }
         if let Some(cause) = blocked {
@@ -157,7 +146,6 @@ impl<A: mem::raw::Amount<3, usize>> Removal<'_, '_, '_, A> {
 }
 
 impl<'arena, 'region, A: usage::ValueAmount> Removal<'_, 'arena, 'region, payload::Value<A>> {
-    #[inline]
     pub(in crate::reply) fn try_node(
         self,
     ) -> Result<mem::Lease<LeaseEdge<'arena, 'region, payload::Failure<A>>>, rc::Error> {

@@ -1,9 +1,10 @@
-use crate::conn::stream::resident::slot::store::recv::map::ready::{self, Segments};
+use crate::conn::stream::resident::slot::store::recv::map;
 use crate::errors::detail;
 use dope::net::link;
 use egress::data;
 pub use extent::Extent;
 use link::egress;
+use o3::depot::arena::linked::fifo;
 use o3::mem::Rejected;
 use o3::{
     alloc,
@@ -138,7 +139,7 @@ pub enum Layout {
 /// Its `AsRef<[u8]>` length remains stable while the value is owned.
 pub trait Recv: AsRef<[u8]> + Sized {
     #[doc(hidden)]
-    type Ready: ready::raw::Queue<Self>;
+    type Ready: map::raw::Queue<Self>;
     #[doc(hidden)]
     fn layout(&self) -> Layout;
     fn try_copy(bytes: &[u8]) -> Result<Self, Capacity>;
@@ -310,7 +311,7 @@ impl<const ADAPTIVE: bool> buffer::Residency for RecvBuffer<'_, ADAPTIVE> {
 }
 
 impl<'d, const ADAPTIVE: bool> Recv for RecvBuffer<'d, ADAPTIVE> {
-    type Ready = Segments;
+    type Ready = fifo::Fifo<map::Tag>;
 
     fn layout(&self) -> Layout {
         match self.storage {

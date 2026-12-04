@@ -14,7 +14,7 @@ use crate::{
     Backend,
     driver::{
         self,
-        life::native::{host::Host, request},
+        life::native::{self, host::Host},
         result,
         retained::flight::{
             self, GENERATION_BITS, INDEX_BITS, Target,
@@ -189,7 +189,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         unsafe {
             admit::raw::Retain::<Host<Backend>>::send(
                 native,
-                <Backend as Source<request::Context>>::target(fd.slot()),
+                <Backend as Source<native::Context>>::target(fd.slot()),
                 buffer.into_prefix(),
                 flight::Echo::from(&reserved),
             );
@@ -219,7 +219,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         unsafe {
             admit::raw::Retain::<Host<Backend>>::send_msg(
                 native,
-                <Backend as Source<request::Context>>::target(fd.slot()),
+                <Backend as Source<native::Context>>::target(fd.slot()),
                 message,
                 flight::Echo::from(&reserved),
             );
@@ -245,7 +245,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         unsafe {
             admit::raw::Retain::<Host<Backend>>::accept(
                 native,
-                <Backend as Source<request::Context>>::target(fd.slot()),
+                <Backend as Source<native::Context>>::target(fd.slot()),
                 peer,
                 flight::Echo::from(&reserved),
             );

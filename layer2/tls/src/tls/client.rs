@@ -1,22 +1,34 @@
 use std::sync::Arc;
 
-use o3::base::marker::ThreadBound;
+use o3::{
+    alloc::{self, BoxSliceExt as _, array},
+    base::marker::ThreadBound,
+};
 use rustls::{ClientConfig, pki_types::ServerName};
 
 /// A worker-owned client target. Clones retain its native configuration and session cache.
 #[derive(Clone, Debug)]
 pub struct Plan {
-    pub(crate) config: Arc<ClientConfig>,
-    pub(crate) name: ServerName<'static>,
+    pub config: Arc<ClientConfig>,
+    pub name: ServerName<'static>,
     _bound: ThreadBound,
 }
 
-impl Plan {
-    pub fn new(config: Arc<ClientConfig>, name: ServerName<'static>) -> Self {
+impl<C: Into<Arc<ClientConfig>>, N: Into<ServerName<'static>>> From<(C, N)> for Plan {
+    fn from((config, name): (C, N)) -> Self {
         Self {
-            config,
-            name,
+            config: config.into(),
+            name: name.into(),
             _bound: ThreadBound::NEW,
         }
+    }
+}
+
+impl Plan {
+    pub fn try_alpn(&self) -> Result<Vec<Vec<u8>>, alloc::Exhausted> {
+        array::raw::Block::try_clone(&self.config.alpn_protocols, |protocol| {
+            Ok(Box::<[u8]>::try_copy(protocol)?.into_vec())
+        })
+        .map(array::raw::Block::into_vec)
     }
 }

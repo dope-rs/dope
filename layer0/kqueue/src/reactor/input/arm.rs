@@ -109,14 +109,16 @@ where
         );
     }
 
-    fn message<I: request::Context<Target = <C::Slots as change::raw::Slots>::Physical>>(
+    fn message<I: request::Context>(
         &mut self,
         key: C::Key,
         fd: &I::Datagram<'_>,
         vacant: impl Vacancy<Event = E>,
-    ) {
+    ) where
+        C::Slots: change::raw::Slots<Physical = I::Target>,
+    {
         self.start(
-            I::datagram(fd),
+            <I::Target as From<&I::Datagram<'_>>>::from(fd),
             Kind::Message,
             |file| <Slot<C> as read::raw::Entry<C>>::message(file, key),
             vacant,
@@ -139,7 +141,7 @@ where
         let interest = self
             .files
             .read(owner.get().file())
-            .map_err(P::Failure::backing)
+            .map_err(P::Failure::from)
             .map_err(|cause| admit::Error::Rejected(admit::Cause::Reactor(cause.into())))?;
         let vacant = queue.vacant().ok_or(admit::Error::Full(Full))?;
         if let Some(interest) = interest {
@@ -153,7 +155,7 @@ where
     fn enable(&mut self, file: File<C>, key: C::Key) -> Enabled {
         match self
             .poll
-            .execute(|| self.files.read(file), P::Failure::backing)
+            .execute(|| self.files.read(file), P::Failure::from)
         {
             ControlFlow::Continue(Some(file)) => {
                 file.arm(libc::EV_ENABLE | libc::EV_DISPATCH, key.into());
@@ -193,7 +195,7 @@ where
             || self.files.try_read(fixed),
             |error| match error {
                 Error::Missing(cause) => P::Failure::missing(op, cause),
-                Error::Index(error) => P::Failure::backing(error),
+                Error::Index(error) => error.into(),
             },
         ) {
             ControlFlow::Continue(file) => file,
@@ -234,7 +236,7 @@ where
     fn delete(&mut self, file: File<C>) {
         if let ControlFlow::Continue(Some(file)) = self
             .poll
-            .execute(|| self.files.read(file), P::Failure::backing)
+            .execute(|| self.files.read(file), P::Failure::from)
         {
             file.delete();
         }

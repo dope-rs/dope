@@ -1,7 +1,7 @@
 use std::{net, num};
 
-use dope::core::driver::settings;
-use dope::core::io::datagram::payload;
+use dope::core::driver::settings::{self, errors};
+use dope::core::io::datagram::payload::{self, Wire as _};
 use dope::manifold::{self, network::datagram::plan};
 use dope_sys::io::socket::route::selector::PrefixPlan;
 use o3::base::time::Positive;
@@ -35,7 +35,7 @@ pub enum Error {
         got: usize,
         min: usize,
     },
-    Receive(settings::errors::Config),
+    Receive(errors::Config),
     PacketBytes {
         got: u32,
     },
@@ -82,7 +82,7 @@ impl Config {
         self,
         framing: Option<(PrefixPlan, net::SocketAddr)>,
     ) -> Result<Validation, Error> {
-        let outgoing_bytes = match framing {
+        let bytes = match framing {
             Some((prefix, _)) => self
                 .outgoing_capacity
                 .checked_mul(usize::from(prefix.extent().get()))
@@ -94,12 +94,9 @@ impl Config {
                 })?,
             None => self.outgoing_bytes_capacity,
         };
-        let mut capacity =
-            builder::Plan::try_new(self.max_conns, self.outgoing_capacity, outgoing_bytes)
-                .map_err(Error::Capacity)?;
-        if let Some(lifetime) = self.opening_lifetime {
-            capacity = capacity.opening_lifetime(lifetime);
-        }
+        let mut capacity = builder::Plan::try_new(self.max_conns, self.outgoing_capacity, bytes)
+            .map_err(Error::Capacity)?;
+        capacity.opening_lifetime = self.opening_lifetime;
         if self.outgoing_bytes_capacity < 1200 {
             return Err(Error::OutgoingBytes {
                 got: self.outgoing_bytes_capacity,
@@ -115,10 +112,9 @@ impl Config {
         };
         let bytes = num::NonZero::<u16>::from(packet);
         let bytes = match framing {
-            Some((prefix, address)) => {
-                payload::try_extent(address, bytes.into(), usize::from(prefix.extent().get()))
-                    .map_err(Error::Extent)?
-            }
+            Some((prefix, address)) => address
+                .try_extent(bytes.into(), usize::from(prefix.extent().get()))
+                .map_err(Error::Extent)?,
             None => bytes,
         };
         let receive = settings::Datagram::new(buffers, payload::Len::from(bytes));
@@ -130,7 +126,7 @@ impl Config {
                 capacity,
                 receive,
                 packet,
-                framing: framing.map(|(prefix, address)| (prefix, payload::maximum(address))),
+                framing: framing.map(|(prefix, address)| (prefix, address.maximum())),
                 cid_rotation: self.cid_rotation,
             },
             datagram,

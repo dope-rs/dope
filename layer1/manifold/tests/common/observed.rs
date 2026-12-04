@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use dope_core::dope_sys::io::reactor::event::{Kind, Report};
 use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::storage;
@@ -5,8 +6,7 @@ use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, p
 
 use dope_core::{
     driver::{
-        self, Seed,
-        life::{self, finish},
+        self, Seed, life,
         route::{self, KeyTag, kind},
         schedule,
         settings::{self, claim, errors},
@@ -18,7 +18,7 @@ use dope_manifold::{
     app::receive,
     network::listener::{
         conn,
-        handler::{self, failures},
+        handler::{self, events, failures},
     },
 };
 use dope_test::harness::signals::Gate;
@@ -45,16 +45,14 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     type Conn = bool;
     type Wire = Control;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = ();
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Coupled<true>;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<bool, Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<bool, Infallible> {
         Ok(true)
     }
 
@@ -76,21 +74,6 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
         *state || matches!(pending, egress::Pending::Present)
     }
 
-    fn activate<'e>(
-        self: Pin<&mut Self>,
-        state: &mut bool,
-        conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Control, Self::Egress, (), Fallible>,
-        _: &mut driver::Local<'d>,
-    ) {
-        if !self.0.parked.get() {
-            conn.control().wake_target().wake();
-        } else if *state {
-            *state = false;
-            while conn.work().permit().is_some() {}
-            self.0.exhausted.set(true);
-        }
-    }
-
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut bool,
@@ -107,6 +90,35 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
         self.0.bytes.set(self.0.bytes.get() + chunk.as_ref().len());
         self.0.received.hit();
         receive::Outcome::Continue
+    }
+}
+
+impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for App {
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut bool,
+        conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            KeyTag<0>,
+            Control,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
+        _: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Activate = reason {
+            if !self.0.parked.get() {
+                conn.control().wake_target().wake();
+            } else if *state {
+                *state = false;
+                while conn.work().permit().is_some() {}
+                self.0.exhausted.set(true);
+            }
+        }
     }
 }
 
@@ -139,13 +151,8 @@ where
         M::admit(app.project_ref().listener, needs)
     }
 
-    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
-        M::install(app.project().listener, install);
-    }
-
-    unsafe fn released(app: Pin<&mut Self>) {
-        // SAFETY: all clients of the same pinned listener have ended.
-        unsafe { M::released(app.project().listener) };
+    fn child(app: Pin<&mut Self>) -> Option<Pin<&mut impl executor::raw::App<'d>>> {
+        Some(app.project().listener)
     }
 
     unsafe fn activate<'app, 'driver, 'turn>(
@@ -198,14 +205,6 @@ where
         let this = app.project();
         this.state.hold.set(false);
         M::shutdown(this.listener, turn, driver);
-    }
-
-    fn finish(
-        app: Pin<&mut Self>,
-        install: life::Install<'_, 'd>,
-        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
-    ) {
-        M::finish(app.project().listener, install, finish);
     }
 
     fn progress<const STOP: bool>(

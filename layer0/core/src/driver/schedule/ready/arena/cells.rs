@@ -113,7 +113,7 @@ impl<'a> Resident<'a, state::Task> {
 
 impl<'a> Resident<'a, state::Topology> {
     /// Releases this root using its exact owning key.
-    pub(in crate::driver::schedule::ready::arena) fn unroot(
+    pub(in crate::driver::schedule::ready) fn unroot(
         self,
         key: TopologyKey<'a>,
     ) -> ReservedKey<'a> {

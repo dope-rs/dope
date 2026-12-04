@@ -1,3 +1,5 @@
+use crate::security::crypto::error;
+use layout::{Layout, Prefix};
 use std::{marker, mem, num::NonZero, ops};
 
 use crate::wire::packet::header;
@@ -7,15 +9,39 @@ use o3::buffer::{self, storage::provided};
 
 use crate::security::crypto::{self, op};
 use crate::wire::packet::{cid, decode, kind};
-use crate::{conn, security::qkdf, wire::varint};
+use crate::{
+    conn,
+    security::qkdf::{self, origin},
+};
 
-pub mod early;
-mod fields;
+mod layout;
+pub mod raw;
 pub mod retry;
-pub mod sequence;
-pub mod setup;
 
-pub(crate) use fields::Fields;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Plain<'wire, const ZERO_RTT: bool> {
+    pub version: u32,
+    pub dcid: cid::Ref<'wire>,
+    pub scid: cid::Ref<'wire>,
+    pub length: usize,
+}
+
+impl<'wire, const ZERO_RTT: bool> Plain<'wire, ZERO_RTT> {
+    pub fn decode(input: &'wire [u8]) -> Result<Self, decode::Error> {
+        let kind = if ZERO_RTT {
+            Type::ZeroRtt
+        } else {
+            Type::Handshake
+        };
+        let layout = Prefix::decode(input)?.ensure(kind)?.plain()?.complete()?;
+        Ok(Self {
+            version: super::QUIC_V1,
+            dcid: layout.ids.dcid(),
+            scid: layout.ids.scid(),
+            length: layout.length,
+        })
+    }
+}
 
 pub trait Buffer: buffer::raw::Mutable + Sized {}
 
@@ -49,132 +75,10 @@ impl Type {
     }
 }
 
-struct Prefix<'wire> {
-    first: u8,
-    kind: Type,
-    ids: super::Ids<'wire>,
-}
-
-impl<'wire> Prefix<'wire> {
-    fn decode(input: &'wire [u8]) -> Result<Self, decode::Error> {
-        if input.len() < 5 {
-            return Err(decode::Error::Underflow {
-                actual: input.len(),
-                required: 5,
-            });
-        }
-        let first = input[0];
-        let kind = Type::decode(first)?;
-        let ver = u32::from_be_bytes([input[1], input[2], input[3], input[4]]);
-        if ver != super::QUIC_V1 {
-            return Err(decode::Error::Version { actual: ver });
-        }
-        let ids = super::Ids::decode(input)?;
-        Ok(Self { first, kind, ids })
-    }
-
-    fn ensure(self, want: Type) -> Result<Self, decode::Error> {
-        if self.kind != want {
-            return Err(decode::Error::Type { first: self.first });
-        }
-        Ok(self)
-    }
-}
-
-fn decode_length(input: &[u8], pos: &mut usize) -> Result<varint::VarInt, decode::Error> {
-    let offset = *pos;
-    let Some(tail) = input.get(offset..) else {
-        return Err(decode::Error::Underflow {
-            actual: input.len(),
-            required: offset,
-        });
-    };
-    let (length, used) = match varint::VarInt::decode(tail) {
-        Ok(read) => read,
-        Err(error) => return Err(decode::Error::VarInt { offset, error }),
-    };
-    *pos = offset + used;
-    Ok(length)
-}
-
-#[derive(Clone)]
-pub(super) struct Layout<'wire, T = ()> {
-    ids: super::Ids<'wire>,
-    pub(super) token: T,
-    pub(super) pn_offset: NonZero<usize>,
-    pub(super) length: usize,
-    pub(super) packet_len: NonZero<usize>,
-}
-
 #[derive(Clone, Copy)]
 struct Proof {
     scid: cid::Span,
     pn_offset: NonZero<usize>,
-}
-
-/// Decoding the length consumes at least one byte, proving a nonempty packet extent.
-/// The admitted slice offset plus a 62-bit length fits usize.
-fn measure<'wire, T>(
-    prefix: Prefix<'wire>,
-    mut pos: usize,
-    token: T,
-) -> Result<Layout<'wire, T>, decode::Error> {
-    let size = decode_length(prefix.ids.input, &mut pos)?;
-    let length = size.get() as usize;
-    let total = pos + length;
-    let total = NonZero::<usize>::MIN.saturating_add(total - 1);
-    Ok(Layout {
-        ids: prefix.ids,
-        token,
-        pn_offset: NonZero::<usize>::MIN.saturating_add(pos - 1),
-        length,
-        packet_len: total,
-    })
-}
-
-fn finish<'wire, T>(layout: Layout<'wire, T>) -> Result<Layout<'wire, T>, decode::Error> {
-    consume::Error::check(layout.packet_len.get(), layout.ids.input.len())
-        .map_err(decode::Error::Packet)?;
-    Ok(layout)
-}
-
-fn initial(prefix: Prefix<'_>) -> Result<Layout<'_, ops::Range<usize>>, decode::Error> {
-    finish(initial_head(prefix)?)
-}
-
-#[inline(always)]
-fn initial_head(prefix: Prefix<'_>) -> Result<Layout<'_, ops::Range<usize>>, decode::Error> {
-    let input = prefix.ids.input;
-    let mut pos = prefix.ids.end();
-    let size = decode_length(input, &mut pos)?;
-    let end = pos + size.get() as usize;
-    if end > input.len() {
-        return Err(decode::Error::Underflow {
-            actual: input.len(),
-            required: end,
-        });
-    }
-    measure(prefix, end, pos..end)
-}
-
-pub(super) fn decode_initial(input: &[u8]) -> Result<Layout<'_, ops::Range<usize>>, decode::Error> {
-    let prefix = Prefix::decode(input)?.ensure(Type::Initial)?;
-    initial(prefix)
-}
-
-fn plain(prefix: Prefix<'_>) -> Result<Layout<'_>, decode::Error> {
-    finish(plain_head(prefix)?)
-}
-
-#[inline]
-fn plain_head(prefix: Prefix<'_>) -> Result<Layout<'_>, decode::Error> {
-    let pos = prefix.ids.end();
-    measure(prefix, pos, ())
-}
-
-fn decode_plain(input: &[u8], kind: Type) -> Result<Layout<'_>, decode::Error> {
-    let prefix = Prefix::decode(input)?.ensure(kind)?;
-    plain(prefix)
 }
 
 /// Whether a prefix has the routing shape of a QUIC Initial.
@@ -217,14 +121,14 @@ impl Route {
             let same = prefix.ids.dcid() == dcid;
             match prefix.kind {
                 Type::Initial => {
-                    let read = initial(prefix)?;
+                    let read = prefix.initial()?.complete()?;
                     if same {
                         return Ok(Some(Self::new(read, start)));
                     }
                     start += read.packet_len.get();
                 }
                 Type::ZeroRtt | Type::Handshake => {
-                    start += plain(prefix)?.packet_len.get();
+                    start += prefix.plain()?.complete()?.packet_len.get();
                 }
                 Type::Retry => break,
             }
@@ -250,7 +154,8 @@ impl<P: buffer::raw::Source> Admission<P> {
                     minimum: conn::MIN_INITIAL_LEN,
                 });
             }
-            Route::new(decode_initial(input)?, 0)
+            let prefix = Prefix::decode(input)?.ensure(Type::Initial)?;
+            Route::new(prefix.initial()?.complete()?, 0)
         };
         Ok(Self { packet, route })
     }
@@ -299,8 +204,8 @@ impl<P: buffer::raw::Source> Admission<P> {
 impl<P: buffer::raw::Mutable> Admission<P> {
     pub fn decrypt(
         mut self,
-        key: &crypto::Key<kind::Initial, qkdf::origin::Peer, op::Open>,
-    ) -> Result<(Admission<Datagram<P>>, Option<crypto::Error>), conn::Error> {
+        key: &crypto::Key<kind::Initial, origin::Peer, op::Open>,
+    ) -> Result<(Admission<Datagram<P>>, Option<error::Error>), conn::Error> {
         let dcid = self.route.dcid;
         let mut failure = None;
         loop {
@@ -332,9 +237,9 @@ impl<P: buffer::raw::Mutable> Admission<P> {
                     ));
                 }
                 Err(
-                    error @ (crypto::Error::Decrypt(_)
-                    | crypto::Error::Sample { .. }
-                    | crypto::Error::Number { .. }),
+                    error @ (error::Error::Decrypt(_)
+                    | error::Error::Sample { .. }
+                    | error::Error::Number { .. }),
                 ) => error,
                 Err(error) => return Err(error.into()),
             };
@@ -384,13 +289,11 @@ impl<P> Datagram<P> {
 
     pub fn initial<'a>(
         &'a mut self,
-    ) -> Option<
-        Result<Decrypted<kind::Initial, <&'a mut P as sequence::Sequence>::First>, decode::Error>,
-    >
+    ) -> Option<Result<Decrypted<kind::Initial, <&'a mut P as raw::Sequence>::First>, decode::Error>>
     where
-        &'a mut P: sequence::Sequence,
+        &'a mut P: raw::Sequence,
     {
-        use sequence::Sequence as _;
+        use raw::Sequence as _;
 
         let Initial { len, number, body } = self.initial.take()?;
         Some((&mut self.packet).take(len).map(|packet| Decrypted {
@@ -451,25 +354,12 @@ impl Read {
     fn first(input: &[u8]) -> Result<Self, decode::Error> {
         let prefix = Prefix::decode(input)?;
         match prefix.kind {
-            Type::Initial => initial_head(prefix).map(|layout| layout.into_read(Shape::Initial)),
-            Type::ZeroRtt => plain_head(prefix).map(|layout| layout.into_read(Shape::ZeroRtt)),
-            Type::Handshake => plain_head(prefix).map(|layout| layout.into_read(Shape::Handshake)),
+            Type::Initial => Ok(prefix.initial()?.into_read(Shape::Initial)),
+            Type::ZeroRtt => Ok(prefix.plain()?.into_read(Shape::ZeroRtt)),
+            Type::Handshake => Ok(prefix.plain()?.into_read(Shape::Handshake)),
             Type::Retry => Err(decode::Error::Type {
                 first: prefix.first,
             }),
-        }
-    }
-}
-
-impl<T> Layout<'_, T> {
-    fn into_read(self, shape: Shape) -> Read {
-        Read {
-            proof: Proof {
-                scid: self.ids.scid,
-                pn_offset: self.pn_offset,
-            },
-            len: self.packet_len,
-            shape,
         }
     }
 }
@@ -537,7 +427,7 @@ impl<K: kind::Long, P: buffer::raw::Mutable> Protected<K, P> {
         mut self,
         key: &crypto::Key<K, O, op::Open>,
         next: u64,
-    ) -> Result<Decrypted<K, P>, crypto::Error> {
+    ) -> Result<Decrypted<K, P>, error::Error> {
         let (number, body) = key.open_long(self.packet.as_mut(), self.proof.pn_offset, next)?;
         Ok(Decrypted {
             packet: self.packet,

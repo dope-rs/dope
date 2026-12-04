@@ -1,7 +1,10 @@
 use core::task;
 use o3::base::Either;
 
-use crate::{executor::task as abi, executor::task::context};
+use crate::{
+    executor::task::context,
+    executor::task::{Fiber, Side},
+};
 
 #[pin_project::pin_project]
 #[must_use = "a fiber does nothing unless it is driven"]
@@ -14,7 +17,7 @@ pub struct Race<L, R> {
     left: L,
     #[pin]
     right: R,
-    resume: abi::Side,
+    resume: Side,
 }
 
 impl<L, R> Race<L, R> {
@@ -22,15 +25,15 @@ impl<L, R> Race<L, R> {
         Self {
             left,
             right,
-            resume: abi::Side::Left,
+            resume: Side::Left,
         }
     }
 }
 
-impl<'d, L, R> abi::Fiber<'d> for Race<L, R>
+impl<'d, L, R> Fiber<'d> for Race<L, R>
 where
-    L: abi::Fiber<'d>,
-    R: abi::Fiber<'d>,
+    L: Fiber<'d>,
+    R: Fiber<'d>,
 {
     type Output = Either<L::Output, R::Output>;
 
@@ -40,14 +43,14 @@ where
         let (this, context) = call.into_parts();
         let this = this.project();
         match *this.resume {
-            abi::Side::Left => {
+            Side::Left => {
                 if let Poll::Ready(output) = L::poll(context::PollCall {
                     fiber: this.left,
                     context: &mut *context,
                 }) {
                     return Poll::Ready(Either::Left(output));
                 }
-                *this.resume = abi::Side::Right;
+                *this.resume = Side::Right;
                 let context::Continue::Permit(_permit) = context.try_continue() else {
                     return Poll::Pending;
                 };
@@ -57,19 +60,19 @@ where
                 }) {
                     Poll::Ready(output) => Poll::Ready(Either::Right(output)),
                     Poll::Pending => {
-                        *this.resume = abi::Side::Left;
+                        *this.resume = Side::Left;
                         Poll::Pending
                     }
                 }
             }
-            abi::Side::Right => {
+            Side::Right => {
                 if let Poll::Ready(output) = R::poll(context::PollCall {
                     fiber: this.right,
                     context: &mut *context,
                 }) {
                     return Poll::Ready(Either::Right(output));
                 }
-                *this.resume = abi::Side::Left;
+                *this.resume = Side::Left;
                 let context::Continue::Permit(_permit) = context.try_continue() else {
                     return Poll::Pending;
                 };
@@ -86,6 +89,6 @@ where
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Race<(), ()>>() == core::mem::size_of::<abi::Side>());
+    assert!(core::mem::size_of::<Race<(), ()>>() == core::mem::size_of::<Side>());
     assert!(core::mem::size_of::<Option<Race<(), ()>>>() == core::mem::size_of::<Race<(), ()>>());
 };

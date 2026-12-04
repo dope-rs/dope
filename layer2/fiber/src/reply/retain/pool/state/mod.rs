@@ -1,18 +1,15 @@
-use std::{cell, mem::size_of};
-
-use o3::{mem, mem::rc};
-
-use crate::reply::{
-    LaneIndex,
-    arena::state::Index,
-    retain::{grant::payload, pool::returns::Life},
-};
-
+use crate::reply;
+use crate::reply::retain::grant::payload;
+use crate::reply::retain::pool::Life;
+use o3::mem;
+use o3::mem::rc;
+use std::cell;
+use std::mem::size_of;
 pub(super) mod raw;
 
-pub(in crate::reply) struct Entry {
-    index: Index,
-    pub(super) lane: cell::Cell<LaneIndex>,
+pub(in crate::reply) struct Resident {
+    index: reply::raw::Index,
+    pub(super) lane: cell::Cell<reply::raw::LaneIndex>,
     pub(in crate::reply::retain::pool) life: Life,
     pub(in crate::reply::retain::pool) values: raw::Axis<payload::Values>,
     pub(in crate::reply::retain::pool) bytes: raw::Axis<payload::Bytes>,
@@ -20,11 +17,11 @@ pub(in crate::reply) struct Entry {
     pub(in crate::reply::retain::pool) next: cell::Cell<u32>,
 }
 
-impl Entry {
-    pub(in crate::reply::retain::pool) fn new(index: Index) -> Self {
+impl Resident {
+    pub(in crate::reply::retain::pool) fn new(index: reply::raw::Index) -> Self {
         Self {
             index,
-            lane: cell::Cell::new(LaneIndex::ZERO),
+            lane: cell::Cell::new(reply::raw::LaneIndex::ZERO),
             life: Life::new(),
             values: raw::Axis::new(),
             bytes: raw::Axis::new(),
@@ -33,11 +30,11 @@ impl Entry {
         }
     }
 
-    pub(in crate::reply::retain::pool) const fn index(&self) -> Index {
+    pub(in crate::reply::retain::pool) const fn index(&self) -> reply::raw::Index {
         self.index
     }
 
-    pub(in crate::reply) fn lane(&self) -> LaneIndex {
+    pub(in crate::reply) fn lane(&self) -> reply::raw::LaneIndex {
         self.lane.get()
     }
 
@@ -46,7 +43,7 @@ impl Entry {
     }
 }
 
-const _: [(); size_of::<Entry>()] = [(); 7 * size_of::<usize>()];
+const _: [(); size_of::<Resident>()] = [(); 7 * size_of::<usize>()];
 
 #[repr(transparent)]
 pub(in crate::reply::retain::pool) struct Refs(mem::raw::Count);
@@ -67,7 +64,6 @@ impl Refs {
         !mem::raw::Edge::is_empty(self)
     }
 
-    #[inline]
     pub(in crate::reply::retain::pool) fn try_hold(&self) -> Result<(), rc::Error> {
         if self.is_active() {
             // SAFETY: this local nonempty domain retains an existing owner;

@@ -1,12 +1,16 @@
-use dope_core::driver::route::Identity;
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::mode;
-use dope_manifold::network::wire::send::reclaim;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
-use dope_test::harness::signals::{Gate, Progress as _};
-use o3::buffer::write::Sink as _;
-
-use crate::common::{Buffer, manifold::listener::finish::close::buffer};
+use {
+    crate::common::Buffer,
+    dope_core::{driver::route::Identity, io::transfer},
+    dope_manifold::network::wire::{
+        self, failure, open,
+        receive::{self, mode},
+        send::{self, progress, reclaim},
+        terminal,
+    },
+    dope_test::harness::signals::{Gate, Progress as _},
+    o3::buffer::write::Sink as _,
+    std::task::Poll,
+};
 
 pub const BYE: &[u8] = b"<<BYE>>";
 
@@ -54,7 +58,7 @@ impl wire::Spec for Wire {
     type Receive = receive::Transparent<mode::Disabled>;
     type Reclaim = reclaim::OnSubmit;
 
-    fn has_send_capacity<'w, 'd: 'w, ID: Identity + 'w>(runtime: &Self::Runtime<'w, 'd, ID>) -> bool
+    fn has_capacity<'w, 'd: 'w, ID: Identity + 'w>(runtime: &Self::Runtime<'w, 'd, ID>) -> bool
     where
         Self: 'w,
     {
@@ -67,8 +71,8 @@ impl wire::Spec for Wire {
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        input: &mut send::progress::Input<'input, I>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+        input: &mut progress::Input<'input, I>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
@@ -77,16 +81,16 @@ impl wire::Spec for Wire {
             && release.hits() == 0
         {
             entered.hit();
-            return std::task::Poll::Pending;
+            return Poll::Pending;
         }
-        buffer::prepare(store, input);
-        std::task::Poll::Ready(Ok(()))
+        store.prepare(input);
+        Poll::Ready(Ok(()))
     }
 
     fn after_send<'w, ID: Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
@@ -98,20 +102,20 @@ impl wire::Spec for Wire {
     fn settle_send<'w, ID: Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: dope_core::io::transfer::Len,
+        sent: transfer::Len,
         _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (std::task::Poll<()>, send::Availability)
+    ) -> (Poll<()>, send::Availability)
     where
         Self: 'w,
     {
         send::Consume::consume_max(store, sent);
-        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+        (Poll::Ready(()), send::Availability::Unchanged)
     }
 
     fn close_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
@@ -119,9 +123,9 @@ impl wire::Spec for Wire {
             && release.hits() == 0
         {
             entered.hit();
-            return std::task::Poll::Pending;
+            return Poll::Pending;
         }
-        store.bytes.write_slice(BYE).expect("wire close bytes");
-        std::task::Poll::Ready(Ok(()))
+        assert!(store.bytes.write_slice(BYE).is_ok());
+        Poll::Ready(Ok(()))
     }
 }

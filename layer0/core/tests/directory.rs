@@ -116,7 +116,7 @@ fn paths_retain_dir() {
     };
 
     let request =
-        Tracker::usage(|| fs::OpenRequest::new(name, open::Options::new(open::Access::Read)));
+        Tracker::usage(|| fs::raw::OpenRequest::new(name, open::Options::new(open::Access::Read)));
     assert_eq!(request.1, (0, 0));
     let mut stat = mem::MaybeUninit::<libc::stat>::uninit();
     assert_eq!(unsafe { libc::fstat(fd, stat.as_mut_ptr()) }, 0);

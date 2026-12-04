@@ -1,3 +1,4 @@
+use crate::conn::output::control;
 use o3::alloc::VecExt as _;
 use std::collections;
 
@@ -7,7 +8,6 @@ use crate::{
 };
 use conn::stream::Streams;
 use conn::{life::options, output, wire};
-use output::control;
 use proto::param::Set;
 use wire::ingress::frames::record;
 use wire::{
@@ -36,7 +36,7 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
         let Self {
             input,
             wire,
-            identities,
+            identities: ids,
             tokens,
             shard,
             valid,
@@ -51,12 +51,12 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
         let tp = cfg.params();
         let timer = tp.timing();
         let flow = cfg.flow();
-        let pkt = logs.packet();
-        let ctrl = logs.control();
-        let strm = logs.stream();
+        let pkt = logs.packet;
+        let ctrl = logs.control;
+        let strm = logs.stream;
         let side = tokens.initiator();
         let route = path::State::new(setup::Setup {
-            identities,
+            identities: ids,
             tokens,
             peer_shard: shard,
             stateless_reset_secret: reset,
@@ -73,7 +73,7 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
         let stream = Streams::try_new(side, strm, flow, *opts).map_err(errors::Connect::Stream)?;
         let mut conn = conn::Machine {
             egress,
-            control: control::Pending::new(ctrl),
+            control: control::State::new(ctrl),
             handshake: wire,
             path: route,
             streams: stream,

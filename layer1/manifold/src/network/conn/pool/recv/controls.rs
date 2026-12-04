@@ -1,8 +1,10 @@
+use crate::network::wire::receive::reserve;
 use dope_core::dope_sys::io::reactor::{
     complete::flags::Flow,
     event::{Entry, Item, Report, Retryable, kind},
 };
-use std::{ops::ControlFlow, task::Poll};
+use o3::depot::arena::linked;
+use std::{mem::MaybeUninit, ops::ControlFlow, task::Poll};
 
 use dope_core::{
     Errno,
@@ -14,7 +16,7 @@ use dope_core::{
     },
     io::transfer::Len,
 };
-use o3::mem::slot::Occupied;
+use o3::mem::slot::{self, Occupied};
 
 use crate::network::{
     conn::{
@@ -43,7 +45,15 @@ pub(crate) fn control<
     T,
 >(
     source: &mut types::Control<'w, 'd, ID, W>,
-    recv: &mut Borrow<'a, 'd, ID, input::Ingress<W, M>, C>,
+    recv: &mut Borrow<
+        'a,
+        'd,
+        ID,
+        <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
+            <M as input::Mode<W>>::Storage,
+        >,
+        C,
+    >,
     pending: &pending::Queue<'d, ID>,
     value: Occupied<'event, Entry<flight::Complete<'d>, kind::Recv, Item<T>>>,
     driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -104,6 +114,38 @@ where
     }
 }
 
+pub(crate) fn replay<
+    'w,
+    'd: 'w,
+    const EOF: bool,
+    ID: Identity + 'w,
+    W: wire::Spec + 'd,
+    M: input::Mode<W>,
+    R,
+    T: Control<'d, EOF>,
+>(
+    source: &mut types::Control<'w, 'd, ID, W>,
+    recv: &mut Borrow<
+        '_,
+        'd,
+        ID,
+        <<W::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<M::Storage>,
+        R,
+    >,
+    pending: &pending::Queue<'d, ID>,
+    value: Entry<flight::Complete<'d>, kind::Recv, Item<T>>,
+    driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+) -> Option<Disposition> {
+    let mut backing = MaybeUninit::uninit();
+    control::<false, EOF, ID, W, M, R, T>(
+        source,
+        recv,
+        pending,
+        slot::raw::Vacant::new(&mut backing).insert(value),
+        driver,
+    )
+}
+
 fn observe<
     'w,
     'd: 'w,
@@ -124,7 +166,7 @@ fn observe<
         let Some(seen) = control.engine.recv.observe(token, flow, stop) else {
             return Err(Disposition::Drop);
         };
-        (seen.rearm().is_needed(), seen.is_probe())
+        (seen.rearm.is_needed(), seen.probe)
     } else {
         (control.engine.recv.is_armable(stop), false)
     };
@@ -156,7 +198,7 @@ pub(crate) trait Control<'d, const EOF: bool>: Sized {
 
     fn park<R>(
         value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: queue::Vacant<'_, 'd, R>,
+        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
     );
 
     fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
@@ -186,7 +228,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for () {
 
     fn park<R>(
         value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: queue::Vacant<'_, 'd, R>,
+        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
     ) {
         if EOF {
             place.append(Completion::Eof(value));
@@ -231,7 +273,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Errno {
 
     fn park<R>(
         value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: queue::Vacant<'_, 'd, R>,
+        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
     ) {
         place.append(Completion::Failed(value));
     }
@@ -261,7 +303,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Retryable {
 
     fn park<R>(
         value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: queue::Vacant<'_, 'd, R>,
+        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
     ) {
         place.append(Completion::Starved(value));
     }
@@ -296,7 +338,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Exhausted<'d> {
 
     fn park<R>(
         value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: queue::Vacant<'_, 'd, R>,
+        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
     ) {
         place.append(Completion::Exhausted(value));
     }
@@ -315,7 +357,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Exhausted<'d> {
         'd: 'w,
     {
         let engine = &mut control.engine;
-        if engine.recv.exhaustion().has_waiter() || (!FRESH && !end) {
+        if engine.recv.arm.has_waiter() || (!FRESH && !end) {
             if arm {
                 rearm.queue();
             }
@@ -334,12 +376,12 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Exhausted<'d> {
         };
         match entry.exhausted(self) {
             Ok(Poll::Ready(trial)) => {
-                if engine.recv.exhaustion().try_probe().is_started() {
+                if engine.recv.arm.probe().is_needed() {
                     trial.commit();
                     rearm.queue();
                 }
             }
-            Ok(Poll::Pending) => engine.recv.exhaustion().pending(),
+            Ok(Poll::Pending) => engine.recv.arm.wait(),
             Err((_, stale)) => {
                 driver.received(token, flow, Err(Errno::NO_BUFFER_SPACE));
                 return Err(Disposition::Stale(stale));

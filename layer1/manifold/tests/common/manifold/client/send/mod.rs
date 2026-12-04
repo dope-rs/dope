@@ -1,10 +1,13 @@
-use dope_core::io::socket;
-use dope_manifold::client::close::Reason;
-use o3::{alloc, mem::credit::fair};
+use {
+    dope_core::io::socket,
+    dope_manifold::client::close::Reason,
+    o3::{alloc, mem::credit::fair},
+};
 
 mod flight;
 pub mod policy;
-pub mod profile;
+mod profile;
+pub use profile::Profile;
 pub mod reject;
 pub mod requests;
 pub mod wait;

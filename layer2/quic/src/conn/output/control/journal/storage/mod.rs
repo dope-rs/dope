@@ -2,7 +2,8 @@ pub(in crate::conn) mod changes;
 pub(in crate::conn::output) mod raw;
 
 use crate::conn::{
-    machine::storage::{capacity, compact},
+    life::options::capacity,
+    machine::storage::compact,
     output::{control, delivery},
 };
 use control::{journal::Error, owner, revision};
@@ -176,7 +177,7 @@ impl Set {
         Ok(())
     }
 
-    pub(in crate::conn) fn clear<Kind>(&mut self, signal: &mut owner::Signal<Kind>) {
+    pub(in crate::conn) fn clear(&mut self, signal: &mut owner::Signal) {
         let mut owner = signal.owner();
         self.remove(&mut owner);
         signal.clear();
@@ -208,7 +209,7 @@ impl Set {
         let next = if let Some(next) = cycle.checked_add(1) {
             next
         } else {
-            for index in 0..self.slots.initialized().raw() {
+            for index in 0..self.slots.state().initialized().raw() {
                 let Some((epoch, _)) = self.slots.entry_at(index) else {
                     continue;
                 };

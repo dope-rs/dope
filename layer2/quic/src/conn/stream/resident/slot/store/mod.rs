@@ -2,7 +2,7 @@ use crate::{conn::stream::resident::slot, wire::stream};
 use o3::depot::queue::{indexed::keyed, links};
 use o3::{alloc, depot};
 use slot::plane;
-use std::{marker, mem, num::NonZero};
+use std::{marker, mem, num::NonZero, ops::ControlFlow};
 
 pub(crate) mod recv;
 
@@ -39,7 +39,7 @@ impl<S, V: slot::Reusable, A: Default, P: plane::Policy<S>> Active<'_, S, V, A, 
 }
 
 impl<S, V: slot::Reusable, A: Default> Active<'_, S, V, A, plane::RoundRobin<S>> {
-    pub(in crate::conn) fn advance(&mut self) -> bool {
+    pub(in crate::conn) fn advance(&mut self) -> ControlFlow<()> {
         let next = {
             // SAFETY: advancing borrows this still-owned exact member.
             let member = unsafe {
@@ -52,7 +52,10 @@ impl<S, V: slot::Reusable, A: Default> Active<'_, S, V, A, plane::RoundRobin<S>>
         };
         self.plane.policy.cursor = next
             .or_else(|| slot::Activity::new(&mut self.entry, &mut self.plane.core.queue).front());
-        next.is_none()
+        match next {
+            Some(_) => ControlFlow::Continue(()),
+            None => ControlFlow::Break(()),
+        }
     }
 }
 

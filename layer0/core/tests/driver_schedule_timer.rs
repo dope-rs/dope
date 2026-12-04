@@ -1,4 +1,5 @@
 use dope_core::driver::route::KeyTag;
+use dope_core::driver::settings::Config;
 use o3::base::num::Epoch;
 
 use crate::common::driver::support::Targets as _;
@@ -15,7 +16,7 @@ use dope_core::driver::{
         ready::{Readiness, wake::Waker},
     },
     settings,
-    settings::demands::Schedule,
+    settings::Schedule,
 };
 use dope_core::{
     Backend,
@@ -28,14 +29,14 @@ use dope_core::{
 use dope_test::reclaim::Events;
 use settings::demands::slots::Slots;
 
-use crate::common::{driver::support::ROUTE, rt};
+use crate::common::{driver::support::ROUTE, rt::profile};
 
 #[test]
 fn preserves_nofile_limit() {
     let before = Backend::try_limit().expect("query open-file limit");
     let mut reports = Events::default();
     ().run(
-        rt::quic::<2, 8>().with_domains(settings::Domain::ONE),
+        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE),
         (),
         (),
         &mut reports,
@@ -49,7 +50,8 @@ fn preserves_nofile_limit() {
 
 #[test]
 fn outlives_scope_drop() {
-    let config = rt::quic::<2, 8>().with_domains(settings::Domain::ONE);
+    let config =
+        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
     let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
         config.schedule().ready(),
         Slots::fixed::<3>(),
@@ -82,7 +84,8 @@ fn outlives_scope_drop() {
 
 #[test]
 fn due_work_spends_budget() {
-    let config = rt::quic::<2, 8>().with_domains(settings::Domain::ONE);
+    let config =
+        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
     let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
         config.schedule().ready(),
         Slots::fixed::<{ 2 * schedule::LIMIT as u32 }>(),
@@ -149,7 +152,8 @@ fn due_work_spends_budget() {
 
 #[test]
 fn zero_capacity_rejects() {
-    let config = rt::quic::<2, 8>().with_domains(settings::Domain::ONE);
+    let config =
+        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
     let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
         config.schedule().ready(),
         Slots::fixed::<0>(),
@@ -171,7 +175,8 @@ fn zero_capacity_rejects() {
 
 #[test]
 fn lease_gates_slot_reuse() {
-    let config = rt::quic::<2, 8>().with_domains(settings::Domain::ONE);
+    let config =
+        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
     let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
         config.schedule().ready(),
         Slots::fixed::<1>(),
@@ -251,7 +256,8 @@ fn lease_gates_slot_reuse() {
 
 #[test]
 fn rearm_replaces_delivery() {
-    let config = rt::quic::<2, 8>().with_domains(settings::Domain::ONE);
+    let config =
+        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
     let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
         config.schedule().ready(),
         Slots::fixed::<1>(),
@@ -300,7 +306,8 @@ fn rearm_replaces_delivery() {
             );
 
             {
-                let mut active = turn.begin_at(clock::Sample::new(now + Duration::from_millis(1500)));
+                let mut active =
+                    turn.begin_at(clock::Sample::new(now + Duration::from_millis(1500)));
                 active.expire();
                 assert!(!driver.ready().has_ready());
             }
@@ -323,7 +330,8 @@ fn rearm_replaces_delivery() {
             drop(active);
 
             {
-                let mut active = turn.begin_at(clock::Sample::new(now + Duration::from_millis(3500)));
+                let mut active =
+                    turn.begin_at(clock::Sample::new(now + Duration::from_millis(3500)));
                 active.expire();
                 assert!(!driver.ready().has_ready());
             }

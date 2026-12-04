@@ -92,6 +92,8 @@ impl<'d, F: task::Fiber<'d>> Root<'d> for F {
     const ADMITTED: bool = true;
 
     fn poll(call: Context<'_, 'd, Self>) -> Poll<Self::Output> {
-        context::Context::poll_root(call)
+        let (fiber, target, work, driver) = call.into_parts();
+        let mut context = context::Context::new(target, work, driver);
+        F::poll(context::PollCall::from_root(fiber, &mut context))
     }
 }

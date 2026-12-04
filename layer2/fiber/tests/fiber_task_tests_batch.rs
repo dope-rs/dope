@@ -384,11 +384,11 @@ fn changed_root_reclaims() {
                     .expect("root slot")
             });
             let targets = roots.each_ref().map(|root| root.target());
-            let ids = {
-                let pool =
-                    pool::Pool::<Domain, 1>::try_new(targets[0].into()).expect("root identities");
-                targets.map(|target| pool.try_root(target.into()).expect("root identity").id())
-            };
+            let ids = targets.map(|target| {
+                pool::Root::try_new(target.into())
+                    .expect("root identity")
+                    .id()
+            });
             let mut pool = Pool::<1>::try_new(RootWaker::from(targets[0])).expect("batch pool");
             let wake = Rc::new(Cell::new(None));
             let polls = Rc::new(Cell::new(0));

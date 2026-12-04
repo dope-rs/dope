@@ -1,6 +1,7 @@
 pub mod key;
-pub mod prefix;
+mod prefix;
 pub mod seccomp;
+pub use prefix::Prefix;
 
 use dope_sys::{
     io::reactor::complete,
@@ -29,7 +30,7 @@ impl Ring for Backend {
     }
 }
 
-pub fn try_create<T: complete::raw::Token, const SQ: u32, const CQ: u32>(
+pub(crate) fn try_create<T: complete::raw::Token, const SQ: u32, const CQ: u32>(
     defer: bool,
 ) -> Result<<Backend as Source>::Ring<T>, Setup> {
     <<Backend as Source>::Ring<T> as Create>::new(

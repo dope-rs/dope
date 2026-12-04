@@ -1,5 +1,7 @@
 use std::mem;
 
+use o3::buffer::bytes::bounded;
+
 pub use builder::Builder;
 use dope_sys::io::{
     self, socket,
@@ -74,3 +76,15 @@ const _: () = {
     assert!(mem::align_of::<Message<'static>>() == mem::align_of::<&Header>());
     assert!(mem::size_of::<Option<Message<'static>>>() == mem::size_of::<Message<'static>>());
 };
+
+impl<'a, const N: usize> Vectored<'a, N> {
+    /// Projects a sole descriptor with its admitted byte bound.
+    pub fn contiguous(&self) -> Option<transfer::View<'a>> {
+        let [iovec] = self.iovs else {
+            return None;
+        };
+        // SAFETY: the graph retains the sole descriptor's admitted bytes for 'a.
+        let bytes = unsafe { bounded::raw::Input::new(socket::raw::Iovec::as_slice(iovec)) };
+        Some(transfer::View::from_prefix(bytes.into_prefix()))
+    }
+}

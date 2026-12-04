@@ -1,19 +1,17 @@
-use std::pin;
-
+use crate::core::driver::life;
+use crate::core::driver::schedule;
+use crate::core::executor;
+use crate::manifold::network::listener::conn;
+use crate::net::error;
+use crate::net::port::entry;
+use crate::net::server::Inner;
 use dope::core::dope_sys::io::reactor::event::Report;
 use dope::core::driver::route::Identity;
-use dope::manifold::network::wire::{self, open, terminal};
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::open;
+use dope::manifold::network::wire::terminal;
 use dope::net;
-
-use crate::{
-    core::{
-        driver::{life, schedule},
-        executor,
-    },
-    manifold::network::listener::conn,
-    net::{error, port::entry, server::Inner},
-};
-
+use std::pin;
 pub(super) fn apply<
     'watch,
     'scope,

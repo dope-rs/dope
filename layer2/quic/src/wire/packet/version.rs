@@ -18,7 +18,6 @@ pub enum Error {
 
 /// Fields from a long header advertising an unsupported version.
 pub(crate) struct Unsupported<'wire> {
-    // Each borrow includes its one-byte length and exactly that many CID bytes.
     dcid: &'wire [u8],
     scid: &'wire [u8],
 }

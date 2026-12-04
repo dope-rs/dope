@@ -23,8 +23,6 @@ pub enum Poll<R, T> {
 pub trait Root<'d>: Sized {
     type Output;
     fn poll(self, context: Context<'_, 'd>) -> Poll<Self, Self::Output>;
-    /// Releases this root when startup admission or execution fails.
-    fn cancel(self);
 }
 
 const _: () = assert!(mem::size_of::<Cause>() == mem::size_of::<u8>());

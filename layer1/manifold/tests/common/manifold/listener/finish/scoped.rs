@@ -1,22 +1,21 @@
-use o3::buffer::storage;
-use dope_manifold::network::conn::egress::exec::Fallible;
-use std::{convert, pin::Pin, rc::Rc};
-
-use dope_core::{
-    driver::{self, route},
-    driver::Seed,
-};
-use dope_manifold::{
-    app::receive::{self, Outcome, limits::Budget},
-    network::listener::{
-        conn,
-        handler::{Application, failures},
+use std::net::IpAddr;
+use {
+    dope_core::driver::{self, Seed, route},
+    dope_manifold::{
+        app::receive::{self, Outcome, limits::Budget},
+        network::{
+            conn::egress::exec::Fallible,
+            listener::{
+                conn,
+                handler::{Application, events, failures},
+            },
+            wire::{Identity, receive::scoped},
+        },
     },
+    dope_test::harness::{observe::Trace, signals::Gate},
+    o3::buffer::{bytes::TryRetain, hold::limits, resident, storage, write::consume::scope},
+    std::{convert, pin::Pin, rc::Rc},
 };
-use dope_manifold::network::wire::Identity;
-use dope_manifold::network::wire::receive::scoped;
-use dope_test::harness::{observe::Trace, signals::Gate};
-use o3::buffer::{hold::limits, resident};
 
 pub struct App {
     pub(crate) closed: Gate,
@@ -28,6 +27,8 @@ pub struct App {
 pub enum Event {
     Chunk(Vec<u8>),
     Consumed,
+    Empty,
+    Failure(scope::Error),
 }
 
 impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
@@ -35,51 +36,64 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Scoped;
 
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
-    }
-
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(false)
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut bool,
- _: conn::Id<'d, ID>) {
-        self.get_mut().closed.hit();
-    }
-
-    fn retired(
-        self: Pin<&mut Self>, _: &mut bool,
- _: conn::Retired<'_, 'd, ID>) {
-        self.get_mut().retired.hit();
     }
 
     fn retention(&self) -> Budget {
         Budget::new(limits::Bound::new(0), 4096)
     }
 
-    fn receive<'s, R: o3::buffer::bytes::TryRetain>(
+    fn receive<'s, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut bool,
         _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: scoped::Input<'s, 'w, 'd, Identity>,
         _: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
-    where 'w: 's {
+    where
+        'w: 's,
+    {
         let this = self.get_mut();
-        let head = chunk.head().expect("scoped data");
-        this.seen.record(Event::Chunk(head.input().as_ref().to_vec()));
+        let Some(head) = chunk.head() else {
+            this.seen.record(Event::Empty);
+            return Ok(Outcome::CloseAfter);
+        };
+        this.seen
+            .record(Event::Chunk(head.input().as_ref().to_vec()));
         if !*state {
             *state = true;
             return Err(head.defer());
         }
-        head.finish().expect("finish replay").settle()?;
+        match head.finish() {
+            Ok(input) => input.settle()?,
+            Err(cause) => {
+                this.seen.record(Event::Failure(cause));
+                return Ok(Outcome::CloseAfter);
+            }
+        }
         this.seen.record(Event::Consumed);
         Ok(Outcome::CloseAfter)
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for App {
+    fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, ID>) {
+        let gate = match end {
+            events::End::Closing(_) => &self.closed,
+            events::End::Retired(_) => &self.retired,
+        };
+        gate.hit();
     }
 }

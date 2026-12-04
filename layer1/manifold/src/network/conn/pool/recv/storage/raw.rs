@@ -1,9 +1,11 @@
+use crate::network::wire::receive::mode::Direct;
 use dope_core::driver::{
     self,
     receive::credit,
     route::{Identity, table::conn},
     settings,
 };
+use dope_net::Resource;
 use o3::{
     depot,
     depot::{index::Initialized, queue::pool},
@@ -19,7 +21,7 @@ use crate::network::wire::receive::mode::{Disabled, Enabled, Flag, Parking};
 /// Empty storage projects every admitted logical table slot to its initialized unit.
 pub unsafe trait Mode: Flag {
     type Storage<'d, R>;
-    type Bound<'a, 'd: 'a, R: 'a>: queue::Ops<'d, R>;
+    type Bound<'a, 'd: 'a, R: 'a>: queue::Ops<'a, 'd, R>;
 
     fn binding<'a, 'storage: 'a, 'd: 'storage, ID: Identity, R: 'storage>(
         storage: &'a Self::Bound<'storage, 'd, R>,
@@ -40,7 +42,7 @@ pub unsafe trait Mode: Flag {
         cap: conn::Capacity,
         bufs: settings::Buffers,
         driver: driver::Reference<'d>,
-    ) -> std::result::Result<Self::Storage<'d, R>, dope_net::Resource>;
+    ) -> Result<Self::Storage<'d, R>, Resource>;
 
     /// Retains the original admitted slot's exclusive storage borrow.
     fn bind<'a, 'd: 'a, R: 'a>(
@@ -57,14 +59,14 @@ unsafe impl storage::raw::Mode for Disabled {
     fn binding<'a, 'storage: 'a, 'd: 'storage, ID: Identity, R: 'storage>(
         _: &'a Self::Bound<'storage, 'd, R>,
     ) -> Self::Binding<'a, 'd, ID> {
-        crate::network::wire::receive::mode::Direct::NEW
+        Direct::NEW
     }
 
     fn try_storage<'d, R>(
         _: conn::Capacity,
         _: settings::Buffers,
         _: driver::Reference<'d>,
-    ) -> std::result::Result<(), dope_net::Resource> {
+    ) -> Result<(), Resource> {
         Ok(())
     }
 
@@ -83,14 +85,14 @@ unsafe impl storage::raw::Mode for Parking {
     fn binding<'a, 'storage: 'a, 'd: 'storage, ID: Identity, R: 'storage>(
         _: &'a Self::Bound<'storage, 'd, R>,
     ) -> Self::Binding<'a, 'd, ID> {
-        crate::network::wire::receive::mode::Direct::NEW
+        Direct::NEW
     }
 
     fn try_storage<'d, R>(
         cap: conn::Capacity,
         bufs: settings::Buffers,
         _: driver::Reference<'d>,
-    ) -> std::result::Result<storage::Parking<'d, R>, dope_net::Resource> {
+    ) -> Result<storage::Parking<'d, R>, Resource> {
         storage::Parking::try_new(cap, bufs)
     }
 
@@ -129,7 +131,7 @@ unsafe impl storage::raw::Mode for Enabled {
         cap: conn::Capacity,
         bufs: settings::Buffers,
         driver: driver::Reference<'d>,
-    ) -> std::result::Result<storage::Retained<'d, R>, dope_net::Resource> {
+    ) -> Result<storage::Retained<'d, R>, Resource> {
         retained(cap, bufs, driver)
     }
 
@@ -147,11 +149,11 @@ fn retained<'d, R>(
     cap: conn::Capacity,
     bufs: settings::Buffers,
     driver: driver::Reference<'d>,
-) -> std::result::Result<storage::Retained<'d, R>, dope_net::Resource> {
+) -> Result<storage::Retained<'d, R>, Resource> {
     let credit = driver
         .scheduler()
         .try_storage(cap)
-        .map_err(dope_net::Resource::Credit)?;
+        .map_err(Resource::Credit)?;
     storage::Retained::try_new(cap, bufs, credit)
 }
 

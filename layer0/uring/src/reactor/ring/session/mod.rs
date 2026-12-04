@@ -1,6 +1,6 @@
+use crate::reactor::register::owned;
 use std::os::fd;
 
-pub(super) use closing::Closing;
 pub(super) use direct::Direct;
 use dope_sys::{
     io::{
@@ -28,16 +28,16 @@ pub(super) use pending::Pending;
 use receiver::Receiver;
 
 use crate::{
-    Observed, Ring, Backend, error,
+    Backend, Observed, Ring, error,
     reactor::{
+        Held,
         buffers::{Canary, Payload},
-        cq, register,
+        cq,
         ring::{Outcome, Recover, Released, Resources, Waiting},
         sq,
     },
 };
 
-mod closing;
 mod direct;
 mod pending;
 mod receiver;
@@ -64,7 +64,7 @@ type Inspect<T> = <<T as token::Codec>::Context as receive::Context<Payload>>::C
 type Update = kernel::Errno<error::Register<6>>;
 
 pub struct Session<T, L: memory::raw::Canary, F = ()> {
-    owner: register::raw::Buffered<Canary<L>, GROUP, Ring<T>>,
+    owner: owned::Buffered<Canary<L>, GROUP, Ring<T>>,
     file: F,
 }
 
@@ -125,7 +125,7 @@ impl<T: token::Codec, L: memory::raw::Canary, F> session::Session for Session<T,
 impl<T: token::Codec, L: memory::raw::Canary> session::Empty for Session<T, L> {
     type Install = kernel::Errno<error::Register<6>>;
     type Direct = Session<T, L, Direct>;
-    type Occupied = Session<T, L, register::raw::Occupied>;
+    type Occupied = Session<T, L, owned::Occupied>;
 
     fn create(self, probe: Identity<T>) -> Result<Self::Direct, Stopped<Self, Fault<T>>> {
         use dope_sys::probe::raw::Wait as _;
@@ -164,13 +164,13 @@ where
         const {
             assert!(size_of::<Session<T, L, Direct>>() == size_of::<Self>());
             assert!(
-                size_of::<Pending<T, L, register::raw::Occupied>>()
-                    == size_of::<Session<T, L, register::raw::Occupied>>()
-                        + align_of::<Session<T, L, register::raw::Occupied>>()
+                size_of::<Pending<T, L, owned::Occupied>>()
+                    == size_of::<Session<T, L, owned::Occupied>>()
+                        + align_of::<Session<T, L, owned::Occupied>>()
             );
             assert!(
-                size_of::<Stage<T, L, register::raw::Occupied>>()
-                    == size_of::<Pending<T, L, register::raw::Occupied>>()
+                size_of::<Stage<T, L, owned::Occupied>>()
+                    == size_of::<Pending<T, L, owned::Occupied>>()
             );
         }
         let canary = match Canary::new() {
@@ -183,7 +183,7 @@ where
         {
             Ok(()) => {
                 return Ok(Self {
-                    owner: register::raw::Buffered {
+                    owner: owned::Buffered {
                         owner: ring,
                         storage: canary,
                     },
@@ -235,7 +235,7 @@ where
             )
             .map_err(Self::Cleanup::probe));
         }
-        let register::raw::Buffered {
+        let owned::Buffered {
             owner: ring,
             storage: canary,
         } = owner;
@@ -293,9 +293,7 @@ impl<T: token::Codec, L: memory::raw::Canary> session::Direct for Session<T, L, 
     }
 }
 
-impl<T: token::Codec, L: memory::raw::Canary> session::Occupied
-    for Session<T, L, register::raw::Occupied>
-{
+impl<T: token::Codec, L: memory::raw::Canary> session::Occupied for Session<T, L, owned::Occupied> {
     type Empty = Session<T, L>;
     type Target = sq::Fixed;
     type Remove = kernel::Errno<error::Register<6>>;
@@ -323,11 +321,11 @@ impl<T: token::Codec, L: memory::raw::Canary> session::Occupied
     }
 
     fn next<E>(
-        waiting: Pending<T, L, register::raw::Occupied>,
+        waiting: Pending<T, L, owned::Occupied>,
         check: impl FnOnce(&[u8]) -> Result<(), E>,
     ) -> Result<
-        Pending<T, L, register::raw::Occupied>,
-        Stopped<Stage<T, L, register::raw::Occupied>, Inspected<T, L, E>>,
+        Pending<T, L, owned::Occupied>,
+        Stopped<Stage<T, L, owned::Occupied>, Inspected<T, L, E>>,
     > {
         use dope_sys::memory::buffer::canary::raw::Storage as _;
         use session::Checked;
@@ -387,3 +385,5 @@ impl<T, L: memory::raw::Canary, F> Close for Session<T, L, F> {
         }
     }
 }
+
+type Closing<T, L, F> = Held<owned::Closing<Canary<L>, GROUP, <Ring<T> as Close>::State>, F>;

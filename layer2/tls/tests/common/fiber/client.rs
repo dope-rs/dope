@@ -1,4 +1,5 @@
 use dope::core::executor::{Build as _, session::Session};
+use rustls::ClientConnection;
 use std::convert::Infallible;
 use std::{io::Write as _, sync::Arc};
 
@@ -9,20 +10,21 @@ use dope::core::{
         settings::{claim::Needs, errors::Claim},
     },
     executor::{drive, session},
-    io::{transfer::Length as _},
+    io::transfer::Length as _,
 };
 use dope::manifold::{
-    app::creation::Error,
+    app::{creation::Error, env::Bundle},
+    client::{attempt::queue::mailbox, conn::engine},
     network::wire::{open, terminal},
     timing::Balanced,
 };
 use dope::net::tcp::Tcp;
-use dope_fiber::net::{client, client::Machine, error::read};
+use dope_fiber::net::{client, error::read};
 use dope_test::{
     harness::{peer, peer::AcceptScript, scenario::TIMEOUT},
     reclaim::{self, Reports},
 };
-use dope_tls::tls::{self, Tls, client::Plan, endpoint, roles};
+use dope_tls::tls::{Tls, client::Plan, endpoint};
 use o3::{
     base::Either,
     buffer::write::consume::{self, Consume as _},
@@ -42,7 +44,19 @@ pub const ACK: &[u8] = b"ack";
 pub struct Client<'scope, 'w, 'd: 'w> {
     #[pin]
     #[app]
-    pub machine: Machine<'scope, 'w, 'd, KeyTag<0>, Tcp, tls::Tls<roles::Client>>,
+    pub machine: engine::Machine<
+        'w,
+        'd,
+        KeyTag<0>,
+        &'scope client::Port<'w, 'd, Tcp, Tls<ClientConnection>>,
+        &'scope mailbox::Domain<
+            'd,
+            Tcp,
+            (),
+            client::Outcome<'d, KeyTag<0>, open::Error<'w, Tls<ClientConnection>>>,
+        >,
+        Bundle<Tcp, Tls<ClientConnection>, Balanced>,
+    >,
 }
 
 pub struct Case<const N: usize> {
@@ -129,7 +143,7 @@ impl<const N: usize> Case<N> {
                 let reports = plans.map(|(plan, kind)| {
                 let addr = server.addr();
                 let end = endpoint::Config::from(plan);
-                let plan = client::Plan::<Tcp, Tls<roles::Client>>::try_new(Capacity::fixed::<1>())?;
+                let plan = client::Plan::<Tcp, Tls<ClientConnection>>::try_new(Capacity::fixed::<1>())?;
                 let config = match Needs::from_tree(&plan).and_then(|needs| needs.resolve::<Balanced>()) {
                     Ok(config) => config,
                     Err(cause) => return Ok(Err(cause)),

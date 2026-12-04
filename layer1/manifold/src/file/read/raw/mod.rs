@@ -17,7 +17,8 @@ use dope_core::{
 use o3::{buffer, mem::Return};
 
 use crate::file::read::{
-    Active, Error, FREE, MetadataError, Phase, Port, Read, Reader, Results, Scratch, WORK,
+    Error, FREE, MetadataError, Port, Reader, WORK,
+    entry::{Active, Phase, Results, Scratch},
 };
 
 #[derive(Clone, Copy)]
@@ -113,7 +114,7 @@ unsafe impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::ra
     ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = app.get_mut();
         let port = this.port;
-        match event.select() {
+        let slot = match event.select() {
             Selected::Read(member) => {
                 let Some(slot) = port
                     .slots
@@ -122,30 +123,16 @@ unsafe impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::ra
                     return ops::ControlFlow::Break(member.dispatch());
                 };
                 let entry = slot.state();
-                match entry.phase.replace(Phase::Queued) {
+                let (done, output) = match entry.phase.replace(Phase::Queued) {
                     Phase::Active {
                         flight: Active::Read(flight),
                         ..
                     } if flight.matches(member.get().token()) => {
                         let (done, _) = member.take();
                         drop(flight);
-                        let result = done.outcome().map_err(Error::System);
-                        // SAFETY: the exact Read flight owns this initialized
-                        // member and its matching CQ ended native access.
-                        unsafe {
-                            if let Ok(amount) = result
-                                && let Some(amount) = amount.nonzero()
-                            {
-                                Read::complete(
-                                    &mut *(*(*entry.input.get()).as_mut_ptr()).read,
-                                    amount,
-                                );
-                            }
-                            (*entry.result.get()).write(Results {
-                                read: mem::ManuallyDrop::new(result),
-                            });
-                        }
-                        let _ = port.settle(&slot);
+                        // SAFETY: the matching terminal flight releases the stored file read.
+                        let request = unsafe { &mut *(*(*entry.input.get()).as_mut_ptr()).read };
+                        (done, request.output.item_mut())
                     }
                     Phase::Active {
                         flight: Active::Watch(flight),
@@ -153,29 +140,28 @@ unsafe impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::ra
                     } if flight.matches(member.get().token()) => {
                         let (done, _) = member.take();
                         drop(flight);
-                        let result = done.outcome().map_err(Error::System);
-                        // SAFETY: the exact Watch flight owns this initialized
-                        // member and its matching CQ ended native access.
-                        unsafe {
-                            if let Ok(amount) = result
-                                && let Some(amount) = amount.nonzero()
-                            {
-                                Read::complete(
-                                    &mut *(*(*entry.input.get()).as_mut_ptr()).watch,
-                                    amount,
-                                );
-                            }
-                            (*entry.result.get()).write(Results {
-                                read: mem::ManuallyDrop::new(result),
-                            });
-                        }
-                        let _ = port.settle(&slot);
+                        // SAFETY: the matching terminal flight releases the stored watch read.
+                        let request = unsafe { &mut *(*(*entry.input.get()).as_mut_ptr()).watch };
+                        (done, request.output.item_mut())
                     }
                     phase => {
                         entry.phase.set(phase);
                         return ops::ControlFlow::Break(member.dispatch());
                     }
+                };
+                let result = done.outcome().map_err(Error::System);
+                // SAFETY: a matching positive completion initialized the admitted suffix.
+                unsafe {
+                    if let Ok(amount) = result
+                        && let Some(amount) = amount.nonzero()
+                    {
+                        buffer::raw::Target::complete(output, amount.widen().get());
+                    }
+                    (*entry.result.get()).write(Results {
+                        read: mem::ManuallyDrop::new(result),
+                    });
                 }
+                slot
             }
             Selected::Open(member) => {
                 let Some(slot) = port
@@ -199,7 +185,7 @@ unsafe impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::ra
                                 open: mem::ManuallyDrop::new(result.map_err(Error::System)),
                             });
                         }
-                        let _ = port.settle(&slot);
+                        slot
                     }
                     phase => {
                         entry.phase.set(phase);
@@ -240,7 +226,7 @@ unsafe impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::ra
                                 metadata: mem::ManuallyDrop::new(result),
                             });
                         }
-                        let _ = port.settle(&slot);
+                        slot
                     }
                     phase => {
                         entry.phase.set(phase);
@@ -249,14 +235,15 @@ unsafe impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::ra
                 }
             }
             other => return ops::ControlFlow::Break(other.dispatch()),
-        }
+        };
+        let _ = port.settle(&slot);
         ops::ControlFlow::Continue(())
     }
 }
 
 // SAFETY: the view only borrows this installed owner's request port. Admission
 // cannot access a submitted buffer or release its descriptor.
-unsafe impl<'p, 'd, ID: Identity, R: Return<Item: buffer::raw::Target>> control::Control<'d>
+unsafe impl<'p, 'd, ID: Identity, R: Return<Item: buffer::raw::Target>> control::raw::Project<'d>
     for Reader<'p, 'd, ID, R>
 {
     type View<'step>

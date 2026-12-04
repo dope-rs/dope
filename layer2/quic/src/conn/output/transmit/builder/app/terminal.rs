@@ -10,9 +10,9 @@ pub(in crate::conn::output::transmit) fn admit(
     limit: NonZero<usize>,
 ) -> Option<(close::Code, usize)> {
     let code = match close {
-        phase::Close::LocalApplication { error_code, .. } if epoch == conn::Epoch::Application => {
-            close::Code::Application(*error_code)
-        }
+        phase::Close::LocalApplication {
+            error_code: error, ..
+        } if epoch == conn::Epoch::Application => close::Code::Application(*error),
         phase::Close::LocalApplication { .. } => close::Code::Transport {
             error_code: conn::APPLICATION_ERROR,
             frame_type: varint::VarInt::ZERO,
@@ -26,9 +26,9 @@ pub(in crate::conn::output::transmit) fn admit(
     let fixed = 1 + usize::from(match code {
         close::Code::Application(value) => value.as_varint().encoded_len(),
         close::Code::Transport {
-            error_code,
-            frame_type,
-        } => error_code.encoded_len() + frame_type.encoded_len(),
+            error_code: error,
+            frame_type: kind,
+        } => error.encoded_len() + kind.encoded_len(),
     });
     (fixed < limit.get()).then_some((code, fixed))
 }
@@ -57,7 +57,6 @@ pub(in crate::conn::output::transmit) unsafe fn write_close<W: Transaction>(
         reason = &reason[..len.saturating_sub((encoded - limit).max(1))];
     }
     let len = reason.len();
-    // The same native ceiling bounds this already truncated reason by u16.
     let length = varint::VarInt::from_u16(len as u16);
     // SAFETY: the same reason truncation proves every encoded partial sum <= limit.
     unsafe { frame::write_close(frames, code, length, reason) }.map_err(|error| {

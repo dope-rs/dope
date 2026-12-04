@@ -1,8 +1,8 @@
 use o3::{
-    alloc,
-    depot::{arena::slab::external::Occupied, capacity, index::Initialized, raw::Proof},
+    alloc, depot,
+    depot::{arena::slab::external::Occupied, capacity, index::Initialized},
 };
-use table::borrows;
+use table::{borrows, entries::occupied};
 
 use crate::driver::{route, route::indices, route::table};
 
@@ -46,7 +46,7 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
         self.inner.iter_mut()
     }
 
-    pub fn next_generation(&self) -> Option<route::Epoch> {
+    pub fn next_epoch(&self) -> Option<route::Epoch> {
         self.inner.next()
     }
 
@@ -58,23 +58,23 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
         self.get(parts).is_some()
     }
 
-    pub fn value(live: Proof<(&Self, indices::SlotIndex), Initialized<()>>) -> &T {
+    pub fn value(live: depot::raw::Proof<(&Self, indices::SlotIndex), Initialized<()>>) -> &T {
         let (owner, index) = live.into_inner();
         // SAFETY: the proof retains this original table's initialized physical slot.
         table::Storage::value(unsafe {
-            Proof::<_, Initialized<()>>::new((&owner.inner, index.index().into()))
+            depot::raw::Proof::<_, Initialized<()>>::new((&owner.inner, index.index().into()))
         })
     }
 
     pub fn occupied(
-        live: Proof<(&mut Self, indices::SlotIndex), Initialized<()>>,
-    ) -> table::entries::occupied::Entry<'_, T, Tag> {
+        live: depot::raw::Proof<(&mut Self, indices::SlotIndex), Initialized<()>>,
+    ) -> occupied::Entry<'_, T, Tag> {
         let (owner, index) = live.into_inner();
         // SAFETY: this original exclusive table retains the initialized slot.
         let entry = Occupied::from_live(unsafe {
-            Proof::<_, Initialized<()>>::new((&mut owner.inner, index.index().into()))
+            depot::raw::Proof::<_, Initialized<()>>::new((&mut owner.inner, index.index().into()))
         });
-        table::entries::occupied::Entry(entry)
+        occupied::Entry(entry)
     }
 
     pub fn key_at(&self, slot: indices::SlotIndex) -> Option<table::Key<Tag>> {
@@ -82,11 +82,11 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
     }
 
     pub fn current(
-        physical: Proof<(&Self, indices::SlotIndex), capacity::Physical>,
+        physical: depot::raw::Proof<(&Self, indices::SlotIndex), capacity::Physical>,
     ) -> Option<table::Key<Tag>> {
         let (slab, slot) = physical.into_inner();
         // SAFETY: the index and the original fixed slab are unchanged.
-        table::Storage::current(unsafe { Proof::new((&slab.inner, slot.raw())) })
+        table::Storage::current(unsafe { depot::raw::Proof::new((&slab.inner, slot.raw())) })
             .map(table::Key::new)
     }
 

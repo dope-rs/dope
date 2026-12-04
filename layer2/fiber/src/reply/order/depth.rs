@@ -1,7 +1,6 @@
 //! Ordered reply depth.
 
 use o3::depot::capacity;
-
 /// Protocol order entries retained by one lane, including replies and boundaries.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]

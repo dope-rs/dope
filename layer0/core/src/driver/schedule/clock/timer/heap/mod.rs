@@ -12,7 +12,6 @@ mod capacity;
 mod core;
 mod min;
 mod minimum;
-mod order;
 mod tokens;
 
 const FREE: u32 = u32::MAX;

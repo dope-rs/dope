@@ -2,11 +2,16 @@ use crate::{security, wire};
 use o3::{base::num::bounded, buffer::bytes::scope, mem::Rejected};
 use rustls::quic;
 use security::{
-    crypto::{Dimensions, Error, KeyOperation, Opened, Plain, op},
+    crypto::{
+        KeyOperation, Opened, Plain,
+        error::{Dimensions, Error},
+        op,
+    },
     qkdf::{self, origin},
 };
 use std::{marker, mem, num::NonZero, ops};
 use wire::packet::{
+    self,
     header::{self, Number, widths},
     kind, long,
     short::Protected,
@@ -88,7 +93,7 @@ impl<K: kind::Kind, O: qkdf::KeyOrigin> Key<K, O, op::Seal> {
         number: Number,
         header: &[u8],
         body: &mut [u8],
-    ) -> Result<[u8; wire::packet::TAG_LEN], Error> {
+    ) -> Result<[u8; packet::TAG_LEN], Error> {
         self.key.seal(number, header, body)
     }
 

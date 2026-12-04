@@ -2,7 +2,6 @@ use std::ops;
 
 use crate::wire::frame::Projection;
 
-#[inline]
 pub(crate) fn locate(body: &[u8], bytes: &[u8]) -> ops::Range<usize> {
     body.subslice_range(bytes)
         .map_or(usize::MAX..usize::MAX, Into::into)

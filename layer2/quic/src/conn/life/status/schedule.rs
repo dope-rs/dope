@@ -15,7 +15,7 @@ pub(crate) fn deadline_with_retry<'d, const DOMAIN: u8, B: stream::Recv, const T
     if conn.egress.lifecycle.state == crate::conn::State::Closed {
         return Some(now);
     }
-    if conn.is_closing() {
+    if conn.egress.lifecycle.state.is_closing() {
         let terminal = Some(conn.egress.lifecycle.deadline.unwrap_or(now));
         return earliest(
             terminal,

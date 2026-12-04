@@ -5,9 +5,9 @@ use std::{cell::Cell, num::NonZero};
 use dope_kqueue::Backend;
 use dope_sys::io::reactor::complete::{self, Dequeued, Queue as _, Vacancy as _};
 
-use crate::common::event::Event;
+use crate::common::Record;
 
-type Queue<'a> = <Backend as complete::Source>::Queue<Event<'a>, NonZero<u32>>;
+type Queue<'a> = <Backend as complete::Source>::Queue<Record<'a>, NonZero<u32>>;
 
 #[test]
 fn suppression_keeps_owners() {
@@ -16,7 +16,7 @@ fn suppression_keeps_owners() {
     let mut queue =
         Queue::try_new(NonZero::<u32>::MIN.saturating_add(2)).expect("completion storage");
     for value in 0..3 {
-        queue.vacant().expect("reserved capacity").push(Event {
+        queue.vacant().expect("reserved capacity").push(Record {
             key: (value != 2).then_some(key),
             value,
             terminal: false,
@@ -25,9 +25,9 @@ fn suppression_keeps_owners() {
     }
     assert!(matches!(
         queue.pop_front(),
-        Some(Dequeued::Emit(Event { value: 0, .. }))
+        Some(Dequeued::Emit(Record { value: 0, .. }))
     ));
-    queue.vacant().expect("wrapped vacancy").push(Event {
+    queue.vacant().expect("wrapped vacancy").push(Record {
         key: Some(key),
         value: 3,
         terminal: true,
@@ -56,7 +56,7 @@ fn suppression_keeps_owners() {
     assert_eq!(retired.get(), 4);
     assert!(!queue.is_terminal(key));
 
-    queue.vacant().expect("reused capacity").push(Event {
+    queue.vacant().expect("reused capacity").push(Record {
         key: Some(key),
         value: 4,
         terminal: true,
@@ -64,7 +64,7 @@ fn suppression_keeps_owners() {
     });
     assert!(matches!(
         queue.pop_front(),
-        Some(Dequeued::Emit(Event { value: 4, .. }))
+        Some(Dequeued::Emit(Record { value: 4, .. }))
     ));
     assert_eq!(retired.get(), 5);
 }
@@ -74,7 +74,7 @@ fn more_keeps_pending() {
     let retired = Cell::new(0);
     let key = NonZero::<u8>::MIN;
     let mut queue = Queue::try_new(NonZero::<u32>::MIN).expect("completion storage");
-    queue.vacant().expect("reserved capacity").push(Event {
+    queue.vacant().expect("reserved capacity").push(Record {
         key: Some(key),
         value: 7,
         terminal: false,
@@ -85,7 +85,7 @@ fn more_keeps_pending() {
     assert!(!queue.is_terminal(key));
     assert!(matches!(
         queue.pop_front(),
-        Some(Dequeued::Reclaim(Event {
+        Some(Dequeued::Reclaim(Record {
             value: 7,
             terminal: false,
             ..

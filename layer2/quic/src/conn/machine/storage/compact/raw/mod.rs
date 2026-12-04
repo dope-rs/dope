@@ -3,13 +3,11 @@ use std::num::NonZero;
 use crate::conn::{Selected, machine::storage::compact};
 use o3::depot::{self, arena::slab::key, index::Initialized, queue::links};
 
-mod cores;
 mod lease;
 mod stores;
 
-pub(in crate::conn) use cores::Occupied;
 pub(in crate::conn) use lease::Lease;
-pub(in crate::conn) use stores::Core;
+pub(in crate::conn) use stores::{Core, Occupied};
 
 const NONE: u32 = u32::MAX;
 
@@ -65,8 +63,8 @@ pub(in crate::conn) unsafe fn project<'a, T, Tag, const MAX: u32, P>(
     core: &'a mut compact::raw::Core<T, key::Generation<MAX>>,
     index: links::Index,
 ) -> Selected<&'a mut compact::raw::Core<T, key::Generation<MAX>>, key::Handle<Tag, MAX>, P> {
-    let generation = unsafe { core.slot(index) }.generation;
-    let key = key::Handle::from_parts(key::Parts::new(index.raw(), generation));
+    let epoch = unsafe { core.slot(index) }.generation;
+    let key = key::Handle::from_parts(key::Parts::new(index.raw(), epoch));
     unsafe { depot::raw::Proof::new((core, key)) }
 }
 

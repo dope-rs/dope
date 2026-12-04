@@ -2,13 +2,13 @@ use dope::core::dope_sys::io::reactor::event::Report;
 use dope_test::harness::observe::VecCellExt as _;
 
 pub mod server;
-mod until;
 use std::{
     cell::Cell,
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::ControlFlow,
     pin,
+    task::Poll,
 };
 
 use dope::{
@@ -18,7 +18,7 @@ use dope::{
             schedule::{Turn, Waits, clock},
             settings,
         },
-        executor::{self, drive, session},
+        executor::{self, drive, root, session},
         topology::lending,
     },
     manifold::{
@@ -32,7 +32,6 @@ use dope_dns::{
 };
 use o3::base::cell::region;
 use pin_project::pin_project;
-pub(crate) use until::Until;
 
 pub const DATAGRAM_ROUTE: u8 = 0;
 pub const STREAM_ROUTE: u8 = 1;
@@ -60,6 +59,46 @@ impl Run {
             changes: Cell::new(0),
             allow_failures: allow,
             stop_after: limit,
+        }
+    }
+
+    pub fn until<'a, 'peer>(
+        &'a self,
+        server: &'a mut server::Server<'peer>,
+    ) -> impl for<'d> root::Root<'d, Output = Result<Option<(Vec<u8>, SocketAddr)>, server::Failure>>
+    {
+        Until {
+            changes: &self.changes,
+            before: self.changes.get(),
+            server,
+            lost: 0,
+        }
+    }
+}
+
+struct Until<'a, 'peer> {
+    changes: &'a Cell<u32>,
+    before: u32,
+    server: &'a mut server::Server<'peer>,
+    lost: u8,
+}
+
+impl<'d> root::Root<'d> for Until<'_, '_> {
+    type Output = Result<Option<(Vec<u8>, SocketAddr)>, server::Failure>;
+
+    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, wake, _, _) = context.into_parts();
+        let this = this.get_mut();
+        match this.server.poll(&mut this.lost) {
+            Ok(Some(reply)) => return Poll::Ready(Ok(Some(reply))),
+            Ok(None) => {}
+            Err(error) => return Poll::Ready(Err(error)),
+        }
+        if this.changes.get() != this.before || this.lost == 3 {
+            Poll::Ready(Ok(None))
+        } else {
+            wake.wake();
+            Poll::Pending
         }
     }
 }
@@ -132,7 +171,7 @@ pub enum Advance {
     Deadline,
     Clock(clock::Range),
     Signal(server::Failure),
-    Query(error::Error<ADDRESSES>),
+    Query(error::Error<error::Completion<ADDRESSES>>),
     Readiness,
 }
 
@@ -187,13 +226,13 @@ unsafe impl<'observe, 'app, 's: 'app, 'd: 'app, B> executor::raw::App<'d>
     const PARK: bool = true;
 
     unsafe fn park<'a, 'driver, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
+        app: pin::Pin<&'a mut Self>,
         turn: Turn<'turn, 'd>,
         driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) where
         'd: 'driver + 'turn,
     {
-        let this = self.as_mut().project();
+        let this = app.project();
         let now = turn.clock().now();
         let token = driver.context().state_token();
         if !this.discovery.is_ready(token)
@@ -209,19 +248,19 @@ unsafe impl<'observe, 'app, 's: 'app, 'd: 'app, B> executor::raw::App<'d>
     }
 
     fn shutdown(
-        mut self: pin::Pin<&mut Self>,
+        app: pin::Pin<&mut Self>,
         _: Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
-        self.as_mut().project().next.set(None);
+        app.project().next.set(None);
     }
 
     fn progress<const STOP: bool>(
-        self: pin::Pin<&Self>,
+        app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut Waits<'d>>,
     ) -> ControlFlow<()> {
-        let this = self.project_ref();
+        let this = app.project_ref();
         if this.discovery.is_ready(&view.regions().1) {
             return ControlFlow::Break(());
         }

@@ -1,22 +1,17 @@
-use std::{cell, marker, mem::size_of, num};
-
-use o3::{
-    base::cell::region,
-    depot::{
-        arena::linked::{self, fifo},
-        capacity,
-    },
-};
-
-use crate::{
-    core::{driver::route::table::conn, io::transfer},
-    manifold::app::receive::limits,
-    net::{
-        error::read,
-        read::{Capacity, Config},
-    },
-};
-
+use crate::core::driver::route::table::conn;
+use crate::core::io::transfer;
+use crate::manifold::app::receive::limits;
+use crate::net::error::read;
+use crate::net::read::Capacity;
+use crate::net::read::Config;
+use o3::base::cell::region;
+use o3::depot::arena::linked;
+use o3::depot::arena::linked::fifo;
+use o3::depot::capacity;
+use std::cell;
+use std::marker;
+use std::mem::size_of;
+use std::num;
 pub(crate) mod active;
 pub(in crate::net) mod entry;
 pub(crate) mod result;
@@ -183,7 +178,6 @@ impl<'d, R> Queue<'d, R> {
         };
         state.bytes = state.bytes.wrapping_sub(bytes.into_nonzero().get());
         if held > 1 {
-            // The removed front owns one shared charge; the pool bounds its refund.
             self.shared.set(self.shared.get() + 1);
         }
         (Some(value), state.queue.is_empty())
@@ -191,7 +185,7 @@ impl<'d, R> Queue<'d, R> {
 }
 
 const _: () = {
-    assert!(size_of::<Queue<'static, u64>>() == size_of::<[usize; 6]>());
+    assert!(size_of::<Queue<'_, u64>>() == size_of::<[usize; 6]>());
     assert!(size_of::<State>() == 4 * size_of::<u32>());
     assert!(size_of::<Chunk<u64>>() == 2 * size_of::<usize>());
 };

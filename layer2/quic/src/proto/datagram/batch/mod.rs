@@ -1,11 +1,11 @@
+use crate::security::crypto::error;
 use crate::{
     conn::{self, output::transmit},
     errors,
     proto::datagram,
-    security::crypto,
 };
 use datagram::batch;
-use o3::depot;
+use o3::depot::{self, arena::linked};
 use o3::{
     buffer::pool::borrowed,
     depot::{
@@ -40,7 +40,7 @@ pub enum Error {
     Full(usize),
     TooLarge(usize),
     Unsupported(usize),
-    Crypto { index: usize, cause: crypto::Error },
+    Crypto { index: usize, cause: error::Error },
 }
 
 impl<'pool, const N: usize, const SUFFIX: usize> Source<'pool, N, SUFFIX> {
@@ -160,16 +160,11 @@ impl<'pool, const N: usize> Pending<'pool, N> {
         &mut self,
         lane: pool::raw::Lane<'_, datagram::Packet<'pool>>,
     ) -> Result<(), capacity::Shortage> {
-        let mut reserve = std::mem::ManuallyDrop::new(
-            lane.try_reserve(self.packets.remaining())?,
-        );
+        let mut reserve = mem::ManuallyDrop::new(lane.try_reserve(self.packets.remaining())?);
         // SAFETY: the exclusive array iterator's unchanged unread suffix has
         // exactly the reserved count and is consumed once without failure.
         for packet in &mut self.packets {
-            depot::arena::linked::raw::Reserve::append(
-                unsafe { depot::raw::Proof::new(&mut reserve) },
-                packet,
-            );
+            linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut reserve) }, packet);
         }
         Ok(())
     }

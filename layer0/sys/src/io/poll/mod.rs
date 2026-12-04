@@ -4,6 +4,7 @@ use std::{
     slice,
 };
 
+use libc::nfds_t;
 use o3::base::marker::ThreadBound;
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
 pub mod raw;
 
 /// Largest registration count the native poll call accepts.
-pub const MAX_ENTRIES: usize = libc::nfds_t::MAX as usize;
+pub const MAX_ENTRIES: usize = nfds_t::MAX as usize;
 
 /// One native poll registration and the events the kernel reported for it.
 #[derive(Clone, Copy, Debug)]

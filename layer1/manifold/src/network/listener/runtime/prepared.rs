@@ -12,9 +12,7 @@ use crate::{
     network::{
         conn::{egress::exec, pool::change},
         listener::{
-            self, IOV_CAP, config,
-            conn::{self, state},
-            handler,
+            self, IOV_CAP, config, conn, handler,
             runtime::{self, accept},
             writer::memory,
         },
@@ -43,7 +41,7 @@ where
         K,
         IOV_CAP,
         listener::Reserve<M>,
-        state::Control<'d, B, K>,
+        conn::Control<'d, B, K>,
     >,
     pub(super) owner: marker::PhantomData<fn(&'w ()) -> &'w ()>,
 }
@@ -117,7 +115,7 @@ where
         let (fd, addr) = bound.map_err(creation::Error::Binding)?;
         let opts = <E::Transport as Transport>::options(config.stream);
         let (accept, acc_req) = accept
-            .bind(fd, opts, watch)
+            .bind::<A>(fd, opts, watch)
             .map_err(creation::Error::Allocation)?;
         let (pool, pool_req) = pool;
         let flights = route

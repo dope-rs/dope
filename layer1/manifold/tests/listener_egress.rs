@@ -17,14 +17,20 @@ use common::{
     scenario::case::{Failure, Listener},
 };
 use dope_core::driver::route::{self, FrameworkTag, KeyTag, Tag, kind};
-use dope_manifold::network::{conn::egress::Pending, wire::Identity};
+use dope_manifold::network::{
+    conn::egress::{self, Pending},
+    wire::Identity,
+};
 use dope_manifold::{
     ConfigError,
     app::{creation, env::Bundle, receive},
     network::listener::{self, conn::write, handler},
     timing::Throughput,
 };
-use dope_net::{link::egress, tcp::Tcp};
+use dope_net::{
+    link::egress::{Config, Credit, Entries, Resident, ResidentSize},
+    tcp::Tcp,
+};
 use dope_runtime::random;
 use dope_test::{
     alloc::Tracker,
@@ -51,12 +57,9 @@ fn releases_on_send_abort() {
         let retired = Gate::new();
         let events = Rc::new(Trace::new());
         let queue = if abort {
-            egress::Config::DEFAULT
+            Config::DEFAULT
         } else {
-            let queue = egress::Config::shared(egress::Credit::new(
-                egress::Entries::new(4),
-                egress::Resident::new(64),
-            ));
+            let queue = Config::shared(Credit::new(Entries::new(4), Resident::new(64)));
             assert!(
                 queue
                     .chunks(dope_core::io::transfer::NonZero::fixed_size::<
@@ -212,10 +215,7 @@ fn bounded_uses_queue() {
     let called = Rc::new(Cell::new(false));
     let setup = Listener::new::<2>(Default::default())
         .direct(0)
-        .egress(egress::Config::shared(egress::Credit::fixed::<
-            2,
-            { 32 * 1024 },
-        >()));
+        .egress(Config::shared(Credit::fixed::<2, { 32 * 1024 }>()));
     let (logic, wiring) = (
         Bounded {
             closed: closed.clone(),
@@ -223,7 +223,7 @@ fn bounded_uses_queue() {
             called: called.clone(),
             observe: |event| {
                 assert!(match event {
-                    Event::Resident(body) => body == Some(egress::ResidentSize::ZERO),
+                    Event::Resident(body) => body == Some(ResidentSize::ZERO),
                     Event::Written(body, allocations) => body.is_some() && allocations == (0, 0),
                     Event::Deferred {
                         body,
@@ -291,7 +291,7 @@ fn bounded_uses_queue() {
 fn bounded_needs_egress() {
     let setup = Listener::<receive::Borrowed>::new::<1>(Default::default())
         .direct(0)
-        .egress(egress::Config::shared(egress::Credit::fixed::<
+        .egress(Config::shared(Credit::fixed::<
             1,
             { write::HEADER_CAPACITY as u32 - 1 },
         >()));
@@ -343,7 +343,7 @@ fn bounded_needs_egress() {
         result,
         Err(Failure::Install(
             creation::Error::Config(ConfigError::ListenerBoundedEgress { body })
-        )) if body == egress::ResidentSize::ZERO
+        )) if body == ResidentSize::ZERO
     ));
     assert!(!entered.get());
     assert!(
@@ -356,7 +356,7 @@ fn bounded_needs_egress() {
 fn unbounded_needs_direct() {
     let setup = Listener::<receive::Borrowed>::new::<1>(Default::default())
         .direct(0)
-        .egress(egress::Config::shared(egress::Credit::fixed::<
+        .egress(Config::shared(Credit::fixed::<
             1,
             { 2 * write::HEADER_CAPACITY as u32 },
         >()));
@@ -424,7 +424,7 @@ fn stored_custody() {
     let events = Trace::new();
     let setup = Listener::new::<1>(Default::default())
         .direct(0)
-        .egress(egress::Config::shared(egress::Credit::fixed::<
+        .egress(Config::shared(Credit::fixed::<
             2,
             { write::HEADER_CAPACITY as u32 },
         >()));
@@ -459,7 +459,7 @@ fn stored_custody() {
     assert!(matches!(&*events.values().expect("stored observations"), [
         Event::Stored(before, 0, Pending::Absent),
         Event::Stored(discarded, 1, Pending::Absent),
-        Event::Measured(expected, Err(write::body::Failure::Bound { charge, maximum: 0 })),
+        Event::Measured(expected, Err(egress::Failure::Bound { charge, maximum: 0 })),
         Event::Stored(rejected, 2, Pending::Absent),
         Event::Published(Ok(())),
         Event::Stored(published, 2, Pending::Present),

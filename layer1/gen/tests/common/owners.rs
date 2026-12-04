@@ -29,15 +29,6 @@ impl Drop for Order<'_> {
     }
 }
 
-pub async fn original<'a>(
-    mut value: usize,
-    (ref mut first, _): (Order<'a>, Order<'a>),
-    _: Order<'a>,
-) {
-    let value = &mut value;
-    *value += first.1;
-}
-
 #[fibers::fiber_fn('d, crate = ::fibers)]
 pub(crate) async fn patterns<'a, 'd>(
     ref mut value: usize,

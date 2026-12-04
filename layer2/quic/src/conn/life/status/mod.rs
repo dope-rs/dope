@@ -1,19 +1,22 @@
+use crate::conn::output::control;
 pub mod journal;
 pub mod phase;
 pub(crate) mod schedule;
 
-use std::{mem, net, time};
+use std::{mem, time};
 
-use crate::conn::Epoch;
-use crate::conn::output::transmit::permit::fit;
-use crate::conn::stream::{Access, resident::slot::store::recv::map, state::transmit::queue};
+use crate::conn::output::{self, transmit::permit::fit};
+use crate::conn::stream::{
+    Error,
+    state::{Access, transmit::queue},
+};
+use crate::conn::wire::{path, tls};
+use crate::proto::datagram;
 use crate::wire::stream::Id;
-use crate::wire::{stream::Initiator, varint};
-use crate::{conn, proto::param, stream};
-use phase::Close;
+use crate::{conn, errors, stream};
 
 pub struct View<'conn, 'd, const DOMAIN: u8, B: stream::Recv = Vec<u8>, const TRACKED: usize = 1> {
-    connection: &'conn conn::Machine<'d, DOMAIN, B, TRACKED>,
+    pub(in crate::conn) conn: &'conn conn::Machine<'d, DOMAIN, B, TRACKED>,
 }
 
 impl<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Copy
@@ -32,30 +35,44 @@ impl<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Clone
 impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
     View<'conn, 'd, DOMAIN, B, TRACKED>
 {
-    pub(in crate::conn) fn new(connection: &'conn conn::Machine<'d, DOMAIN, B, TRACKED>) -> Self {
-        Self { connection }
+    pub fn payload_max(&self) -> Option<usize> {
+        let peer = self
+            .conn
+            .peer
+            .transport_params
+            .as_ref()
+            .and_then(|params| params.flow().datagram())?;
+        if peer == 0 {
+            return None;
+        }
+        let by_peer = usize::try_from(peer).ok()?.saturating_sub(1);
+        let bytes = usize::try_from(self.conn.egress.cc.metrics().current_mtu())
+            .ok()?
+            .min(usize::from(self.conn.path.address.max_payload().get()));
+        let by_pmtu = datagram::Arena::payload_max(bytes, self.conn.path.peer.id().len())?;
+        Some(by_peer.min(by_pmtu))
     }
 
-    pub fn is_recv_eof(&self, id: Id) -> Result<bool, conn::stream::Error> {
-        Access::Receive.check(id, self.connection.peer.local)?;
-        Ok(self.connection.streams.is_recv_eof(id))
+    pub fn try_eof(&self, id: Id) -> Result<bool, Error> {
+        Access::Receive.check(id, self.conn.peer.local)?;
+        Ok(self.conn.streams.is_recv_eof(id))
     }
 
-    pub fn has_recv_fin(&self, id: Id) -> Result<bool, conn::stream::Error> {
-        Access::Receive.check(id, self.connection.peer.local)?;
-        let streams = &self.connection.streams;
+    pub fn try_fin(&self, id: Id) -> Result<bool, Error> {
+        Access::Receive.check(id, self.conn.peer.local)?;
+        let streams = &self.conn.streams;
         Ok(streams
-            .receive
-            .map
-            .find(map::Id::new(id), &streams.resident)
-            .and_then(|resolved| resolved.state().final_size())
+            .resident
+            .find::<false>(id)
+            .and_then(|(_, slot)| streams.receive.map.current(slot))
+            .and_then(|entry| entry.state().final_size())
             .is_some()
             || streams.is_recv_done(id))
     }
 
-    pub fn is_send_open(&self, id: Id) -> Result<bool, conn::stream::Error> {
-        Access::Send.check(id, self.connection.peer.local)?;
-        let streams = &self.connection.streams;
+    pub fn try_open(&self, id: Id) -> Result<bool, Error> {
+        Access::Send.check(id, self.conn.peer.local)?;
+        let streams = &self.conn.streams;
         if !streams.can_access(id, Access::Send) {
             return Ok(false);
         }
@@ -64,14 +81,14 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
             .map
             .find(id, &streams.resident)
             .map_or_else(
-                || id.initiator() != self.connection.peer.local && !streams.is_send_done(id),
+                || id.initiator() != self.conn.peer.local && !streams.is_send_done(id),
                 |entry| matches!(entry.phase(), queue::Phase::Open),
             ))
     }
 
-    pub fn is_send_complete(&self, id: Id) -> Result<bool, conn::stream::Error> {
-        Access::Send.check(id, self.connection.peer.local)?;
-        let streams = &self.connection.streams;
+    pub fn try_done(&self, id: Id) -> Result<bool, Error> {
+        Access::Send.check(id, self.conn.peer.local)?;
+        let streams = &self.conn.streams;
         if streams.is_send_done(id) {
             return Ok(true);
         }
@@ -84,24 +101,20 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         })
     }
 
-    pub fn stopped(&self, id: Id) -> Result<Option<crate::errors::Code>, conn::stream::Error> {
-        Access::Send.check(id, self.connection.peer.local)?;
+    pub fn try_stopped(&self, id: Id) -> Result<Option<errors::Code>, Error> {
+        Access::Send.check(id, self.conn.peer.local)?;
         Ok(self
-            .connection
+            .conn
             .streams
             .transmit
             .map
-            .find(id, &self.connection.streams.resident)
+            .find(id, &self.conn.streams.resident)
             .and_then(|entry| entry.stop_error()))
     }
 
-    pub fn has_events(&self) -> bool {
-        !self.connection.streams.events.is_empty()
-    }
-
-    pub fn buffered(&self, id: Id) -> Result<usize, conn::stream::Error> {
-        Access::Send.check(id, self.connection.peer.local)?;
-        let streams = &self.connection.streams;
+    pub fn try_buffered(&self, id: Id) -> Result<usize, Error> {
+        Access::Send.check(id, self.conn.peer.local)?;
+        let streams = &self.conn.streams;
         Ok(streams
             .transmit
             .map
@@ -109,161 +122,50 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
             .map_or(0, |entry| entry.buffered_len()))
     }
 
-    pub fn charge(&self) -> &'conn stream::Charge {
-        self.connection.streams.transmit.map.charge()
+    pub fn has_events(&self) -> bool {
+        !self.conn.streams.events.is_empty()
     }
 
-    pub fn stream_resident(&self) -> usize {
-        let map = &self.connection.streams.transmit.map;
-        map.charge().resident_bytes + map.cached()
+    pub fn send(&self) -> &'conn queue::Map<'d> {
+        &self.conn.streams.transmit.map
     }
 
-    pub fn stream_cached(&self) -> usize {
-        self.connection.streams.transmit.map.cached()
+    pub fn output(&self) -> &'conn output::Egress {
+        &self.conn.egress
     }
 
-    pub fn state(&self) -> conn::State {
-        self.connection.egress.lifecycle.state
+    pub fn path(&self) -> &'conn path::State {
+        &self.conn.path
     }
 
-    pub fn is_opening(&self) -> bool {
-        self.state() == conn::State::Handshaking
+    pub fn tls(&self) -> &'conn tls::Handshake<DOMAIN> {
+        &self.conn.handshake
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.state() == conn::State::Established
+    pub fn peer(&self) -> &'conn conn::PeerState<TRACKED> {
+        &self.conn.peer
     }
 
-    pub fn is_closed(&self) -> bool {
-        self.state() == conn::State::Closed
-    }
-
-    pub fn is_closing(&self) -> bool {
-        self.connection.is_closing()
-    }
-
-    pub fn is_confirmed(&self) -> bool {
-        self.connection.egress.lifecycle.handshake_confirmed
-    }
-
-    pub fn close_reason(&self) -> Option<&'conn Close> {
-        self.connection.egress.lifecycle.pending_close.as_ref()
-    }
-
-    pub fn peer_certificates(&self) -> Option<&'conn [rustls::pki_types::CertificateDer<'static>]> {
-        self.connection.handshake.peer_certificates()
-    }
-
-    pub fn is_early(&self) -> bool {
-        self.connection.handshake.peer.is_early()
-    }
-
-    pub fn window(&self) -> u64 {
-        self.connection.egress.cc.metrics().window()
-    }
-
-    pub fn in_flight(&self) -> u64 {
-        self.connection.egress.recovery.packet_journals.flight()
-    }
-
-    pub fn unacked(&self, space: Epoch) -> usize {
-        self.connection.egress.recovery.packet_journals.count(space)
-    }
-
-    pub fn smoothed_rtt(&self) -> Option<time::Duration> {
-        self.connection.egress.recovery.rtt.smoothed_rtt
-    }
-
-    pub fn min_rtt(&self) -> Option<time::Duration> {
-        self.connection.egress.recovery.rtt.min_rtt
-    }
-
-    pub(crate) fn gso(&self) -> Option<std::num::NonZero<u64>> {
-        self.connection.path.gso
-    }
-
-    pub fn is_reset(&self) -> bool {
-        self.connection.control.probe.is_reset()
-    }
-
-    pub fn mtu(&self) -> u64 {
-        self.connection.egress.cc.metrics().current_mtu()
-    }
-
-    pub fn peer_address(&self) -> Option<net::SocketAddr> {
-        self.peer_route().map(crate::proto::path::Peer::addr)
-    }
-
-    pub fn peer_route(&self) -> Option<crate::proto::path::Peer> {
-        self.connection.path.ingress().peer()
-    }
-
-    pub(crate) fn max_overhead(&self) -> usize {
-        self.connection.path.address.overhead()
-    }
-
-    pub fn is_valid(&self) -> bool {
-        self.connection.egress.activity.peer_address_validated
-    }
-
-    pub fn received(&self) -> u64 {
-        self.connection.egress.activity.amplification_received
-    }
-
-    pub(crate) fn has_output(&self) -> bool {
-        self.connection.control.has_output()
-    }
-
-    pub fn local(&self) -> Initiator {
-        self.connection.peer.local
-    }
-
-    pub fn params(&self) -> Option<&'conn param::Set> {
-        self.connection.peer.transport_params.as_ref()
-    }
-
-    pub fn local_cid_entries(
-        &self,
-    ) -> impl Iterator<Item = (varint::VarInt, &'conn [u8])> + use<'conn, 'd, DOMAIN, B, TRACKED>
-    {
-        let connection: &'conn conn::Machine<'d, DOMAIN, B, TRACKED> = self.connection;
-        connection.path.local.cids()
-    }
-
-    pub fn local_cids(
-        &self,
-    ) -> impl Iterator<Item = &'conn [u8]> + use<'conn, 'd, DOMAIN, B, TRACKED> {
-        self.local_cid_entries().map(|(_, bytes)| bytes)
-    }
-
-    pub fn tx_queued(&self) -> usize {
-        self.connection.egress.datagrams.pending_datagrams.len()
-    }
-
-    pub fn journal(&self) -> journal::Backing {
-        journal::Backing::new(self.connection)
+    pub fn control(&self) -> &'conn control::State {
+        &self.conn.control
     }
 
     pub fn next_timer(&self) -> Option<time::Instant> {
-        fit::timer_deadline(self.connection)
+        fit::timer_deadline(self.conn)
     }
 
     pub fn send_at(&self, ready_at: time::Instant) -> time::Instant {
         match self
-            .connection
+            .conn
             .egress
             .cc
             .release()
-            .or(self.connection.egress.activity.last_activity)
+            .or(self.conn.egress.activity.last_activity)
         {
             Some(at) => at.max(ready_at),
             None => ready_at,
         }
     }
-
-    pub(crate) fn is_retry_due(&self, now: time::Instant) -> bool {
-        self.connection.path.address.is_retry_due(now)
-    }
 }
 
-const _: () = assert!(mem::size_of::<View<'static, 'static, 0>>() == mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<View<'_, '_, 0>>() == mem::size_of::<usize>());

@@ -1,9 +1,9 @@
 use crate::conn::stream::state::streams::closed;
 use crate::conn::stream::state::streams::closed::storage::index::{Index, RawIndex};
-use crate::conn::stream::state::streams::closed::storage::node::{Gap, Key};
 use crate::conn::stream::state::streams::closed::tree::edit::Edit;
 use crate::conn::stream::state::streams::closed::tree::entry::Location;
 use crate::conn::stream::state::streams::closed::tree::path::Path;
+use o3::depot::array;
 
 pub(super) struct Remove<'edit, 'owner, L> {
     edit: &'edit mut Edit<'owner, L>,
@@ -43,13 +43,13 @@ impl<'edit, 'owner, L> Remove<'edit, 'owner, L> {
         *self.edit.root = if node.is_leaf() {
             RawIndex::NONE
         } else {
-            node.child(Gap::at::<0>())
+            node.child(array::Index::<{ closed::MAX_CHILDREN }>::at::<0>())
         };
         self.edit.release(root)?;
         Some(Removed)
     }
 
-    fn leaf(&mut self) -> Option<(Index<'owner, L>, Key)> {
+    fn leaf(&mut self) -> Option<(Index<'owner, L>, array::Index<{ closed::MAX_KEYS }>)> {
         let depth = self.location.depth;
         let target = self.location.node;
         let key = self.location.key;
@@ -108,7 +108,11 @@ impl<'edit, 'owner, L> Remove<'edit, 'owner, L> {
                     let branch = peer.child(peer.end());
 
                     let node = self.edit.node_mut(index)?;
-                    node.insert::<false>(Gap::at::<0>(), pivot, (!leaf).then_some(branch))?;
+                    node.insert::<false>(
+                        array::Index::<{ closed::MAX_CHILDREN }>::at::<0>(),
+                        pivot,
+                        (!leaf).then_some(branch),
+                    )?;
                     *self.edit.node_mut(owner)?.key_mut(key_at)? = key;
                     self.edit.node_mut(left)?.set_len(peer_len - 1)?;
                     return Some(Removed);
@@ -122,9 +126,9 @@ impl<'edit, 'owner, L> Remove<'edit, 'owner, L> {
                     if leaf != peer.is_leaf() {
                         return None;
                     }
-                    let first = Key::at::<0>();
+                    let first = array::Index::<{ closed::MAX_KEYS }>::at::<0>();
                     let key = peer.key(first);
-                    let branch = peer.child(Gap::at::<0>());
+                    let branch = peer.child(array::Index::<{ closed::MAX_CHILDREN }>::at::<0>());
 
                     let node = self.edit.node_mut(index)?;
                     node.insert::<true>(node.end(), pivot, (!leaf).then_some(branch))?;
@@ -146,7 +150,11 @@ impl<'edit, 'owner, L> Remove<'edit, 'owner, L> {
         Some(Removed)
     }
 
-    fn merge(&mut self, parent: Index<'owner, L>, gap: Gap) -> Option<Removed> {
+    fn merge(
+        &mut self,
+        parent: Index<'owner, L>,
+        gap: array::Index<{ closed::MAX_CHILDREN }>,
+    ) -> Option<Removed> {
         let node = self.edit.node(parent)?;
         let (right, key_at) = node.right(gap)?;
         let left = node.child(gap).brand();

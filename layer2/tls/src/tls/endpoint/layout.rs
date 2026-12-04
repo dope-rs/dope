@@ -1,7 +1,7 @@
 use std::{mem, num};
 
-use dope::net;
 use dope::manifold::network::wire::domain;
+use dope::net;
 use o3::{base::num::bounded, buffer::pool};
 
 use crate::staging;
@@ -94,9 +94,9 @@ impl Plan {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Layout {
-    pub(super) recv: pool::Layout,
-    pub(super) send: pool::Layout,
-    pub(super) growing: Option<num::NonZero<u32>>,
+    pub(in crate::tls) recv: pool::Layout,
+    pub(in crate::tls) send: pool::Layout,
+    pub(in crate::tls) growing: Option<num::NonZero<u32>>,
 }
 
 impl Layout {

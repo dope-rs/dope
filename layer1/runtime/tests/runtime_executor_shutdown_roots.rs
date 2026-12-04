@@ -1,4 +1,3 @@
-use dope_core::driver::route::KeyTag;
 use dope_core::executor::{Build as _, Requested, session::Session};
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 pub mod common;
@@ -12,7 +11,7 @@ use o3::base::time::Positive;
 
 use crate::common::{
     runtime::executor::shutdown::{Count, DrainProbe, roots::*},
-    scenario::{dispatch, rt::Configured},
+    scenario::rt::Configured,
 };
 
 #[test]
@@ -37,12 +36,11 @@ fn manual_observes_drop() {
             assert!(
                 Session::run_at(
                     sess,
-                    dispatch::Builder::new(Count {
+                    Count {
                         stops: Rc::clone(&stops),
                         ends: Rc::clone(&ends),
                         root: Some((Rc::clone(&root), Rc::clone(&ordered)))
-                    })
-                    .probe::<KeyTag<0>>(),
+                    },
                     start,
                     TIMEOUT,
                     |app| {
@@ -96,12 +94,11 @@ fn terminal_drops_root() {
                 assert!(
                     Session::run_for(
                         sess,
-                        dispatch::Builder::new(Count {
+                        Count {
                             stops: Rc::clone(&stops),
                             ends: Rc::clone(&ends),
                             root: None
-                        })
-                        .probe::<KeyTag<0>>(),
+                        },
                         TIMEOUT,
                         |app| {
                             assert!(matches!(

@@ -1,6 +1,14 @@
 use o3::base::cell::region::Identity;
 
-use std::{marker, mem, num::NonZero};
+use crate::conn::{
+    self,
+    stream::{
+        Streams,
+        state::{State, streams},
+    },
+};
+use o3::depot;
+use std::{mem, num::NonZero};
 
 use crate::{
     conn::scope::Access,
@@ -12,23 +20,14 @@ use crate::{
     stream,
 };
 
-/// Credit for both the connection and stream windows.
-#[derive(Debug)]
-pub enum Shared {}
-
-/// Credit remaining only in the stream window.
-#[derive(Debug)]
-pub enum Local {}
-
 /// A connection-branded linear receive-credit capability.
 #[must_use = "receive credit remains held until this value is released"]
-pub struct Credit<'conn, K = Shared> {
+pub struct Credit<'conn, const CONNECTION: bool = true> {
     pub(in crate::conn) credit: map::Credit,
     brand: Identity<'conn>,
-    kind: marker::PhantomData<fn() -> K>,
 }
 
-impl<'conn, K> Credit<'conn, K> {
+impl<'conn, const CONNECTION: bool> Credit<'conn, CONNECTION> {
     pub fn len(&self) -> usize {
         self.credit.len()
     }
@@ -58,16 +57,12 @@ impl<'conn, K> Credit<'conn, K> {
     pub fn detach<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         self,
         recv: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
-    ) -> Detached<K> {
-        Detached::new(credits::Receipt::new(recv.resident_origin(), self.credit))
+    ) -> Detached<CONNECTION> {
+        Detached::new(credits::Receipt::new(recv.registry().origin(), self.credit))
     }
 
     pub(super) const fn new(brand: Identity<'conn>, credit: map::Credit) -> Self {
-        Self {
-            credit,
-            brand,
-            kind: marker::PhantomData,
-        }
+        Self { credit, brand }
     }
 }
 
@@ -75,15 +70,11 @@ impl<'conn> Credit<'conn> {
     pub fn release_conn<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         self,
         recv: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
-    ) -> Credit<'conn, Local> {
-        recv.commit_conn(self)
-    }
-
-    pub(in crate::conn) fn into_stream(self) -> Credit<'conn, Local> {
+    ) -> Credit<'conn, false> {
+        replenish(recv, self.len());
         Credit {
             credit: self.credit,
             brand: self.brand,
-            kind: marker::PhantomData,
         }
     }
 }
@@ -91,9 +82,8 @@ impl<'conn> Credit<'conn> {
 /// Explicit owner-tagged credit for storage across connection scopes.
 #[must_use = "receive credit remains held until this value is released"]
 #[derive(Debug)]
-pub struct Detached<K = Shared> {
+pub struct Detached<const CONNECTION: bool = true> {
     receipt: credits::Receipt,
-    kind: marker::PhantomData<fn() -> K>,
 }
 
 /// An admitted handoff retaining the exact target and unchanged incoming credit.
@@ -104,7 +94,7 @@ pub struct Merge<'target, 'conn> {
     brand: Identity<'conn>,
 }
 
-impl<K> Detached<K> {
+impl<const CONNECTION: bool> Detached<CONNECTION> {
     pub fn len(&self) -> usize {
         self.receipt.value().len()
     }
@@ -135,24 +125,11 @@ impl<K> Detached<K> {
     pub fn rebind<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         self,
         recv: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
-    ) -> Result<Credit<'conn, K>, ReleaseError<Self>> {
-        if !recv.is_origin(&self.receipt) {
+    ) -> Result<Credit<'conn, CONNECTION>, ReleaseError<Self>> {
+        if !recv.registry().is_origin(&self.receipt) {
             return Err(ReleaseError::new(ErrorKind::ForeignConnection, self));
         }
         Ok(Credit::new(recv.brand(), self.receipt.into_parts().1))
-    }
-
-    const fn new(receipt: credits::Receipt) -> Self {
-        Self {
-            receipt,
-            kind: marker::PhantomData,
-        }
-    }
-}
-
-impl Detached {
-    pub(super) const fn from_receipt(proof: credits::Receipt) -> Self {
-        Self::new(proof)
     }
 
     pub fn release<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
@@ -162,16 +139,26 @@ impl Detached {
         self.rebind(recv).map(|credit| credit.release(recv))
     }
 
+    const fn new(receipt: credits::Receipt) -> Self {
+        Self { receipt }
+    }
+}
+
+impl Detached {
+    pub(super) const fn from_receipt(proof: credits::Receipt) -> Self {
+        Self::new(proof)
+    }
+
     pub fn release_conn<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         self,
         recv: &mut Access<'_, 'd, DOMAIN, B, TRACKED>,
-    ) -> Result<Detached<Local>, ReleaseError<Self>> {
+    ) -> Result<Detached<false>, ReleaseError<Self>> {
         self.rebind(recv)
             .map(|credit| credit.release_conn(recv).detach(recv))
     }
 }
 
-impl Detached<Local> {
+impl Detached<false> {
     /// Checks receipt identity and combined size before either window changes.
     pub fn try_admit<
         'target,
@@ -185,7 +172,7 @@ impl Detached<Local> {
         incoming: Credit<'conn>,
         recv: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
     ) -> Result<Merge<'target, 'conn>, Credit<'conn>> {
-        if !recv.is_origin(&self.receipt) {
+        if !recv.registry().is_origin(&self.receipt) {
             return Err(incoming);
         }
         let Credit {
@@ -198,13 +185,6 @@ impl Detached<Local> {
             .try_admit(incoming)
             .map(|merge| Merge { merge, brand })
             .map_err(|incoming| Credit::new(brand, incoming))
-    }
-
-    pub fn release<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
-        self,
-        recv: &mut Access<'_, 'd, DOMAIN, B, TRACKED>,
-    ) -> Result<(), ReleaseError<Self>> {
-        self.rebind(recv).map(|credit| credit.release(recv))
     }
 }
 
@@ -219,13 +199,65 @@ impl<'conn> Merge<'_, 'conn> {
         self,
         recv: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
     ) {
-        recv.commit_merge(self.merge);
+        replenish(recv, self.merge.incoming_len());
+        self.merge.commit();
     }
+}
+
+fn replenish<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+    recv: &mut Access<'_, '_, DOMAIN, B, TRACKED>,
+    bytes: usize,
+) {
+    let conn = &mut recv.machine;
+    if bytes != 0 {
+        conn.streams
+            .state
+            .receive
+            .connection_window
+            .release(bytes as u64);
+    }
+    conn.mark(conn::Effects::STREAMS);
 }
 
 const _: () = {
     assert!(mem::size_of::<Credit<'static>>() == 2 * mem::size_of::<u64>());
-    assert!(mem::size_of::<Credit<'static, Local>>() == mem::size_of::<Credit<'static>>());
+    assert!(mem::size_of::<Credit<'static, false>>() == mem::size_of::<Credit<'static>>());
     assert!(mem::size_of::<Detached>() == 3 * mem::size_of::<u64>());
-    assert!(mem::size_of::<Detached<Local>>() == mem::size_of::<Detached>());
+    assert!(mem::size_of::<Detached<false>>() == mem::size_of::<Detached>());
 };
+
+impl<'conn, const CONNECTION: bool> Credit<'conn, CONNECTION> {
+    pub fn release<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+        self,
+        access: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+    ) {
+        let credit = self.credit;
+        if let Some(bytes) = NonZero::new(credit.bytes) {
+            let conn = &mut access.machine;
+            let ctrl = &mut conn.control;
+            let Streams { state, events } = &mut conn.streams;
+            let local = state.local();
+            let State {
+                resident: table,
+                receive: recv,
+                ..
+            } = state;
+            let starts = recv.initial_stream_data;
+            let map = &mut recv.map;
+            // SAFETY: Access and credit retain the same invariant connection brand.
+            // This positive debt prevents the original occupied epoch's reclamation.
+            let entry =
+                unsafe { depot::raw::Project::project(&mut map.core, *credit.handle.0.value()) };
+            let slot = map::Occupied {
+                entry,
+                arena: &map.ranges,
+            };
+            let id = slot.id();
+            let base = starts.credit(streams::Relative::new(id, local));
+            let free = bytes.get() as u64;
+            let retired = slot.finish(base, free, ctrl, table, events);
+            state.finish_recv::<CONNECTION>(free, retired, ctrl);
+        }
+        access.machine.mark(conn::Effects::STREAMS);
+    }
+}

@@ -1,3 +1,4 @@
+use crate::service::sync::State as _;
 use std::{convert::Infallible, ops::ControlFlow, pin};
 
 use dope_core::driver::{
@@ -10,7 +11,7 @@ use o3::base::cell::region;
 use crate::{
     app::env,
     client::{
-        app::{self, resume},
+        app,
         attempt::{Control as _, queue::mailbox::Domain},
         conn::engine,
         session,
@@ -53,7 +54,6 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
     X: mode::Mode<'d, ID>,
 {
     type Prepare = Infallible;
@@ -84,7 +84,6 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
     X: mode::Mode<'d, ID>,
     R: sync::Policy,
     I: Eq,
@@ -125,7 +124,12 @@ where
     const PREPARE: Option<Self::Prepare> = Some(());
 
     fn is_retiring(self: pin::Pin<&Self>) -> bool {
-        self.project_ref().state.controller.is_retiring()
+        self.project_ref()
+            .peers
+            .state
+            .controller
+            .retirements
+            .is_pending()
     }
 
     fn wait(
@@ -134,7 +138,7 @@ where
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         let this = self.project_ref();
-        if this.state.controller.is_stale(token) {
+        if this.peers.state.controller.is_stale(token) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -148,7 +152,7 @@ where
         _: (),
     ) {
         let this = self.as_ref().project_ref();
-        let mut due = this.state.controller.is_stale(token);
+        let mut due = this.peers.state.controller.is_stale(token);
         let token = &*token;
         let work = turn.maint();
         let _share = work.share::<2>();
@@ -156,7 +160,7 @@ where
             let this = self.as_mut().project();
             Work::next(
                 &mut this.discovery.work,
-                &mut this.state.controller,
+                &mut this.peers.state.controller,
                 work,
                 due,
             )
@@ -165,13 +169,13 @@ where
                 Task::Discovery => {
                     due = false;
                     let this = self.as_mut().project();
-                    let cap = this.links.pool.slab.capacity();
-                    this.state.controller.set_demand(token, cap);
+                    let cap = this.peers.links.pool.slab.capacity();
+                    this.peers.state.controller.set_demand(token, cap);
                     this.drive.activate();
                 }
                 Task::Retirement(lane) => {
                     let engine = self.as_mut().project();
-                    let pool = &mut *engine.links.pool;
+                    let pool = &mut *engine.peers.links.pool;
                     let Some(key) = pool.slab.key_at(lane) else {
                         continue;
                     };
@@ -181,16 +185,17 @@ where
                     };
                     let slot = &mut **slot;
                     if !engine
+                        .peers
                         .state
                         .controller
-                        .is_retired_at(slot.state.owner.attempt(), token)
+                        .is_retired(slot.state.owner.attempt(), token)
                     {
-                        if engine.state.controller.is_pending() {
+                        if engine.peers.state.controller.is_pending() {
                             engine.drive.activate();
                         }
                         continue;
                     }
-                    slot.state.withdraw(&mut engine.state.app, key);
+                    slot.state.withdraw(&mut engine.peers.state.app, key);
                     pool.pending.bound(key).wake();
                 }
             }
@@ -250,7 +255,12 @@ where
     const PREPARE: Option<Self::Prepare> = Some(());
 
     fn is_retiring(self: pin::Pin<&Self>) -> bool {
-        self.project_ref().state.controller.is_retiring()
+        self.project_ref()
+            .peers
+            .state
+            .controller
+            .retirements
+            .is_pending()
     }
 
     fn wait(
@@ -259,7 +269,9 @@ where
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         let this = self.project_ref();
-        if this.state.controller.feedback.is_ready() || this.discovery.source.is_ready(token) {
+        if this.peers.state.controller.feedback.is_ready()
+            || this.discovery.source.is_ready(token)
+        {
             return ControlFlow::Break(());
         }
         if let Some(waits) = state
@@ -279,7 +291,7 @@ where
         let now = turn.clock().now();
         let this = self.as_ref().project_ref();
         let mut due = this.discovery.poll_at.is_some_and(|at| at <= now)
-            || this.state.controller.feedback.is_ready()
+            || this.peers.state.controller.feedback.is_ready()
             || this.discovery.source.is_ready(token);
         let work = turn.maint();
         let _share = work.share::<2>();
@@ -287,7 +299,7 @@ where
             let this = self.as_mut().project();
             Work::next(
                 &mut this.discovery.work,
-                &mut this.state.controller,
+                &mut this.peers.state.controller,
                 work,
                 due,
             )
@@ -295,7 +307,14 @@ where
             match task {
                 Task::Discovery => {
                     due = false;
-                    let cause = self.as_mut().project().state.controller.feedback.take();
+                    let cause = self
+                        .as_mut()
+                        .project()
+                        .peers
+                        .state
+                        .controller
+                        .feedback
+                        .take();
                     if let Some(cause) = cause {
                         self.as_mut()
                             .project()
@@ -329,7 +348,7 @@ where
                         discover::Action::Stale { revision, poll_at } => {
                             let this = self.as_mut().project();
                             this.discovery.poll_at = poll_at;
-                            match this.state.controller.try_retain(revision) {
+                            match this.peers.state.controller.try_retain(revision) {
                                 Ok(()) => this
                                     .discovery
                                     .observer
@@ -359,7 +378,7 @@ where
                 }
                 Task::Retirement(lane) => {
                     let engine = self.as_mut().project();
-                    let pool = &mut *engine.links.pool;
+                    let pool = &mut *engine.peers.links.pool;
                     let Some(key) = pool.slab.key_at(lane) else {
                         continue;
                     };
@@ -369,17 +388,18 @@ where
                     };
                     let slot = &mut **slot;
                     if engine
+                        .peers
                         .state
                         .controller
-                        .is_current(slot.state.owner.attempt())
+                        .current(slot.state.owner.attempt())
                         != Some(false)
                     {
-                        if engine.state.controller.is_pending() {
+                        if engine.peers.state.controller.is_pending() {
                             engine.drive.activate();
                         }
                         continue;
                     }
-                    slot.state.withdraw(&mut engine.state.app, key);
+                    slot.state.withdraw(&mut engine.peers.state.app, key);
                     pool.pending.bound(key).wake();
                 }
             }
@@ -423,8 +443,8 @@ fn reconcile<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usiz
         + observe::Failure<'d, I, <E::Transport as Transport>::Addr, S, ENDPOINTS>,
 {
     let this = engine.project();
-    let cap = this.links.pool.slab.capacity();
-    let result = this.state.controller.try_sync(snapshot, cap);
+    let cap = this.peers.links.pool.slab.capacity();
+    let result = this.peers.state.controller.try_sync(snapshot, cap);
     if result.is_ok() {
         this.drive.activate();
     }

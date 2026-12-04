@@ -1,4 +1,5 @@
 use std::{
+    ops::ControlFlow,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     ptr, slice,
 };
@@ -17,7 +18,7 @@ use crate::{
 
 /// Receives streams or datagrams into caller-owned native storage.
 pub trait Receive {
-    fn recv(&self, output: buffer::raw::Output<'_>) -> Result<Option<()>, Errno>;
+    fn recv(&self, output: buffer::raw::Output<'_>) -> Result<ControlFlow<()>, Errno>;
 
     /// # Safety
     /// Output belongs to a datagram pool with at least sixteen metadata bytes
@@ -41,7 +42,7 @@ pub trait Source: errno::Source {
     ) -> Result<OwnedFd, E> {
         let (addr, len) = match addr {
             Some(addr) => {
-                let (addr, len) = addr.prepare_output();
+                let (addr, len) = addr.prepare();
                 (ptr::from_mut(addr).cast(), ptr::from_mut(len))
             }
             None => (ptr::null_mut(), ptr::null_mut()),

@@ -1,3 +1,7 @@
+use dope::core::dope_sys::io::reactor::event::Reclaimed;
+use dope::core::driver::settings::Config;
+use dope::core::executor::Build as _;
+use dope::manifold::timing::Throughput;
 use o3::base::num::Epoch;
 use std::pin::pin;
 
@@ -6,7 +10,7 @@ use dope::core::driver::{
     route::{KeyTag, indices::SlotIndex},
     schedule,
 };
-use dope_fiber::{
+use dope::core::executor::task::{
     context::Context,
     wait::{Capacity, Notifier, Queue, Registration, Waiter},
 };
@@ -20,11 +24,15 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn wakes_after_cancellation() {
     let mut reports = Events::default();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .with_turn(
-        |turn, driver| {
+    ().run(
+        Config::for_profile::<Throughput>(),
+        (),
+        (),
+        &mut reports,
+        |(), _, scope| {
+            let (_, context, control) = scope.split();
+            let turn = control.begin();
+            let driver = context.context();
             let site = driver.driver_ref();
             let keys = [0_u16, 1].map(|index| {
                 site.targets::<KeyTag<0>>()
@@ -111,15 +119,9 @@ fn wakes_after_cancellation() {
                 assert!(!notifier.is_pending());
             };
         },
-        &mut reports,
-        |result| {
-            result
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("driver lifecycle");
-        },
+        |native| native.expect("driver lifecycle"),
     );
     for event in reports.0 {
-        assert!(matches!(event, dope::core::io::Reclaimed::Shutdown));
+        assert!(matches!(event, Reclaimed::Shutdown));
     }
 }

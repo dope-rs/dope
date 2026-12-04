@@ -1,5 +1,5 @@
 use dope_sys::io::reactor::event;
-use std::{convert::Infallible, marker, ops::ControlFlow, pin, time};
+use std::{convert::Infallible, marker, mem, ops::ControlFlow, pin, time};
 
 use crate::{
     Errno,
@@ -194,7 +194,7 @@ where
             Err(cause) => {
                 let now = app.core.driver_ref().clock().now().into_raw();
                 life::Core::shutdown(&mut app, Sample::new(now));
-                let (head, disarm) = life::Core::finish::<H, T>(app, true);
+                let (head, _, disarm) = life::Core::finish::<H, T, _>(app, true, ());
                 State::Install {
                     head,
                     cause,
@@ -207,16 +207,17 @@ where
                 life::Core::shutdown(&mut app, source.start());
                 match run::quiesce(&mut app, source) {
                     Ok(()) => {
-                        let (head, disarm) = life::Core::finish::<H, T>(app, false);
+                        let (head, source, disarm) =
+                            life::Core::finish::<H, T, _>(app, false, source);
                         State::Ran {
                             head,
                             output,
-                            source: H::retain(source),
+                            source,
                             disarm,
                         }
                     }
                     Err(cause) => {
-                        let (head, disarm) = life::Core::finish::<H, T>(app, true);
+                        let (head, _, disarm) = life::Core::finish::<H, T, _>(app, true, ());
                         State::Failed {
                             head,
                             output,
@@ -235,7 +236,7 @@ where
 }
 
 impl<'i, E, R, C, X> Completed<'i, (), E, R, C, X> {
-    pub fn finish(self) -> lending::Result<E, R, X> {
+    pub fn finish(self) -> Result<R, lending::Error<E, R, X>> {
         match self.state {
             State::Rejected(error) => Err(lending::Error::Build(error)),
             State::Clock(error) => Err(lending::Error::Run(Error::Drive(error))),
@@ -361,18 +362,26 @@ impl<'i, 'env: 'd, 'd: 'i, Q: executor::Startup, Report: event::Report<Event = c
             &'loan mut life::Core<'env, 'd, Q, Report>,
             lending::raw::Borrowed<'loan, O>,
         ) -> (Completed<'loan, O::ParkPlan, E, R, C, Q::Error>, D),
-    ) -> (lending::Result<E, R, Q::Error>, D)
+    ) -> (Result<R, lending::Error<E, R, Q::Error>>, D)
     where
         O: lending::Root<'d> + lending::raw::Resume<'d>,
         C: clock::Time,
         Q: executor::Startup,
     {
-        let mut owner = pin::pin!(owner);
-        let head = lending::raw::Borrowed::new(owner.as_mut());
+        let mut owner = pin::pin!(mem::ManuallyDrop::new(owner));
+        let head = lending::raw::Borrowed::new(lending::raw::Project::exclusive(owner.as_mut()));
         let (Completed { state, .. }, data) = body(core, head);
         let result = match state {
-            State::Rejected(error) => Err(lending::Error::Build(error)),
-            State::Clock(error) => Err(lending::Error::Run(Error::Drive(error))),
+            State::Rejected(error) => {
+                // SAFETY: the body loan ended without installing an application owner.
+                unsafe { lending::raw::Project::release(owner.as_mut()) };
+                Err(lending::Error::Build(error))
+            }
+            State::Clock(error) => {
+                // SAFETY: clock rejection ended the body loan before installation.
+                unsafe { lending::raw::Project::release(owner.as_mut()) };
+                Err(lending::Error::Run(Error::Drive(error)))
+            }
             State::Ran {
                 head: park,
                 output,
@@ -381,18 +390,18 @@ impl<'i, 'env: 'd, 'd: 'i, Q: executor::Startup, Report: event::Report<Event = c
             } => {
                 let backing = pin::pin!(executor::raw::Backing::prepared(
                     &core.token,
-                    owner.as_mut(),
+                    lending::raw::Project::exclusive(owner.as_mut()),
                     park,
                 ));
-                // SAFETY: child retirement left this exact head stopped; the body loan has ended.
+                // SAFETY: the body loan ended; this final run owns destruction of the pinned head.
                 let mut app = unsafe { core.resume(backing.as_ref()) };
                 match run::quiesce(&mut app, source) {
                     Ok(()) => {
-                        let ((), cleanup) = life::Core::finish::<(), _>(app, false);
+                        let ((), (), cleanup) = life::Core::finish::<(), _, _>(app, false, ());
                         run::reported(output, disarm.or(cleanup)).map_err(lending::Error::Run)
                     }
                     Err(cause) => {
-                        let ((), cleanup) = life::Core::finish::<(), _>(app, true);
+                        let ((), (), cleanup) = life::Core::finish::<(), _, _>(app, true, ());
                         Err(lending::Error::Run(Error::Quiesce {
                             output,
                             drive: cause,
@@ -409,12 +418,12 @@ impl<'i, 'env: 'd, 'd: 'i, Q: executor::Startup, Report: event::Report<Event = c
             } => {
                 let backing = pin::pin!(executor::raw::Backing::prepared(
                     &core.token,
-                    owner.as_mut(),
+                    lending::raw::Project::exclusive(owner.as_mut()),
                     park,
                 ));
-                // SAFETY: child retirement left this exact head stopped; the body loan has ended.
+                // SAFETY: the body loan ended; this final run owns destruction of the pinned head.
                 let app = unsafe { core.resume(backing.as_ref()) };
-                let ((), cleanup) = life::Core::finish::<(), _>(app, true);
+                let ((), (), cleanup) = life::Core::finish::<(), _, _>(app, true, ());
                 Err(lending::Error::Run(Error::Quiesce {
                     output,
                     drive: cause,
@@ -428,12 +437,12 @@ impl<'i, 'env: 'd, 'd: 'i, Q: executor::Startup, Report: event::Report<Event = c
             } => {
                 let backing = pin::pin!(executor::raw::Backing::prepared(
                     &core.token,
-                    owner.as_mut(),
+                    lending::raw::Project::exclusive(owner.as_mut()),
                     park,
                 ));
-                // SAFETY: failed child admitted retired native work before the body loan ended.
+                // SAFETY: failed child cleanup ended its loans; this final run owns head destruction.
                 let app = unsafe { core.resume(backing.as_ref()) };
-                let ((), cleanup) = life::Core::finish::<(), _>(app, true);
+                let ((), (), cleanup) = life::Core::finish::<(), _, _>(app, true, ());
                 Err(lending::Error::Run(Error::Install {
                     cause,
                     disarm: disarm.or(cleanup),

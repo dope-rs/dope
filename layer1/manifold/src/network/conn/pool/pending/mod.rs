@@ -1,10 +1,9 @@
+use crate::network::conn::egress::storage::Storage;
 use crate::network::conn::pool;
 use crate::network::conn::pool::recv::{self, input, storage::tail};
-use crate::network::conn::{
-    egress::{self, reserve::demand},
-    slot::types,
-};
+use crate::network::conn::{egress::reserve::demand, slot::types};
 use crate::network::wire;
+use crate::network::wire::receive::{Policy, reserve};
 use dope_core::driver::{
     retained::flight,
     route::{
@@ -252,7 +251,7 @@ where
     ) -> Option<(
         Self,
         &'a flight::raw::Slots<'d, ID>,
-        &'a mut egress::Storage<'d, ID, B, K, IOV, D, O>,
+        &'a mut Storage<'d, ID, B, K, IOV, D, O>,
         &'a mut W::Runtime<'w, 'd, ID>,
         &'a Queue<'d, ID>,
     )>
@@ -264,7 +263,7 @@ where
         if matches!(pool.pending.status.get(), Status::Draining) {
             return None;
         }
-        if pool.pending.has_waiting() && W::has_send_capacity(&pool.runtime) {
+        if pool.pending.has_waiting() && W::has_capacity(&pool.runtime) {
             pool.pending.release_send();
         }
         let topology @ Topology::Occupied(_) = pool.pending.topology.get() else {
@@ -300,8 +299,21 @@ where
         &mut self,
         work: maint::Work<'_, 'd>,
     ) -> Option<(
-        tail::Slot<'_, ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>, ID, input::Tail<'w, 'd, W, M>>,
-        recv::Borrow<'_, 'd, ID, input::Ingress<W, M>, C>,
+        tail::Slot<
+            '_,
+            ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
+            ID,
+            <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
+        >,
+        recv::Borrow<
+            '_,
+            'd,
+            ID,
+            <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
+                <M as input::Mode<W>>::Storage,
+            >,
+            C,
+        >,
     )> {
         self.finish_claim();
         let key = loop {

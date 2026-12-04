@@ -1,4 +1,4 @@
-pub(super) mod event;
+pub mod event;
 
 use dope_sys::{
     io::reactor::{read, ready::delivery::entry, retry},

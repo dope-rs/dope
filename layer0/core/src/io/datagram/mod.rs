@@ -1,16 +1,16 @@
 use std::{cell, marker, mem, net, num};
 
-use dope_sys::io::socket::{gso, msg::Flags};
+use dope_sys::io::socket::{gso, msg::Flags, route};
 use gso::{Mode, Source};
 use o3::{
     base::num::bounded::Overflow,
     buffer::{
-        self,
         bytes::{
             bounded::{self, Value},
             scope,
         },
         resident::Budget,
+        storage::provided,
     },
     mem::Rejected,
 };
@@ -75,12 +75,7 @@ pub enum ReceiveError {
 }
 
 /// Rejected receive storage together with its exact decode cause.
-type Received<'d> = Value<
-    o3::buffer::storage::provided::raw::Slice<
-        &'d mut [u8],
-        o3::buffer::storage::provided::raw::Owner<'d, ()>,
-    >,
->;
+type Received<'d> = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
 type Failure<'d> = Rejected<Received<'d>, Cause>;
 
 const _: () = assert!(mem::size_of::<Cause>() == 3 * mem::size_of::<usize>());
@@ -168,198 +163,11 @@ impl Segments {
     }
 }
 
-/// One retained allocation and the segment shapes admitted on it.
-pub struct GsoBatch<'a> {
-    bytes: &'a mut Vec<u8>,
-    end: usize,
-    shape: Option<GsoShape>,
-    limits: GsoLimits,
-    written: u32,
-    capacity: u32,
-}
-
-/// The published shape of this retained batch.
-#[derive(Clone, Copy)]
-struct GsoShape {
-    width: num::NonZero<u16>,
-    packets: num::NonZero<u16>,
-    sealed: bool,
-}
-
-/// An unpublished suffix and its exclusive batch-shape publication.
-pub struct GsoPacket<'packet, 'batch> {
-    batch: &'packet mut GsoBatch<'batch>,
-}
-
-impl<'batch> GsoBatch<'batch> {
-    pub fn new(limits: GsoLimits, bytes: &'batch mut Vec<u8>) -> Self {
-        bytes.clear();
-        Self {
-            end: bytes.capacity(),
-            bytes,
-            shape: None,
-            limits,
-            written: 0,
-            capacity: 0,
-        }
-    }
-
-    pub fn packets(&self) -> usize {
-        match self.shape {
-            Some(shape) => usize::from(shape.packets.get()),
-            None => 0,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    pub fn reserve(&mut self, outer: u16, overhead: usize) -> Option<GsoPacket<'_, 'batch>> {
-        if let Some(shape) = self.shape
-            && (shape.sealed || usize::from(shape.packets.get()) >= self.limits.capacity().count())
-        {
-            return None;
-        }
-        let room = self.limits.max_bytes().into_raw() - self.bytes.len();
-        let mut outer = usize::from(outer).min(room);
-        if let Some(shape) = self.shape {
-            outer = outer.min(usize::from(shape.width.get()));
-        }
-        let capacity = outer.min(self.end - self.bytes.len());
-        if capacity <= overhead {
-            return None;
-        }
-        self.written = 0;
-        self.capacity = capacity as u32;
-        Some(GsoPacket { batch: self })
-    }
-}
-
-impl<'packet, 'batch> GsoPacket<'packet, 'batch> {
-    pub fn capacity(&self) -> usize {
-        self.batch.capacity as usize
-    }
-}
-
-/// One admitted datagram allocation and its optional segmentation.
-pub struct Payload<P> {
-    payload: Value<P>,
-    gso: Option<(GsoSegment, Segments)>,
-}
-
 /// Exact admission failure before an owner acquires a native GSO proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GsoError {
     Unavailable,
     Shape(Shape),
-}
-
-impl<P> From<Value<P>> for Payload<P> {
-    fn from(payload: Value<P>) -> Self {
-        Self { payload, gso: None }
-    }
-}
-
-impl<P: buffer::raw::Source, M: Mode> Payload<P>
-where
-    Backend: Source<Mode = M>,
-{
-    pub fn try_gso(payload: P, size: num::NonZero<u16>) -> Result<Self, Rejected<P, GsoError>> {
-        let Some(limits) = GSO_LIMITS else {
-            return Err(Rejected::new(payload, GsoError::Unavailable));
-        };
-        let payload = match Value::try_new(payload) {
-            Ok(payload) => payload,
-            Err(rejected) => {
-                let (payload, cause) = rejected.into_parts();
-                return Err(Rejected::new(
-                    payload,
-                    GsoError::Shape(Shape::Transfer(cause)),
-                ));
-            }
-        };
-        let bytes = transfer::Length::len(&payload);
-        if bytes.is_greater(limits.bytes) {
-            return Err(Rejected::new(
-                payload.into_inner(),
-                GsoError::Shape(Shape::Batch {
-                    actual: bytes,
-                    maximum: limits.bytes,
-                }),
-            ));
-        }
-        let count = bytes.into_raw().div_ceil(usize::from(size.get()));
-        if count < 2 || count > limits.capacity().count() {
-            return Err(Rejected::new(
-                payload.into_inner(),
-                GsoError::Shape(Shape::Segments {
-                    actual: count,
-                    minimum: 2,
-                    maximum: limits.capacity().count(),
-                }),
-            ));
-        }
-        Ok(Self {
-            payload,
-            gso: Some((
-                GsoSegment {
-                    size,
-                    gso: limits.gso,
-                },
-                Segments::from_count(count as u16),
-            )),
-        })
-    }
-}
-
-impl<P> Payload<P> {
-    pub const fn segment_size(&self) -> Option<num::NonZero<u16>> {
-        match &self.gso {
-            Some((segment, _)) => Some(segment.size),
-            None => None,
-        }
-    }
-
-    pub const fn packet_count(&self) -> num::NonZero<u16> {
-        match &self.gso {
-            Some((_, packets)) => packets.0.saturating_add(1),
-            None => num::NonZero::<u16>::MIN,
-        }
-    }
-
-    /// Converts the exact owner while retaining its admitted extent and shape.
-    pub fn into_storage<T>(self) -> Payload<T>
-    where
-        P: o3::mem::raw::Convert<T>,
-    {
-        Payload {
-            payload: self.payload.into_storage(),
-            gso: self.gso,
-        }
-    }
-
-    pub fn into_payload(self) -> Value<P> {
-        self.payload
-    }
-}
-
-impl<P: AsRef<[u8]>> AsRef<[u8]> for Payload<P> {
-    fn as_ref(&self) -> &[u8] {
-        self.payload.as_ref()
-    }
-}
-
-impl<P: buffer::raw::Mutable> AsMut<[u8]> for Payload<P> {
-    fn as_mut(&mut self) -> &mut [u8] {
-        self.payload.as_mut()
-    }
-}
-
-impl<P: buffer::Residency> buffer::Residency for Payload<P> {
-    fn resident(&self) -> usize {
-        buffer::Residency::resident(&self.payload)
-    }
 }
 
 /// Exact reason a GSO segment layout could not be proven valid.
@@ -382,10 +190,10 @@ where
     Backend: Source<Mode = M>,
 {
     const NATIVE: Option<Self> = match (<Backend as Source>::LIMITS, M::CAPABILITY) {
-        (Some((bytes, segments)), Some(capability)) => Some(Self {
+        (Some((bytes, segments)), Some(cap)) => Some(Self {
             bytes: transfer::Len::prefix(bytes.into_usize(), transfer::Len::MAX),
             segments: Segments::from_count(segments.get() as u16),
-            gso: capability,
+            gso: cap,
         }),
         _ => None,
     };
@@ -432,15 +240,11 @@ impl GsoControl {
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<GsoBatch>() == 5 * mem::size_of::<usize>());
-    assert!(mem::size_of::<GsoPacket<'static, 'static>>() == mem::size_of::<usize>());
-};
 const _: () = assert!(mem::size_of::<GsoLimits>() == 2 * mem::size_of::<u32>());
 
 /// One affine socket lease from an installed routed group.
 pub struct Lease<'g> {
-    socket: <Backend as dope_sys::io::socket::route::Source>::Lease<'g>,
+    socket: <Backend as route::Source>::Lease<'g>,
     local: &'g net::SocketAddr,
     thread: marker::PhantomData<cell::Cell<()>>,
 }
@@ -450,12 +254,7 @@ impl<'g> Lease<'g> {
         *self.local
     }
 
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        <Backend as dope_sys::io::socket::route::Source>::Lease<'g>,
-        net::SocketAddr,
-    ) {
+    pub(crate) fn into_parts(self) -> (<Backend as route::Source>::Lease<'g>, net::SocketAddr) {
         let local = self.local_addr();
         (self.socket, local)
     }

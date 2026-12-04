@@ -1,4 +1,8 @@
+use crate::network::wire::receive::Transparent;
+use crate::network::wire::send::{progress, reclaim};
 use dope_core::driver::route;
+use dope_core::io::transfer;
+use std::task::Poll;
 pub mod domain;
 pub mod failure;
 pub mod open;
@@ -30,11 +34,9 @@ pub trait Spec: Sized {
 
     type Bootstrap;
     type Receive: receive::Policy<Self>;
-    type Reclaim: send::reclaim::Policy;
+    type Reclaim: reclaim::Policy;
 
-    fn has_send_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(
-        _: &Self::Runtime<'w, 'd, ID>,
-    ) -> bool
+    fn has_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(_: &Self::Runtime<'w, 'd, ID>) -> bool
     where
         Self: 'w,
     {
@@ -44,18 +46,18 @@ pub trait Spec: Sized {
     fn encode<'input, 'w, ID: route::Identity + 'w, I: send::Source<'input>>(
         _: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-        _: &mut send::progress::Input<'input, I>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+        _: &mut progress::Input<'input, I>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 
     fn after_send<'w, ID: route::Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-        _: dope_core::io::transfer::Len,
+        _: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
@@ -66,55 +68,55 @@ pub trait Spec: Sized {
     fn settle_send<'w, ID: route::Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-        _: dope_core::io::transfer::Len,
+        _: transfer::Len,
         _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (std::task::Poll<()>, send::Availability)
+    ) -> (Poll<()>, send::Availability)
     where
         Self: 'w,
     {
-        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+        (Poll::Ready(()), send::Availability::Unchanged)
     }
 
     fn flush_send<'w, ID: route::Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 
     fn drain_send<'w, ID: route::Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
         _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> std::task::Poll<()>
+    ) -> Poll<()>
     where
         Self: 'w,
     {
-        std::task::Poll::Ready(())
+        Poll::Ready(())
     }
 
     fn close_send<'w, ID: route::Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 
     /// Borrows the selected application protocol after negotiation completes.
     /// Wires without protocol negotiation return `Ready(None)`.
-    fn negotiated_protocol<'a, 'w, ID: route::Identity + 'w>(
+    fn protocol<'a, 'w, ID: route::Identity + 'w>(
         _: &'a Self::Connection<'w, ID>,
-    ) -> std::task::Poll<Option<&'a [u8]>>
+    ) -> Poll<Option<&'a [u8]>>
     where
         Self: 'w,
     {
-        std::task::Poll::Ready(None)
+        Poll::Ready(None)
     }
 }
 
@@ -144,8 +146,8 @@ impl Spec for Identity {
     type TerminalFailure = failure::Never;
 
     type Bootstrap = Identity;
-    type Receive = receive::Transparent;
-    type Reclaim = send::reclaim::OnComplete;
+    type Receive = Transparent;
+    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: route::Identity + 'w> open::Runtime<'w, 'd, Identity, ID> for Identity {

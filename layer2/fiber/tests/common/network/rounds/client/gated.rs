@@ -4,8 +4,7 @@ use crate::common::Received;
 use dope::core::io::transfer;
 use dope::core::io::transfer::Length;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::receive::mode::access;
-use dope::manifold::network::wire::receive::{eof, mode, publication, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
 use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
@@ -54,7 +53,7 @@ impl Drop for Cursor<'_> {
 }
 
 // SAFETY: the default admits the Lease slice; consumption preserves its exact suffix.
-unsafe impl<'d> access::Cursor<'d> for Cursor<'d> {}
+unsafe impl<'d> receive::raw::Cursor<'d> for Cursor<'d> {}
 
 impl transfer::Length for Cursor<'_> {
     fn len(&self) -> transfer::Len {
@@ -121,10 +120,10 @@ impl receive::Policy<Wire> for Recv {
     type Reserve = reserve::Borrowed;
     type Credit = mode::Enabled;
     type Discard = mode::Disabled;
-    type Publication = publication::Decoded;
+    type Publication = publish::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Self::Batch<'input>
@@ -133,7 +132,6 @@ impl receive::Policy<Wire> for Recv {
         'd: 'w,
         'w: 'a + 'input,
     {
-        let wire = txn.into_wire();
         let output = if !wire.established {
             wire.established = true;
             wire.probe.established.hit();
@@ -148,7 +146,7 @@ impl receive::Policy<Wire> for Recv {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
+        wire: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -157,7 +155,6 @@ impl receive::Policy<Wire> for Recv {
         'd: 'w,
         'w: 'a,
     {
-        let wire = txn.into_wire();
         if !wire.established {
             wire.established = true;
             wire.probe.established.hit();

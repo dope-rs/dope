@@ -6,13 +6,13 @@ use crate::{
     conn,
     wire::{frame, stream::Initiator},
 };
-use conn::wire::path;
+use conn::wire::path::local;
 
 pub(in crate::conn) mod record;
 
 #[derive(Clone, Copy)]
 pub(super) struct PacketCid<'a> {
-    pub(super) routed: Option<path::LocalCidKey>,
+    pub(super) routed: Option<local::Key>,
     pub(super) bytes: &'a [u8],
     pub(super) pto: time::Duration,
 }

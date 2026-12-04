@@ -117,7 +117,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Sender<'d, ID, B, 
     ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
     where
         M: send::Segmented,
-        P: buffer::Residency + mem::raw::Convert<datagram::Payload<T>>,
+        P: buffer::Residency + mem::raw::Convert<datagram::raw::Payload<T>>,
         T: mem::raw::Convert<B>,
     {
         let address = *addr.borrow();
@@ -129,7 +129,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Sender<'d, ID, B, 
             Ok(charge) => charge,
             Err(cause) => return Err(Rejected::new(value, cause)),
         };
-        let value: datagram::Payload<T> = mem::raw::Convert::into(value);
+        let value: datagram::raw::Payload<T> = mem::raw::Convert::into(value);
         // SAFETY: conversion preserves the admitted extent, and the queued
         // owner retains its exact payload and segment together through retirement.
         let (payload, segment) = unsafe { value.into_parts() };

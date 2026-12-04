@@ -1,41 +1,47 @@
-use crate::common::manifold::client::Report;
-use dope_core::{
-    driver::schedule::clock::Deadline,
-    executor::{Build as _, session::Session},
+use {
+    crate::common::{
+        manifold::{
+            client::{
+                Report,
+                switch::{
+                    eof::{self, Stages, decode},
+                    terminal::{Eof, Terminal},
+                },
+            },
+            root::Until,
+        },
+        scenario::case::Connector,
+    },
+    dope_core::{
+        driver::{
+            route::{KeyTag, Tag},
+            schedule::clock::Deadline,
+        },
+        executor::{Build as _, session::Session},
+    },
+    dope_manifold::{
+        app::{env::Bundle, receive},
+        client::{
+            close::{LocalOrigin, Reason},
+            deadline,
+        },
+        network::wire,
+        timing::Balanced,
+    },
+    dope_net::tcp::Tcp,
+    dope_test::{
+        fibers,
+        harness::{
+            GUARD, peer,
+            signals::{self, Progress as _},
+        },
+        reclaim::Reports,
+    },
+    o3::base::time::Positive,
+    std::{cell::Cell, net::Shutdown, rc::Rc, time::Duration},
 };
+
 pub mod common;
-
-use std::{cell::Cell, net::Shutdown, rc::Rc, time::Duration};
-
-use dope_core::driver::route::{KeyTag, Tag};
-use dope_manifold::network::wire;
-use dope_manifold::{
-    app::{env::Bundle, receive},
-    client::{
-        close::{LocalOrigin, Reason},
-        deadline,
-    },
-    timing::Balanced,
-};
-use dope_net::tcp::Tcp;
-use dope_test::{
-    fibers,
-    harness::{
-        GUARD, peer,
-        signals::{self, Progress as _},
-    },
-    reclaim::Reports,
-};
-use o3::base::time::Positive;
-
-use crate::common::{
-    manifold::client::switch::{
-        eof::{self, Stages, decode},
-        terminal::{Eof, Terminal},
-    },
-    manifold::root::until_hits,
-    scenario::case::Connector,
-};
 
 #[test]
 fn eof_retries_finish() {
@@ -207,7 +213,7 @@ fn eof_waits_and_cancels() {
                                 |app| {
                                     app.drive_on(
                                         (Deadline::from(now), GUARD),
-                                        until_hits(&blocked, 1),
+                                        Until(|| blocked.hits() >= 1),
                                     )
                                     .expect("blocked EOF reaches a fixed point");
                                     assert_eq!(waiting.hits(), 1, "blocked connection became idle");
@@ -220,7 +226,7 @@ fn eof_waits_and_cancels() {
                                         } else {
                                             now.clamp_add(lifetime.get())
                                         };
-                                        app.drive_on((at, GUARD), until_hits(&closed, 1))
+                                        app.drive_on((at, GUARD), Until(|| closed.hits() >= 1))
                                             .expect("blocked EOF connection closed");
                                     }
                                 },

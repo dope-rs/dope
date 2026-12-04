@@ -140,14 +140,6 @@ pub struct Overflow {
 #[repr(transparent)]
 pub struct Submit(u32);
 
-/// Ready and timer slot counts, added for claims and resolved against a baseline.
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-#[repr(C)]
-pub struct Schedule {
-    ready: slots::Slots,
-    timers: slots::Slots,
-}
-
 impl Receive {
     pub const ZERO: Self = Self {
         entries: Entries::ZERO,
@@ -189,12 +181,6 @@ impl From<settings::Receive> for Receive {
             Entries(u32::from(layout.entries())),
             transfer::Len::from_nonzero(layout.buffer_len()),
         )
-    }
-}
-
-impl From<settings::Datagram> for Receive {
-    fn from(layout: settings::Datagram) -> Self {
-        Self::from(layout.receive())
     }
 }
 
@@ -250,52 +236,6 @@ impl From<u32> for Submit {
     }
 }
 
-impl Schedule {
-    pub const ZERO: Self = Self::new(slots::Slots::ZERO, slots::Slots::ZERO);
-    pub const DEFAULT: Self = Self::fixed::<1024, 1024>();
-
-    pub const fn new(ready: slots::Slots, timers: slots::Slots) -> Self {
-        Self { ready, timers }
-    }
-
-    pub const fn fixed<const READY: u32, const TIMERS: u32>() -> Self {
-        Self::new(
-            slots::Slots::fixed::<READY>(),
-            slots::Slots::fixed::<TIMERS>(),
-        )
-    }
-
-    #[must_use]
-    pub const fn resolve(self, need: Self) -> Self {
-        Self {
-            ready: self.ready.max(need.ready),
-            timers: self.timers.max(need.timers),
-        }
-    }
-
-    #[must_use]
-    pub const fn ready(self) -> slots::Slots {
-        self.ready
-    }
-
-    #[must_use]
-    pub const fn timers(self) -> slots::Slots {
-        self.timers
-    }
-
-    pub(in crate::driver::settings) fn merge(self, next: Self) -> Result<Self, errors::Claim> {
-        let ready = self
-            .ready
-            .checked_add(next.ready)
-            .map_err(errors::Claim::SchedulerReadyOverflow)?;
-        let timers = self
-            .timers
-            .checked_add(next.timers)
-            .map_err(errors::Claim::SchedulerTimersOverflow)?;
-        Ok(Self::new(ready, timers))
-    }
-}
-
 const _: () = {
     assert!(core::mem::size_of::<Files>() == 2 * core::mem::size_of::<u32>());
     assert!(core::mem::size_of::<Accept>() == core::mem::size_of::<u32>());
@@ -303,5 +243,5 @@ const _: () = {
     assert!(core::mem::size_of::<Receive>() == 2 * core::mem::size_of::<u32>());
     assert!(core::mem::size_of::<Entries>() == core::mem::size_of::<u32>());
     assert!(core::mem::size_of::<Submit>() == core::mem::size_of::<u32>());
-    assert!(core::mem::size_of::<Schedule>() == 2 * core::mem::size_of::<u32>());
+    assert!(core::mem::size_of::<settings::Schedule>() == 2 * core::mem::size_of::<u32>());
 };

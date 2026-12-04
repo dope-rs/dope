@@ -66,19 +66,19 @@ pub struct Future<Tag, F, Id> {
 
 pub trait Placement<'a, 'd> {
     type Source: 'a;
-    fn queue(&self) -> pin::Pin<&'a queue::Owned<'d, Self::Source>>;
+    fn queue(&self) -> pin::Pin<&'a owned::Queue<'d, Self::Source>>;
     fn detach(self);
     fn park(self) -> Attached<'a, 'd, Self::Source>;
 }
 
 /// Existing entry metadata: a resident borrow does not dequeue runnable work.
 pub struct Attached<'a, 'd, Source> {
-    pub(in crate::executor::task::storage) queue: pin::Pin<&'a queue::Owned<'d, Source>>,
+    pub(in crate::executor::task::storage) queue: pin::Pin<&'a owned::Queue<'d, Source>>,
     pub(in crate::executor::task::storage) index: Global,
 }
 impl<'a, 'd, Source: 'a> Placement<'a, 'd> for Attached<'a, 'd, Source> {
     type Source = Source;
-    fn queue(&self) -> pin::Pin<&'a queue::Owned<'d, Source>> {
+    fn queue(&self) -> pin::Pin<&'a owned::Queue<'d, Source>> {
         self.queue
     }
     fn detach(self) {
@@ -197,7 +197,7 @@ impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>, P: Variant<F>>
         unsafe { Record::new(self.occupied, self.place.park()) }
     }
 
-    pub fn owners(&self) -> pin::Pin<&'plane queue::Owned<'d, Q::Source>> {
+    pub fn owners(&self) -> pin::Pin<&'plane owned::Queue<'d, Q::Source>> {
         self.place.queue()
     }
 

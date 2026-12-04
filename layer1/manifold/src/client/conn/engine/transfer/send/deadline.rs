@@ -1,7 +1,10 @@
 use std::mem;
 
 use dope_core::{
-    driver::{route::Identity, schedule::{clock, ready}},
+    driver::{
+        route::Identity,
+        schedule::{clock, ready},
+    },
     io::socket,
 };
 use o3::base::time::Positive;
@@ -20,15 +23,14 @@ pub(in crate::client) enum Deadline {
 }
 
 impl Deadline {
-    pub(in crate::client::conn::engine::transfer) fn apply<'w, 'd: 'w, ID: Identity + 'w, W, P, X>(
+    pub(in crate::client::conn::engine) fn apply<'w, 'd: 'w, ID: Identity + 'w, W, P, X>(
         self,
         state: &mut liveness::State<'d, ID, P, X>,
         source: &types::Control<'w, 'd, ID, W>,
         target: ready::Target<'d>,
         now: clock::Moment<'d>,
         window: Positive,
-    )
-    where
+    ) where
         W: wire::Spec + 'w + 'd,
         P: socket::Prepared,
         X: liveness::Schedule<'d, ID, P>,

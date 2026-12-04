@@ -112,7 +112,7 @@ impl<'a, 'd> Mixed<'a, 'd> {
             let result = match this.as_mut().project() {
                 MixedProjection::Fixed(fiber) => {
                     // SAFETY: Ready replaces this child before its owner can poll again.
-                    match unsafe { context::raw::poll(fiber, admit) }.0 {
+                    match unsafe { admit.invoke(fiber) }.0 {
                         Poll::Pending => Poll::Pending,
                         Poll::Ready(()) => {
                             this.set(Mixed::End);
@@ -125,7 +125,7 @@ impl<'a, 'd> Mixed<'a, 'd> {
                         Poll::Pending
                     } else {
                         // SAFETY: held gates items; EOF replaces the pinned child.
-                        match unsafe { context::raw::poll_next(producer, admit) } {
+                        match unsafe { admit.advance(producer) } {
                             Poll::Pending => Poll::Pending,
                             Poll::Ready(Some(item)) => {
                                 *held = true;
@@ -146,7 +146,7 @@ impl<'a, 'd> Mixed<'a, 'd> {
         let state = state.into_parts().0;
         let target = match &result {
             Poll::Ready(ControlFlow::Break(_)) => state.discard(),
-            Poll::Pending if requeue => *state.enqueue().target(),
+            Poll::Pending if requeue == context::Requeue::Requested => *state.enqueue().target(),
             _ => *state.idle().target(),
         };
         (target, result)

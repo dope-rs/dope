@@ -6,36 +6,47 @@ use crate::network::{
     },
     wire::{
         self,
-        receive::{self, Chunk, discard, mode, reserve},
+        receive::{Chunk, discard, mode, reserve},
         terminal,
     },
 };
-use dope_core::{
-    driver::{
-        receive::credit,
-        route::{self, Identity},
-        schedule::ready,
-    },
-};
+use dope_core::driver::receive::credit::error::Arm;
+use dope_core::driver::{receive::credit, route::Identity, schedule::ready};
 
+use crate::network::wire::receive::Policy;
 use discard::Policy as _;
-use receive::Policy as _;
-use reserve::Kind as _;
-use storage::raw::Mode as _;
+use o3::mem::slot;
 
-pub(crate) fn read_native<'bytes, 'storage, 'w, 'd, ID, W, M, C>(
+use reserve::{Kind as _, Park as _};
+
+pub(crate) fn read_native<'bytes, 'storage, 'w, 'd, ID, W, M, C, R>(
     control: &mut types::Control<'w, 'd, ID, W>,
-    recv: &mut recv::Borrow<'storage, 'd, ID, input::Ingress<W, M>>,
-    mut bytes: o3::mem::slot::Occupied<'bytes, crate::Received<'d>>,
+    recv: &mut recv::Borrow<
+        'storage,
+        'd,
+        ID,
+        <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
+            <M as input::Mode<W>>::Storage,
+        >,
+        R,
+    >,
+    mut bytes: slot::Occupied<'bytes, crate::Received<'d>>,
+    receipt: R,
     mut arm: bool,
     runtime: &mut W::Runtime<'w, 'd, ID>,
-) -> Result<Chunk<'w, 'd, W, C>, event::Disposition>
+) -> Result<(Chunk<'w, 'd, W, C>, R), event::Disposition>
 where
     'd: 'w + 'bytes + 'storage,
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
     M: input::Mode<W>,
-    C: Ownership<W, input::Ingress<W, M>>,
+    R: 'storage,
+    C: Ownership<
+            W,
+            <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
+                <M as input::Mode<W>>::Storage,
+            >,
+        >,
 {
     let types::Control {
         engine,
@@ -46,15 +57,16 @@ where
     } = control;
     let ready = engine.establish.ready_handle();
     let result = 'convert: {
-        let admission = if engine.lifecycle.close.is_discarded() {
+        let admit = if engine.lifecycle.close.is_discarded() {
             terminal::Admission::Closed
         } else {
             terminal.both(&mut engine.recv, ready, &mut arm)
         };
-        let end = match admission {
+        let end = match admit {
             terminal::Admission::Open(end) => end,
             terminal::Admission::Closed => {
                 drop(bytes);
+                drop(receipt);
                 if arm {
                     recv.rearm.queue();
                 }
@@ -68,58 +80,57 @@ where
         } else {
             Some(send)
         };
-        let transaction = match receive::Reserve::<W>::reserve::<ID>(wire, send, runtime) {
-            reserve::Outcome::Ready(transaction) => transaction,
+        let txn = match <<W as wire::Spec>::Receive as Policy<W>>::Reserve::reserve::<ID, M::Storage>(
+            wire, send, runtime,
+        ) {
+            reserve::Outcome::Ready(txn) => txn,
             reserve::Outcome::Blocked(block) => {
                 drop(end);
-                let parked = receive::Reserve::<W>::wait::<ID, (), M::Storage>(
-                    block,
+                let parked = block.park(
                     &mut recv.storage,
                     &mut recv.rearm,
                     engine,
-                    event::Data::new(bytes.into_inner(), ()),
+                    event::Data::new(bytes.into_inner(), receipt),
                 );
                 return Err(event::Disposition::Parked(parked));
             }
             reserve::Outcome::Failed(cause) => {
                 end.terminal(terminal::Terminal::Failed(cause.into()));
                 drop(bytes);
+                drop(receipt);
                 if arm {
                     recv.rearm.queue();
                 }
                 return Err(event::Disposition::Control(event::ControlRecv::NoChunk));
             }
         };
-        let (remaining, finished) = <W::Receive as receive::Policy<W>>::Discard::consume(
-            &mut engine.discard,
-            bytes.get_mut(),
-        );
-        if remaining.is_zero() {
+        let (rest, finished) =
+            <W::Receive as Policy<W>>::Discard::consume(&mut engine.discard, bytes.get_mut());
+        if rest.is_zero() {
             drop(bytes);
-            drop(transaction);
+            drop(txn);
             drop(end);
             break 'convert Err(event::ControlRecv::Discarded { finished });
         }
-        let credit = match C::arm::<ID>(
-            input::Ingress::<W, M>::binding::<ID, ()>(&recv.storage),
-            recv.rearm.key().target().dispatch(),
-            ready.target(),
-        ) {
+        let credit = match C::arm::<ID, R>(&recv.storage, &recv.rearm, ready) {
             Ok(credit) => credit,
             Err(cause) => {
                 drop(bytes);
-                drop(transaction);
+                drop(txn);
                 drop(end);
                 break 'convert Err(event::ControlRecv::Credit(cause));
             }
         };
-        let item = W::Receive::read_lease::<ID>(transaction, bytes.into_inner(), end);
+        let item = W::Receive::read_lease::<ID>(txn, bytes.into_inner(), end);
         C::finish::<ID>(credit, item, &mut engine.recv, &mut arm)
     };
     if arm {
         recv.rearm.queue();
     }
-    result.map_err(event::Disposition::Control)
+    match result {
+        Ok(chunk) => Ok((chunk, receipt)),
+        Err(error) => Err(event::Disposition::Control(error)),
+    }
 }
 
 pub(crate) trait Ownership<W: wire::Spec, M: storage::raw::Mode>:
@@ -127,15 +138,15 @@ pub(crate) trait Ownership<W: wire::Spec, M: storage::raw::Mode>:
 {
     type Pending<'d, ID: Identity>;
 
-    fn arm<'d, ID: Identity>(
-        binding: <M as mode::Flag>::Binding<'_, 'd, ID>,
-        target: route::Operation<'d, ID>,
-        ready: ready::Target<'d>,
-    ) -> Result<Self::Pending<'d, ID>, credit::error::Arm>;
+    fn arm<'s, 'd: 's, ID: Identity, R: 's>(
+        storage: &M::Bound<'s, 'd, R>,
+        rearm: &recv::Rearm<'_, 'd, ID>,
+        ready: ready::Handle<'d>,
+    ) -> Result<Self::Pending<'d, ID>, Arm>;
 
     fn finish<'w, 'd: 'w, ID: Identity>(
         credit: Self::Pending<'d, ID>,
-        item: Option<<W::Receive as receive::Policy<W>>::Native<'w, 'd>>,
+        item: Option<<W::Receive as Policy<W>>::Native<'w, 'd>>,
         recv: &mut Receive<'d>,
         arm: &mut bool,
     ) -> Result<Chunk<'w, 'd, W, Self>, event::ControlRecv>
@@ -146,17 +157,17 @@ pub(crate) trait Ownership<W: wire::Spec, M: storage::raw::Mode>:
 impl<W: wire::Spec, M: storage::raw::Mode> Ownership<W, M> for mode::Disabled {
     type Pending<'d, ID: Identity> = ();
 
-    fn arm<'d, ID: Identity>(
-        _: <M as mode::Flag>::Binding<'_, 'd, ID>,
-        _: route::Operation<'d, ID>,
-        _: ready::Target<'d>,
-    ) -> Result<(), credit::error::Arm> {
+    fn arm<'s, 'd: 's, ID: Identity, R: 's>(
+        _: &M::Bound<'s, 'd, R>,
+        _: &recv::Rearm<'_, 'd, ID>,
+        _: ready::Handle<'d>,
+    ) -> Result<(), Arm> {
         Ok(())
     }
 
     fn finish<'w, 'd: 'w, ID: Identity>(
         _: (),
-        item: Option<<W::Receive as receive::Policy<W>>::Native<'w, 'd>>,
+        item: Option<<W::Receive as Policy<W>>::Native<'w, 'd>>,
         _: &mut Receive<'d>,
         _: &mut bool,
     ) -> Result<Chunk<'w, 'd, W, Self>, event::ControlRecv>
@@ -167,25 +178,26 @@ impl<W: wire::Spec, M: storage::raw::Mode> Ownership<W, M> for mode::Disabled {
     }
 }
 
-impl<W, M> Ownership<W, M> for mode::Enabled
+impl<W> Ownership<W, mode::Enabled> for mode::Enabled
 where
     W: wire::Spec,
-    W::Receive: receive::Policy<W, Credit = Self>,
-    M: storage::raw::Mode + mode::Stored,
+    W::Receive: Policy<W, Credit = Self>,
 {
     type Pending<'d, ID: Identity> = credit::Pending<'d, ID>;
 
-    fn arm<'d, ID: Identity>(
-        binding: <M as mode::Flag>::Binding<'_, 'd, ID>,
-        target: route::Operation<'d, ID>,
-        ready: ready::Target<'d>,
-    ) -> Result<credit::Pending<'d, ID>, credit::error::Arm> {
-        <M as mode::Stored>::arm(binding, target, ready)
+    fn arm<'s, 'd: 's, ID: Identity, R: 's>(
+        storage: &storage::Loan<'s, 'd, R>,
+        rearm: &recv::Rearm<'_, 'd, ID>,
+        ready: ready::Handle<'d>,
+    ) -> Result<credit::Pending<'d, ID>, Arm> {
+        storage
+            .get()
+            .arm(rearm.key().target().dispatch(), ready.target())
     }
 
     fn finish<'w, 'd: 'w, ID: Identity>(
         credit: credit::Pending<'d, ID>,
-        item: Option<<W::Receive as receive::Policy<W>>::Native<'w, 'd>>,
+        item: Option<<W::Receive as Policy<W>>::Native<'w, 'd>>,
         recv: &mut Receive<'d>,
         arm: &mut bool,
     ) -> Result<Chunk<'w, 'd, W, Self>, event::ControlRecv>

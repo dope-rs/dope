@@ -1,4 +1,6 @@
+use dope_core::dope_sys::engine::admit;
 use dope_core::dope_sys::io::reactor::event::kind;
+use dope_core::{Backend, driver::result::poll};
 use std::{
     mem::{self, ManuallyDrop},
     ptr,
@@ -10,7 +12,7 @@ use crate::network::conn::{
     state,
 };
 use dope_core::{
-    driver::{self, retained::flight::cancel, schedule::ready},
+    driver::{self, retained::flight, schedule::ready},
     io::{fd::handles, socket::pending},
 };
 
@@ -151,13 +153,16 @@ impl<'d> Setup<'d> {
         &mut self,
         close: &mut state::Close,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Poll<()>, cancel::Error> {
+    ) -> Result<
+        Poll<()>,
+        admit::Error<<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>>,
+    > {
         // SAFETY: pending phases retain the exact native cancellation owner.
         let result = unsafe {
             match self.phase {
                 Phase::Tuning if close.can_cancel() => (&mut *self.payload.tuning)
                     .try_cancel(driver)
-                    .map_err(cancel::Error::Full),
+                    .map_err(admit::Error::Full),
                 Phase::Connecting if close.can_cancel() => {
                     (&mut *self.payload.connecting).try_cancel(driver)
                 }
@@ -172,8 +177,8 @@ impl<'d> Setup<'d> {
                 close.mark_cancel();
                 Ok(Poll::Pending)
             }
-            Err(error @ cancel::Error::Full(_)) => Err(error),
-            Err(error @ cancel::Error::Rejected(_)) => {
+            Err(error @ admit::Error::Full(_)) => Err(error),
+            Err(error @ admit::Error::Rejected(_)) => {
                 close.deny_cancel();
                 Err(error)
             }

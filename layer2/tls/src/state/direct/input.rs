@@ -6,7 +6,7 @@ use o3::buffer::write::consume;
 use crate::{
     error, staging,
     state::{buffers, direct::Plain, staged},
-    tls::{Connection, roles},
+    tls::{conn::Connection, roles},
 };
 
 /// One exclusive input projection whose authenticated prefix cannot exceed
@@ -75,7 +75,7 @@ impl Input<'_> {
     ) -> Result<(), error::Error> {
         let output = state.native.process_new_packets()?;
         state.peer_closed |= output.peer_has_closed();
-        state.publish_update()
+        state.update()
     }
 
     /// Promotes the first complete record when it contains earlier input.

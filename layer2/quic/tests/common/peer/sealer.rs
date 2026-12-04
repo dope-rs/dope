@@ -1,3 +1,7 @@
+use dope::core::io::datagram::ReceiveError;
+use dope::manifold::network::datagram::RejectCause;
+use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
+use dope_quic::{conn::wire::ingress::events, runtime::mux::handler::writable};
 use dope_quic::{
     conn::{id, scope::Access},
     errors,
@@ -6,23 +10,11 @@ use dope_quic::{
 };
 use o3::alloc::{self, VecExt};
 use o3::base::marker::ThreadBound;
+use o3::buffer::hold::evidence;
 use rustls::crypto::cipher::{AeadKey, Iv};
-use rustls::version::TLS13;
-use rustls::{ServerConfig, Side, SupportedCipherSuite, crypto::aws_lc_rs::cipher_suite, quic};
-use std::{net::SocketAddr, pin::Pin, sync::Arc};
-
-/// Selects one suite while retaining the fixture's native signing identity.
-pub fn suite(config: &mut ServerConfig, suite: SupportedCipherSuite) -> Result<(), rustls::Error> {
-    let mut provider = config.crypto_provider().as_ref().clone();
-    provider.cipher_suites = vec![suite];
-    let mut next = ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&TLS13])?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::clone(&config.cert_resolver));
-    next.send_tls13_tickets = 0;
-    *config = next;
-    Ok(())
-}
+use rustls::{Side, crypto::aws_lc_rs::cipher_suite, quic};
+use std::mem;
+use std::{net::SocketAddr, pin::Pin};
 
 pub const INITIAL: Result<quic::Suite, NewError> =
     match cipher_suite::TLS13_AES_128_GCM_SHA256.tls13() {
@@ -113,8 +105,8 @@ impl Raw {
     }
 
     /// Retains the nonce sequence and aggregate usage across adversarial key swaps.
-    pub fn replace_packet(&mut self, key: Box<dyn quic::PacketKey>) -> Box<dyn quic::PacketKey> {
-        std::mem::replace(&mut self.keys.packet, key)
+    pub fn replace(&mut self, key: Box<dyn quic::PacketKey>) -> Box<dyn quic::PacketKey> {
+        mem::replace(&mut self.keys.packet, key)
     }
 
     pub fn seal(
@@ -361,8 +353,8 @@ impl<const N: usize, const ENCRYPT: bool, const DECRYPT: bool> quic::HeaderProte
 
 #[derive(Default)]
 pub struct Faults<'d> {
-    pub receive_error: Option<dope::core::io::datagram::ReceiveError>,
-    pub rejected: Option<dope::manifold::network::datagram::RejectCause>,
+    pub receive_error: Option<ReceiveError>,
+    pub rejected: Option<RejectCause>,
 
     pub receive: Option<errors::Receive>,
     pub transmit: Option<errors::Transmit<id::Driver<'d>, 0>>,
@@ -370,8 +362,7 @@ pub struct Faults<'d> {
 
 impl<'d> handler::Handler<'d, 0, Vec<u8>> for &mut Faults<'d> {
     type Connection = ();
-    type Writable = handler::writable::Off;
-    const SOCKET: bool = true;
+    type Writable = writable::Off;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
@@ -381,37 +372,43 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>> for &mut Faults<'d> {
         Ok(())
     }
 
-    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        assert!(self.get_mut().receive.replace(error).is_none());
-    }
-
-    fn transmit(self: Pin<&mut Self>, error: errors::Transmit<id::Driver<'d>, 0>) {
-        assert!(self.get_mut().transmit.replace(error).is_none());
-    }
-
-    fn receive_error(
+    fn observer(
         self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, 0>,
-        error: dope::core::io::datagram::ReceiveError,
-    ) {
-        self.get_mut().receive_error.get_or_insert(error);
+        interest: handler::Interest,
+    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
+        matches!(
+            interest,
+            handler::Interest::Transport | handler::Interest::Socket
+        )
+        .then_some(self)
     }
+}
 
-    fn rejected(
-        self: Pin<&mut Self>,
-        _: id::Domain<id::Driver<'d>, 0>,
-        error: dope::manifold::network::datagram::RejectCause,
-    ) {
-        self.get_mut().rejected.get_or_insert(error);
+impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &mut Faults<'d>> {
+    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
+        match event {
+            SocketEvent::Packet(_, error, _) => {
+                assert!(self.get_mut().receive.replace(error).is_none());
+            }
+            SocketEvent::Transmit(error) => {
+                assert!(self.get_mut().transmit.replace(error).is_none());
+            }
+            SocketEvent::Receive(_, error) => {
+                self.get_mut().receive_error.get_or_insert(error);
+            }
+            SocketEvent::Rejected(_, error) => {
+                self.get_mut().rejected.get_or_insert(error);
+            }
+            _ => {}
+        }
     }
 }
 
 impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Faults<'d>> {
-    type Mode = o3::buffer::hold::evidence::Off;
+    type Mode = evidence::Off;
 }
 
-impl<'d, 'peer>
-    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+impl<'d, 'peer> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
     for Pin<&mut &mut Faults<'d>>
 {
 }

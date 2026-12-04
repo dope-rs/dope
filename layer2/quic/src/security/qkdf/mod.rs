@@ -1,3 +1,4 @@
+use crate::security::crypto::error;
 use o3::base::marker::ThreadBound;
 use rustls::{Side, crypto::aws_lc_rs::cipher_suite, quic};
 
@@ -29,11 +30,11 @@ pub struct Initial {
 }
 
 impl Initial {
-    pub fn try_new(dcid: &[u8]) -> Result<Self, crypto::Error> {
+    pub fn try_new(dcid: &[u8]) -> Result<Self, error::Error> {
         let suite = cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
             .and_then(|suite| suite.quic_suite())
-            .ok_or(crypto::Error::InitialSuite)?;
+            .ok_or(error::Error::InitialSuite)?;
         Ok(Self {
             keys: suite.keys(dcid, Side::Client, quic::Version::V1),
             _bound: ThreadBound::NEW,
@@ -42,19 +43,19 @@ impl Initial {
 
     pub fn try_client(
         self,
-    ) -> Result<crypto::Key<kind::Initial, origin::Client, op::Open>, crypto::Error> {
+    ) -> Result<crypto::Key<kind::Initial, origin::Client, op::Open>, error::Error> {
         crypto::Key::try_new(self.keys.local)
     }
 
     pub fn try_server(
         self,
-    ) -> Result<crypto::Key<kind::Initial, origin::Server, op::Open>, crypto::Error> {
+    ) -> Result<crypto::Key<kind::Initial, origin::Server, op::Open>, error::Error> {
         crypto::Key::try_new(self.keys.remote)
     }
 }
 
 impl Pair {
-    pub(crate) fn try_client(initial: Initial) -> Result<Self, crypto::Error> {
+    pub(crate) fn try_client(initial: Initial) -> Result<Self, error::Error> {
         let Initial { keys, _bound: _ } = initial;
         Ok(Self {
             local: crypto::Key::try_new(keys.local)?,
@@ -62,7 +63,7 @@ impl Pair {
         })
     }
 
-    pub(crate) fn try_server(initial: Initial) -> Result<Self, crypto::Error> {
+    pub(crate) fn try_server(initial: Initial) -> Result<Self, error::Error> {
         let Initial { keys, _bound: _ } = initial;
         Ok(Self {
             local: crypto::Key::try_new(keys.remote)?,

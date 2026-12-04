@@ -1,8 +1,9 @@
 use crate::common::runtime::Error;
 use dope::core::driver::schedule::clock;
+use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
+use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
-    errors,
     runtime::{
         endpoint::Endpoint,
         mux::handler::{self, writable},
@@ -10,7 +11,7 @@ use dope_quic::{
     stream::{release, send::admit},
 };
 use o3::buffer::hold::{self, evidence};
-use std::{net::SocketAddr, pin::Pin};
+use std::{pin::Pin};
 
 #[derive(Default)]
 pub struct Events<'d, const ID: u8> {
@@ -28,7 +29,6 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
     type Connection = ();
     type Writable = writable::Off;
     const ESTABLISHED: bool = true;
-    const DATAGRAMS: bool = true;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
@@ -38,14 +38,20 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         Ok(())
     }
 
-    fn established<'scope>(
+    fn transition<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut (),
         _: Access<'scope, 'd, ID, Vec<u8>>,
         handle: id::Handle<id::Driver<'d>, ID>,
-        _: clock::Moment<'d>,
-    ) {
-        self.get_mut().established.push(handle);
+        change: Change<clock::Moment<'d>>,
+    ) -> Disposition {
+        match change {
+            Change::Established(_) => {
+                self.get_mut().established.push(handle);
+            }
+            _ => {}
+        }
+        Disposition::Accept
     }
 
     fn datagram<'scope>(
@@ -73,12 +79,28 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         this.closed.push(handle);
     }
 
-    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        self.get_mut().failure.get_or_insert(Error::Receive(error));
+    fn observer(
+        self: Pin<&mut Self>,
+        interest: handler::Interest,
+    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
+        matches!(interest, handler::Interest::Transport).then_some(self)
     }
 }
 
-impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
+impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
+    for Pin<&mut &mut Events<'d, ID>>
+{
+    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
+        match event {
+            SocketEvent::Packet(_, error, _) => {
+                self.get_mut().failure.get_or_insert(Error::Receive(error));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'d, const ID: u8> release::Observer<id::Handle<id::Driver<'d>, ID>>
     for Pin<&mut &mut Events<'d, ID>>
 {
     type Mode = evidence::On;
@@ -99,15 +121,8 @@ impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
     }
 }
 
-impl<'d, 'peer, const ID: u8> events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
-    for Pin<&mut &mut Events<'d, ID>>
-{
-    fn certificate(
-        &mut self,
-        _: id::Handle<id::Driver<'d>, ID>,
-        _: &'peer SocketAddr,
-        error: &rustls::Error,
-    ) {
+impl<'d, I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Events<'d, ID>> {
+    fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
         self.as_mut()
             .get_mut()
             .failure

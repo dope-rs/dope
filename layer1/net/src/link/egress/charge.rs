@@ -13,7 +13,7 @@ impl Charge {
     pub fn of<'d, B: data::raw::Payload<'d>>(value: &B) -> Self {
         Self {
             wire: WireBytes::new(value.len()),
-            resident: ResidentSize::new(value.resident_bytes()),
+            resident: ResidentSize::new(value.retained()),
         }
     }
 

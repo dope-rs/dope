@@ -1,3 +1,5 @@
+use crate::network::conn::egress::storage;
+use crate::network::wire::receive::{Policy, reserve};
 use dope_core::dope_sys::io::reactor::event::{Connect, Entry, Report, kind};
 use std::{
     mem::{ManuallyDrop, MaybeUninit},
@@ -20,7 +22,7 @@ use dope_net::link::egress::data;
 use o3::mem::slot;
 
 use crate::network::conn::{
-    egress::{self, reserve::demand},
+    egress::reserve::demand,
     pool::{
         self, change,
         pending::Queue,
@@ -203,7 +205,7 @@ pub(crate) struct Storage<
 > {
     capacity: conn::Capacity,
     flights: flight::Need<ID>,
-    egress: egress::Storage<'d, ID, B, K, IOV, D, O>,
+    egress: storage::Storage<'d, ID, B, K, IOV, D, O>,
     pending: Queue<'d, ID>,
 }
 
@@ -222,7 +224,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
             .map_err(dope_net::ConfigError::FlightCapacity)
             .map_err(Resource::Config)?;
         let pending = Queue::try_new(capacity).map_err(Resource::Allocation)?;
-        let egress = egress::Storage::try_new(setup, driver).map_err(Resource::Egress)?;
+        let egress = storage::Storage::try_new(setup, driver).map_err(Resource::Egress)?;
         Ok(Self {
             capacity,
             flights: flight::Need::new(flights),
@@ -249,14 +251,14 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         let slab = tail::Table::<
             ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
             ID,
-            input::Tail<'w, 'd, W, M>,
+            <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
             _,
         >::try_new(capacity)?;
         let receive = driver.receive();
         let limits = domain::Limits::new(capacity, retain, bytes, receive.buffer_len());
         let runtime = end.try_runtime(limits)?;
         let slab =
-            slab.try_storage::<input::Ingress<W, M>, C>(receive.buffers(), driver.driver_ref())?;
+            slab.try_storage::<<<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<<M as input::Mode<W>>::Storage>, C>(receive.buffers(), driver.driver_ref())?;
         Ok((
             Prepared {
                 flights: (),
@@ -287,7 +289,7 @@ pub(crate) struct Prepared<
 > {
     pub(crate) flights: F,
     pub(crate) slab: pool::Resident<'w, 'd, ID, W, S, M, C>,
-    pub(crate) egress: egress::Storage<'d, ID, B, K, IOV, D, O>,
+    pub(crate) egress: storage::Storage<'d, ID, B, K, IOV, D, O>,
     pub(crate) runtime: W::Runtime<'w, 'd, ID>,
     pub(crate) pending: Queue<'d, ID>,
 }

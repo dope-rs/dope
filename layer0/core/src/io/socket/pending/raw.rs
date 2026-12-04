@@ -13,11 +13,7 @@ use std::{
 
 use crate::{
     Backend,
-    driver::{
-        self,
-        retained::flight::{self, cancel},
-        route::kind::Flight,
-    },
+    driver::{self, result::poll, retained::flight, route::kind::Flight},
     io::fd::handles::Descriptor,
 };
 
@@ -80,7 +76,13 @@ impl<'d> Owner<'d, kind::Tuning> {
 }
 
 impl<'d> Owner<'d, kind::Connect, ()> {
-    pub fn try_cancel(&mut self, driver: &mut driver::Local<'d>) -> Result<(), cancel::Error> {
+    pub fn try_cancel(
+        &mut self,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<
+        (),
+        admit::Error<<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>>,
+    > {
         driver.native().try_stop_at(&mut self.flight, &self.fd)?;
         Ok(())
     }

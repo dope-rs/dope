@@ -19,7 +19,7 @@ use std::{
 use dope_core::{
     Errno,
     driver::{
-        life::{self, finish},
+        life,
         retained::flight,
         route, schedule,
         settings::{self, claim, errors},
@@ -100,15 +100,8 @@ where
         unsafe { M::sweep(app.project().inner, sweep) };
     }
 
-    unsafe fn park<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        // SAFETY: the same pinned application retains its installation and turn.
-        unsafe { M::park(app.project().inner, turn, &mut *driver) };
+    fn child(app: Pin<&mut Self>) -> Option<Pin<&mut impl executor::raw::App<'d>>> {
+        Some(app.project().inner)
     }
 
     unsafe fn activate<'app, 'driver, 'turn>(
@@ -128,33 +121,8 @@ where
         M::admit(app.project_ref().inner, needs)
     }
 
-    unsafe fn released(app: Pin<&mut Self>) {
-        // SAFETY: external clients of this unchanged pinned application have ended.
-        unsafe { M::released(app.project().inner) };
-    }
-
-    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
-        M::install(app.project().inner, install);
-    }
-
     fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
         M::has_receiver(app.project_ref().inner, route)
-    }
-
-    fn shutdown(
-        app: Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) {
-        M::shutdown(app.project().inner, turn, &mut *driver);
-    }
-
-    fn finish(
-        app: Pin<&mut Self>,
-        install: life::Install<'_, 'd>,
-        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
-    ) {
-        M::finish(app.project().inner, install, finish);
     }
 
     fn progress<const STOP: bool>(

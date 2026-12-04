@@ -1,4 +1,4 @@
-use core::{num::NonZero, pin};
+use core::{array::from_fn, num::NonZero, pin};
 
 use o3::{depot, depot::array};
 
@@ -8,21 +8,6 @@ use crate::{
 };
 
 pub(crate) mod raw;
-
-/// Exact phase of the value retained by one task slot.
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(u8)]
-enum State {
-    Live,
-    Staged,
-    Vacant,
-}
-
-/// One pinned task that retains its completed output until consumption.
-pub(crate) struct Task<F, O> {
-    state: State,
-    value: raw::Value<F, O>,
-}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
@@ -40,7 +25,7 @@ pub(crate) struct Table<'d, F, O, const N: usize> {
     #[pin]
     bindings: Bindings<'d, N>,
     #[pin]
-    slots: [Task<F, O>; N],
+    slots: [raw::Entry<F, O>; N],
 }
 
 impl<const N: usize> Index<N> {
@@ -139,28 +124,28 @@ impl<'d, F, O, const N: usize> Table<'d, F, O, N> {
     pub(crate) fn vacant() -> Self {
         Self {
             bindings: Bindings::new(),
-            slots: core::array::from_fn(|_| Task::vacant()),
+            slots: from_fn(|_| raw::Entry::vacant()),
         }
     }
 
     pub(crate) fn from_map<P>(input: [P; N], mut make: impl FnMut(P) -> F) -> Self {
         Self {
             bindings: Bindings::new(),
-            slots: input.map(|value| Task::new(make(value))),
+            slots: input.map(|value| raw::Entry::new(make(value))),
         }
     }
 
     pub(crate) fn from_fn(mut make: impl FnMut(batch::Index<N>) -> F) -> Self {
         Self {
             bindings: Bindings::new(),
-            slots: batch::Index::map(|index| Task::new(make(index))),
+            slots: batch::Index::map(|index| raw::Entry::new(make(index))),
         }
     }
 
     pub(crate) fn parts(
         self: pin::Pin<&mut Self>,
         index: Index<N>,
-    ) -> (pin::Pin<&mut Task<F, O>>, pin::Pin<&Bindings<'d, N>>) {
+    ) -> (pin::Pin<&mut raw::Entry<F, O>>, pin::Pin<&Bindings<'d, N>>) {
         let this = self.project();
         let bindings = this.bindings.into_ref();
         (index.project(this.slots), bindings)

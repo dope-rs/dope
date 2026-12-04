@@ -1,24 +1,31 @@
-use dope_quic::conn::life::tls::clients;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::pin::Pin;
-use std::sync::Arc;
-
-use dope_quic::conn::id;
-use dope_quic::errors;
-use dope_quic::runtime::mux::handler;
-
-use dope_tls::config;
-use rustls::pki_types::{ServerName, SubjectPublicKeyInfoDer};
+use dope::core::driver::schedule::clock;
+use dope_quic::runtime::mux::handler::Delivery;
+use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
+use dope_quic::runtime::mux::{Disposition, handler::Change};
+use dope_quic::{
+    conn::{
+        self, id,
+        life::tls::clients,
+        scope::Access,
+        wire::{self, ingress::events},
+    },
+    errors,
+    runtime::mux::handler::{self, writable},
+    stream::{self, release},
+};
+use dope_tls::config::keys;
+use o3::buffer::hold::evidence;
+use rustls::pki_types::SubjectPublicKeyInfoDer;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{ServerConfig, SignatureAlgorithm, SignatureScheme};
+use std::net::Ipv4Addr;
+use std::pin::Pin;
+use std::sync::Arc;
 
-pub fn client(pin: [u8; 32]) -> Result<clients::Authority, dope_tls::Error> {
-    let config = config::raw::Identity::client(pin)?;
-    Ok(clients::Authority::try_new(
-        config,
-        ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()),
-    )?)
+pub(crate) fn client(pin: [u8; 32]) -> Result<clients::Authority, dope_tls::Error> {
+    let config = keys::Identity::client(pin)?;
+    Ok(clients::Authority::try_new((config, Ipv4Addr::LOCALHOST))?)
 }
 
 /// Retains the resolved identity and changes only its CertificateVerify signature.
@@ -101,178 +108,92 @@ impl Kind {
 }
 
 #[derive(Default)]
-pub struct Authentication<'d, const ID: u8> {
+pub struct Auth<'d, const ID: u8> {
     pub ready: Option<id::Handle<id::Driver<'d>, ID>>,
     pub errors: Vec<errors::Receive>,
     pub certificates: Vec<rustls::Error>,
-    pub failed: Option<(dope_quic::client::AttemptId, errors::Connect)>,
 }
 
-impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>>
-    for Authentication<'d, ID>
+impl<'d, const ID: u8, B: stream::Recv> handler::Handler<'d, ID, B, id::Driver<'d>>
+    for Auth<'d, ID>
 {
     type Connection = ();
-    type Writable = handler::writable::Off;
+    type Writable = writable::Off;
     const ESTABLISHED: bool = true;
     const CLOSING: bool = true;
-    const PULL_DATAGRAMS: bool = true;
+    const DATAGRAMS: Delivery = Delivery::Pull;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
-        connection: dope_quic::conn::scope::Access<'scope, 'd, ID, Vec<u8>>,
+        conn: Access<'scope, 'd, ID, B>,
         _: id::Handle<id::Driver<'d>, ID>,
     ) -> Result<(), handler::Rejected> {
-        assert!(connection.view().is_opening());
-        assert!(connection.view().peer_certificates().is_none());
+        assert!(conn.view().output().lifecycle.state.is_opening());
+        assert!(conn.view().tls().certs().is_none());
         Ok(())
     }
 
-    fn established<'scope>(
+    fn transition<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut (),
-        _: dope_quic::conn::scope::Access<'scope, 'd, ID, Vec<u8>>,
+        conn: Access<'scope, 'd, ID, B>,
         handle: id::Handle<id::Driver<'d>, ID>,
-        _: dope::core::driver::schedule::clock::Moment<'d>,
-    ) {
-        self.get_mut().ready = Some(handle);
+        change: Change<clock::Moment<'d>>,
+    ) -> Disposition {
+        match change {
+            Change::Established(_) => {
+                self.get_mut().ready = Some(handle);
+            }
+            Change::Closing => {
+                if self.get_mut().errors.iter().any(|error| {
+                    matches!(
+                        error,
+                        errors::Receive::Packet(conn::Error::Handshake(wire::Handshake {
+                            error: rustls::Error::InvalidCertificate(
+                                rustls::CertificateError::BadSignature
+                            ),
+                            ..
+                        }))
+                    )
+                }) {
+                    assert!(matches!(
+                        conn.view().output().lifecycle.state,
+                        conn::State::Closing | conn::State::Draining | conn::State::Closed
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Disposition::Accept
     }
 
-    fn closing<'scope>(
-        self: Pin<&'scope mut Self>,
-        _: &'scope mut (),
-        connection: dope_quic::conn::scope::Access<'scope, 'd, ID, Vec<u8>>,
-        _: id::Handle<id::Driver<'d>, ID>,
-    ) {
-        if self.get_mut().errors.iter().any(|error| {
-            matches!(
-                error,
-                errors::Receive::Packet(dope_quic::conn::Error::Handshake(
-                    dope_quic::conn::wire::Handshake {
-                        error: rustls::Error::InvalidCertificate(
-                            rustls::CertificateError::BadSignature
-                        ),
-                        ..
-                    }
-                ))
-            )
-        }) {
-            assert!(matches!(
-                connection.view().state(),
-                dope_quic::conn::State::Closing
-                    | dope_quic::conn::State::Draining
-                    | dope_quic::conn::State::Closed
-            ));
+    fn observer(
+        self: Pin<&mut Self>,
+        interest: handler::Interest,
+    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
+        matches!(interest, handler::Interest::Transport).then_some(self)
+    }
+}
+
+impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
+    for Pin<&mut Auth<'d, ID>>
+{
+    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
+        match event {
+            SocketEvent::Packet(_, error, _) => {
+                self.get_mut().errors.push(error);
+            }
+            _ => {}
         }
     }
-
-    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        self.get_mut().errors.push(error);
-    }
 }
 
-impl<'d, const ID: u8> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, ID>>
-    for Pin<&mut Authentication<'d, ID>>
-{
-    type Mode = o3::buffer::hold::evidence::Off;
+impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mut Auth<'d, ID>> {
+    type Mode = evidence::Off;
 }
 
-impl<'peer, 'd, const ID: u8>
-    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
-    for Pin<&mut Authentication<'d, ID>>
-{
-    fn certificate(
-        &mut self,
-        _: id::Handle<id::Driver<'d>, ID>,
-        _: &'peer SocketAddr,
-        error: &rustls::Error,
-    ) {
+impl<'d, I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut Auth<'d, ID>> {
+    fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
         self.as_mut().get_mut().certificates.push(error.clone());
-    }
-}
-
-impl<'d, const ID: u8> dope_quic::client::protocol::Protocol<'d> for &mut Authentication<'d, ID> {
-    type Receive = Vec<u8>;
-    type Writable = handler::writable::Off;
-
-    const DATAGRAMS: dope_quic::client::protocol::Datagrams =
-        dope_quic::client::protocol::Datagrams::Pull;
-    const STREAMS: dope_quic::client::protocol::Streams =
-        dope_quic::client::protocol::Streams::Pull;
-
-    fn connect<'scope>(self: Pin<&'scope mut Self>, _: dope_quic::client::SlotScope<'scope>) {}
-
-    fn failed(
-        self: Pin<&mut Self>,
-        attempt: dope_quic::client::AttemptScope<'_, 'd>,
-        error: errors::Connect,
-    ) {
-        self.get_mut().failed.get_or_insert((attempt.id(), error));
-    }
-
-    fn datagram<'scope>(
-        self: Pin<&'scope mut Self>,
-        _: dope_quic::client::SlotScope<'scope>,
-        _: Self::Receive,
-    ) {
-    }
-
-    fn stream<'scope>(
-        self: Pin<&'scope mut Self>,
-        _: dope_quic::client::SlotScope<'scope>,
-        _: dope_quic::wire::stream::Id,
-        _: Option<Self::Receive>,
-        _: bool,
-    ) {
-    }
-
-    fn stream_event<'scope>(
-        self: Pin<&'scope mut Self>,
-        _: dope_quic::client::SlotScope<'scope>,
-        _: dope_quic::conn::stream::Event,
-    ) {
-    }
-
-    fn close<'scope>(self: Pin<&'scope mut Self>, _: dope_quic::client::SlotScope<'scope>) {}
-
-    fn closing<'scope, const DOMAIN: u8>(
-        self: Pin<&'scope mut Self>,
-        _: dope_quic::client::SlotScope<'scope>,
-        connection: dope_quic::conn::life::status::View<'scope, 'd, DOMAIN, Self::Receive>,
-    ) {
-        if self.get_mut().errors.iter().any(|error| {
-            matches!(
-                error,
-                errors::Receive::Packet(dope_quic::conn::Error::Handshake(
-                    dope_quic::conn::wire::Handshake {
-                        error: rustls::Error::InvalidCertificate(
-                            rustls::CertificateError::BadSignature
-                        ),
-                        ..
-                    }
-                ))
-            )
-        }) {
-            assert!(matches!(
-                connection.state(),
-                dope_quic::conn::State::Closing
-                    | dope_quic::conn::State::Draining
-                    | dope_quic::conn::State::Closed
-            ));
-        }
-    }
-
-    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        self.get_mut().errors.push(error);
-    }
-
-    fn diagnostic(self: Pin<&mut Self>, _: SocketAddr, _: &errors::detail::Diagnostic, _: usize) {}
-
-    fn certificate<const DOMAIN: u8>(
-        self: Pin<&mut Self>,
-        _: id::Handle<id::Driver<'d>, DOMAIN>,
-        _: SocketAddr,
-        error: &rustls::Error,
-    ) {
-        self.get_mut().certificates.push(error.clone());
     }
 }

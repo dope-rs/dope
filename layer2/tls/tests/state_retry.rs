@@ -1,30 +1,27 @@
+use rustls::ClientConnection;
 use std::{
     io::{self, Read as _, Write as _},
     sync::Arc,
 };
 
 use dope::core::driver::{
-    life::{creation::Attempt},
     route::{Id, table::conn::Capacity},
     settings::claim::Needs,
     storage,
 };
+use dope::core::executor::{Build as _, session::Session};
+use dope::manifold::network::wire::{open, terminal};
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::{open, terminal};
-use dope::runtime::executor::{Executor, session::Completion};
-use dope_fiber::{
-    BlockOn,
-    net::{client::Plan, error::read},
-};
+use dope_fiber::net::{client::Plan, error::read};
 use dope_test::{
     harness::{peer::AcceptScript, scenario::TIMEOUT},
     reclaim::Reports,
 };
 use dope_tls::{
-    config::raw::Identity,
+    config::keys::Identity,
     rustls,
-    tls::{Tls, endpoint, roles},
+    tls::{Tls, endpoint},
 };
 use o3::buffer::{Source as _, write::consume::Consume as _};
 
@@ -46,7 +43,7 @@ fn reconnects() {
             Identity::client(server.public_key())
         }
         .expect("client policy");
-        let config = endpoint::Config::client(Arc::new(config), state::name());
+        let config = endpoint::Config::from((Arc::new(config), state::name()));
 
         AcceptScript::with(
             move |accept| {
@@ -88,32 +85,26 @@ fn reconnects() {
             },
             |server| {
                 let addr = server.addr();
-                let plan = Plan::<Tcp, Tls<roles::Client>>::try_new(Capacity::fixed::<1>())
+                let plan = Plan::<Tcp, Tls<ClientConnection>>::try_new(Capacity::fixed::<1>())
                     .expect("client storage");
                 let needs = Needs::from_tree(&plan).expect("client requirements");
                 let driver = needs.resolve::<Balanced>().expect("driver configuration");
-                let mut attempt = Attempt::new();
-                let exec = Executor::new(&mut attempt, driver.with_queues(state::QUEUES))
-                    .map_err(|cause| format!("{:?}", cause.kind()))
-                    .expect("TLS executor");
                 let mut reports = Reports::<1>::new(driver, [Id::fixed::<0>()]);
-                exec.with_plan(storage::Value::new(plan)).run(|exec| {
-                    let result = exec.enter_with(|mut scope| {
-                        let plan = scope.storage();
+                ().run(driver.with_queues(state::QUEUES), storage::Value::new(plan), (), &mut reports, |(), loan, core| {
+                        let plan = loan.pinned().get_ref();
                         let Ok(wire) = plan.wire_domain().bind(config);
-                        let store = plan.try_build(scope.driver().storage).expect("client port storage");
+                        let store = plan.try_build(core.driver().storage()).expect("client port storage");
                         let handle = store.handle();
-                        let mut finish = Completion::new();
-                        let result = store.machine_in(wire, &mut scope, |scope| scope.driver(), |machine, scope| {
-                            scope.with_quiesce(&mut finish, Client { machine }, TIMEOUT, |mut app| {
+                        let machine = store.machine_in(wire, core.driver()).expect("TLS machine");
+                        let result = Session::run_for(core, Client { machine }, TIMEOUT, |app| {
                                 for _ in 0..2 {
-                                    let stream = app.block_on(dope_fiber::fiber!('_ => async move {
+                                    let stream = app.drive(dope_fiber::fiber!('_ => async move {
                                         handle.connect(addr).await
                                     }));
                                     let mut stream = stream.expect("drive TLS connect")
                                         .map_err(|cause| format!("{:?}", cause.map_ref(open::Error::cause)))
                                         .expect("connect TLS peer");
-                                    let result = app.block_on(dope_fiber::fiber!('_ => async move {
+                                    let result = app.drive(dope_fiber::fiber!('_ => async move {
                                         assert!(stream.write_all(PING).await.is_ok(), "write request");
                                         let mut bytes = Vec::with_capacity(PONG.len());
                                         while bytes.len() < PONG.len() {
@@ -143,14 +134,11 @@ fn reconnects() {
                                     }));
                                     assert!(result.is_ok(), "drive TLS round trip");
                                 }
-                            })
                         });
-                        assert!(matches!(result, Ok(Ok(()))), "client machine and shutdown");
-                    }, |report| reports.push(report));
+                        assert!(result.is_ok(), "client machine and shutdown");
+                    }, |native| native.expect("client route"));
                     assert!(reports.events().expect("reclamation observations").is_empty(),
                         "unexpected reclaimed completions: {reports:?}");
-                    assert!(result.is_ok(), "client route");
-                });
                 server.finish().expect("join native TLS peer").expect("native TLS peer");
             },
         )

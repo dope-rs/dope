@@ -1,8 +1,7 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, option, rc::Rc, task::Poll};
 
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::receive::reserve::Completion as _;
-use dope::manifold::network::wire::receive::{eof, mode, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
 use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
@@ -49,9 +48,9 @@ impl Drop for Conn {
 pub struct Recv;
 
 impl receive::Policy<Wire> for Recv {
-    type Batch<'a> = std::option::IntoIter<&'a [u8]>;
+    type Batch<'a> = option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
-        = crate::common::Shared<'d>
+        = crate::common::Retained<'d>
     where
         'd: 'w;
     type Native<'w, 'd>
@@ -62,10 +61,10 @@ impl receive::Policy<Wire> for Recv {
     type Reserve = reserve::Direct;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
-    type Publication = receive::publication::Raw;
+    type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Guard<ID, Wire>,
+        (): (),
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Self::Batch<'input>
@@ -74,7 +73,6 @@ impl receive::Policy<Wire> for Recv {
         'd: 'w,
         'w: 'a + 'input,
     {
-        txn.complete();
         {
             let output = Some(&*bytes).into_iter();
             end.terminal(Terminal::Failed(terminal::Error::from_cause(
@@ -85,7 +83,7 @@ impl receive::Policy<Wire> for Recv {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Guard<ID, Wire>,
+        (): (),
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -94,7 +92,6 @@ impl receive::Policy<Wire> for Recv {
         'd: 'w,
         'w: 'a,
     {
-        txn.complete();
         {
             let output = Some(bytes.into());
             end.terminal(Terminal::Failed(terminal::Error::from_cause(
@@ -146,12 +143,12 @@ impl wire::Spec for Wire {
     fn close_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
     where
         Self: 'w,
     {
         wire.0.finish();
-        std::task::Poll::Ready(Err(terminal::Error::from_cause(Error::Protocol(
+        Poll::Ready(Err(terminal::Error::from_cause(Error::Protocol(
             "late graceful-close failure",
         ))))
     }

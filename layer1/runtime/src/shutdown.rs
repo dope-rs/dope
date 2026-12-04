@@ -1,22 +1,16 @@
 use std::{convert::Infallible, os::fd};
 
-use crate::process::{
-    failure::bus,
-    control::{self, Main},
-};
+use crate::process::control::{self, Main};
 use dope_core::{
     Errno,
-    driver::{
-        Driver,
-        life::domain,
-        settings,
-    },
+    dope_sys::io::socket::record,
+    driver::{Driver, life::domain, settings},
     executor,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreateError {
-    Pair(bus::Create),
+    Pair(record::Error),
     Duplicate(Errno),
 }
 

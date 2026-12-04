@@ -9,7 +9,7 @@ use dope_core::{
             self,
             clock::{self, watchdog},
         },
-        settings::{self, claim, demands, errors},
+        settings::{self, claim, errors},
     },
     executor,
 };
@@ -36,7 +36,7 @@ impl<ID: Identity> settings::Resource for Layout<ID> {
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         needs.include(
             claim::Claim::new(settings::Routes::singleton::<ID>())
-                .schedule(demands::Schedule::fixed::<1, 1>()),
+                .schedule(settings::Schedule::fixed::<1, 1>()),
         )
     }
 }

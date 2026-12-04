@@ -15,14 +15,14 @@ pub(crate) fn observe<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
     let Some(seen) = control.engine.recv.observe(token, flow, close) else {
         return Err(event::Disposition::Drop);
     };
-    let arm = if seen.is_probe() {
+    let arm = if seen.probe {
         control
             .engine
             .settle_probe()
             .map_err(event::Disposition::Stale)?;
         control.engine.recv.is_armable(close)
     } else {
-        seen.rearm().is_needed()
+        seen.rearm.is_needed()
     };
     admitted(control, arm)
 }

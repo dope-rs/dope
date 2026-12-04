@@ -1,3 +1,5 @@
+use dope_manifold::client::app::SendEvents;
+use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, rc::Rc};
 
 use dope_core::driver::{
@@ -10,7 +12,8 @@ use dope_manifold::{
     client::{
         app::{self, Application, connect, failure::Observed, request, resume},
         attempt::{self, queue::mailbox},
-        close, conn, open, session,
+        close,
+        conn::{self, open},
     },
     network::{
         conn::egress,
@@ -39,44 +42,26 @@ pub struct Trace {
     pub(crate) reason: Cell<Option<close::Reason>>,
 }
 
+impl<'d> app::Prepare<'d, (), Shared> for &mut Empty {
+    fn prepare(self, _: app::Output<'_, 'd, (), Shared>) {
+        self.trace.prepared.set(self.trace.prepared.get() + 1);
+    }
+}
+
 impl<'w, 'd: 'w> Application<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
     type ConnState = ();
     type Continuation = resume::Complete;
-    type Receipt = ();
     type Connect = connect::Full;
     type Failure = Observed;
     type Send = Shared;
     type Requests = request::Disabled;
 
-    fn flush(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &wire::Identity,
-    ) {
-        self.trace.prepared.set(self.trace.prepared.get() + 1);
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
+        Some(self)
     }
 
-    fn sent(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.record_sent();
-    }
-
-    fn cancel(
-        &mut self,
-        _: slot::Occupied<'_, Shared>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        self.audit.cancelled();
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
+        Some(self.audit.send_counts::<false>())
     }
 
     fn io_fail(
@@ -86,22 +71,10 @@ impl<'w, 'd: 'w> Application<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(cause));
-    }
-
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: close::Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
     }
 
     fn clear_recv(
@@ -121,7 +94,7 @@ impl<'w, 'd: 'w> Application<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
     fn disconnect(
         &mut self,
         _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: &mut (),
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         _: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -137,7 +110,6 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
         chunk: Chunk<'w, 'd, wire::Identity>,
-        _: (),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         drop(chunk);
@@ -172,7 +144,7 @@ impl<'source, 'w, 'd: 'w>
         >,
         _: &mut (),
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Shared>,
+        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         let (key, _, _, _) = opened.into_parts();

@@ -12,8 +12,7 @@ use std::{
 };
 
 use dope::core::driver::{
-    self,
-    life::{self, finish},
+    self, life,
     route::{self, kind},
     schedule::{self, ready::task::owner},
     settings::{self, claim, errors},
@@ -164,28 +163,12 @@ unsafe impl<'d, L: executor::raw::App<'d>> executor::raw::App<'d> for App<'_, L>
         unsafe { L::sweep(app.project().inner, sweep) };
     }
 
-    unsafe fn park<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        // SAFETY: the projection retains the installed root, driver, and turn.
-        unsafe { L::park(app.project().inner, turn, driver) };
+    fn child(app: Pin<&mut Self>) -> Option<Pin<&mut impl executor::raw::App<'d>>> {
+        Some(app.project().inner)
     }
 
     fn admit(app: Pin<&Self>, needs: &mut claim::Needs) -> Result<(), errors::Claim> {
         L::admit(app.project_ref().inner, needs)
-    }
-
-    unsafe fn released(app: Pin<&mut Self>) {
-        // SAFETY: the enclosing fixture has no remaining external clients.
-        unsafe { L::released(app.project().inner) };
-    }
-
-    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
-        L::install(app.project().inner, install);
     }
 
     unsafe fn activate<'app, 'driver, 'turn>(
@@ -211,22 +194,6 @@ unsafe impl<'d, L: executor::raw::App<'d>> executor::raw::App<'d> for App<'_, L>
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         L::progress::<STOP>(app.project_ref().inner, view, state)
-    }
-
-    fn shutdown(
-        app: Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) {
-        L::shutdown(app.project().inner, turn, driver);
-    }
-
-    fn finish(
-        app: Pin<&mut Self>,
-        install: life::Install<'_, 'd>,
-        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
-    ) {
-        L::finish(app.project().inner, install, finish);
     }
 
     fn dispatch<'event>(

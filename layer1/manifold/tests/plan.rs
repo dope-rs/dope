@@ -1,8 +1,10 @@
-use dope_manifold::client::port::{Plan, error};
-use dope_net::link::egress::{Config, Credit, Entries, Resident};
+use {
+    dope_manifold::client::port::{Plan, error},
+    dope_net::link::egress::{Config, Credit, Entries, Resident},
+};
 
 #[test]
-fn combines_alternative_receive_budgets() {
+fn combines_budgets() {
     use dope_core::driver::route::table::conn::Capacity;
     use dope_manifold::app::receive::limits::Budget;
     use o3::buffer::hold::limits::Bound;

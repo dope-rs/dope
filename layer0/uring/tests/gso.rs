@@ -77,12 +77,12 @@ fn segments_from_source() {
         let payload = [0x71; 2401];
         for size in [1200, 900] {
             let size = num::NonZero::new(size).expect("nonzero segment size");
-            let mut control = Backend::compose(source, Some(Control::control(cap, size)));
+            let control = Backend::compose(source, Some(Control::control(cap, size)));
             let iov = [msg::Iovec::from_slice(&payload)];
             let mut header = msg::Header::new();
             header.name(address.as_addr());
             header.bind(&iov);
-            header.control(Backend::bytes(&mut control));
+            header.control(control.as_ref());
             // SAFETY: the destination, payload and complete aligned ancillary
             // owner remain alive and unchanged until this synchronous send returns.
             unsafe {

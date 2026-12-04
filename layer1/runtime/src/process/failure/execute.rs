@@ -2,7 +2,7 @@
 use std::convert::Infallible;
 
 use dope_core::{
-    dope_sys::thread::signal::Signal,
+    dope_sys::io::socket::record,
     platform::{affinity, signal, thread},
 };
 use o3::alloc;
@@ -22,7 +22,7 @@ pub enum Cause<S, I = Infallible> {
     Entropy(dope_core::Errno),
     WorkerBus {
         cpu: affinity::Cpu,
-        source: bus::Create,
+        source: record::Error,
     },
     BusRead {
         cpu: affinity::Cpu,
@@ -40,7 +40,7 @@ pub enum Cause<S, I = Infallible> {
         source: thread::Error,
     },
     Poll(dope_core::Errno),
-    TerminationWait(<signal::Source<'static> as Signal>::Error),
+    TerminationWait(dope_core::Errno),
     WatchReady(S),
     WatchPulse(S),
     WatchDrain(S),

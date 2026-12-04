@@ -1,18 +1,26 @@
-use dope_core::dope_sys::io::reactor::event::{Entry, Item, Report, kind};
-use std::{
-    cell::Cell,
-    marker::PhantomData,
-    mem::{ManuallyDrop, MaybeUninit},
-    net,
-    ops::ControlFlow,
-    pin, ptr,
-    task::Poll,
+use crate::{
+    app::{env, receive},
+    network::{
+        conn::{
+            egress::{self, credit, exec, metadata, reserve::error, storage::Storage},
+            pool::{
+                self,
+                recv::{Borrow, input, storage::tail},
+                send,
+            },
+            slot::types,
+        },
+        listener::{runtime::accept::Accept, writer::memory},
+        wire::{
+            self,
+            receive::{Policy, reserve::Kind},
+        },
+    },
 };
-
 use dope_core::{
+    dope_sys::io::reactor::event::Report,
     driver::{
         life, result,
-        retained::flight,
         route::{self, Identity},
         schedule::{
             self,
@@ -20,55 +28,19 @@ use dope_core::{
         },
     },
     executor::{self, drive, root, session},
-    io::event::{Dispatch, Member, net::accept},
+    io::event::net::accept,
 };
-use dope_net::link::egress::{Entries, data, lane};
+use dope_net::link::egress::{data, lane};
 use dope_runtime::random;
+use egress::IOV_CAP;
 use o3::{
     base::{Either, cell::region},
-    depot::{capacity, heap},
-    mem::slot,
+    depot::capacity,
 };
-
-use crate::network::listener::{
-    conn::state,
-    writer::{deadline, memory},
+use runtime::Owner;
+use std::{
+    cell::Cell, marker::PhantomData, mem::ManuallyDrop, net, ops::ControlFlow, pin, task::Poll,
 };
-use crate::network::wire::receive::reserve::Kind as _;
-use crate::{
-    app::{
-        env, receive,
-        receive::ingress::{self, Consumer},
-    },
-    network::{
-        conn::{
-            egress::{self, credit, exec, metadata, reserve::error},
-            event,
-            pool::{
-                self,
-                change::{self, close},
-                recv::{
-                    controls, input, reserve,
-                    storage::{
-                        self,
-                        queue::Ops as _,
-                        tail::{self, Store as _},
-                    },
-                },
-                send,
-            },
-            slot::types,
-        },
-        listener::runtime::{
-            accept::Accept,
-            control::{admit_deadline, due},
-            policies,
-        },
-    },
-};
-use crate::{network::conn::pool::recv::Borrow, timing};
-use dope_core::driver::life::finish;
-use policies::Input as _;
 
 pub use control::Control;
 pub use runtime::install::Install;
@@ -98,7 +70,7 @@ type Connections<'w, 'd, ID, A> = pool::Connections<
     <A as handler::Application<'w, 'd, ID>>::EgressTag,
     { IOV_CAP },
     Reserve<<A as handler::Application<'w, 'd, ID>>::EgressMode>,
-    state::Control<
+    conn::Control<
         'd,
         <A as handler::Application<'w, 'd, ID>>::Egress,
         <A as handler::Application<'w, 'd, ID>>::EgressTag,
@@ -119,194 +91,37 @@ type Resident<'a, 'w, 'd, ID, A> = tail::Slot<
         >,
     >,
     ID,
-    input::Tail<
-        'w,
-        'd,
+    <<<A as handler::Application<'w, 'd, ID>>::Input as input::Mode<
         <A as handler::Application<'w, 'd, ID>>::Wire,
-        <A as handler::Application<'w, 'd, ID>>::Input,
-    >,
+    >>::Kind as input::Kind<<A as handler::Application<'w, 'd, ID>>::Wire>>::Tail<'w, 'd>,
 >;
 
 type Receive<'a, 'w, 'd, ID, A> = Borrow<
     'a,
     'd,
     ID,
-    input::Ingress<
+    <<<<A as handler::Application<'w, 'd, ID>>::Wire as wire::Spec>::Receive as Policy<
         <A as handler::Application<'w, 'd, ID>>::Wire,
-        <A as handler::Application<'w, 'd, ID>>::Input,
+    >>::Reserve as Kind<<A as handler::Application<'w, 'd, ID>>::Wire>>::Store<
+        <<A as handler::Application<'w, 'd, ID>>::Input as input::Mode<
+            <A as handler::Application<'w, 'd, ID>>::Wire,
+        >>::Storage,
     >,
 >;
 
-struct Owner<'w, 'd: 'w, ID: Identity + 'd, A>
-where
-    A: handler::Application<'w, 'd, ID>,
-{
-    pool: ManuallyDrop<Connections<'w, 'd, ID, A>>,
-    writes: memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-    deadlines: deadline::Schedule<'d, ID>,
-}
-
-impl<'w, 'd: 'w, ID: Identity + 'd, A> Owner<'w, 'd, ID, A>
-where
-    A: handler::Application<'w, 'd, ID>,
-{
-    fn try_new<P: timing::Policy>(
-        pool: Connections<'w, 'd, ID, A>,
-        writes: memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-        life: handler::Lifetime,
-        times: handler::Timing,
-    ) -> Result<Self, heap::Error> {
-        let timers = deadline::Schedule::try_new::<P>(pool.slab.capacity().count(), life, times)?;
-        Ok(Self {
-            pool: ManuallyDrop::new(pool),
-            writes,
-            deadlines: timers,
-        })
-    }
-    fn finish(
-        &mut self,
-        mut app: pin::Pin<&mut A>,
-        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
-    ) {
-        use crate::network::wire::receive;
-
-        let Self { pool, writes, .. } = self;
-        let pool = &mut **pool;
-        if let Some(storage) = <input::Ingress<A::Wire, A::Input> as storage::raw::Mode>::credits::<()>(
-            &pool.slab.storage.storage,
-        ) {
-            finish.credit().detach(storage);
-        }
-        if pool.slab.is_empty() {
-            return;
-        }
-        for index in pool.slab.capacity() {
-            let Some((mut resident, mut recv)) = tail::Slot::at::<
-                input::Ingress<A::Wire, A::Input>,
-                _,
-            >(&mut pool.slab, *pool.keys, index) else {
-                continue;
-            };
-            let key = recv.rearm.key();
-            close::finish_recv::<ID, A::Wire, _, A::Input, ()>(
-                &mut resident,
-                &mut recv,
-                &mut pool.runtime,
-                finish,
-            );
-            let (output, queue) = pool.egress.lanes.bind_mut(key);
-            {
-                credit::Lane::new(queue).cancel(finish.region_token());
-                if let Some(fd) = output.send.descriptor.take() {
-                    drop(fd);
-                }
-                let (native, _) = finish.regions();
-                while let Some(body) = queue.take_front(native) {
-                    writer::release_payload(
-                        app.as_mut(),
-                        key,
-                        body,
-                        handler::Disposition::Closed,
-                        &writes.headers,
-                    );
-                }
-            }
-            let conn = &mut **resident.get_mut();
-            let pointer = ptr::from_mut(&mut *conn);
-            let body = output.send.detach(writes);
-            let tail::Slot { entry, tail: _ } = resident;
-            recv.rearm.remove();
-            let backing = entry.retire().into_uninit();
-            let send = unsafe { change::raw::release::<false, _, _>(&raw mut (*pointer).control) };
-            pool.pending.retire(key);
-            drop(recv.storage);
-            receive::Reserve::<A::Wire>::release::<ID>(send, &mut pool.runtime);
-            writer::release(app.as_mut(), key, body, handler::Disposition::Closed);
-            unsafe { change::raw::drop_state(pointer) };
-            drop(output.failure.take());
-            drop(backing);
-        }
-    }
-}
-
-impl<'w, 'd: 'w, ID: Identity + 'd, A> Drop for Owner<'w, 'd, ID, A>
-where
-    A: handler::Application<'w, 'd, ID>,
-{
-    fn drop(&mut self) {
-        let pool = {
-            let pool = &mut *self.pool;
-            let next = pool.slab.next_generation();
-            pool.keys.advance_to(next);
-            ptr::from_mut(pool)
-        };
-        let writes = &self.writes;
-        let egress = unsafe { ptr::addr_of_mut!((*pool).egress) };
-        unsafe {
-            ptr::drop_in_place(ptr::addr_of_mut!((*pool).keys));
-            ptr::drop_in_place(ptr::addr_of_mut!((*pool).flights));
-        }
-        {
-            let slab = unsafe { &mut *ptr::addr_of_mut!((*pool).slab) };
-            for value in slab.slab.iter_mut() {
-                let key = value.control.key();
-                let (output, _) = unsafe { &mut *egress }.lanes.bind_mut(key);
-                let conn = ptr::from_mut(&mut **value);
-                let state = unsafe { ptr::addr_of_mut!((*conn).state) };
-                unsafe {
-                    ptr::drop_in_place(ptr::addr_of_mut!((*conn).control));
-                    ptr::drop_in_place(ptr::addr_of_mut!((*state).conn));
-                    ptr::drop_in_place(ptr::addr_of_mut!((*state).admission));
-                }
-                if let Some(direct) = output.send.direct() {
-                    if direct.body.take().is_some() {
-                        let frame = unsafe { direct.home.home.as_ref() }.get();
-                        unsafe { (*frame).source.assume_init_drop() };
-                    }
-                    let home = unsafe { ptr::read(&direct.home) };
-                    let _ = writes.release(home);
-                }
-                drop(output.failure.take());
-            }
-        }
-        unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*pool).slab)) };
-        let nodes = unsafe { ptr::addr_of_mut!((*egress).lanes.pool.store) };
-        let credit = unsafe { ptr::addr_of_mut!((*egress).lanes.pool.credit) };
-        {
-            let slab = unsafe { &mut *nodes };
-            let credit = unsafe { &mut *credit };
-            for node in &mut slab.nodes {
-                let cell = node.cell.get_mut();
-                if !cell.occupied {
-                    continue;
-                }
-                cell.occupied = false;
-                let stored = unsafe { cell.entry.assume_init_ref() };
-                let account = credit::Lane {
-                    pool: &*credit,
-                    index: stored.lane,
-                }
-                .account();
-                unsafe {
-                    account.release(credit::Amount::new(Entries::new(1), stored.resident));
-                }
-                let (payload, _) = unsafe { cell.value.assume_init_mut() };
-                match payload {
-                    Either::Left(header) => {
-                        let raw::Owned { slot, .. } = unsafe { ptr::read(header) };
-                        writes.headers.wake(slot);
-                    }
-                    Either::Right(body) => unsafe { ptr::drop_in_place(body) },
-                }
-            }
-        }
-        unsafe {
-            (&mut *egress).drop_backing();
-            ptr::drop_in_place(ptr::addr_of_mut!((*pool).runtime));
-            ptr::drop_in_place(ptr::addr_of_mut!((*pool).pending));
-        }
-    }
-}
+type Egress<'w, 'd, ID, A> = Storage<
+    'd,
+    ID,
+    Payload<<A as handler::Application<'w, 'd, ID>>::Egress>,
+    <A as handler::Application<'w, 'd, ID>>::EgressTag,
+    IOV_CAP,
+    Reserve<<A as handler::Application<'w, 'd, ID>>::EgressMode>,
+    conn::Control<
+        'd,
+        <A as handler::Application<'w, 'd, ID>>::Egress,
+        <A as handler::Application<'w, 'd, ID>>::EgressTag,
+    >,
+>;
 
 type Queue<'a, 'd, B, K, M> = metadata::Queue<
     'a,
@@ -317,8 +132,6 @@ type Queue<'a, 'd, B, K, M> = metadata::Queue<
     Reserve<M>,
     <Payload<B> as data::raw::Payload<'d>>::Position,
 >;
-
-pub(in crate::network::listener) const IOV_CAP: usize = ingress::IOV_CAP;
 
 const HASH_NAMESPACE: random::Namespace = random::Namespace::new(*b"\0\0accept");
 pub enum Domain {}
@@ -504,438 +317,6 @@ where
             conn.io().close();
             pool.pending.bound(key).wake();
         }
-    }
-}
-
-impl<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E, M> Consumer<'d, ID, (M, ())>
-    for Listener<'watch, 'w, 'd, ID, A, E>
-where
-    A: handler::Application<'w, 'd, ID>,
-    A::Input: input::Mode<A::Wire, Kind = M> + policies::Input<A::Wire>,
-    M: input::Kind<A::Wire>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    fn data<'event, K: route::Selection>(
-        mut self: pin::Pin<&mut Self>,
-        member: Member<
-            'event,
-            'd,
-            Entry<flight::Complete<'d>, kind::Recv, Item<crate::Received<'d>>>,
-            K,
-        >,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, K>> {
-        let token = member.get().token();
-        let (key, mut work) = if let Some(now) = due(self.as_ref(), driver.context()) {
-            let key = self.as_ref().project_ref().owner.pool.keys.parse(token);
-            let target = key.as_ref().ok().map(|key| key.target());
-            if let ControlFlow::Break(wake) =
-                admit_deadline(self.as_mut(), target, now, turn.reborrow(), driver)
-            {
-                wake.wake();
-                return ControlFlow::Break(member.dispatch());
-            }
-            let work = match A::Input::reserve(turn.app(), false) {
-                schedule::Capacity::Available(work) => work,
-                schedule::Capacity::Exhausted => {
-                    return ControlFlow::Break(member.dispatch());
-                }
-            };
-            (key, work)
-        } else {
-            let work = match A::Input::reserve(turn.app(), false) {
-                schedule::Capacity::Available(work) => work,
-                schedule::Capacity::Exhausted => {
-                    return ControlFlow::Break(member.dispatch());
-                }
-            };
-            (
-                self.as_ref().project_ref().owner.pool.keys.parse(token),
-                work,
-            )
-        };
-        let (token, flow, bytes) = member.consume();
-        let this = self.project();
-        let Owner {
-            pool,
-            deadlines: timers,
-            writes,
-        } = this.owner;
-        let pool::Connections {
-            slab,
-            flights,
-            egress,
-            runtime,
-            pending,
-            ..
-        } = &mut **pool;
-        let Ok(key) = key else {
-            drop(work);
-            drop(bytes);
-            return ControlFlow::Continue(());
-        };
-        let Ok((mut resident, recv)) = slab.try_entry(key.connection()) else {
-            drop(work);
-            drop(bytes);
-            return ControlFlow::Continue(());
-        };
-        let arm = match reserve::observe(&mut resident.get_mut().control, token.erase_route(), flow)
-        {
-            Ok(arm) => arm,
-            Err(cause) => {
-                drop(bytes);
-                let _ = writer::received::<ID, A>(
-                    resident,
-                    recv,
-                    Err(cause),
-                    this.app,
-                    this.accept,
-                    timers,
-                    writes,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                );
-                drop(work);
-                return ControlFlow::Continue(());
-            }
-        };
-        policies::data::<true, ID, A>(
-            resident,
-            recv,
-            bytes,
-            arm,
-            &mut work,
-            this.receive_authority,
-            this.app,
-            this.accept,
-            timers,
-            writes,
-            flights,
-            egress,
-            runtime,
-            pending,
-            turn,
-            driver,
-        );
-        drop(work);
-        ControlFlow::Continue(())
-    }
-
-    fn resume(
-        mut self: pin::Pin<&mut Self>,
-        target: route::Target<'d, ID>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
-        let Ok(ready) = self.as_mut().project().owner.pool.resume_recv(target) else {
-            return;
-        };
-        let key = pool::Key::from_target(target);
-        let mut first = true;
-        loop {
-            if let Some(now) = due(self.as_ref(), driver.context())
-                && let ControlFlow::Break(wake) =
-                    admit_deadline(self.as_mut(), Some(target), now, turn.reborrow(), driver)
-            {
-                wake.wake();
-                break;
-            }
-            let this = self.as_mut().project();
-            let Owner {
-                pool,
-                deadlines: timers,
-                writes,
-            } = this.owner;
-            let pool::Connections {
-                slab,
-                flights,
-                egress,
-                runtime,
-                pending,
-                ..
-            } = &mut **pool;
-            let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
-                break;
-            };
-            if input::Tail::<'w, 'd, A::Wire, A::Input>::is_pending(&mut resident) {
-                if resident.get().control.io().is_app_held() {
-                    break;
-                }
-                if !first && turn.app().permit().is_none() {
-                    driver.driver_ref().ready().activate(ready);
-                    break;
-                }
-                if A::Input::replay(
-                    resident,
-                    recv,
-                    this.receive_authority,
-                    this.app,
-                    this.accept,
-                    timers,
-                    writes,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                )
-                .is_break()
-                {
-                    break;
-                }
-                first = false;
-                continue;
-            }
-            let source = &resident.get().control;
-            if !source.terminal.has_eof()
-                && !(source.engine.recv.is_paused() && !source.terminal.is_read_done())
-                && let Some(front) = recv.storage.prepare_pop()
-            {
-                let mut work = match A::Input::reserve(turn.app(), !first) {
-                    schedule::Capacity::Available(work) => work,
-                    schedule::Capacity::Exhausted => {
-                        driver.driver_ref().ready().activate(ready);
-                        break;
-                    }
-                };
-                let item = front.pop();
-                first = false;
-                match item {
-                    event::Completion::Data(data) => {
-                        let arm = match reserve::replay(&resident.get().control) {
-                            Ok(arm) => arm,
-                            Err(cause) => {
-                                drop(data);
-                                let _ = writer::received::<ID, A>(
-                                    resident,
-                                    recv,
-                                    Err(cause),
-                                    this.app,
-                                    this.accept,
-                                    timers,
-                                    writes,
-                                    flights,
-                                    egress,
-                                    runtime,
-                                    pending,
-                                    turn,
-                                    driver,
-                                );
-                                drop(work);
-                                continue;
-                            }
-                        };
-                        let (bytes, ()) = data.into_parts();
-                        let mut backing = MaybeUninit::uninit();
-                        let bytes = slot::raw::Vacant::new(&mut backing).insert(bytes);
-                        policies::data::<false, ID, A>(
-                            resident,
-                            recv,
-                            bytes,
-                            arm,
-                            &mut work,
-                            this.receive_authority,
-                            this.app,
-                            this.accept,
-                            timers,
-                            writes,
-                            flights,
-                            egress,
-                            runtime,
-                            pending,
-                            turn,
-                            driver,
-                        );
-                    }
-                    event::Completion::Eof(value) => {
-                        let mut backing = MaybeUninit::uninit();
-                        let value = slot::raw::Vacant::new(&mut backing).insert(value);
-                        policies::native::<false, true, ID, A, _>(
-                            resident,
-                            recv,
-                            value,
-                            this.app,
-                            this.accept,
-                            timers,
-                            writes,
-                            flights,
-                            egress,
-                            runtime,
-                            pending,
-                            turn,
-                            driver,
-                        );
-                    }
-                    event::Completion::Cancelled(value) => {
-                        let mut backing = MaybeUninit::uninit();
-                        let value = slot::raw::Vacant::new(&mut backing).insert(value);
-                        policies::native::<false, false, ID, A, _>(
-                            resident,
-                            recv,
-                            value,
-                            this.app,
-                            this.accept,
-                            timers,
-                            writes,
-                            flights,
-                            egress,
-                            runtime,
-                            pending,
-                            turn,
-                            driver,
-                        );
-                    }
-                    event::Completion::Exhausted(value) => {
-                        let mut backing = MaybeUninit::uninit();
-                        let value = slot::raw::Vacant::new(&mut backing).insert(value);
-                        policies::native::<false, false, ID, A, _>(
-                            resident,
-                            recv,
-                            value,
-                            this.app,
-                            this.accept,
-                            timers,
-                            writes,
-                            flights,
-                            egress,
-                            runtime,
-                            pending,
-                            turn,
-                            driver,
-                        );
-                    }
-                    event::Completion::Starved(value) => {
-                        let mut backing = MaybeUninit::uninit();
-                        let value = slot::raw::Vacant::new(&mut backing).insert(value);
-                        policies::native::<false, false, ID, A, _>(
-                            resident,
-                            recv,
-                            value,
-                            this.app,
-                            this.accept,
-                            timers,
-                            writes,
-                            flights,
-                            egress,
-                            runtime,
-                            pending,
-                            turn,
-                            driver,
-                        );
-                    }
-                    event::Completion::Failed(value) => {
-                        let mut backing = MaybeUninit::uninit();
-                        let value = slot::raw::Vacant::new(&mut backing).insert(value);
-                        policies::native::<false, false, ID, A, _>(
-                            resident,
-                            recv,
-                            value,
-                            this.app,
-                            this.accept,
-                            timers,
-                            writes,
-                            flights,
-                            egress,
-                            runtime,
-                            pending,
-                            turn,
-                            driver,
-                        );
-                    }
-                }
-                drop(work);
-                continue;
-            }
-            if resident.get().control.terminal.is_pending() {
-                if resident.get().control.terminal.has_send() {
-                    pending.bound(key).wake();
-                }
-                if writer::received::<ID, A>(
-                    resident,
-                    recv,
-                    Err(event::Disposition::Control(event::ControlRecv::NoChunk)),
-                    this.app,
-                    this.accept,
-                    timers,
-                    writes,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                )
-                .is_continue()
-                {
-                    first = false;
-                    continue;
-                }
-            }
-            break;
-        }
-        self.flush(turn, driver);
-    }
-}
-
-impl<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E> Listener<'watch, 'w, 'd, ID, A, E>
-where
-    A: handler::Application<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    pub(crate) fn receive_done<'event, const EOF: bool, T, K: route::Selection>(
-        self: pin::Pin<&mut Self>,
-        member: Member<'event, 'd, Entry<flight::Complete<'d>, kind::Recv, Item<T>>, K>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) where
-        T: controls::Control<'d, EOF>,
-    {
-        let value = member.into_slot();
-        let this = self.project();
-        let Owner {
-            pool,
-            deadlines: timers,
-            writes,
-        } = this.owner;
-        let pool::Connections {
-            slab,
-            keys,
-            flights,
-            egress,
-            runtime,
-            pending,
-        } = &mut **pool;
-        let token = value.token();
-        let flow = value.flow();
-        let Ok(key) = keys.parse(token) else {
-            driver.received(token, flow, T::result(value.data()));
-            return;
-        };
-        let Ok((resident, recv)) = slab.try_entry(key.connection()) else {
-            driver.received(token, flow, T::result(value.data()));
-            return;
-        };
-        policies::native::<true, EOF, ID, A, T>(
-            resident,
-            recv,
-            value,
-            this.app,
-            this.accept,
-            timers,
-            writes,
-            flights,
-            egress,
-            runtime,
-            pending,
-            turn,
-            driver,
-        );
     }
 }
 

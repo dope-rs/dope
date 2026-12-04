@@ -121,7 +121,7 @@ fn distinguishes_exhaustion() {
 }
 
 #[test]
-fn continuations_keep_flights() {
+fn continuations_keep_io() {
     let mut arena = Flights::<u64>::new();
     let mut builder = arena.builder();
     let [slots] = builder.try_batch([1]).expect("one flight slot").groups();

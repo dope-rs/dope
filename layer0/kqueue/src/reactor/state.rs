@@ -118,7 +118,7 @@ pub(super) unsafe fn dispatch<C>(
 {
     let filter = event.filter();
     let error = event.error();
-    let eof = event.eof();
+    let eof = event.is_eof();
     let data = unsafe { <C::Context as ready::raw::Decode>::decode(event.data()) };
     if filter == libc::EVFILT_WRITE {
         if let Decoded::Public(target) = data {

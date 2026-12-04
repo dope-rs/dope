@@ -1,14 +1,9 @@
 use crate::conn::stream::state::transmit::queue;
+use o3::base::num::bounded;
+use o3::buffer::write::{self, Sink};
 use o3::depot::{arena::slab::key::Generation, array};
-use o3::{
-    alloc,
-    base::num::bounded,
-    buffer::{
-        self,
-        write::{self, Sink},
-    },
-};
-use std::{convert::Infallible, slice};
+use o3::{alloc, buffer};
+use std::{mem::MaybeUninit, slice};
 
 use crate::conn::output::{Count, delivery, transmit};
 use crate::conn::wire::path;
@@ -23,128 +18,60 @@ use control::{
 
 pub(in crate::conn) mod raw;
 
-pub(in crate::conn) trait Write {
-    type Error;
-
-    fn parts<const N: usize>(
-        &mut self,
-        parts: [&[u8]; N],
-        room: usize,
-    ) -> Result<bool, Self::Error>;
-}
+mod parts;
+use parts::Parts;
 
 pub(in crate::conn) trait Transaction:
     Sink
     + AsRef<[u8]>
     + frame::raw::Writer<ExactError: Into<alloc::Error>>
-    + Write<Error: Into<alloc::Error>>
+    + Parts<Error: Into<alloc::Error>>
 {
+    type Count: buffer::raw::Length;
+
+    /// # Safety
+    /// Advance the initialized count only after writing that many bytes within
+    /// the returned suffix of this same transaction.
+    unsafe fn suffix(&mut self) -> (&mut Self::Count, &mut [MaybeUninit<u8>]);
+
     /// The original packet selection admits the initializer's exact suffix.
     unsafe fn initialize<I: buffer::raw::Initializer>(
         &mut self,
         source: I,
-    ) -> Result<(), Self::ExactError>;
+    ) -> Result<(), Self::ExactError> {
+        let added = source.len();
+        // SAFETY: the selected source fits this disjoint, unpublished suffix.
+        let (len, suffix) = unsafe { self.suffix() };
+        unsafe { source.initialize(slice::from_raw_parts_mut(suffix.as_mut_ptr(), added)) };
+        *len = buffer::raw::Length::from_usize(buffer::raw::Length::into_usize(*len) + added);
+        Ok(())
+    }
 
     /// The original packet selection admits this padding suffix.
-    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError>;
-}
-
-impl<const TAG: usize, T> Write for write::raw::Spare<'_, TAG, T> {
-    type Error = Infallible;
-
-    fn parts<const N: usize>(
-        &mut self,
-        parts: [&[u8]; N],
-        room: usize,
-    ) -> Result<bool, Self::Error> {
-        Ok(self.try_write(parts, room).is_ok())
+    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError> {
+        // SAFETY: the packet issuer admitted this exact padding before publication.
+        let (len, suffix) = unsafe { self.suffix() };
+        unsafe { suffix.as_mut_ptr().cast::<u8>().write_bytes(byte, count) };
+        *len = buffer::raw::Length::from_usize(buffer::raw::Length::into_usize(*len) + count);
+        Ok(())
     }
 }
 
 impl<const TAG: usize, T> Transaction for write::raw::Spare<'_, TAG, T> {
-    unsafe fn initialize<I: buffer::raw::Initializer>(
-        &mut self,
-        source: I,
-    ) -> Result<(), Self::ExactError> {
-        let added = source.len();
-        // SAFETY: the same source selection admits this exact suffix.
-        let (len, suffix) = unsafe { self.spare_parts() };
-        // SAFETY: source retains the complete disjoint initialized interval.
-        unsafe { source.initialize(slice::from_raw_parts_mut(suffix.as_mut_ptr(), added)) };
-        *len += added as u32;
-        Ok(())
-    }
+    type Count = u32;
 
-    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError> {
-        // SAFETY: the packet issuer admitted this unchanged suffix.
-        let (len, suffix) = unsafe { self.spare_parts() };
-        // SAFETY: count lies in the original reservation's remaining extent.
-        unsafe { suffix.as_mut_ptr().cast::<u8>().write_bytes(byte, count) };
-        *len += count as u32;
-        Ok(())
-    }
-}
-
-impl Write for write::raw::Slice<'_> {
-    type Error = Infallible;
-
-    fn parts<const N: usize>(
-        &mut self,
-        parts: [&[u8]; N],
-        room: usize,
-    ) -> Result<bool, Self::Error> {
-        let mut needed = 0usize;
-        for part in parts {
-            let Some(next) = needed.checked_add(part.len()) else {
-                return Ok(false);
-            };
-            needed = next;
-        }
-        if needed > room {
-            return Ok(false);
-        }
-        Ok(self.write_slices(parts).is_ok())
+    unsafe fn suffix(&mut self) -> (&mut Self::Count, &mut [MaybeUninit<u8>]) {
+        // SAFETY: the caller retains this packet's exclusive suffix and initialized count.
+        unsafe { self.spare_parts() }
     }
 }
 
 impl Transaction for write::raw::Slice<'_> {
-    unsafe fn initialize<I: buffer::raw::Initializer>(
-        &mut self,
-        source: I,
-    ) -> Result<(), Self::ExactError> {
-        let added = source.len();
-        // SAFETY: the same stream selection admits this exact body suffix.
-        let (len, suffix) = unsafe { self.spare_parts() };
-        unsafe { source.initialize(slice::from_raw_parts_mut(suffix.as_mut_ptr(), added)) };
-        *len += added;
-        Ok(())
-    }
+    type Count = usize;
 
-    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError> {
-        // SAFETY: the same packet selection admits this body padding.
-        let (len, suffix) = unsafe { self.spare_parts() };
-        unsafe { suffix.as_mut_ptr().cast::<u8>().write_bytes(byte, count) };
-        *len += count;
-        Ok(())
-    }
-}
-
-struct Length(bounded::Usize<{ usize::MAX }>);
-
-impl Write for Length {
-    type Error = bounded::Error;
-
-    fn parts<const N: usize>(
-        &mut self,
-        parts: [&[u8]; N],
-        room: usize,
-    ) -> Result<bool, Self::Error> {
-        let mut end = self.0;
-        for part in parts {
-            end = end.try_add(part.len())?;
-        }
-        self.0 = end;
-        Ok(end.get() <= room)
+    unsafe fn suffix(&mut self) -> (&mut Self::Count, &mut [MaybeUninit<u8>]) {
+        // SAFETY: the caller retains this slice's exclusive suffix and initialized count.
+        unsafe { self.spare_parts() }
     }
 }
 
@@ -201,9 +128,14 @@ pub(in crate::conn::output::control) fn write<W: Transaction, const N: usize>(
     out: &mut W,
     limit: usize,
     vacant: array::Vacant<'_, Written, N>,
-) -> Result<bool, alloc::Error> {
+) -> Result<bool, transmit::Admission> {
     let room = limit.saturating_sub(out.as_ref().len());
-    let Some(sent) = append(probes, record, path, out, room).map_err(Into::into)? else {
+    let Some(sent) =
+        append(probes, record, path, out, room).map_err(|error| transmit::Admission::Payload {
+            error: error.into(),
+            requested: limit,
+        })?
+    else {
         return Ok(false);
     };
     vacant.insert(Written {
@@ -215,7 +147,7 @@ pub(in crate::conn::output::control) fn write<W: Transaction, const N: usize>(
     Ok(true)
 }
 
-fn append<W: Write>(
+fn append<W: Parts>(
     probes: &probe::State,
     record: &delivery::Control,
     path: &path::State,
@@ -345,7 +277,7 @@ fn append<W: Write>(
 }
 
 pub(in crate::conn::output) fn fit<const MASK: u16, const ONLY: bool>(
-    pending: &control::Pending,
+    pending: &control::State,
     path: &path::State,
     route: path::OutputRoute,
     limit: usize,
@@ -367,10 +299,10 @@ pub(in crate::conn::output) fn fit<const MASK: u16, const ONLY: bool>(
             if path_for(&pending.probe, &slot.record) != route.path() {
                 continue;
             }
-            let mut length = Length(bounded::Usize::ZERO);
+            let mut length = bounded::Usize::<{ usize::MAX }>::ZERO;
             let encoded = append(&pending.probe, &slot.record, path, &mut length, usize::MAX);
             return Some(
-                matches!(encoded, Ok(Some(_))) && length.0.get() != 0 && length.0.get() <= limit,
+                matches!(encoded, Ok(Some(_))) && length.get() != 0 && length.get() <= limit,
             );
         }
     }
@@ -383,7 +315,7 @@ pub(in crate::conn::output) fn ready<
     W: Transaction,
     const N: usize,
 >(
-    pending: &control::Pending,
+    pending: &control::State,
     controls: &mut array::Vec<Written, N>,
     records: Count,
     path: &path::State,
@@ -428,11 +360,7 @@ pub(in crate::conn::output) fn ready<
                 out,
                 limit,
                 vacant,
-            )
-            .map_err(|error| transmit::Admission::Payload {
-                error,
-                requested: limit,
-            })?;
+            )?;
             if !written {
                 return Ok(found);
             }
@@ -443,7 +371,7 @@ pub(in crate::conn::output) fn ready<
 }
 
 pub(in crate::conn::output) fn probes<W: Transaction, const N: usize>(
-    pending: &control::Pending,
+    pending: &control::State,
     controls: &mut array::Vec<Written, N>,
     path: &path::State,
     out: &mut W,
@@ -488,11 +416,7 @@ pub(in crate::conn::output) fn probes<W: Transaction, const N: usize>(
             out,
             limit,
             vacant,
-        )
-        .map_err(|error| transmit::Admission::Payload {
-            error,
-            requested: limit,
-        })?;
+        )?;
         if !written {
             break;
         }
@@ -518,7 +442,7 @@ fn path_for(probes: &probe::State, record: &delivery::Control) -> Option<path::K
 }
 
 pub(in crate::conn) fn blocked<K, W: Transaction, const N: usize>(
-    pending: &mut control::Pending,
+    pending: &mut control::State,
     credit: &mut queue::Credit<K>,
     record: delivery::Control,
     path: &path::State,
@@ -549,8 +473,4 @@ pub(in crate::conn) fn blocked<K, W: Transaction, const N: usize>(
         limit,
         vacancy,
     )
-    .map_err(|error| transmit::Admission::Payload {
-        error,
-        requested: limit,
-    })
 }

@@ -1,5 +1,6 @@
 //! Generation-bound request admission and final-link publication.
 
+use credit::Access as _;
 use o3::base::Either;
 use std::{
     mem::{self, ManuallyDrop, MaybeUninit},
@@ -7,7 +8,9 @@ use std::{
 };
 
 use crate::network::conn::egress::{
-    self, credit, metadata::pool::store::index::Index, reserve::exact,
+    self, credit,
+    metadata::{self, pool::store::index::Index},
+    reserve::exact,
 };
 use dope_core::driver::{
     route::{Identity, KeyTag},
@@ -43,7 +46,7 @@ const _: () = {
 
 pub struct Requests<'view, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
     pub(in crate::client) connection: conn::Id<'d, ID>,
-    pub(in crate::client) queue: egress::Queue<'turn, 'd, B>,
+    pub(in crate::client) queue: metadata::Queue<'turn, 'd, B>,
     pub(in crate::client) work: app::Work<'turn, 'd>,
     pub(in crate::client) wake: ready::Target<'d>,
     pub(in crate::client) region: &'view mut region::Token<region::Identity<'d>>,
@@ -81,7 +84,7 @@ impl State {
 
 #[must_use = "dropping a ready request releases its native reservation"]
 pub struct Ready<'permit, 'turn, 'd, B: data::raw::Payload<'d>> {
-    queue: egress::Queue<'turn, 'd, B>,
+    queue: metadata::Queue<'turn, 'd, B>,
     token: &'permit mut region::Token<region::Identity<'d>>,
     index: Index<'d>,
 }
@@ -148,8 +151,7 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd,
             let queue = drain.queue;
             let cell = drain.region.borrow_mut(&queue.pool.store.node(index).cell);
             let permit = head.take_into::<_, 0>(&mut cell.value);
-            let held = permit.state_mut(drain.region);
-            *held = held.wrapping_sub(W::of(geometry));
+            permit.state_mut(drain.region).refund(geometry.wire());
             drop(permit);
             let cell = drain.region.borrow_mut(&queue.pool.store.node(index).cell);
             unsafe { cell.initialize(geometry, queue.lane) };
@@ -281,7 +283,8 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd,
                 task::Poll::Ready(Ok(())) => {}
             }
             let Some(index) = queue.pool.store.take_one(self.region) else {
-                credit::Lane::new(queue).refund(self.region, amount);
+                let lane = credit::Lane::new(queue);
+                credit::Ready::refund(self.region, lane, lane.account(), amount);
                 break 'admit exact::Failure::Storage {
                     lane: queue.lane,
                     geometry,
@@ -317,7 +320,7 @@ impl<'d, B: data::raw::Payload<'d>> Ready<'_, '_, 'd, B> {
 impl<'d, B: data::raw::Payload<'d>> Drop for Ready<'_, '_, 'd, B> {
     fn drop(&mut self) {
         let node = self.queue.pool.store.node(self.index);
-        node.release_detached(
+        node.release(
             self.queue,
             self.index,
             credit::Lane::new(self.queue).account(),

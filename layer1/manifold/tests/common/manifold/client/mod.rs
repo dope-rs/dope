@@ -2,16 +2,18 @@ use crate::common::contract::codec::errors::Truncated;
 use crate::common::manifold::client::switch::decode;
 use dope_core::Errno;
 use dope_core::driver::{
-    settings,
-    settings::{claim::Needs, errors},
+    route::Identity,
+    settings::{self, claim::Needs, errors},
 };
+use dope_manifold::{client::app::SendEvents, client::conn, network::conn::egress::Pending};
 use dope_manifold::timing;
 use dope_manifold::{
-    client::{attempt, open},
+    client::{attempt, conn::open},
     network::conn::egress::reserve::exact,
 };
 use dope_net::link::egress;
 use dope_test::harness::observe::{self, Trace};
+use o3::{base::cell::region, mem::slot};
 use std::cell::{self, Cell};
 
 pub mod backoff;
@@ -41,6 +43,26 @@ pub struct Report {
     pub(crate) cancelled: Cell<Option<usize>>,
 }
 
+pub(crate) struct SendCounts<'a, const RELEASE_FIRST: bool>(&'a Report);
+
+impl<'d, T, ID: Identity, const RELEASE_FIRST: bool> SendEvents<'d, T, ID>
+    for SendCounts<'_, RELEASE_FIRST>
+{
+    fn sent(self, _: conn::Id<'d, ID>, _: Pending, _: &mut region::Token<region::Identity<'d, 1>>) {
+        self.0.record_sent();
+    }
+
+    fn cancel(self, payload: slot::Occupied<'_, T>, _: &mut region::Token<region::Identity<'d, 1>>) {
+        if RELEASE_FIRST {
+            drop(payload);
+            self.0.cancelled();
+        } else {
+            self.0.cancelled();
+            drop(payload);
+        }
+    }
+}
+
 impl Default for Report {
     fn default() -> Self {
         Self {
@@ -52,6 +74,10 @@ impl Default for Report {
 }
 
 impl Report {
+    pub(crate) fn send_counts<const RELEASE_FIRST: bool>(&self) -> SendCounts<'_, RELEASE_FIRST> {
+        SendCounts(self)
+    }
+
     pub fn values(&self) -> Result<(cell::Ref<'_, [Error]>, [Option<usize>; 2]), observe::Error> {
         let faults = self.faults.values()?;
         Ok((faults, [self.sent.get(), self.cancelled.get()]))

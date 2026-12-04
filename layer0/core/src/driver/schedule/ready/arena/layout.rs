@@ -1,6 +1,10 @@
 use std::num;
 
-use crate::driver::{route::table, schedule::ready, settings};
+use crate::driver::{
+    route::{indices, table},
+    schedule::ready,
+    settings,
+};
 
 pub(in crate::driver::schedule::ready) const TILE_SLOTS: usize = 2;
 
@@ -22,6 +26,14 @@ impl Layout {
 
     pub(in crate::driver::schedule::ready) fn tile_count(self) -> usize {
         ((self.capacity.raw() - self.descriptors.raw()) as usize).div_ceil(TILE_SLOTS)
+    }
+
+    pub(super) fn descriptor(self, index: ready::DynamicIndex) -> Option<indices::SlotIndex> {
+        if index.get() >= self.descriptors.count().get() {
+            return None;
+        }
+        // SAFETY: the native descriptor prefix was admitted against the slot ABI bound.
+        Some(unsafe { indices::SlotIndex::encode(index.raw()) })
     }
 
     pub(in crate::driver::schedule::ready) fn available(

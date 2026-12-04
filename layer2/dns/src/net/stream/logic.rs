@@ -1,17 +1,27 @@
+use dope::manifold::app::{Maintain, Park};
+use dope::manifold::client::app::SendEvents;
+use dope::manifold::network::conn::egress::metadata::Queue;
 use std::{cell, convert::Infallible};
 
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::{app::Work, ready};
 use dope::core::{Errno, driver, io::transfer};
 use dope::manifold::app::receive;
-use dope::manifold::client::app::{failure, request, resume};
+use dope::manifold::client::app::{connect, failure, request, resume};
 use dope::manifold::client::close::Request as _;
-use dope::manifold::client::session::{self, response};
-use dope::manifold::client::{app, attempt, close, conn, open};
+use dope::manifold::client::session::{
+    self,
+    response::{self, work},
+};
+use dope::manifold::client::{
+    app, attempt, close,
+    conn::{self, open},
+};
 use dope::manifold::network::{conn::egress, wire};
 use o3::{
     base::{cell::region, time::Positive},
     buffer::{self, resident},
+    mem::slot,
 };
 use stream::cursor::Cursor;
 
@@ -96,11 +106,50 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
     }
 }
 
+impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
+    session::Observation<'d, Self, (), ID> for Logic<'life, 's, 'd, ID, LANES, N>
+{
+    type Receipt = ();
+
+    fn inbound(
+        app: &Self,
+        _: conn::Id<'d, ID>,
+        _: &(),
+        _: Positive,
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> app::Inbound {
+        app::Inbound::Awaiting(app.root.queries.config.query.attempt_timeout)
+    }
+}
+
 impl<'w, 'life, 's, 'd: 'life + 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
     session::Parser<'w, 'd, W, ID> for Logic<'life, 's, 'd, ID, LANES, N>
 where
     W: wire::Spec + 'd,
 {
+    fn quarantine(
+        &self,
+        conn: conn::Id<'d, ID>,
+        _: &mut Self::ConnState,
+        reason: close::Reason,
+        token: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        let Some(link) = self.link.get().filter(|link| link.token() == conn) else {
+            return;
+        };
+        let cause = error::Kind::Close { reason };
+        if cause.is_terminal() {
+            self.root.queries.exhaust_tcp(&mut token.1, cause);
+        }
+        if let Link::Open(bind) = link {
+            self.retire(bind, None);
+        }
+    }
+
+    type Observation = Self;
     type Codec = codec::Prefix;
     type Pending = Infallible;
 
@@ -108,7 +157,7 @@ where
         &self.codec
     }
 
-    fn decode<A: response::work::Admission>(
+    fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         id: conn::Id<'d, ID>,
@@ -116,7 +165,7 @@ where
         work: &mut A,
         close: &conn::Closing,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !conn.next(work, false)? {
@@ -166,11 +215,11 @@ where
                 Err(error) => self.fail(codec::Error::Input(error), id, close),
             }
         }
-        *conn.direct() = response::flow::Pending::default();
+        *conn.direct() = response::raw::Pending::default();
         Ok(true)
     }
 
-    fn decode_eof<A: response::work::Admission>(
+    fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         id: conn::Id<'d, ID>,
@@ -178,36 +227,26 @@ where
         work: &mut A,
         close: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !conn.admit(work) {
+        if conn.admit(work).is_pending() {
             return Ok(false);
         }
         let (storage, _, _, _) = conn.parts();
         if let Err(error) = codec::Prefix::finish(storage.as_ref()) {
             self.fail(error, id, close);
         }
-        *conn.clear(&self.codec) = response::flow::Pending::default();
+        *conn.clear(&self.codec) = response::raw::Pending::default();
         Ok(true)
     }
 }
 
-impl<'w, 'life, 's, 'd: 'life + 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
-    app::Application<'w, 'd, W, ID> for Logic<'life, 's, 'd, ID, LANES, N>
-where
-    W: wire::Spec + 'd,
+impl<'life, 's, 'd: 'life, ID: Identity + 'd, const LANES: usize, const N: usize>
+    SendEvents<'d, Frame, ID> for &mut Logic<'life, 's, 'd, ID, LANES, N>
 {
-    type ConnState = ();
-    type Continuation = resume::Retained;
-    type Receipt = ();
-    type Connect = app::connect::Peer;
-    type Failure = failure::Controlled;
-    type Send = Frame;
-    type Requests = request::Enabled;
-
     fn sent(
-        &mut self,
+        self,
         conn: conn::Id<'d, ID>,
         pending: egress::Pending,
         token: &mut region::Token<region::Identity<'d, 1>>,
@@ -220,54 +259,73 @@ where
         }
     }
 
-    fn flush(
-        &mut self,
-        id: conn::Id<'d, ID>,
-        _: &mut Self::ConnState,
-        close: &conn::Closing,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Local<'d>,
-        _: session::Input,
-        _: &W::Connection<'w, ID>,
-    ) {
-        if let Some(bind) = self.bind(id)
-            && let Some(reason) = Self::close(bind, bind.peer.status(driver.state_token()))
-        {
-            close.request(close::Directive::reconnect(reason));
-        }
-    }
-
     fn cancel(
-        &mut self,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        self,
+        payload: slot::Occupied<'_, Frame>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let id = payload.cancel();
         drop(payload);
         self.root.queries.undo_stream(token, id);
     }
+}
 
-    fn quarantine(
-        &self,
-        conn: conn::Id<'d, ID>,
-        _: &mut Self::ConnState,
-        reason: close::Reason,
-        token: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        let Some(link) = self.link.get().filter(|link| link.token() == conn) else {
+impl<'d, ID: Identity, const LANES: usize, const N: usize> Maintain<'d>
+    for &Logic<'_, '_, 'd, ID, LANES, N>
+{
+    fn park(self, Park { work, regions }: Park<'_, '_, 'd>) {
+        let Some(Link::Open(bind)) = self.link.get() else {
             return;
         };
-        let cause = error::Kind::Close { reason };
-        if cause.is_terminal() {
-            self.root.queries.exhaust_tcp(&mut token.1, cause);
+        let status = bind.peer.status(&mut regions.1);
+        let pending = status.pending_for_server && !bind.blocked && bind.ids.next().is_some();
+        if (pending || Logic::close(bind, status).is_some()) && work.permit().is_some() {
+            bind.wake.wake();
         }
-        if let Link::Open(bind) = link {
-            self.retire(bind, None);
+    }
+}
+
+impl<ID: Identity, const LANES: usize, const N: usize> app::Stop
+    for &Logic<'_, '_, '_, ID, LANES, N>
+{
+    fn stop(self) {
+        if let Some(Link::Open(bind)) = self.link.get() {
+            bind.wake.wake();
         }
+    }
+}
+
+impl<'d, ID: Identity + 'd, const LANES: usize, const N: usize> app::Prepare<'d, (), Frame, ID>
+    for &Logic<'_, '_, 'd, ID, LANES, N>
+{
+    fn prepare(self, out: app::Output<'_, 'd, (), Frame, ID>) {
+        if let Some(bind) = self.bind(out.id)
+            && let Some(reason) =
+                Logic::<ID, LANES, N>::close(bind, bind.peer.status(out.driver.state_token()))
+        {
+            out.close.request(close::Directive::reconnect(reason));
+        }
+    }
+}
+
+impl<'w, 'life, 's, 'd: 'life + 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
+    app::Application<'w, 'd, W, ID> for Logic<'life, 's, 'd, ID, LANES, N>
+where
+    W: wire::Spec + 'd,
+{
+    type ConnState = ();
+    type Continuation = resume::Retained;
+    type Connect = connect::Peer;
+    type Failure = failure::Controlled;
+    type Send = Frame;
+    type Requests = request::Enabled;
+
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send, ID>> {
+        Some(self)
+    }
+
+    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send, ID>> {
+        Some(&*self)
     }
 
     fn io_fail(
@@ -277,7 +335,7 @@ where
         _: &mut Self::ConnState,
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         if let Some(bind) = self.bind(id) {
@@ -324,7 +382,7 @@ where
     fn disconnect(
         &mut self,
         proof: conn::Retired<'d, ID, Self>,
-        _: &mut Self::ConnState,
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         _: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -335,38 +393,12 @@ where
         }
     }
 
-    fn park(
-        &mut self,
-        work: Work<'_, 'd>,
-        token: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        let Some(Link::Open(bind)) = self.link.get() else {
-            return;
-        };
-        let status = bind.peer.status(&mut token.1);
-        let pending = status.pending_for_server && !bind.blocked && bind.ids.next().is_some();
-        if (pending || Self::close(bind, status).is_some()) && work.permit().is_some() {
-            bind.wake.wake();
-        }
+    fn maintenance(&mut self) -> Option<impl Maintain<'d>> {
+        Some(&*self)
     }
 
-    fn shutdown(&mut self) {
-        if let Some(Link::Open(bind)) = self.link.get() {
-            bind.wake.wake();
-        }
-    }
-
-    fn inbound(
-        &self,
-        _: conn::Id<'d, ID>,
-        _: &Self::ConnState,
-        _: Positive,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> app::Inbound {
-        app::Inbound::Awaiting(self.root.queries.config.query.attempt_timeout)
+    fn stopping(&mut self) -> Option<impl app::Stop> {
+        Some(&*self)
     }
 }
 
@@ -413,7 +445,7 @@ where
         (server, id, ready): (index::Server, conn::Id<'d, ID>, ready::Target<'d>),
         _: &mut Self::ConnState,
         _: &conn::Closing,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         let store = self.root;

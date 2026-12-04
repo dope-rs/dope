@@ -53,7 +53,7 @@ where
             claim::Claim::new(settings::Routes::singleton::<ID>())
                 .files(demands::Files::accept(accept))
                 .domains(I::RESIDENT_DOMAINS)
-                .schedule(demands::Schedule::new(slots, slots)),
+                .schedule(settings::Schedule::new(slots, slots)),
         )
     }
 }

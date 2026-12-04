@@ -4,7 +4,7 @@ use std::{cell::Cell, net::SocketAddr, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
     driver::{
-        life::{self, finish::Finish},
+        life,
         route::{self, indices::SlotIndex, kind::Any},
         schedule::{self, clock},
         settings::{self, claim::Needs, errors::Claim},
@@ -91,25 +91,12 @@ unsafe impl<'d> executor::raw::App<'d> for Exhausted<'_, 'd> {
         executor::raw::App::admit(app.project_ref().inner, needs)
     }
 
-    unsafe fn released(app: Pin<&mut Self>) {
-        // SAFETY: the projected owner has the same completed client lifetimes.
-        unsafe { executor::raw::App::released(app.project().inner) };
-    }
-
-    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
-        executor::raw::App::install(app.project().inner, install);
+    fn child(app: Pin<&mut Self>) -> Option<Pin<&mut impl executor::raw::App<'d>>> {
+        Some(app.project().inner)
     }
 
     fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
         executor::raw::App::has_receiver(app.project_ref().inner, route)
-    }
-
-    fn finish(
-        app: Pin<&mut Self>,
-        install: life::Install<'_, 'd>,
-        finish: &mut Finish<'_, 'd, impl Report<Event = Reported>>,
-    ) {
-        executor::raw::App::finish(app.project().inner, install, finish);
     }
 
     unsafe fn park<'app, 'driver, 'turn>(
@@ -236,14 +223,6 @@ unsafe impl<'d> executor::raw::App<'d> for Exhausted<'_, 'd> {
         driver: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         executor::raw::App::dispatch(app.project().inner, event, turn, &mut *driver)
-    }
-
-    fn shutdown(
-        app: Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
-    ) {
-        executor::raw::App::shutdown(app.project().inner, turn, &mut *driver);
     }
 
     fn progress<const STOP: bool>(

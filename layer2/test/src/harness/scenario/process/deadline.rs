@@ -1,15 +1,15 @@
+use dope_core::dope_sys::io::socket::record;
 use std::time;
 
 use dope_core::{Errno, platform::thread};
-use dope_runtime::process::{failure::bus, control::WaitError};
-
+use dope_runtime::process::{control::WaitError, failure::bus};
 
 #[derive(Debug)]
 pub enum Error {
     Overflow {
         duration: time::Duration,
     },
-    Create(bus::Create),
+    Create(record::Error),
     Start(thread::Error),
     Cancel(Errno),
     Worker {

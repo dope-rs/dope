@@ -6,9 +6,9 @@ use std::{
     num,
 };
 
-use dope::core::client;
 use dope::core::driver::route;
 use dope::core::io::datagram::ReceiveError;
+use dope::core::{client, executor, topology::lending};
 use dope::manifold::app::env;
 use dope::manifold::client::conn::engine::Machine;
 use dope::manifold::client::side;
@@ -76,6 +76,25 @@ pub struct Resolver<
     #[pin]
     #[app]
     stream: Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>,
+}
+
+// SAFETY: the resolver owns exactly these two pinned native owners, and its
+// generated dispatcher includes both shutdown and stopped liveness proofs.
+unsafe impl<
+    'life,
+    's,
+    'd: 'life,
+    DatagramTag: route::Identity,
+    StreamTag: route::Identity,
+    const LANES: usize,
+    const ADDRESSES: usize,
+    R: Report,
+> lending::raw::Resume<'d> for Resolver<'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>
+where
+    Self: executor::raw::App<'d>,
+    udp::Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>: lending::raw::Resume<'d>,
+    Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>: lending::raw::Resume<'d>,
+{
 }
 
 pub struct Handle<'app, 's, 'd: 'app, R: ?Sized, const LANES: usize, const ADDRESSES: usize> {

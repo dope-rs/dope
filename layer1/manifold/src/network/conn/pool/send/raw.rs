@@ -1,7 +1,7 @@
 use crate::network::{
     conn::{
         Active, Consumed, Inflight, Source,
-        egress::flight::Lease,
+        egress::storage::Lease,
         event::{SendOutcome, SendSource},
         pool::send::wake,
         slot::{
@@ -160,18 +160,18 @@ pub(crate) unsafe fn complete<
                 }
             };
             space = free;
-            match submit {
-                outcome::Progress::Rejected(error) => {
-                    conn.discard();
-                    break 'wire SendOutcome::Rejected {
-                        failure: SendSource::from(origin).failure(error),
-                    };
-                }
+            let progress = match submit {
+                outcome::Progress::Rejected(_) => submit,
                 outcome::Progress::Discarded => break 'wire SendOutcome::Close,
-                _ => {}
-            }
-            let progress = graceful::submit_pending(conn, flights, driver, target, source);
+                _ => graceful::submit_pending(conn, flights, driver, target, source),
+            };
             if let outcome::Progress::Rejected(error) = progress {
+                if source == Source::Queued
+                    && lane.is_none()
+                    && conn.engine.lifecycle.close.can_retry(error)
+                {
+                    break 'settled SendOutcome::Deferred;
+                }
                 conn.discard();
                 break 'wire SendOutcome::Rejected {
                     failure: SendSource::from(origin).failure(error),

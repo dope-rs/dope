@@ -2,20 +2,21 @@ pub mod forced;
 pub mod gso;
 pub mod loopback;
 pub mod pooled;
+pub mod ice;
 pub mod reap;
 pub mod relay;
 
 pub mod suffix;
-
 use crate::common::{recovery, suite::peers::packet};
 use dope::core::{
     Errno,
-    driver::{result::SubmitError, settings::errors::Claim},
+    driver::{result::SubmitError, schedule::clock, settings::errors::Claim},
     executor::drive,
     io::datagram::ReceiveError,
 };
 use dope::manifold::network::datagram::RejectCause;
-use dope_quic::conn::life::options::builder::Invalid;
+use dope::runtime::shutdown;
+use dope_quic::conn::life::options::Invalid;
 use dope_quic::conn::wire::path::probe;
 use dope_quic::proto::param;
 use dope_quic::runtime::{
@@ -24,7 +25,10 @@ use dope_quic::runtime::{
 };
 use dope_quic::{
     client,
-    conn::{output::transmit, stream::recv::hold},
+    conn::{
+        output::transmit,
+        stream::{self, recv::hold},
+    },
     errors::{self, detail},
 };
 use dope_test::harness::peer;
@@ -37,6 +41,9 @@ pub enum Error {
     Claim(Claim),
     Bind(endpoint::BindError),
     Drive(drive::Error),
+    Timer(clock::Range),
+    Shutdown(shutdown::CreateError),
+    Signal(shutdown::FireError),
     Retire(recovery::Error),
     Socket(peer::Error),
     Relay(relay::SendError),
@@ -45,6 +52,11 @@ pub enum Error {
     Identity(dope_tls::Error),
     Tls(dope_tls::Error),
     Receive(errors::Receive),
+    Packet {
+        from: SocketAddr,
+        error: errors::Receive,
+        len: usize,
+    },
     Peer(packet::Error),
     Output(transmit::Error),
     NativeReceive(ReceiveError),
@@ -63,6 +75,7 @@ pub enum Error {
     PushDatagram,
     PushStream,
     Access(errors::Access),
+    Stream(stream::Error),
     Send(errors::SendFailure<Vec<u8>>),
     Limits(builder::Error),
     Storage(builder::Failure),

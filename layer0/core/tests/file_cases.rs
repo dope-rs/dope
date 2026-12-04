@@ -1,3 +1,4 @@
+use dope_core::driver::settings::Config;
 pub mod common;
 
 use std::{
@@ -32,7 +33,7 @@ use o3::buffer::bytes::bounded;
 
 use crate::common::{
     file::{Identity, Inspect as _, Submit as _},
-    rt,
+    rt::profile,
 };
 
 type Route = KeyTag<7>;
@@ -52,7 +53,7 @@ fn file_metadata() {
     let root = file::Directory::try_with(&env::temp_dir(), "file_metadata", |result| {
         result.expect("fixture directory cleanup")
     })
-        .expect("temporary directory");
+    .expect("temporary directory");
     let target = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -65,7 +66,7 @@ fn file_metadata() {
         .expect("target component")
         .try_to_owned()
         .expect("target name");
-    let metadata = dir.entry(&name).symlink_metadata().expect("entry metadata");
+    let metadata = dir.entry(&name).metadata().expect("entry metadata");
     assert!(metadata.kind().is_regular());
     let identity = dope_core::Backend::metadata::<Errno>(target.as_fd())
         .expect("descriptor identity")
@@ -82,13 +83,13 @@ fn file_metadata() {
     let entry = dir.entry(&name);
     assert!(
         entry
-            .symlink_metadata()
+            .metadata()
             .expect("symlink metadata")
             .kind()
             .is_symlink()
     );
     remove_file(root.path().join("link")).expect("remove link");
-    assert!(matches!(entry.symlink_metadata(), Err(Errno::NOT_FOUND)));
+    assert!(matches!(entry.metadata(), Err(Errno::NOT_FOUND)));
 }
 
 #[test]
@@ -98,7 +99,8 @@ fn sync_completes() {
     let base = env::temp_dir();
     let tmp = file::Directory::try_with(&base, "data_sync", |result| {
         result.expect("fixture directory cleanup")
-    }).expect("temporary directory");
+    })
+    .expect("temporary directory");
     let path = tmp.path().join("data");
     write(&path, b"durable").expect("fixture data");
     let file = OpenOptions::new()
@@ -111,7 +113,7 @@ fn sync_completes() {
     use std::cell::Cell;
 
     ().run(
-        rt::quic::<2, 8>(),
+        Config::for_profile::<profile::Datagram<2, 8>>(),
         (),
         (),
         &mut reports,
@@ -166,10 +168,10 @@ fn sync_completes() {
 #[test]
 fn read_at_completes() {
     let base = env::temp_dir();
-    let tmp =
-        file::Directory::try_with(&base, "bounded_read", |result| {
+    let tmp = file::Directory::try_with(&base, "bounded_read", |result| {
         result.expect("fixture directory cleanup")
-    }).expect("temporary directory");
+    })
+    .expect("temporary directory");
     let path = tmp.path().join("data");
     write(&path, b"abcdefghij").expect("fixture data");
     let mut file = File::open(&path).expect("readable file");
@@ -185,7 +187,7 @@ fn read_at_completes() {
     use std::cell::Cell;
 
     ().run(
-        rt::quic::<2, 8>(),
+        Config::for_profile::<profile::Datagram<2, 8>>(),
         (),
         (),
         &mut reports,
@@ -264,10 +266,10 @@ fn read_at_completes() {
 #[test]
 fn finish_drains_reads() {
     let base = env::temp_dir();
-    let tmp =
-        file::Directory::try_with(&base, "read_quiescence", |result| {
+    let tmp = file::Directory::try_with(&base, "read_quiescence", |result| {
         result.expect("fixture directory cleanup")
-    }).expect("temporary directory");
+    })
+    .expect("temporary directory");
     let path = tmp.path().join("data");
     write(&path, b"retained").expect("fixture data");
     let file = File::open(path).expect("readable file");
@@ -275,7 +277,7 @@ fn finish_drains_reads() {
     let mut reports = Events(Vec::new());
 
     ().run(
-        rt::quic::<2, 8>(),
+        Config::for_profile::<profile::Datagram<2, 8>>(),
         (),
         (),
         &mut reports,
@@ -319,20 +321,20 @@ fn finish_drains_reads() {
 #[test]
 fn creates_component() {
     let base = env::temp_dir();
-    let root =
-        file::Directory::try_with(&base, "component_create", |result| {
+    let root = file::Directory::try_with(&base, "component_create", |result| {
         result.expect("fixture directory cleanup")
-    }).expect("temporary path");
+    })
+    .expect("temporary path");
     let dir = (fs::Dir::open(root.path())).expect("directory capability");
     let name = format!("{}.gz", "x".repeat(252));
     let part = (path::Component::parse_os(name[..252].as_ref())).expect("bounded component");
     let suffix = path::Component::parse_os(".gz".as_ref()).expect("suffix");
-    let request = fs::OpenRequest::new(
+    let request = fs::raw::OpenRequest::new(
         dir.confine(part.try_concat(suffix).expect("component allocation"))
             .expect("directory retain"),
         Options::new(Access::ReadWrite).creation(Creation::Exclusive),
     );
-    let existing = fs::OpenRequest::new(
+    let existing = fs::raw::OpenRequest::new(
         dir.confine_name(path::Component::parse_os(name.as_ref()).expect("component"))
             .expect("confined path"),
         Options::new(Access::Read),
@@ -343,7 +345,7 @@ fn creates_component() {
     use std::cell::Cell;
 
     ().run(
-        rt::quic::<2, 8>(),
+        Config::for_profile::<profile::Datagram<2, 8>>(),
         (),
         (),
         &mut reports,
@@ -410,7 +412,7 @@ fn finish_drains_opens() {
     let root = file::Directory::try_with(&base, "quiescence_cq_overflow", |result| {
         result.expect("fixture directory cleanup")
     })
-        .expect("temporary path");
+    .expect("temporary path");
     let dir = (fs::Dir::open(root.path())).expect("directory capability");
     let mut requests = Vec::with_capacity(OPEN_COUNT);
     let mut reports = Events(Vec::new());
@@ -419,14 +421,15 @@ fn finish_drains_opens() {
         let name = format!("opened-{index}");
         let name = (path::Component::parse_os(name.as_ref())).expect("component");
         let path = (dir.confine_name(name)).expect("confined path allocation");
-        requests.push(fs::OpenRequest::new(
+        requests.push(fs::raw::OpenRequest::new(
             path,
             Options::new(Access::ReadWrite).creation(Creation::Exclusive),
         ));
     }
 
     ().run(
-        rt::quic::<2, 8>().with_queues(QueueLayout::fixed::<256, 256>()),
+        Config::for_profile::<profile::Datagram<2, 8>>()
+            .with_queues(QueueLayout::fixed::<256, 256>()),
         (),
         (),
         &mut reports,
@@ -502,19 +505,19 @@ fn reaps_unobserved_open() {
     let root = file::Directory::try_with(&base, "unobserved_open_quiescence", |result| {
         result.expect("fixture directory cleanup")
     })
-        .expect("temporary path");
+    .expect("temporary path");
     let opened = root.path().join("opened");
     let dir = (fs::Dir::open(root.path())).expect("directory capability");
     let name = (path::Component::parse_os("opened".as_ref())).expect("component");
     let path = (dir.confine_name(name)).expect("confined path allocation");
-    let request = fs::OpenRequest::new(
+    let request = fs::raw::OpenRequest::new(
         path,
         Options::new(Access::ReadWrite).creation(Creation::Exclusive),
     );
     let mut reports = Events(Vec::new());
 
     ().run(
-        rt::quic::<2, 8>(),
+        Config::for_profile::<profile::Datagram<2, 8>>(),
         (),
         (),
         &mut reports,

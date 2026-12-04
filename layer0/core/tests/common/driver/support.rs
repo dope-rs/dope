@@ -6,7 +6,7 @@ use dope_core::{
         route::{Identity, KeyTag, Operation, Target, indices::SlotIndex},
         schedule::app,
         settings,
-        settings::demands::Schedule,
+        settings::Schedule,
     },
 };
 use o3::base::{marker::ThreadBound, num::Epoch};

@@ -33,12 +33,18 @@ pub struct Stream<'a> {
 impl<'a> Stream<'a> {
     pub(super) fn connect(
         address: net::SocketAddr,
+        source: Option<net::SocketAddr>,
         control: Option<Control<'a>>,
     ) -> Result<Self, Error> {
         scripts::check(control)?;
         let address = addr::Internet::from_std::<Backend>(&address);
         let socket = Backend::open(address.domain(), socket::Kind::Stream).map_err(Error::Create)?;
         let stream = Self::new(Backend::into_fd(socket), control)?;
+        if let Some(source) = source {
+            addr::Internet::from_std::<Backend>(&source)
+                .as_addr()
+                .try_bind::<Backend, Errno>(stream.as_fd())?;
+        }
         match address
             .as_addr()
             .try_connect::<Backend, Errno>(stream.as_fd())

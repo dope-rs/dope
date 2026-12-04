@@ -1,14 +1,10 @@
-use dope_core::driver::route::KeyTag;
 use dope_core::executor::{Build as _, session::Session};
 use dope_test::reclaim::Events;
 pub mod common;
 
 use std::{thread, time};
 
-use crate::common::{
-    runtime::executor::shutdown::budget::*,
-    scenario::{dispatch, rt::Configured},
-};
+use crate::common::{runtime::executor::shutdown::budget::*, scenario::rt::Configured};
 
 #[test]
 fn starts_after_call() {
@@ -21,7 +17,7 @@ fn starts_after_call() {
             &mut reports,
             |_, _, sess| {
                 let timeout = time::Duration::from_millis(50);
-                let app = dispatch::Builder::new(Quiesce::default()).probe::<KeyTag<0>>();
+                let app = Quiesce::default();
                 let result = if manual {
                     let start = sess
                         .driver()

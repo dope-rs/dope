@@ -1,16 +1,17 @@
 use crate::conn::stream::state::streams::closed;
 use crate::conn::stream::state::streams::closed::half::Number;
 use crate::conn::stream::state::streams::closed::storage::index::Index;
-use crate::conn::stream::state::streams::closed::storage::node::{Interval, Key, Set};
+use crate::conn::stream::state::streams::closed::storage::node::{Interval, Set};
 use crate::conn::stream::state::streams::closed::tree::edit::Edit;
 use crate::conn::stream::state::streams::closed::tree::insert::Insert;
 use crate::conn::stream::state::streams::closed::tree::path::{Depth, Path};
 use crate::conn::stream::state::streams::closed::tree::remove::Remove;
+use o3::depot::array;
 
 pub(super) struct Location<'owner, L> {
     pub(super) depth: Depth,
     pub(super) node: Index<'owner, L>,
-    pub(super) key: Key,
+    pub(super) key: array::Index<{ closed::MAX_KEYS }>,
 }
 
 impl<L> Clone for Location<'_, L> {
