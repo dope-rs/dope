@@ -1,5 +1,4 @@
 use crate::conn::output::transmit::packet::{
-    app,
     records::{self, Record},
     seals,
 };
@@ -13,9 +12,14 @@ use crate::conn::output::{
         permit::fit,
     },
 };
-use crate::conn::stream::state::transmit::log::journal;
+use crate::conn::stream::state::transmit::{
+    self,
+    log::{self, journal},
+};
 use crate::conn::wire::{
-    crypto::tx::stores::table::prepared::Prepared, packet::Destination, path::OutputRoute,
+    crypto::tx::stores::table::prepared::Prepared,
+    packet::{self, Destination},
+    path::OutputRoute,
 };
 use crate::wire::{
     frame,
@@ -33,26 +37,29 @@ use o3::{
 };
 use std::{num::NonZero, ptr, slice, time};
 
-pub(super) unsafe fn write<
+pub(in crate::conn::output::transmit::packet) unsafe fn write<
     K: seals::LongKind,
     const CLOSE: bool,
     const PTO: bool,
     const ACK: bool,
+    O: packet::raw::Sink<RANGE>,
+    const RANGE: usize,
     const DOMAIN: u8,
     B: stream::Recv,
     const TRACKED: usize,
-    T: write::Commit,
     const C: usize,
     const S: usize,
-    const RANGE: usize,
 >(
     conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
     controls: &mut array::Vec<encode::Written, C>,
     streams: &mut array::Vec<journal::Entry, S>,
-    mut out: write::raw::Spare<'_, 0, T>,
-    target: &impl Destination,
+    reserved: &mut O::Packet<'_>,
+    outer: u32,
+    target: &O::Destination,
     now: time::Instant,
 ) -> Result<Option<(bool, bool, [usize; RANGE])>, Admission> {
+    // SAFETY: emit passes the native reservation together with its original extent.
+    let mut out = unsafe { O::out(reserved, outer) };
     let close = if CLOSE {
         let Some(close) = conn.egress.lifecycle.close() else {
             return Ok(None);
@@ -125,7 +132,7 @@ pub(super) unsafe fn write<
         } else if K::TYPE == LONG_ZERO_RTT {
             if PTO {
                 if !unsafe {
-                    app::probe(
+                    self::probe(
                         &mut conn.streams.state.transmit,
                         streams,
                         &mut frames,
@@ -344,4 +351,32 @@ pub(super) unsafe fn write<
         conn.peer.reconcile.insert(conn::Effects::RECOVERY);
     }
     Ok(Some((false, flight, [offset; RANGE])))
+}
+
+pub(in crate::conn::output::transmit::packet) unsafe fn probe<
+    W: encode::Transaction,
+    const S: usize,
+>(
+    state: &mut transmit::State<'_>,
+    streams: &mut array::Vec<journal::Entry, S>,
+    out: &mut W,
+    limit: usize,
+    mut elicit: bool,
+) -> Result<bool, W::ExactError> {
+    let mut work = state.deliveries.probe_work();
+    while let Some(vacant) = streams.vacancy() {
+        let Some(next) = (unsafe { log::probe(state, &mut work, vacant.as_slice(), out, limit) })?
+        else {
+            break;
+        };
+        vacant.insert(journal::Entry::Probe(next));
+        elicit = true;
+    }
+    if !elicit {
+        if out.as_ref().len() >= limit {
+            return Ok(false);
+        }
+        unsafe { frame::raw::Writer::<false>::write(out, [&[frame::TYPE_PING]]) }?;
+    }
+    Ok(true)
 }

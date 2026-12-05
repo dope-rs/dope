@@ -1,3 +1,4 @@
+use crate::common::manifold::client::Case;
 use dope_manifold::app::{Maintain, Park};
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
@@ -13,8 +14,8 @@ use dope_manifold::{
     app::receive,
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
-        attempt, close,
-        conn::{self, open},
+        close,
+        conn::{self},
         session::{
             self,
             response::{self, work},
@@ -29,7 +30,7 @@ use o3::{
     mem::slot,
 };
 
-use crate::common::manifold::client::{self, Error::Switch, Report, switch::Error};
+use crate::common::manifold::client::{self, Error::Switch, switch::Error};
 
 pub mod decode;
 use decode::{Decode, Head};
@@ -48,7 +49,6 @@ pub struct Deferred {
 }
 
 pub struct Eof<'d> {
-    pub(crate) audit: Rc<Report>,
     pub(crate) decode: Decode,
     pub(crate) target: Cell<Option<ready::Target<'d>>>,
     pub(crate) phase: Rc<Cell<u8>>,
@@ -56,29 +56,30 @@ pub struct Eof<'d> {
     pub(crate) deferred: Option<Deferred>,
 }
 
-impl Eof<'_> {
+impl Case<Eof<'_>> {
     fn reject(&self, cause: Error) {
         self.audit.faults.record(Switch(cause));
     }
 }
 
-impl<'d> Maintain<'d> for &Eof<'d> {
+impl<'d> Maintain<'d> for &Case<Eof<'d>> {
     fn park(self, _: Park<'_, '_, 'd>) {
-        if self.phase.get() == 1
+        if self.state.phase.get() == 1
             && self
+                .state
                 .deferred
                 .as_ref()
                 .is_some_and(|wait| wait.release.hits() != 0)
-            && let Some(target) = self.target.get()
+            && let Some(target) = self.state.target.get()
         {
             target.wake();
         }
     }
 }
 
-impl<'d> app::Prepare<'d, (), Shared> for &mut Eof<'d> {
+impl<'d> app::Prepare<'d, (), Shared> for &mut Case<Eof<'d>> {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
-        if self.target.get().is_none() {
+        if self.state.target.get().is_none() {
             self.audit.faults.record(Switch(Error::Unregistered));
         }
         if !out.queue.is_empty() {
@@ -87,7 +88,7 @@ impl<'d> app::Prepare<'d, (), Shared> for &mut Eof<'d> {
     }
 }
 
-impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Eof<'d> {
+impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Case<Eof<'d>> {
     type ConnState = ();
     type Continuation = resume::Retained;
     type Connect = Full;
@@ -124,7 +125,7 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Eof<'d> {
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        let cancel = self.deferred.as_ref().and_then(|wait| wait.cancel);
+        let cancel = self.state.deferred.as_ref().and_then(|wait| wait.cancel);
         let expected = if let Some(expected) = cancel {
             if *reason != expected {
                 self.audit.faults.record(Switch(Error::Close(*reason)));
@@ -133,13 +134,13 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Eof<'d> {
         } else {
             4
         };
-        let actual = self.phase.get();
+        let actual = self.state.phase.get();
         if actual != expected {
             self.audit
                 .faults
                 .record(Switch(Error::Phase { actual, expected }));
         }
-        self.stages.closed.hit();
+        self.state.stages.closed.hit();
     }
 
     fn maintenance(&mut self) -> Option<impl Maintain<'d>> {
@@ -152,8 +153,8 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Eof<'d> {
         _: clock::Clock<'_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        if self.phase.get() == 1
-            && let Some(wait) = &self.deferred
+        if self.state.phase.get() == 1
+            && let Some(wait) = &self.state.deferred
             && wait.release.hits() == 0
             && wait.waiting.hits() == 0
         {
@@ -163,7 +164,7 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Eof<'d> {
     }
 }
 
-impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Eof<'d> {
+impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Case<Eof<'d>> {
     fn quarantine(
         &self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -174,7 +175,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Eof<'d> {
             region::Token<region::Identity<'d, 1>>,
         ),
     ) {
-        let actual = self.phase.get();
+        let actual = self.state.phase.get();
         if actual != 0 {
             self.audit.faults.record(Switch(Error::Phase {
                 actual,
@@ -188,7 +189,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Eof<'d> {
     type Pending = ();
 
     fn codec(&self) -> &Decode {
-        &self.decode
+        &self.state.decode
     }
 
     fn decode<A: work::Admission>(
@@ -206,7 +207,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Eof<'d> {
             return Ok(false);
         }
         let (_, state, _, _) = input.parts();
-        if let Err(cause) = self.decode.parsed(state) {
+        if let Err(cause) = self.state.decode.parsed(state) {
             self.reject(cause);
             input.direct();
             close.request(close::Directive::reconnect(close::Reason::Protocol));
@@ -231,29 +232,29 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Eof<'d> {
         }
         let result = {
             let (storage, state, _, _) = input.parts();
-            self.decode.finish(state, storage.as_ref())
+            self.state.decode.finish(state, storage.as_ref())
         };
         let Head = match result {
             Ok(head) => head,
             Err(cause) => {
                 self.reject(cause);
-                input.clear(&self.decode);
+                input.clear(&self.state.decode);
                 close.request(close::Directive::reconnect(close::Reason::Protocol));
                 return Ok(true);
             }
         };
-        let phase = self.phase.get();
+        let phase = self.state.phase.get();
         if phase == 0 {
-            self.phase.set(1);
-            self.stages.blocked.hit();
-            if let Some(target) = self.target.get() {
-                if self.deferred.is_none() {
+            self.state.phase.set(1);
+            self.state.stages.blocked.hit();
+            if let Some(target) = self.state.target.get() {
+                if self.state.deferred.is_none() {
                     target.wake();
                 }
                 return Ok(false);
             }
             self.reject(Error::Unregistered);
-            input.clear(&self.decode);
+            input.clear(&self.state.decode);
             close.request(close::Directive::reconnect(close::Reason::Protocol));
             return Ok(true);
         }
@@ -262,28 +263,28 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Eof<'d> {
                 actual: phase,
                 expected: 1,
             });
-            input.clear(&self.decode);
+            input.clear(&self.state.decode);
             close.request(close::Directive::reconnect(close::Reason::Protocol));
             return Ok(true);
         }
-        self.phase.set(2);
-        let target = input.clear(&self.decode);
-        let actual = self.phase.replace(3);
+        self.state.phase.set(2);
+        let target = input.clear(&self.state.decode);
+        let actual = self.state.phase.replace(3);
         if actual != 2 {
             self.audit.faults.record(Switch(Error::Phase {
                 actual,
                 expected: 2,
             }));
         }
-        self.stages.commit.hit();
+        self.state.stages.commit.hit();
         *target = response::raw::Pending::Ready(());
         Ok(true)
     }
 }
 
-impl<'w, 'd: 'w> app::Connected<'w, 'd, Identity> for Eof<'d> {
+impl<'w, 'd: 'w> app::Connected<'w, 'd, Identity> for Case<Eof<'d>> {
     fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
-        self.target.set(Some(active.ready()));
+        self.state.target.set(Some(active.ready()));
         app::Admission::Attached
     }
 
@@ -296,52 +297,30 @@ impl<'w, 'd: 'w> app::Connected<'w, 'd, Identity> for Eof<'d> {
         _: &mut driver::Local<'d>,
     ) {
         let (_, _, _, ready) = active.into_parts();
-        if self.target.get() != Some(ready) {
+        if self.state.target.get() != Some(ready) {
             self.audit.faults.record(Switch(Error::TargetMismatch));
         }
     }
 }
 
-impl<'w, 'd: 'w> app::Failed<'w, 'd, Identity> for Eof<'d> {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Connect(cause));
-    }
-}
-
-impl<'w, 'd: 'w> app::Exhausted<'w, 'd, Identity> for Eof<'d> {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: open::Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Exhaust(cause));
-    }
-}
-
-impl<'d> response::Resume<'d, Eof<'d>, (), KeyTag<0>> for () {
+impl<'d> response::Resume<'d, Case<Eof<'d>>, (), KeyTag<0>> for () {
     fn resume<A: work::Admission>(
         pending: response::raw::Ready<'_, Self>,
-        app: &mut Eof<'d>,
+        app: &mut Case<Eof<'d>>,
         _: &mut (),
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut A,
         _: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) {
-        let actual = app.phase.replace(4);
+        let actual = app.state.phase.replace(4);
         if actual != 3 {
             app.audit.faults.record(Switch(Error::Phase {
                 actual,
                 expected: 3,
             }));
         }
-        app.stages.settled.hit();
+        app.state.stages.settled.hit();
         pending.clear();
     }
 }

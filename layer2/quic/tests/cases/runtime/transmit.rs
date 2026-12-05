@@ -1,4 +1,3 @@
-use dope::core::executor::Build as _;
 use dope_quic::conn::life::options::capacity::Capacity;
 
 use crate::common::{
@@ -29,6 +28,7 @@ use dope_quic::{
         receive,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use o3::depot::capacity;
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
@@ -64,12 +64,9 @@ fn retains_scalar_failure() {
     let stop = Rc::new(Cell::new(Some(stop)));
     let mut teardown =
         recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
-    source.run(
-        config,
-        (),
-        (),
+    Executor(source, config).run(
         &mut teardown,
-        |_, _, core| {
+        |core| {
             let srv = Rc::new(Events::default());
             let cli = Rc::new(Events::default());
             let srv_net = Observed::default();

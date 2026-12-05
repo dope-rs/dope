@@ -1,12 +1,11 @@
 use std::{marker, mem, task, time};
 
-use o3::base::marker::ThreadBound;
 use vacancy::Vacancy;
 
 use crate::driver::schedule::{
     clock::timer::{
         self,
-        heap::{IDLE, Lease, Minimum, State, core},
+        heap::{self, IDLE, Lease, Minimum, State},
     },
     ready::{wake, wake::resident::slot},
 };
@@ -15,27 +14,25 @@ pub(in crate::driver::schedule::clock::timer::heap) mod vacancy;
 
 /// Branded operational view over one persistent leased heap store.
 pub struct Min<'a, 'id, P: Ord, R, Tag = ()> {
-    core: &'a mut core::Core<P, R>,
+    core: &'a mut heap::raw::Core<P, R>,
     brand: marker::PhantomData<fn(&'id Tag) -> &'id Tag>,
-    thread: marker::PhantomData<ThreadBound>,
 }
 
 impl<'a, 'id, P: Ord, R, Tag> Min<'a, 'id, P, R, Tag> {
-    pub(in crate::driver::schedule::clock::timer::heap) fn new(
-        core: &'a mut core::Core<P, R>,
-        brand: marker::PhantomData<fn(&'id Tag) -> &'id Tag>,
-    ) -> Self {
+    pub(super) fn new(core: &'a mut heap::raw::Core<P, R>) -> Self {
         Self {
             core,
-            brand,
-            thread: marker::PhantomData,
+            brand: marker::PhantomData,
         }
     }
 
     /// Returns exclusive proof that one resident slot is available.
-    pub fn vacancy(&mut self) -> Option<Vacancy<'_, 'a, 'id, P, R, Tag>> {
+    pub fn vacancy(&mut self) -> Option<Vacancy<'_, 'id, P, R, Tag>> {
         let free = self.core.free()?;
-        Some(Vacancy { heap: self, free })
+        Some(Vacancy {
+            heap: Min::new(self.core),
+            free,
+        })
     }
 
     /// Releases one resident and any armed priority in constant or logarithmic time.
@@ -79,9 +76,12 @@ impl<'a, 'id, P: Ord, R, Tag> Min<'a, 'id, P, R, Tag> {
         self.core.clear(lease.slot());
     }
 
-    pub fn minimum(&mut self) -> Option<Minimum<'_, 'id, P, R, Tag>> {
+    pub fn minimum(&mut self) -> Option<Minimum<'_, P, R>> {
         let root = self.core.root()?;
-        Some(Minimum::new(&mut *self.core, self.brand, root))
+        Some(Minimum {
+            core: self.core,
+            root,
+        })
     }
 
     pub fn peek(&self) -> Option<&P> {
@@ -94,7 +94,7 @@ impl<'d> Min<'_, 'd, time::Instant, slot::Slot, timer::Tag> {
     pub(in crate::driver::schedule::clock::timer) fn due(
         &mut self,
         now: time::Instant,
-    ) -> Option<Minimum<'_, 'd, time::Instant, slot::Slot, timer::Tag>> {
+    ) -> Option<Minimum<'_, time::Instant, slot::Slot>> {
         let minimum = self.minimum()?;
         (*minimum.priority() <= now).then_some(minimum)
     }

@@ -1,3 +1,4 @@
+use crate::common::suite::drive::{Step, WAIT, until};
 use crate::common::{
     protocol,
     recovery::Teardown,
@@ -5,10 +6,7 @@ use crate::common::{
     suite::peers::{cid::handshake, packet, tls::Auth},
 };
 use dope::{
-    core::{
-        driver::route::Id,
-        executor::{Build as _, session},
-    },
+    core::{driver::route::Id, executor::session},
     runtime::shutdown,
 };
 use dope_quic::{
@@ -24,6 +22,7 @@ use dope_quic::{
         varint::{self, VarInt},
     },
 };
+use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     harness::{peer::udp::Socket, scenario::TIMEOUT},
@@ -235,12 +234,9 @@ fn preferred_server_only() {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -252,29 +248,23 @@ fn preferred_server_only() {
             session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                 handshake(app, &mut peer, &socket, remote, &initial, deadline)
                     .expect("peer exchange");
-                loop {
-                    let mut turn = app.turn(()).expect("parameter admission");
-                    if let Some((endpoint, step)) = turn.step() {
-                        assert!(!deadline.is_due(step.now()), "parameter deadline");
-                        if let Some(error) = endpoint.handler().errors.first() {
-                            assert!(matches!(
-                                error,
-                                errors::Receive::Packet(conn::Error::TransportParameterMismatch)
-                            ));
-                            let _ = turn.finish().expect("finish rejection turn");
-                            break;
-                        }
-                    }
-                    turn.wait((), Duration::from_millis(10))
-                        .expect("parameter wait");
-                }
+                until(app, (), WAIT, |Step(endpoint, step)| {
+                    assert!(!deadline.is_due(step.now()), "parameter deadline");
+                    let error = endpoint.handler().errors.first()?;
+                    assert!(matches!(
+                        error,
+                        errors::Receive::Packet(conn::Error::TransportParameterMismatch)
+                    ));
+                    Some(())
+                })
+                .expect("parameter admission");
                 stop.fire().expect("shutdown");
                 app.run(TIMEOUT).map(|_| ())
             })
             .expect("native retirement")
             .expect("application");
         },
-        |result| result.expect("driver retirement"),
+        |native| native.expect("driver retirement"),
     );
     teardown.verify().expect("endpoint retirement");
 }

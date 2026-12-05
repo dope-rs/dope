@@ -1,7 +1,7 @@
-use o3::base::num::Epoch;
 use dope::core::driver::schedule::clock::Sample;
-use dope::core::executor::Build as _;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
+use o3::base::num::Epoch;
 use o3::{base::cell::region, depot::capacity::Count};
 pub mod common;
 
@@ -32,12 +32,9 @@ use dope::core::executor::task::{
 fn exact_moves_to_back() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<profile::Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<profile::Tasks>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();

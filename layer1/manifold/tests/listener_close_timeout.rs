@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 pub mod common;
 
 use {
@@ -16,7 +17,7 @@ use {
             route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
             settings::{Resource as _, claim::Needs},
         },
-        executor::{Build as _, session::Session},
+        executor::session::Session,
         io::socket,
     },
     dope_manifold::{
@@ -54,12 +55,9 @@ fn wait_keeps_deadlines() {
             .expect("listener settings");
         let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        ().run(
-            settings,
-            (),
-            (),
+        Executor((), settings).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let config = config::Prepared {
                     connections: Capacity::fixed::<1>(),
                     per_ip: None,
@@ -187,12 +185,9 @@ fn shutdown_keeps_deadline() {
         .expect("listener layout");
     let (result, _reports) = {
         let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let result = ().run(
-            config,
-            (),
-            (),
+        let result = Executor((), config).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let watch = listener::Watch::new();
                 let native = setup
                     .try_build::<KeyTag<0>, _, Bundle<Tcp, Wire, Profile>, _>(

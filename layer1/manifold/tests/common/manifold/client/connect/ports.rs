@@ -1,3 +1,4 @@
+use crate::common::scenario::case::attempt::settle;
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, rc::Rc};
@@ -139,10 +140,7 @@ impl<'source, 'w, 'd: 'w>
         _: &mut driver::Local<'d>,
     ) {
         let (key, _, _, _) = opened.into_parts();
-        match key.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) | Err((_, ())) => {}
-        }
+        settle(key, &self.audit.faults);
     }
 }
 
@@ -155,10 +153,7 @@ impl<'source, 'w, 'd: 'w>
         cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        match key.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) | Err((_, ())) => {}
-        }
+        settle(key, &self.audit.faults);
         self.audit.faults.record(client::Error::Open(cause));
     }
 }
@@ -172,10 +167,7 @@ impl<'source, 'w, 'd: 'w>
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        match key.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) | Err((_, ())) => {}
-        }
+        settle(key, &self.audit.faults);
         self.audit.faults.record(client::Error::Connect(cause));
     }
 }

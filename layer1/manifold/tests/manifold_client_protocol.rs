@@ -17,16 +17,14 @@ use dope_core::driver::route::{self, Id, KeyTag};
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::{env::Bundle, receive},
-    client::{
-        close::Reason,
-        session::ingress,
-    },
+    client::{close::Reason, session::ingress},
     network::client::topology::plan,
     service::{Endpoint, Revision, Snapshot, bindings::failures, health, sync},
     timing::{Balanced, Throughput},
 };
 use dope_net::tcp::Tcp;
 use dope_runtime::random;
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{
@@ -185,7 +183,7 @@ fn retained_eof_send_close() {
                     Duration::from_millis(10),
                     Duration::from_millis(50),
                 );
-                let handler = Half {
+                let handler = audit.case(Half {
                     action,
                     progress: Progress {
                         eof: false,
@@ -198,24 +196,20 @@ fn retained_eof_send_close() {
                         Action::Send => Some(Shared::try_copy(AFTER_EOF).expect("EOF response")),
                         Action::Close | Action::Timeout => None,
                     },
-                    audit: audit.clone(),
 
                     conn: conn.clone(),
                     closed: closed.clone(),
                     input: received.clone(),
-                };
+                });
                 let (config, layout, catalog) = setup
                     .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
                     .expect("prepare actual client layout");
 
                 {
                     let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-                    let output = ().run(
-                        config,
-                        (),
-                        (),
+                    let output = Executor((), config).run(
                         &mut reports,
-                        |(), _, session| {
+                        |session| {
                             let host = Connector::build::<
                                 KeyTag<0>,
                                 _,
@@ -293,13 +287,10 @@ fn held_eof_timeout_closes() {
             let config = plan.configured().expect("configure executor");
             let mut reclaim = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-            ().run(
-config,
-(),
-(),
+            Executor((), config).run(
 &mut reclaim,
-|(), _, runtime| {
-                    let setup = Half {
+|runtime| {
+                    let setup = audit.case(Half {
                             action: Action::Timeout,
                             progress: Progress {
                                 eof: false,
@@ -309,11 +300,10 @@ config,
                                 release: Gate::new(),
                             },
                             response: None,
-                            audit: audit.clone(),
                             conn: conn.clone(),
                             closed: closed.clone(),
                             input: input.clone(),
-                        };
+                        });
                     let backoff = random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
                     let set = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
                     {
@@ -350,9 +340,7 @@ runtime.driver(),
                             assert!(result.is_ok(), "application teardown");
 
 }
-                },
-                |native| native.expect("native lifecycle"),
-            );
+                }, |native| native.expect("native lifecycle"));
 
             assert!(matches!(reclaim.events(), Ok([])), "{reclaim:?}");
             assert_eq!([conn.hits(), closed.hits()], [1; 2]);

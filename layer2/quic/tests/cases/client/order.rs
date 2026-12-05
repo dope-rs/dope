@@ -1,4 +1,3 @@
-use dope::core::executor::Build as _;
 use std::{array, mem, sync::Arc, time::Duration};
 
 use crate::common::{
@@ -35,6 +34,7 @@ use dope_quic::{
         varint::VarInt,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{Error, udp::Socket},
     scenario::TIMEOUT,
@@ -70,12 +70,9 @@ fn connects_before_stream() {
     let settings = Events::settings(16, plan.as_ref()).expect("driver claims");
     let mut protocol: Pull = Default::default();
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let (client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -129,13 +126,18 @@ fn connects_before_stream() {
                                         .expect("server CID");
                                     let (session, tail) = packet::accept(
                                         &server, &params, local, None, packet, peer, from,
-                                    ).expect("client Initial");
+                                    )
+                                    .expect("client Initial");
                                     assert!(tail.is_none());
                                     vacant.insert(session)
                                 }
                                 Some(session) => {
-                                    assert!(session.receive(&mut input[..length], peer, from, None)
-                                        .expect("client handshake").is_none());
+                                    assert!(
+                                        session
+                                            .receive(&mut input[..length], peer, from, None)
+                                            .expect("client handshake")
+                                            .is_none()
+                                    );
                                     session
                                 }
                             };

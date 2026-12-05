@@ -1,4 +1,7 @@
+use crate::assert_live;
+use crate::common::peer::udp::recv;
 use crate::common::runtime;
+use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::suite::peers::packet::bytes;
 use dope_quic::runtime::receive;
 use o3::buffer::write::Sink as _;
@@ -12,7 +15,6 @@ use dope_quic::{
     conn::Epoch,
     wire::{frame, varint::VarInt},
 };
-use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
@@ -24,14 +26,11 @@ fn accounts_flight() -> Result<(), runtime::Error> {
             let mut acked: Option<u64> = None;
             for round in 0..=4 {
                 loop {
-                    loop {
-                        let (len, from) = match socket.recv_from(buffer) {
-                            Err(peer::Error::Syscall(error)) if error.is_block() => break,
-                            result => result.expect("remaining ciphertext"),
-                        };
-                        assert_eq!(from, remote);
+                    while let Some(wire) =
+                        recv(socket, remote, buffer).expect("remaining ciphertext")
+                    {
                         if let Some(wire) = peer
-                            .receive(&mut buffer[..len], socket, remote, None)
+                            .receive(wire, socket, remote, None)
                             .expect("server long input")
                         {
                             let number = peer
@@ -84,32 +83,23 @@ fn accounts_flight() -> Result<(), runtime::Error> {
                 if round == 4 {
                     break;
                 }
-                loop {
-                    let mut turn = app.turn(bound).expect("datagram admission turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        endpoint.connections(step.now()).run(handle, |conn| {
-                            let (_, mut conn) = conn.expect("server access");
-                            for _ in 0..8 {
-                                conn.packets().try_datagram(vec![0x42; 512]).expect("datagram");
-                            }
-                        });
-                        let _ = turn.finish().expect("finish admission");
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("datagram admission wait");
-                }
+                once(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                        for _ in 0..8 {
+                            conn.packets()
+                                .try_datagram(vec![0x42; 512])
+                                .expect("datagram");
+                        }
+                    });
+                })
+                .expect("datagram admission");
 
                 let mut packets = Vec::new();
                 loop {
-                    loop {
-                        let (len, from) = match socket.recv_from(buffer) {
-                            Err(peer::Error::Syscall(error)) if error.is_block() => break,
-                            result => result.expect("flight ciphertext"),
-                        };
-                        assert_eq!(from, remote);
+                    while let Some(wire) = recv(socket, remote, buffer).expect("flight ciphertext")
+                    {
                         if let Some(wire) = peer
-                            .receive(&mut buffer[..len], socket, remote, None)
+                            .receive(wire, socket, remote, None)
                             .expect("server long input")
                         {
                             let bytes = wire.len() as u64;

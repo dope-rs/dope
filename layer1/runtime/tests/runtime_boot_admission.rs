@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use dope_core::executor::{Build as _, drive};
+use dope_core::executor::drive;
 use dope_core::{
     Errno,
     dope_sys::io::reactor::event::Reclaimed,
@@ -14,6 +14,7 @@ use dope_core::{
         socket,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::{Events, Reports};
 use o3::base::num::Epoch;
 use o3::depot::arena::slab::Vacancy;
@@ -31,12 +32,9 @@ fn native_rejects_boot() {
     let cancel = Cell::new(0);
     let config = settings::Config::for_profile::<Profile>();
     let mut reports = Reports::new(config, [Route::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let (slots, target, creation) = {
                 let driver = core.driver();
                 let flights = driver
@@ -101,7 +99,7 @@ fn capacity_cancels_boot() {
     let cancel = Cell::new(0);
     let config = settings::Config::for_profile::<Profile>();
     let mut reports = Events::default();
-    ().run(config, (), (), &mut reports, |(), _, core| {
+    Executor((), config).run(&mut reports, |core| {
         let driver = core.driver_ref();
         let target = driver
             .targets::<Route>()

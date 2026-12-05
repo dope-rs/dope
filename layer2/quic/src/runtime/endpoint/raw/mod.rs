@@ -1,4 +1,5 @@
 use crate::conn::wire::packet::Destination as _;
+use crate::runtime::endpoint::native::Front;
 use dope::core::{control, executor, io::datagram};
 use o3::{
     alloc::{self, VecExt as _},
@@ -70,6 +71,13 @@ where
         'd: 'step,
     {
         endpoint::Control { endpoint: owner }
+    }
+}
+
+// SAFETY: admission consumes the same queue head, transferring its exact extent, residency and GSO shape.
+unsafe impl<Q, B, R> mem::raw::Convert<datagram::raw::Payload<Payload<Q, B, R>>> for Front<'_> {
+    fn into(self) -> datagram::raw::Payload<Payload<Q, B, R>> {
+        self.0.remove().into_payload()
     }
 }
 

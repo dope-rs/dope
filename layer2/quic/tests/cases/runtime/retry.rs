@@ -1,4 +1,5 @@
-use crate::common::suite::peers::config::Parameters as _;
+use crate::assert_live;
+use crate::common::suite::drive::{Step, once, wait_for};
 use dope::core::executor::Build as _;
 
 use dope_quic::conn::life::options::{self, Options};
@@ -22,7 +23,7 @@ use dope::{
 use dope_quic::{
     conn::{State, stream::Event},
     errors::{Code, SendFailure},
-    proto::datagram::Arena,
+    proto::{datagram::Arena, param},
     runtime::{
         endpoint::{SendError, client, config::Config, server},
         receive,
@@ -34,15 +35,27 @@ use std::time::Duration;
 #[test]
 fn retained_packet_lifetime() {
     let (signing, key) = peer::raw(0x47).expect("server identity");
-    let mut srv_opts: options::Config = Options::try_datagram::<1200>()
-        .expect("datagram options")
-        .into();
-    srv_opts.streams.events = 1;
-    let srv_opts = Options::try_from(srv_opts).expect("one resident stream event");
+    let datagram = param::Set::builder().idle_ms(30_000).datagram(Some(65_535));
+    let server = datagram.clone().try_build().expect("server datagrams");
+    let deferred = b"deferred";
+    let credit = deferred.len() as u64;
+    let incoming = datagram
+        .uni_count(1)
+        .stream_uni(credit)
+        .initial_data(credit)
+        .try_build()
+        .expect("one readable server stream");
+    let options = |params| {
+        let mut draft = options::Config::default();
+        draft.path.params = params;
+        draft.path.max_pmtu = 1200;
+        draft.streams.events = 1;
+        Options::try_from(draft).expect("one resident stream event")
+    };
     let serve = server::Plan::<0, receive::Copied>::new(
         BIND,
         signing.server().expect("server TLS"),
-        srv_opts,
+        options(server),
         Config {
             max_conns: 2,
             ..ENDPOINT
@@ -81,50 +94,35 @@ fn retained_packet_lifetime() {
             let remote = server.local_addr();
             let auth = tls::client(key).expect("client TLS authority");
             Session::run_for(core, Pair { server, client }, TIMEOUT, |app| {
-                let handles = loop {
-                    let mut turn = app.turn(bound).expect("connect turn");
-                    if let Some((mut pair, step)) = turn.step() {
-                        let handles = [1u64, 2].map(|cid| {
+                let handles = once(
+                    app,
+                    bound,
+                    Duration::from_millis(1),
+                    |Step(mut pair, step)| {
+                        [1u64, 2].map(|cid| {
                             pair.client
                                 .connect(
                                     step.now(),
                                     remote,
                                     &auth,
-                                    {
-                                        let mut draft: options::Config =
-                                            Options::try_datagram::<1200>()
-                                                .expect("datagram options")
-                                                .into();
-                                        draft.streams.events = 1;
-                                        Options::try_from(draft)
-                                    }
-                                    .expect("one resident stream event"),
+                                    options(incoming.clone()),
                                     cid.to_be_bytes().to_vec(),
                                 )
                                 .expect("client connection")
-                        });
-                        let _ = turn.finish().expect("finish connect turn");
-                        break handles;
-                    }
-                    turn.wait(bound, Duration::from_millis(1))
-                        .expect("connect wait");
-                };
-                loop {
-                    let mut turn = app.turn(bound).expect("handshake turn");
-                    if let Some((pair, _)) = turn.step() {
-                        if pair.client.handler().established.len() == 2
-                            && pair.server.handler().established.len() == 2
-                        {
-                            let _ = turn.finish().expect("finish handshake turn");
-                            break;
-                        }
-                    }
-                    turn.wait(bound, Duration::from_millis(1))
-                        .expect("handshake wait");
-                }
-                let packets = loop {
-                    let mut turn = app.turn(bound).expect("arm retained packets turn");
-                    if let Some((mut pair, step)) = turn.step() {
+                        })
+                    },
+                )
+                .expect("connect");
+                wait_for(app, bound, Duration::from_millis(1), |Step(pair, _)| {
+                    pair.client.handler().established.len() == 2
+                        && pair.server.handler().established.len() == 2
+                })
+                .expect("handshake");
+                let packets = once(
+                    app,
+                    bound,
+                    Duration::from_millis(1),
+                    |Step(mut pair, step)| {
                         let now = step.now();
                         {
                             let mut view = pair.client.view();
@@ -170,10 +168,11 @@ fn retained_packet_lifetime() {
                             pair.server.handler().established[1],
                         ];
                         for handle in peers {
-                            pair.server.connections(now).run(handle, |conn| {
-                                let (_, mut conn) = conn.expect("live server connection");
+                            assert_live(pair.server.connections(now), handle, |mut conn| {
                                 let stream = conn.sender().open_uni().expect("server stream");
-                                conn.sender().send(stream, b"deferred").expect("stream payload");
+                                conn.sender()
+                                    .send(stream, deferred)
+                                    .expect("stream payload");
                             });
                             for value in 0..8 {
                                 pair.server
@@ -182,82 +181,75 @@ fn retained_packet_lifetime() {
                                     .expect("server datagram");
                             }
                         }
-                        let _ = turn.finish().expect("finish retained admission turn");
-                        break packets;
-                    }
-                    turn.wait(bound, Duration::from_millis(1))
-                        .expect("retained admission wait");
-                };
-                loop {
-                    let mut turn = app.turn(bound).expect("mixed notification turn");
-                    if let Some((mut pair, _)) = turn.step() {
-                        let complete = handles.iter().all(|handle| {
-                            let events = pair
-                                .client
-                                .handler()
-                                .deferred
-                                .as_deref()
-                                .expect("active notification journal");
-                            let writable = events
-                                .iter()
-                                .filter(|(owner, event)| {
-                                    owner == handle && *event == Some(Event::Writable)
-                                })
-                                .count();
-                            assert!(
-                                writable <= 1,
-                                "one notification for the original retry interest"
-                            );
-                            let messages = events
-                                .iter()
-                                .filter(|(owner, event)| owner == handle && event.is_none())
-                                .count();
-                            let readable = events.iter().find_map(|(owner, event)| {
-                                (owner == handle && matches!(event, Some(Event::Readable { .. })))
-                                    .then_some(*event)
-                            });
-                            let repeated = readable.is_some_and(|readable| {
-                                events
-                                    .iter()
-                                    .filter(|(owner, event)| owner == handle && *event == readable)
-                                    .count()
-                                    > 1
-                            });
-                            writable == 1 && messages == 8 && repeated
+                        packets
+                    },
+                )
+                .expect("arm retained packets");
+                wait_for(app, bound, Duration::from_millis(1), |Step(mut pair, _)| {
+                    let complete = handles.iter().all(|handle| {
+                        let events = pair
+                            .client
+                            .handler()
+                            .deferred
+                            .as_deref()
+                            .expect("active notification journal");
+                        let writable = events
+                            .iter()
+                            .filter(|(owner, event)| {
+                                owner == handle && *event == Some(Event::Writable)
+                            })
+                            .count();
+                        assert!(
+                            writable <= 1,
+                            "one notification for the original retry interest"
+                        );
+                        let messages = events
+                            .iter()
+                            .filter(|(owner, event)| owner == handle && event.is_none())
+                            .count();
+                        let readable = events.iter().find_map(|(owner, event)| {
+                            (owner == handle && matches!(event, Some(Event::Readable { .. })))
+                                .then_some(*event)
                         });
-                        assert!(pair.client.handler().transmitted.is_empty());
-                        assert!(pair.server.handler().transmitted.is_empty());
-                        assert!(
-                            pair.client.handler().error.is_none(),
-                            "{:?}",
-                            pair.client.handler().error
-                        );
-                        assert!(
-                            pair.server.handler().error.is_none(),
-                            "{:?}",
-                            pair.server.handler().error
-                        );
-                        if complete {
-                            pair.client.view().get_mut().deferred = None;
-                            assert_eq!(arena.available(), 0);
-                            let _ = turn.finish().expect("finish mixed notification turn");
-                            break;
-                        }
+                        let repeated = readable.is_some_and(|readable| {
+                            events
+                                .iter()
+                                .filter(|(owner, event)| owner == handle && *event == readable)
+                                .count()
+                                > 1
+                        });
+                        writable == 1 && messages == 8 && repeated
+                    });
+                    assert!(pair.client.handler().transmitted.is_empty());
+                    assert!(pair.server.handler().transmitted.is_empty());
+                    assert!(
+                        pair.client.handler().error.is_none(),
+                        "{:?}",
+                        pair.client.handler().error
+                    );
+                    assert!(
+                        pair.server.handler().error.is_none(),
+                        "{:?}",
+                        pair.server.handler().error
+                    );
+                    if complete {
+                        pair.client.view().get_mut().deferred = None;
+                        assert_eq!(arena.available(), 0);
+                        return true;
                     }
-                    turn.wait(bound, Duration::from_millis(1))
-                        .expect("mixed notification wait");
-                }
+                    false
+                })
+                .expect("mixed notification");
                 for (handle, mut packet) in handles.into_iter().zip(packets) {
                     let payload = packet.payload().as_ptr();
                     loop {
-                        let mut turn = app.turn(bound).expect("pooled publication turn");
+                        let mut turn = app.turn(bound).expect("pooled publication");
                         if let Some((mut pair, step)) = turn.step() {
                             match pair.client.try_sender(step.now()) {
                                 Ok(sender) => match sender.try_send(handle, packet) {
                                     Ok(()) => {
                                         assert!(arena.available() < 2);
-                                        let _ =
-                                            turn.finish().expect("finish pooled publication turn");
+                                        turn.finish().expect("pooled publication");
                                         break;
                                     }
                                     Err(rejected) => {
@@ -276,44 +268,39 @@ fn retained_packet_lifetime() {
                             }
                         }
                         turn.wait(bound, Duration::from_millis(1))
-                            .expect("pooled publication wait");
+                            .expect("pooled publication");
                     }
                 }
-                loop {
-                    let mut turn = app.turn(bound).expect("native completion turn");
-                    if let Some((pair, _)) = turn.step() {
-                        let arrived = pair
-                            .server
-                            .handler()
-                            .datagrams
-                            .iter()
-                            .filter(|(_, data)| data.as_slice() == [7; 1150])
-                            .count();
-                        assert!(arrived <= 2, "each retained packet is delivered once");
-                        assert!(pair.client.handler().transmitted.is_empty());
-                        assert!(pair.server.handler().transmitted.is_empty());
-                        assert!(
-                            pair.client.handler().error.is_none(),
-                            "{:?}",
-                            pair.client.handler().error
-                        );
-                        assert!(
-                            pair.server.handler().error.is_none(),
-                            "{:?}",
-                            pair.server.handler().error
-                        );
-                        if arrived == 2 && arena.available() == 2 {
-                            let _ = turn.finish().expect("finish native completion turn");
-                            break;
-                        }
-                    }
-                    turn.wait(bound, Duration::from_millis(1))
-                        .expect("native completion wait");
-                }
+                wait_for(app, bound, Duration::from_millis(1), |Step(pair, _)| {
+                    let arrived = pair
+                        .server
+                        .handler()
+                        .datagrams
+                        .iter()
+                        .filter(|(_, data)| data.as_slice() == [7; 1150])
+                        .count();
+                    assert!(arrived <= 2, "each retained packet is delivered once");
+                    assert!(pair.client.handler().transmitted.is_empty());
+                    assert!(pair.server.handler().transmitted.is_empty());
+                    assert!(
+                        pair.client.handler().error.is_none(),
+                        "{:?}",
+                        pair.client.handler().error
+                    );
+                    assert!(
+                        pair.server.handler().error.is_none(),
+                        "{:?}",
+                        pair.server.handler().error
+                    );
+                    arrived == 2 && arena.available() == 2
+                })
+                .expect("native completion");
                 let handle = handles[0];
-                let packet = loop {
-                    let mut turn = app.turn(bound).expect("close armed retry turn");
-                    if let Some((mut pair, step)) = turn.step() {
+                let packet = once(
+                    app,
+                    bound,
+                    Duration::from_millis(1),
+                    |Step(mut pair, step)| {
                         let now = step.now();
                         pair.client.view().get_mut().streams.clear();
                         pair.client
@@ -368,24 +355,68 @@ fn retained_packet_lifetime() {
                                 .state,
                             State::Closing,
                         );
-                        let _ = turn.finish().expect("finish close turn");
-                        break packet;
+                        packet
+                    },
+                )
+                .expect("close armed retry");
+                wait_for(app, bound, Duration::from_millis(1), |Step(pair, _)| {
+                    assert!(
+                        pair.client
+                            .handler()
+                            .streams
+                            .iter()
+                            .all(|(owner, _)| *owner != handle)
+                    );
+                    assert!(pair.client.handler().transmitted.is_empty());
+                    assert!(pair.server.handler().transmitted.is_empty());
+                    assert!(
+                        pair.client.handler().error.is_none(),
+                        "{:?}",
+                        pair.client.handler().error
+                    );
+                    assert!(
+                        pair.server.handler().error.is_none(),
+                        "{:?}",
+                        pair.server.handler().error
+                    );
+                    if pair.client.len() == 1 && pair.server.len() == 1 {
+                        assert!(pair.client.inspect(handle).is_none());
+                        return true;
                     }
-                    turn.wait(bound, Duration::from_millis(1))
-                        .expect("close wait");
-                };
-                loop {
-                    let mut turn = app.turn(bound).expect("terminal retirement turn");
-                    if let Some((pair, _)) = turn.step() {
-                        assert!(
-                            pair.client
-                                .handler()
-                                .streams
-                                .iter()
-                                .all(|(owner, _)| *owner != handle)
-                        );
-                        assert!(pair.client.handler().transmitted.is_empty());
-                        assert!(pair.server.handler().transmitted.is_empty());
+                    false
+                })
+                .expect("terminal retirement");
+                let next = once(
+                    app,
+                    bound,
+                    Duration::from_millis(1),
+                    |Step(mut pair, step)| {
+                        let next = pair
+                            .client
+                            .connect(
+                                step.now(),
+                                remote,
+                                &auth,
+                                options(incoming),
+                                1u64.to_be_bytes().to_vec(),
+                            )
+                            .expect("reuse the retired connection slot");
+                        assert_eq!(next.index(), handle.index());
+                        assert_ne!(next.generation(), handle.generation());
+                        next
+                    },
+                )
+                .expect("slot reuse");
+                drop(auth);
+                wait_for(app, bound, Duration::from_millis(1), |Step(pair, _)| {
+                    assert!(
+                        pair.client
+                            .handler()
+                            .streams
+                            .iter()
+                            .all(|(owner, _)| *owner != handle && *owner != next)
+                    );
+                    if pair.client.handler().established.contains(&next) {
                         assert!(
                             pair.client.handler().error.is_none(),
                             "{:?}",
@@ -396,75 +427,13 @@ fn retained_packet_lifetime() {
                             "{:?}",
                             pair.server.handler().error
                         );
-                        if pair.client.len() == 1 && pair.server.len() == 1 {
-                            assert!(pair.client.inspect(handle).is_none());
-                            let _ = turn.finish().expect("finish terminal retirement turn");
-                            break;
-                        }
+                        assert_eq!(arena.available(), 1);
+                        assert_eq!(packet.payload(), &[7; 1150]);
+                        return true;
                     }
-                    turn.wait(bound, Duration::from_millis(1))
-                        .expect("terminal retirement wait");
-                }
-                let next = loop {
-                    let mut turn = app.turn(bound).expect("slot reuse turn");
-                    if let Some((mut pair, step)) = turn.step() {
-                        let next = pair
-                            .client
-                            .connect(
-                                step.now(),
-                                remote,
-                                &auth,
-                                {
-                                    let mut draft: options::Config =
-                                        Options::try_datagram::<1200>()
-                                            .expect("next peer options")
-                                            .into();
-                                    draft.streams.events = 1;
-                                    Options::try_from(draft)
-                                }
-                                .expect("one resident stream event"),
-                                1u64.to_be_bytes().to_vec(),
-                            )
-                            .expect("reuse the retired connection slot");
-                        assert_eq!(next.index(), handle.index());
-                        assert_ne!(next.generation(), handle.generation());
-                        let _ = turn.finish().expect("finish slot reuse turn");
-                        break next;
-                    }
-                    turn.wait(bound, Duration::from_millis(1))
-                        .expect("slot reuse wait");
-                };
-                drop(auth);
-                loop {
-                    let mut turn = app.turn(bound).expect("replacement handshake turn");
-                    if let Some((pair, _)) = turn.step() {
-                        assert!(
-                            pair.client
-                                .handler()
-                                .streams
-                                .iter()
-                                .all(|(owner, _)| *owner != handle && *owner != next)
-                        );
-                        if pair.client.handler().established.contains(&next) {
-                            assert!(
-                                pair.client.handler().error.is_none(),
-                                "{:?}",
-                                pair.client.handler().error
-                            );
-                            assert!(
-                                pair.server.handler().error.is_none(),
-                                "{:?}",
-                                pair.server.handler().error
-                            );
-                            assert_eq!(arena.available(), 1);
-                            assert_eq!(packet.payload(), &[7; 1150]);
-                            let _ = turn.finish().expect("finish replacement handshake turn");
-                            break;
-                        }
-                    }
-                    turn.wait(bound, Duration::from_millis(1))
-                        .expect("replacement handshake wait");
-                }
+                    false
+                })
+                .expect("replacement handshake");
                 drop(packet);
                 assert_eq!(arena.available(), 2);
                 stop.fire().expect("shutdown signal");

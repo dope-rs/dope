@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::session::Session;
 pub mod common;
 
 use std::{
@@ -31,11 +31,11 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_runtime::random;
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{
         GUARD,
-        observe::VecCellExt as _,
         peer::{self, Half, Peer},
         signals::{Gate, Progress as _},
     },
@@ -61,63 +61,60 @@ fn shutdown_keeps_close() {
         .expect("listener layout");
 
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
-            let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
-            let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
-                server,
-                domain::Local::new(Rc::clone(&wire)),
-            );
-            let logic = Probe::<_> {
-                close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                ingress: Ingress::Held,
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(event, Observation::Deadline(Ok(()))))
-                },
-            };
-            let watch = listener::Watch::new();
-            let prepared = install
-                .prepare::<_, _, _>(hash, session.driver())
-                .expect("install listener");
-            let listener = prepared
-                .build(logic, &watch, session.driver())
-                .expect("install listener");
-            let addr = listener.local_addr();
-            let result = Session::run_for(
-                session,
-                Cancel {
-                    listener,
-                    at: CancelAt::Send,
-                    trace: Rc::clone(&trace),
-                    gate: cancel.clone(),
-                },
-                Duration::from_secs(2),
-                |app| {
-                    Peer::at(addr)
-                        .with(
-                            |stream| Half::try_run(stream, b"x"),
-                            |peer| {
-                                fibers::TEST.try_wait(app, &close, 1).expect("drive progress");
-                                fibers::TEST.try_wait(app, &done, 1).expect("drive progress");
-                                assert_eq!(
-                                    peer.finish().expect("peer finish").expect("peer I/O"),
-                                    b"!"
-                                );
-                            },
-                        )
-                        .expect("peer spawn");
-                },
-            );
-            assert!(result.is_ok(), "finish clean control application");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+    Executor((), config).run(&mut reports, |session| {
+        let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
+        let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
+            server,
+            domain::Local::new(Rc::clone(&wire)),
+        );
+        let logic = Probe::<_> {
+            close: close.clone(),
+            retired: done.clone(),
+            events: Rc::clone(&events),
+            ingress: Ingress::Held,
+            observe: |event: Observation<'_>| {
+                assert!(matches!(event, Observation::Deadline(Ok(()))))
+            },
+        };
+        let watch = listener::Watch::new();
+        let prepared = install
+            .prepare::<_, _, _>(hash, session.driver())
+            .expect("install listener");
+        let listener = prepared
+            .build(logic, &watch, session.driver())
+            .expect("install listener");
+        let addr = listener.local_addr();
+        let result = Session::run_for(
+            session,
+            Cancel {
+                listener,
+                at: CancelAt::Send,
+                trace: Rc::clone(&trace),
+                gate: cancel.clone(),
+            },
+            Duration::from_secs(2),
+            |app| {
+                Peer::at(addr)
+                    .with(
+                        |stream| Half::try_run(stream, b"x"),
+                        |peer| {
+                            fibers::TEST
+                                .try_wait(app, &close, 1)
+                                .expect("drive progress");
+                            fibers::TEST
+                                .try_wait(app, &done, 1)
+                                .expect("drive progress");
+                            assert_eq!(
+                                peer.finish().expect("peer finish").expect("peer I/O"),
+                                b"!"
+                            );
+                        },
+                    )
+                    .expect("peer spawn");
+            },
+        );
+        assert!(result.is_ok(), "finish clean control application");
+    }, |native| native.expect("native lifecycle"));
 
     assert!(
         reports.events().expect("reclaimed events").is_empty(),
@@ -161,70 +158,60 @@ fn half_close_before_gate() {
     ));
     let mut setup = Listener::<receive::Coupled>::new::<1>(Default::default());
     setup.timing = Timing::Timeout(Duration::from_millis(100));
-    let (logic, wiring) = (
-        Probe::<_> {
-            close: close.clone(),
-            retired: done.clone(),
-            events: Rc::clone(&events),
-            ingress: Ingress::HalfClose(peer_eof.clone()),
-            observe: |event: Observation<'_>| {
-                assert!(matches!(event, Observation::Deadline(Ok(()))))
+    setup
+        .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
+            Probe::<_> {
+                close: close.clone(),
+                retired: done.clone(),
+                events: Rc::clone(&events),
+                ingress: Ingress::HalfClose(peer_eof.clone()),
+                observe: |event: Observation<'_>| {
+                    assert!(matches!(event, Observation::Deadline(Ok(()))))
+                },
             },
-        },
-        Rc::clone(&wire),
-    );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
-                logic,
-                wiring,
-                |case| {
-                    let peer = Peer::at(case.inspect().local_addr())
-                        .try_connect()
-                        .expect("connect peer");
-                    peer.write_all(b"x").expect("write request");
-                    peer.shutdown(Shutdown::Write).expect("peer half-close");
-                    peer.nonblock(true);
-                    let started = Instant::now();
-                    let mut reply = Vec::new();
-                    let mut bytes = [0; 64];
-                    loop {
-                        assert!(
-                            started.elapsed() < GUARD,
-                            "peer did not observe EOF before gate release"
-                        );
-                        match peer.read(&mut bytes) {
-                            Ok(0) => break,
-                            Ok(count) => reply.extend_from_slice(&bytes[..count]),
-                            Err(error) => {
-                                assert!(
-                                    matches!(error, peer::Error::Syscall(error)
-                if error.is_block() || error.is_intr()),
-                                    "read peer EOF: {error:?}"
-                                );
-                                case.drive(fibers::Yield::new()).expect("drive peer EOF");
-                            }
+            Rc::clone(&wire),
+            |case| {
+                let peer = Peer::at(case.inspect().local_addr())
+                    .try_connect()
+                    .expect("connect peer");
+                peer.write_all(b"x").expect("write request");
+                peer.shutdown(Shutdown::Write).expect("peer half-close");
+                peer.nonblock(true);
+                let started = Instant::now();
+                let mut reply = Vec::new();
+                let mut bytes = [0; 64];
+                loop {
+                    assert!(
+                        started.elapsed() < GUARD,
+                        "peer did not observe EOF before gate release"
+                    );
+                    match peer.read(&mut bytes) {
+                        Ok(0) => break,
+                        Ok(count) => reply.extend_from_slice(&bytes[..count]),
+                        Err(error) => {
+                            assert!(
+                                matches!(error, peer::Error::Syscall(error)
+            if error.is_block() || error.is_intr()),
+                                "read peer EOF: {error:?}"
+                            );
+                            case.drive(fibers::Yield::new()).expect("drive peer EOF");
                         }
                     }
-                    assert_eq!(reply, b"!");
-                    assert_eq!(close.hits(), 0, "EOF must precede gate release and close");
-                    assert_eq!(done.hits(), 0, "EOF must precede retirement");
-                    peer_eof.hit();
-                    fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
-                    fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+                }
+                assert_eq!(reply, b"!");
+                assert_eq!(close.hits(), 0, "EOF must precede gate release and close");
+                assert_eq!(done.hits(), 0, "EOF must precede retirement");
+                peer_eof.hit();
+                fibers::TEST
+                    .try_wait(case, &close, 1)
+                    .expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &done, 1)
+                    .expect("drive progress");
+            },
+        )
+        .result()
+        .expect("listener lifecycle");
     wire.check();
     assert_eq!(wire.eof_count(), 1);
     assert_eq!(peer_eof.hits(), 1);
@@ -254,52 +241,42 @@ fn eof_waits_for_release() {
     ));
     let mut setup = Listener::<receive::Coupled>::new::<1>(Default::default());
     setup.timing = Timing::Timeout(Duration::from_millis(100));
-    let (logic, wiring) = (
-        Probe::<_> {
-            close: close.clone(),
-            retired: done.clone(),
-            events: Rc::clone(&events),
-            ingress: Ingress::Hold,
-            observe: |event: Observation<'_>| {
-                assert!(matches!(event, Observation::Deadline(Ok(()))))
+    setup
+        .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
+            Probe::<_> {
+                close: close.clone(),
+                retired: done.clone(),
+                events: Rc::clone(&events),
+                ingress: Ingress::Hold,
+                observe: |event: Observation<'_>| {
+                    assert!(matches!(event, Observation::Deadline(Ok(()))))
+                },
             },
-        },
-        Rc::clone(&wire),
-    );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
-                logic,
-                wiring,
-                |case| {
-                    Peer::at(case.inspect().local_addr())
-                        .with(
-                            |stream| Half::try_run(stream, b"x"),
-                            |peer| {
-                                fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
-                                fibers::TEST.try_wait(case, &done, 1).expect("drive progress");
-                                assert!(
-                                    peer.finish()
-                                        .expect("peer finish")
-                                        .expect("peer I/O")
-                                        .is_empty()
-                                );
-                            },
-                        )
-                        .expect("peer spawn");
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+            Rc::clone(&wire),
+            |case| {
+                Peer::at(case.inspect().local_addr())
+                    .with(
+                        |stream| Half::try_run(stream, b"x"),
+                        |peer| {
+                            fibers::TEST
+                                .try_wait(case, &close, 1)
+                                .expect("drive progress");
+                            fibers::TEST
+                                .try_wait(case, &done, 1)
+                                .expect("drive progress");
+                            assert!(
+                                peer.finish()
+                                    .expect("peer finish")
+                                    .expect("peer I/O")
+                                    .is_empty()
+                            );
+                        },
+                    )
+                    .expect("peer spawn");
+            },
+        )
+        .result()
+        .expect("listener lifecycle");
     wire.check();
     assert_eq!(wire.eof_count(), 1);
     assert!(
@@ -322,49 +299,35 @@ fn publishes_eof() {
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
     let mut setup = Listener::<receive::Coupled<true>>::new::<4>(Default::default());
     setup.timing = Timing::Timeout(Duration::from_millis(100));
-    let (logic, wiring) = (
-        Probe::<_, true> {
-            close: close.clone(),
-            retired: done.clone(),
-            events: Rc::clone(&events),
-            ingress: Ingress::Armed(Rc::clone(&wire)),
-            observe: |event: Observation<'_>| {
-                assert!(matches!(event, Observation::Deadline(Ok(()))))
+    setup
+        .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
+            Probe::<_, true> {
+                close: close.clone(),
+                retired: done.clone(),
+                events: Rc::clone(&events),
+                ingress: Ingress::Armed(Rc::clone(&wire)),
+                observe: |event: Observation<'_>| {
+                    assert!(matches!(event, Observation::Deadline(Ok(()))))
+                },
             },
-        },
-        Rc::clone(&wire),
-    );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
-                logic,
-                wiring,
-                |case| {
-                    let peer = Peer::at(case.inspect().local_addr())
-                        .try_read(GUARD)
-                        .expect("connect peer");
-                    peer.write_all(b"close before eof observation")
-                        .expect("write request");
-                    fibers::TEST
-                        .try_wait(case, &wire.chunk, 1)
-                        .expect("chunk wait");
-                    peer.shutdown(Shutdown::Write).expect("peer half-close");
-                    fibers::TEST.try_wait(case, &close, 1).expect("close wait");
-                    fibers::TEST.try_wait(case, &done, 1).expect("retired wait");
-                    assert!(Peer::try_read_all(&peer).expect("peer response").is_empty());
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+            Rc::clone(&wire),
+            |case| {
+                let peer = Peer::at(case.inspect().local_addr())
+                    .try_read(GUARD)
+                    .expect("connect peer");
+                peer.write_all(b"close before eof observation")
+                    .expect("write request");
+                fibers::TEST
+                    .try_wait(case, &wire.chunk, 1)
+                    .expect("chunk wait");
+                peer.shutdown(Shutdown::Write).expect("peer half-close");
+                fibers::TEST.try_wait(case, &close, 1).expect("close wait");
+                fibers::TEST.try_wait(case, &done, 1).expect("retired wait");
+                assert!(Peer::try_read_all(&peer).expect("peer response").is_empty());
+            },
+        )
+        .result()
+        .expect("listener lifecycle");
     wire.check();
     assert_eq!(wire.eof_count(), 1);
     assert!(

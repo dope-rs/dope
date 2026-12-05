@@ -2,19 +2,51 @@ use crate::network::wire::receive::mode::Direct;
 use dope_core::driver::{
     self,
     receive::credit,
-    route::{Identity, table::conn},
+    route::{Identity, indices::SlotIndex, table::conn},
     settings,
 };
 use dope_net::Resource;
 use o3::{
     depot,
-    depot::{index::Initialized, queue::pool},
+    depot::{
+        index::Initialized,
+        queue::{indexed::exact, pool},
+    },
 };
 
 use crate::network::conn::event;
-use crate::network::conn::pool::recv::storage;
 use crate::network::conn::pool::recv::storage::queue;
+use crate::network::conn::pool::{
+    Key,
+    recv::{self, storage},
+};
 use crate::network::wire::receive::mode::{Disabled, Enabled, Flag, Parking};
+
+pub(in crate::network::conn::pool::recv) fn entry<'a, ID: Identity>(
+    rearm: &'a mut recv::Rearm<'_, '_, ID>,
+) -> exact::Entry<'a, (), SlotIndex> {
+    // SAFETY: the projection below binds this queue to the lane of its resident key.
+    unsafe { depot::raw::Proof::new((&mut *rearm.queue, rearm.key.lane())) }.into()
+}
+
+// SAFETY: the input Live retains the original State and a resident of its paired table.
+unsafe impl<'a, 'd: 'a, ID: Identity, P: Mode, R: 'a> depot::raw::Project<Key<'d, ID>>
+    for &'a mut recv::State<'d, P, R>
+{
+    type Output = recv::Borrow<'a, 'd, ID, P, R>;
+
+    unsafe fn project(self, key: Key<'d, ID>) -> Self::Output {
+        // SAFETY: construction uses the same admitted capacity for both tables.
+        let slot = unsafe { depot::raw::Proof::new((&mut self.storage, key.index().into_usize())) };
+        recv::Borrow {
+            rearm: recv::Rearm {
+                queue: &mut self.rearm,
+                key,
+            },
+            storage: P::bind::<R>(slot),
+        }
+    }
+}
 
 /// # Safety
 /// Successful construction initializes every logical slot in the supplied capacity.

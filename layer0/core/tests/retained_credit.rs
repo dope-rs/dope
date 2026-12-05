@@ -1,5 +1,4 @@
 use dope_core::driver::settings;
-use dope_core::executor::Build as _;
 pub mod common;
 
 #[global_allocator]
@@ -10,18 +9,16 @@ use dope_core::driver::{
     route::{KeyTag, indices::SlotIndex, table::conn},
     schedule::ready::Readiness,
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 use o3::base::num::Epoch;
 
 #[test]
 fn take_keeps_ready() {
     let mut reports = Events(Vec::new());
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let target = site
@@ -81,12 +78,9 @@ fn take_keeps_ready() {
 #[test]
 fn revoke_keeps_ready() {
     let mut reports = Events(Vec::new());
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let target = site
@@ -132,12 +126,9 @@ fn detach_keeps_ready() {
     use common::contract::credits;
     use dope_core::executor::session;
     let mut reports = Events(Vec::new());
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let site = core.driver().driver_ref();
             let target = site
                 .targets::<KeyTag<0>>()

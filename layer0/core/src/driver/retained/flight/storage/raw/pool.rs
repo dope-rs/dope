@@ -1,24 +1,20 @@
-use std::{alloc::Layout, cell, marker, mem, ptr};
+use std::{alloc::Layout, cell, marker, mem, ptr, slice};
 
-use o3::alloc;
+use o3::alloc::{self, array::Plan};
 
-use crate::driver::retained::flight::storage::{
-    Preparation, index_limit,
-    state::{Entry, Slots},
-};
+use crate::driver::retained::flight::storage::{Echo, Preparation, Prepared, index_limit};
 
-pub(super) const LEASED: u64 = 1 << 63;
 const EMPTY: u64 = 1 << 62;
 
 #[repr(C)]
 pub(super) struct Cell<T: Copy, B, const I: u32, const G: u32> {
-    pub(super) native: Entry<T, I, G>,
+    pub(super) native: super::Entry<T, I, G>,
     pub(super) backing: cell::UnsafeCell<mem::MaybeUninit<B>>,
 }
 
 #[repr(C, align(8))]
 pub(super) struct Group<T: Copy, const I: u32, const G: u32> {
-    pub(super) free: cell::Cell<*mut Entry<T, I, G>>,
+    pub(super) free: cell::Cell<*mut super::Entry<T, I, G>>,
     pub(super) admission: cell::Cell<u64>,
     next: Option<Allocation<T, I, G>>,
     layout: Layout,
@@ -31,23 +27,29 @@ struct Inline<T: Copy, B, const I: u32, const G: u32> {
     cells: [Cell<T, B, I, G>; 0],
 }
 
-pub(super) struct Allocation<T: Copy, const I: u32, const G: u32>(ptr::NonNull<Group<T, I, G>>);
+pub(in super::super) struct Allocation<T: Copy, const I: u32, const G: u32>(
+    ptr::NonNull<Group<T, I, G>>,
+);
 
-pub(super) struct Pool<T: Copy, const I: u32, const G: u32> {
+pub(in super::super) struct Pool<T: Copy, const I: u32, const G: u32> {
     head: cell::UnsafeCell<Option<Allocation<T, I, G>>>,
+    directory: cell::UnsafeCell<Vec<ptr::NonNull<super::Entry<T, I, G>>>>,
 }
 
 impl<T: Copy, const I: u32, const G: u32> Group<T, I, G> {
     fn layout<B>(extent: usize) -> Result<Layout, alloc::Overflow> {
-        let cells = Layout::array::<Cell<T, B, I, G>>(extent).map_err(|_| alloc::Overflow)?;
+        let cells = Layout::array::<Cell<T, B, I, G>>(extent)
+            .ok()
+            .ok_or(alloc::Overflow)?;
         let (layout, _) = Layout::new::<Self>()
             .extend(cells)
-            .map_err(|_| alloc::Overflow)?;
+            .ok()
+            .ok_or(alloc::Overflow)?;
         Ok(layout.pad_to_align())
     }
 
     fn admission(capacity: usize) -> u64 {
-        LEASED
+        super::LEASED
             | if capacity == 0 {
                 EMPTY
             } else {
@@ -55,13 +57,26 @@ impl<T: Copy, const I: u32, const G: u32> Group<T, I, G> {
             }
     }
 
-    pub(super) unsafe fn cells<B>(base: ptr::NonNull<Self>) -> *mut Cell<T, B, I, G> {
-        // SAFETY: the typed allocation admits this header and exact cell stride.
-        unsafe {
-            base.byte_add(mem::offset_of!(Inline<T, B, I, G>, cells))
-                .cast()
-                .as_ptr()
-        }
+    fn first<B>(base: ptr::NonNull<Self>) -> *mut Cell<T, B, I, G> {
+        base.as_ptr()
+            .cast::<u8>()
+            .wrapping_add(mem::offset_of!(Inline<T, B, I, G>, cells))
+            .cast()
+    }
+
+    pub(super) unsafe fn cells<'a, B>(
+        base: ptr::NonNull<Self>,
+    ) -> &'a [cell::UnsafeCell<Cell<T, B, I, G>>] {
+        // SAFETY: initialization wrote every native header in this exact layout.
+        // Backings may be uninitialized and remain individually mutable across the loan.
+        unsafe { slice::from_raw_parts(Self::first::<B>(base).cast(), base.as_ref().extent) }
+    }
+}
+
+impl<T: Copy, B, const I: u32, const G: u32> Cell<T, B, I, G> {
+    pub(super) fn entry(cell: &cell::UnsafeCell<Self>) -> ptr::NonNull<super::Entry<T, I, G>> {
+        // SAFETY: each complete cell begins with its native super::Entry. Keep its full provenance.
+        unsafe { ptr::NonNull::new_unchecked(cell.get().cast()) }
     }
 }
 
@@ -89,7 +104,7 @@ impl<T: Copy, const I: u32, const G: u32> Allocation<T, I, G> {
         // SAFETY: extent fits the index domain and the checked allocation.
         // Only the issued suffix is reachable from the group's free head.
         unsafe {
-            let cells = Group::cells::<B>(group);
+            let cells = Group::first::<B>(group);
             let free = if capacity == 0 {
                 ptr::null_mut()
             } else {
@@ -106,7 +121,7 @@ impl<T: Copy, const I: u32, const G: u32> Allocation<T, I, G> {
             for offset in (0..extent).rev() {
                 let cell = cells.add(offset);
                 cell.write(Cell {
-                    native: Entry::new((start + offset) as u32, next),
+                    native: super::Entry::new((start + offset) as u32, next),
                     backing: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
                 });
                 next = cell.cast();
@@ -130,13 +145,64 @@ impl<T: Copy, const I: u32, const G: u32> Drop for Allocation<T, I, G> {
 }
 
 impl<T: Copy, const I: u32, const G: u32> Pool<T, I, G> {
-    pub(super) const fn new() -> Self {
+    pub(in super::super) const fn new() -> Self {
         Self {
             head: cell::UnsafeCell::new(None),
+            directory: cell::UnsafeCell::new(Vec::new()),
         }
     }
 
-    pub(super) fn prepare<B>(
+    fn directory(&self) -> &Vec<ptr::NonNull<super::Entry<T, I, G>>> {
+        // SAFETY: publication holds the sole preparation loan. Directory reads
+        // are short-lived, and completions retain the entries themselves.
+        unsafe { &*self.directory.get() }
+    }
+
+    pub(in super::super) fn len(&self) -> usize {
+        self.directory().len()
+    }
+
+    pub(in super::super) fn try_plan(
+        &self,
+        required: usize,
+    ) -> Result<Option<Vec<ptr::NonNull<super::Entry<T, I, G>>>>, alloc::Error> {
+        let dir = self.directory();
+        if required <= dir.capacity() {
+            return Ok(None);
+        }
+        let mut next: Vec<_> = Plan::try_reserve(dir.capacity(), required)?.try_vec()?;
+        // SAFETY: the disjoint plan fits the original initialized prefix.
+        unsafe {
+            ptr::copy_nonoverlapping(dir.as_ptr(), next.as_mut_ptr(), dir.len());
+            next.set_len(dir.len());
+        }
+        Ok(Some(next))
+    }
+
+    pub(in super::super) fn is_pending(&self) -> bool {
+        self.directory().iter().any(|entry| {
+            // SAFETY: this pool owns every stable entry in its directory.
+            unsafe { entry.as_ref() }.is_pending()
+        })
+    }
+
+    pub(in super::super) fn finish(&self) {
+        for &entry in self.directory() {
+            // SAFETY: finalization retains the pool and its entries.
+            unsafe { super::Entry::finish(entry) };
+        }
+    }
+
+    pub(in super::super) fn bind(
+        &self,
+        echo: Echo<T, I, G>,
+    ) -> Option<super::Live<'_, T, I, G, { super::BOUND }>> {
+        let entry = *self.directory().get(echo.index() as usize)?;
+        // SAFETY: this pool retains the original allocation for the returned loan.
+        unsafe { super::Entry::bind(entry, echo) }
+    }
+
+    pub(in super::super) fn prepare<B>(
         &self,
         end: &mut usize,
         capacity: usize,
@@ -151,7 +217,7 @@ impl<T: Copy, const I: u32, const G: u32> Pool<T, I, G> {
         )?))
     }
 
-    fn select<B>(&self, capacity: usize) -> Option<Slots<'_, T, I, G>> {
+    fn select<B>(&self, capacity: usize) -> Option<super::Slots<'_, T, I, G>> {
         // SAFETY: preparation exclusively owns topology and group admission.
         let mut next = unsafe { &*self.head.get() }.as_ref().map(|group| group.0);
         let mut selected = None;
@@ -161,16 +227,15 @@ impl<T: Copy, const I: u32, const G: u32> Pool<T, I, G> {
             let group = unsafe { pointer.as_ref() };
             next = group.next.as_ref().map(|group| group.0);
             if group.extent < capacity
-                || group.admission.get() & LEASED != 0
+                || group.admission.get() & super::LEASED != 0
                 || Group::<T, I, G>::layout::<B>(group.extent).ok() != Some(group.layout)
             {
                 continue;
             }
             let mut count = 0;
             // SAFETY: the layout comparison proves the complete cell stride.
-            let cells = unsafe { Group::cells::<B>(pointer) };
-            for index in 0..group.extent {
-                let entry = unsafe { &(*cells.add(index)).native };
+            for cell in unsafe { Group::cells::<B>(pointer) } {
+                let entry = unsafe { Cell::entry(cell).as_ref() };
                 if entry.is_free() {
                     count += 1;
                 } else if !entry.is_retired() {
@@ -192,28 +257,48 @@ impl<T: Copy, const I: u32, const G: u32> Pool<T, I, G> {
         group.free.set(ptr::null_mut());
         let cells = unsafe { Group::cells::<B>(pointer) };
         let mut left = capacity;
-        for index in (0..group.extent).rev() {
+        for cell in cells.iter().rev() {
             if left == 0 {
                 break;
             }
-            let entry =
-                unsafe { ptr::NonNull::<Entry<T, I, G>>::new_unchecked(cells.add(index).cast()) };
+            let entry = Cell::entry(cell);
             if unsafe { entry.as_ref() }.is_free() {
-                unsafe { Entry::return_free(entry, group) };
+                unsafe { super::Entry::return_free(entry, group) };
                 left -= 1;
             }
         }
-        Some(Slots {
+        Some(super::Slots {
             group: pointer,
             owner: marker::PhantomData,
         })
     }
 
-    pub(super) fn publish<B>(
+    pub(in super::super) fn commit<'owner, const GROUPS: usize, B>(
+        staged: Prepared<'_, 'owner, T, I, G, GROUPS, B>,
+    ) -> [super::Slots<'owner, T, I, G>; GROUPS] {
+        // SAFETY: the consumed preparation owns publication into this exact pool.
+        // All directory borrows end before committing and this leaf calls no user code.
+        let pool = &staged.arena.groups;
+        let dir = unsafe { &mut *pool.directory.get() };
+        if let Some(next) = staged.directory {
+            *dir = next;
+        }
+        let mut index = 0;
+        staged.states.map(|state| {
+            index += 1;
+            match state {
+                Preparation::Reuse(slots) => slots,
+                Preparation::New(owned) if index == GROUPS => pool.publish::<B>(dir, owned),
+                Preparation::New(owned) => pool.publish::<()>(dir, owned),
+            }
+        })
+    }
+
+    fn publish<B>(
         &self,
-        dir: &mut Vec<ptr::NonNull<Entry<T, I, G>>>,
+        dir: &mut Vec<ptr::NonNull<super::Entry<T, I, G>>>,
         owned: Allocation<T, I, G>,
-    ) -> Slots<'_, T, I, G> {
+    ) -> super::Slots<'_, T, I, G> {
         let pointer = owned.0;
         // SAFETY: preparation owns topology and reserved the entire directory
         // growth. The group's issued free list was initialized before publication.
@@ -224,14 +309,12 @@ impl<T: Copy, const I: u32, const G: u32> Pool<T, I, G> {
             *self.head.get() = Some(owned);
             let cells = Group::cells::<B>(pointer);
             let len = dir.len();
-            for index in 0..extent {
-                dir.as_mut_ptr()
-                    .add(len + index)
-                    .write(ptr::NonNull::new_unchecked(cells.add(index).cast()));
+            for (index, cell) in cells.iter().enumerate() {
+                dir.as_mut_ptr().add(len + index).write(Cell::entry(cell));
             }
             dir.set_len(len + extent);
         }
-        Slots {
+        super::Slots {
             group: pointer,
             owner: marker::PhantomData,
         }

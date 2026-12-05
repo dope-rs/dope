@@ -1,3 +1,4 @@
+use crate::common::manifold::client::Case;
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use dope_manifold::network::wire::terminal;
@@ -10,8 +11,8 @@ use dope_manifold::{
     app::receive,
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
-        attempt, close,
-        conn::{self, open},
+        close,
+        conn::{self},
         session::{
             self,
             response::{self, work},
@@ -29,13 +30,10 @@ use o3::{
 use crate::common::manifold::client::{
     self,
     Error::Switch,
-    Report,
     switch::{Error, decode::Decode, terminal::queued},
 };
 
 pub struct Retry<'d> {
-    pub(crate) audit: Rc<Report>,
-
     pub(crate) decode: Decode,
     pub(crate) target: Rc<Cell<Option<ready::Target<'d>>>>,
     pub(crate) suffix: Rc<Cell<*const u8>>,
@@ -54,13 +52,13 @@ pub struct Stages {
     pub(crate) terminal: Option<Rc<queued::State>>,
 }
 
-impl Retry<'_> {
+impl Case<Retry<'_>> {
     fn check(&self) {
-        let tried = self.tries.get();
-        let limit = if self.closing {
+        let tried = self.state.tries.get();
+        let limit = if self.state.closing {
             1
         } else {
-            self.decode.attempts.get()
+            self.state.decode.attempts.get()
         };
         if tried != limit {
             self.audit.faults.record(Switch(Error::Attempts {
@@ -71,10 +69,10 @@ impl Retry<'_> {
     }
 }
 
-impl<'d> app::Prepare<'d, (), Shared> for &mut Retry<'d> {
+impl<'d> app::Prepare<'d, (), Shared> for &mut Case<Retry<'d>> {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
-        self.stages.input.set(Some(out.input));
-        if self.target.get().is_none() {
+        self.state.stages.input.set(Some(out.input));
+        if self.state.target.get().is_none() {
             self.audit.faults.record(Switch(Error::Unregistered));
         }
         if !out.queue.is_empty() {
@@ -83,7 +81,7 @@ impl<'d> app::Prepare<'d, (), Shared> for &mut Retry<'d> {
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Retry<'d> {
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Case<Retry<'d>> {
     type ConnState = ();
     type Continuation = resume::Retained;
     type Connect = Full;
@@ -98,7 +96,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Retry<'d> {
         _: &conn::Closing,
         _: terminal::End,
     ) -> ControlFlow<()> {
-        match &self.stages.terminal {
+        match &self.state.stages.terminal {
             Some(terminal) => {
                 terminal.events.record(queued::Event::Eof);
                 ControlFlow::Continue(())
@@ -125,7 +123,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Retry<'d> {
         _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        if let Some(terminal) = &self.stages.terminal {
+        if let Some(terminal) = &self.state.stages.terminal {
             terminal.events.record(queued::Event::Failed(cause));
         } else {
             self.audit.faults.record(client::Error::Receive(cause));
@@ -138,7 +136,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Retry<'d> {
         _: &(),
         _: &mut region::Token<region::Identity<'d>>,
     ) -> app::Fence {
-        if self.stages.terminal.is_some() {
+        if self.state.stages.terminal.is_some() {
             app::Fence::Pending
         } else {
             app::Fence::Ready
@@ -154,10 +152,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Retry<'d> {
         _: &mut driver::Local<'d>,
     ) {
         self.check();
-        if let Some(retired) = &self.stages.retired {
-            let expected = if self.closing {
+        if let Some(retired) = &self.state.stages.retired {
+            let expected = if self.state.closing {
                 close::Reason::Protocol
-            } else if let Some(terminal) = &self.stages.terminal {
+            } else if let Some(terminal) = &self.state.stages.terminal {
                 terminal.events.record(queued::Event::Closed(*reason));
                 close::Reason::Transport
             } else {
@@ -171,7 +169,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Retry<'d> {
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Retry<'d> {
+impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Retry<'d>> {
     fn clear_send(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -180,7 +178,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Retry<'d> {
         _: Work<'_, 'd>,
         _: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        self.stages.cleared.hit();
+        self.state.stages.cleared.hit();
         egress::Cleared::Done
     }
 
@@ -202,7 +200,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Retry<'d> {
     type Pending = Infallible;
 
     fn codec(&self) -> &Decode {
-        &self.decode
+        &self.state.decode
     }
 
     fn decode<A: work::Admission>(
@@ -216,12 +214,12 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Retry<'d> {
         _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if self.tries.get() != 0 && !self.released.get() {
+        if self.state.tries.get() != 0 && !self.state.released.get() {
             *input.parts().3 = response::raw::Pending::InputBlocked;
             return Ok(false);
         }
-        let duplex =
-            self.stages.terminal.is_some() && self.tries.get() == self.decode.attempts.get();
+        let duplex = self.state.stages.terminal.is_some()
+            && self.state.tries.get() == self.state.decode.attempts.get();
         if !input.next(work, duplex)? {
             return Ok(false);
         }
@@ -232,7 +230,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Retry<'d> {
         }
         let limit = input.limit();
         let (storage, state, _, _) = input.parts();
-        match self.decode.decode(storage, state, limit) {
+        match self.state.decode.decode(storage, state, limit) {
             ControlFlow::Break(Ok(false)) => {
                 let next = input.wait(None);
                 input.direct();
@@ -251,26 +249,26 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Retry<'d> {
                 Ok(false)
             }
             ControlFlow::Continue(Ok((head, selected))) => {
-                let attempt = self.tries.get();
-                self.tries.set(attempt + 1);
+                let attempt = self.state.tries.get();
+                self.state.tries.set(attempt + 1);
                 if attempt == 0 {
-                    self.suffix.set(head.suffix);
-                    self.stages.blocked.hit();
-                    if self.closing {
+                    self.state.suffix.set(head.suffix);
+                    self.state.stages.blocked.hit();
+                    if self.state.closing {
                         close.request(close::Directive::cut_final(close::Reason::Protocol));
                     }
                     drop(selected);
                     *input.direct() = response::raw::Pending::InputBlocked;
                     return Ok(false);
                 }
-                if attempt == 1 && head.suffix != self.suffix.get() {
+                if attempt == 1 && head.suffix != self.state.suffix.get() {
                     self.audit.faults.record(Switch(Error::Suffix {
                         actual: head.suffix,
-                        expected: self.suffix.get(),
+                        expected: self.state.suffix.get(),
                     }));
                 }
-                self.stages.commit.hit();
-                if let Some(terminal) = &self.stages.terminal {
+                self.state.stages.commit.hit();
+                if let Some(terminal) = &self.state.stages.terminal {
                     terminal.events.record(queued::Event::Input);
                 }
                 selected.commit();
@@ -294,20 +292,20 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Retry<'d> {
         if input.admit(work).is_pending() {
             return Ok(false);
         }
-        if let Err(cause) = self.decode.finish(input.parts().1) {
+        if let Err(cause) = self.state.decode.finish(input.parts().1) {
             self.audit.faults.record(client::Error::Decode(cause));
-            input.clear(&self.decode);
+            input.clear(&self.state.decode);
             close.request(close::Directive::reconnect(close::Reason::Protocol));
             return Ok(true);
         }
-        input.clear(&self.decode);
+        input.clear(&self.state.decode);
         Ok(true)
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Retry<'d> {
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Case<Retry<'d>> {
     fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
-        self.target.set(Some(active.ready()));
+        self.state.target.set(Some(active.ready()));
         app::Admission::Attached
     }
 
@@ -320,36 +318,8 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Retry<'d> {
         _: &mut driver::Local<'d>,
     ) {
         let (_, _, _, ready) = active.into_parts();
-        if self.target.get() != Some(ready) {
+        if self.state.target.get() != Some(ready) {
             self.audit.faults.record(Switch(Error::TargetMismatch));
         }
-    }
-}
-
-impl AsRef<Report> for Retry<'_> {
-    fn as_ref(&self) -> &Report {
-        &self.audit
-    }
-}
-
-impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Retry<'d> {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Connect(cause));
-    }
-}
-
-impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Retry<'d> {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: open::Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Exhaust(cause));
     }
 }

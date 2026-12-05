@@ -1,4 +1,3 @@
-use dope::core::executor::Build as _;
 use dope::core::{driver::settings::Config, executor::session::Session};
 pub mod common;
 
@@ -15,6 +14,7 @@ use dope::manifold::network::wire::Identity;
 use dope::manifold::service::bindings::failures;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{observe::Trace, peer::TcpScript, scenario, signals::Gate},
@@ -36,12 +36,9 @@ fn connection_selects_lane() {
             let checked = Cell::new(false);
             let setup = Config::for_profile::<Balanced>();
             let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-            ().run(
-                setup,
-                (),
-                (),
+            Executor((), setup).run(
                 &mut reports,
-                |(), _, session| {
+                |session| {
                     let errors = Trace::new();
                     let source = Domain::<Tcp, (), (), KeyTag<0>>::try_new(
                         capacity::Count::new(2),
@@ -85,9 +82,7 @@ fn connection_selects_lane() {
                     let faults = errors.values().expect("client observations");
                     assert!(faults.is_empty(), "{faults:?}");
                 },
-                |result| {
-                    result.expect("driver lifecycle");
-                },
+                |native| native.expect("driver lifecycle"),
             );
             assert!(
                 reports.events().expect("native reclamation").is_empty(),

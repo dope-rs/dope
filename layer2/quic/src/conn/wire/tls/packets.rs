@@ -1,6 +1,5 @@
 use crate::security::crypto::error;
 use o3::mem::Rejected;
-use rustls::Error;
 use std::{mem, time};
 
 use crate::security::qkdf::origin;
@@ -63,12 +62,7 @@ impl<'key> Read<'key> {
             Ok(opened) => opened,
             Err(rejected) => {
                 let (packet, error) = rejected.into_parts();
-                if matches!(error, error::Error::Decrypt(Error::DecryptError))
-                    && let Err(limit) = self.fails.record()
-                {
-                    return Err(Rejected::new(packet, limit));
-                }
-                return Err(Rejected::new(packet, conn::Error::Crypto(error)));
+                return Err(Rejected::new(packet, self.fails.reject(error).into()));
             }
         };
         let pn = opened.number().get();

@@ -1,3 +1,4 @@
+use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     protocol,
     suite::peers::{
@@ -15,7 +16,6 @@ use dope_quic::{
     proto::path::Peer,
     wire::frame,
 };
-use std::time::Duration;
 
 #[test]
 fn retains_validated_owners() {
@@ -112,9 +112,7 @@ fn retains_validated_owners() {
                 };
                 peer.send(sender, &frames).expect("path send");
 
-                loop {
-                    let mut turn = app.turn(()).expect("CID retirement");
-                    let observed = if let Some((mut endpoint, step)) = turn.step() {
+                wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
                         assert!(!peer.deadline.is_due(step.now()), "retirement deadline");
                         let errors = &endpoint.handler().errors;
                         if first.is_none() || conflict {
@@ -164,16 +162,7 @@ fn retains_validated_owners() {
                                 false
                             }
                         }
-                    } else {
-                        false
-                    };
-                    if observed {
-                        let _ = turn.finish().expect("finish retirement");
-                        break;
-                    }
-                    turn.wait((), Duration::from_millis(10))
-                        .expect("retirement wait");
-                }
+                    }).expect("CID retirement");
                 if first.is_none() {
                     ping[..9].copy_from_slice(&response);
                     peer.send(alt, &ping).expect("path send");

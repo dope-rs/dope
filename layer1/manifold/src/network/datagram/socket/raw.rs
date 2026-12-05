@@ -1,7 +1,7 @@
 use dope_core::driver::retained::flight;
 use dope_core::{
     dope_sys::io::reactor::event::{Report, kind},
-    driver::retained::flight::storage::state::Retiring,
+    driver::retained::flight::storage,
     io::event::net::Owned,
 };
 use std::{borrow::Borrow as _, marker::PhantomData, net::SocketAddr, ops, pin};
@@ -131,7 +131,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> State<'d, ID, B, M
             Ok(None) => return ops::ControlFlow::Continue(None),
             Err(done) => return ops::ControlFlow::Break(done.dispatch()),
         };
-        let entry = Retiring::take(entry);
+        let entry = storage::raw::Retiring::take(entry);
         ops::ControlFlow::Continue(Some(flights::Backing::retire(
             entry,
             &mut sender.live,

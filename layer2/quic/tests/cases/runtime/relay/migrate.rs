@@ -12,7 +12,6 @@ use dope::{
     core::{
         driver::route::Id,
         executor::{
-            Build as _,
             drive::clock::{Bound, Span},
             session::Session,
         },
@@ -29,6 +28,7 @@ use dope_quic::{
     security::relay::{Key, Ticket},
     wire::{frame, packet::cid},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use dope_tls::config::keys::Identity;
 use std::{num::NonZero, time::Duration};
@@ -70,12 +70,9 @@ fn validates_ticket_change() {
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
 
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |_, _, core| {
+        |core| {
             let mut events = relay::Events::default();
             let timeout = core
                 .driver_ref()
@@ -111,7 +108,9 @@ fn validates_ticket_change() {
                             phase
                         );
                         let mut buffer = [0; 2048];
-                        while let Some(wire) = udp::recv(&socket, remote, &mut buffer).expect("receive datagram") {
+                        while let Some(wire) =
+                            udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
+                        {
                             assert!(wire.len() > Ticket::LEN && wire.len() <= 1200 + Ticket::LEN);
                             let (prefix, inner) = wire.split_at_mut(Ticket::LEN);
                             assert!(prefix == original.as_bytes() || prefix == changed.as_bytes());
@@ -246,7 +245,7 @@ fn validates_ticket_change() {
             );
             assert!(events.received.is_empty(), "{:?}", events.received);
         },
-        |result| result.expect("driver retirement"),
+        |native| native.expect("driver retirement"),
     );
     teardown.verify().expect("native retirement");
 }

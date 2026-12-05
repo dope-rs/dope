@@ -13,8 +13,7 @@ use dope_core::{
     executor,
     io::event::{Dispatch, Selected},
 };
-use dope_net::link::egress::data;
-use o3::{buffer::hold, depot::capacity};
+use o3::depot::capacity;
 
 use crate::{
     app::env,
@@ -27,55 +26,15 @@ use crate::{
                 control::{admit, expire, shutdown},
                 ingress, policies,
             },
-            writer::{memory, memory::release::Lease, phase, phase::send::pump_send},
+            writer::{phase, phase::send::pump_send},
         },
         wire::open,
     },
 };
 
-pub struct Owned {
-    pub(in crate::network::listener) slot: Lease<memory::Header>,
-    pub(in crate::network::listener) len: memory::NonZero,
-}
-
-impl Owned {
-    fn as_slice(&self) -> &[u8] {
-        let header = self.slot.entry.cast::<memory::Header>();
-        // SAFETY: this sole header reservation retains the initialized prefix.
-        unsafe {
-            header
-                .as_ref()
-                .bytes
-                .get_unchecked(..self.len.transfer().widen().get())
-                .assume_init_ref()
-        }
-    }
-}
-
-// SAFETY: the native owner retains this same header until release.
-unsafe impl<'d> data::raw::Payload<'d> for Owned {
-    type Position = ();
-    type Cursor<'a>
-        = &'a [u8]
-    where
-        Self: 'a;
-
-    fn len(&self) -> usize {
-        self.len.transfer().widen().get()
-    }
-
-    fn charge(&self) -> hold::Charge {
-        hold::Charge::from_owner(self.len(), memory::WRITE_BUF_CAP)
-    }
-
-    fn retained(&self) -> usize {
-        memory::WRITE_BUF_CAP
-    }
-
-    unsafe fn resume(&self, _: &mut Self::Position, offset: data::Offset) -> Self::Cursor<'_> {
-        unsafe { self.as_slice().get_unchecked(offset.get()..) }
-    }
-}
+mod owned;
+pub use owned::Owned;
+pub(in crate::network::listener) use owned::{Gate, Lease};
 
 /// Restricted access view for an installed listener application.
 /// # Safety

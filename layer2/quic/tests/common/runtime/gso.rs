@@ -1,3 +1,4 @@
+use crate::common::suite::drive::{Step, WAIT};
 use crate::common::{recovery, retry, runtime::Error, suite::peers::tls};
 use dope::core::{
     driver::{route, schedule::clock},
@@ -24,8 +25,9 @@ use dope_quic::{
     proto::{datagram::Sealed, param},
     runtime::{
         endpoint::{self, Endpoint, client, owner, server},
-        mux::{self, handler},
+        mux::{self, auth, handler, router::Set},
         receive,
+        routing::Plain,
     },
     stream::release,
 };
@@ -254,6 +256,19 @@ pub struct Pair<'events, 'd, 'pool> {
     >,
 }
 
+type Connections<'a, 'd, const ID: u8> =
+    Set<'a, 'd, auth::Owned<Plain, id::Driver<'d>>, (), ID, Vec<u8>>;
+
+impl<'s, 'd> Step<'s, 'd, Pair<'_, 'd, '_>> {
+    pub(crate) fn server(&mut self) -> Connections<'_, 'd, 0> {
+        self.0.server.connections(self.1.now())
+    }
+
+    pub(crate) fn client(&mut self) -> Connections<'_, 'd, 1> {
+        self.0.client.connections(self.1.now())
+    }
+}
+
 impl Pair<'_, '_, '_> {
     pub fn try_run(
         srv_opts: Options,
@@ -307,11 +322,10 @@ impl Pair<'_, '_, '_> {
                                     .client
                                     .connect(step.now(), remote, &auth, cli_opts, vec![0x47; 8])
                                     .map_err(Error::Connect)?;
-                                let _ = turn.finish().map_err(Error::Drive)?;
+                                turn.finish().map_err(Error::Drive)?;
                                 break handle;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .map_err(Error::Drive)?;
+                            turn.wait(bound, WAIT).map_err(Error::Drive)?;
                         };
                         let server = loop {
                             let mut turn = app.turn(bound).map_err(Error::Drive)?;
@@ -333,13 +347,12 @@ impl Pair<'_, '_, '_> {
                                     if left.output().lifecycle.state.is_ready()
                                         && right.output().lifecycle.state.is_ready()
                                     {
-                                        let _ = turn.finish().map_err(Error::Drive)?;
+                                        turn.finish().map_err(Error::Drive)?;
                                         break server;
                                     }
                                 }
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .map_err(Error::Drive)?;
+                            turn.wait(bound, WAIT).map_err(Error::Drive)?;
                         };
                         body(app, server, client, bound);
                         Ok(())

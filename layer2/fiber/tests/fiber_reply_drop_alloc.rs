@@ -1,7 +1,4 @@
-use dope::{
-    core::{driver::settings::Config, executor::Build as _},
-    manifold::timing::Throughput,
-};
+use dope::{core::driver::settings::Config, manifold::timing::Throughput};
 use dope_fiber::reply::{
     self, Work,
     layout::Layout,
@@ -9,6 +6,7 @@ use dope_fiber::reply::{
     usage::{Bytes, Usage},
 };
 use dope_test::{alloc, reclaim::Events};
+use dope_test::harness::Executor;
 
 pub mod common;
 
@@ -72,12 +70,7 @@ fn mixed_lanes_release() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[6; 3], [3; 3]]).expect("reply layout");
             {
@@ -205,9 +198,7 @@ fn mixed_lanes_release() {
                 next_r.retire();
                 next_l.retire();
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        }, |native| native.expect("native lifecycle"));
     reports.assert_stop();
 
     assert_eq!(drops.count(), 12);
@@ -219,21 +210,25 @@ fn owner_holds_credits() {
         let drops = Drops::new();
         let mut reports = Events(Vec::with_capacity(1));
 
-        ().run(
-            Config::for_profile::<Throughput>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Throughput>()).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let proof = session.driver().region_token().proof();
                 let layout = support::layout(1, if forget { 1 } else { 4 }, [[4, 1, 4]; 2])
                     .expect("reply layout");
                 {
                     let arena = reply::raw::Storage::<Counted<'_>, Usage>::try_new(layout, proof)
-                        .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+                        .expect("reply storage")
+                        .try_arena::<Counted<'_>, ()>()
+                        .expect("reply arena");
                     let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
                     let lane = (lane).expect("lane exists");
-                    let response = reply::raw::Receiver::try_new(lane, session.driver().region_token(), [recv::Accepted::Payload], ())
+                    let response = reply::raw::Receiver::try_new(
+                        lane,
+                        session.driver().region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    )
                     .expect("reply registration");
                     for index in 0..3 {
                         let value = if forget && index == 0 {
@@ -253,7 +248,15 @@ fn owner_holds_credits() {
                     {
                         let retained = array::from_fn::<_, 3, _>(|_| {
                             let mut place = mem::MaybeUninit::uninit();
-                            let Poll::Ready(Ok(Some(value))) = response.poll_held::<support::Error>(session.driver().region_token(), None, Vacant::new(&mut place)) else { panic!("retained row") };
+                            let Poll::Ready(Ok(Some(value))) = response
+                                .poll_held::<support::Error>(
+                                    session.driver().region_token(),
+                                    None,
+                                    Vacant::new(&mut place),
+                                )
+                            else {
+                                panic!("retained row")
+                            };
                             value.into_inner()
                         });
                         response.retire();
@@ -293,11 +296,8 @@ fn owner_holds_credits() {
                     let released = drain.released.drain(..);
                     assert!(released.map(|lane| lane.index().get()).eq([0]));
                     assert!((arena.work()) == (Work::Idle));
-
                 };
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            }, |native| native.expect("native lifecycle"));
         reports.assert_stop();
 
         assert_eq!(drops.count(), if forget { 2 } else { 3 });

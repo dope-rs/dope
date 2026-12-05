@@ -1,3 +1,4 @@
+use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     peer::{raw, udp},
     protocol, recovery,
@@ -12,7 +13,6 @@ use dope::core::{
         settings::{self, claim::Needs},
     },
     executor::{
-        Build as _,
         drive::clock::{Bound, Span},
         session::Session,
     },
@@ -31,6 +31,7 @@ use dope_quic::{
     },
     wire::packet::{cid, long},
 };
+use dope_test::harness::Executor;
 use dope_test::{
     harness::{peer::udp::Socket, scenario::TIMEOUT},
     reclaim::Reports,
@@ -47,12 +48,9 @@ fn drop_retires_router() {
 
     let auth = tls::client([0x42; 32]).expect("client authority");
     let mut events = Events::default();
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut events,
-        |(), _, core| {
+        |core| {
             let mut calls = Counter::<0>::default();
             let handle = {
                 let driver = core.driver();
@@ -66,7 +64,7 @@ fn drop_retires_router() {
             };
             assert_eq!(calls.closed, [handle]);
         },
-        |result| result.expect("driver"),
+        |native| native.expect("driver"),
     );
     events.assert_empty();
 }
@@ -98,12 +96,9 @@ fn alias_and_handle_owners() {
     let mut reports = Reports::new(settings, [route]);
     let mut pending = plans.len();
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let mut prior: Option<id::Handle<id::Driver<'_>, 0>> = None;
             for (plan, shutdown) in plans.into_iter().zip([None, Some(stop)]) {
                 let socket = Socket::bind(BIND).expect("peer socket");
@@ -161,36 +156,33 @@ fn alias_and_handle_owners() {
                         if prior.is_some() {
                             udp::send(&socket, remote, &initial).expect("send datagram");
                         }
-                        loop {
-                            let mut turn = app.turn(bound).expect("own close");
-                            if let Some((mut endpoint, step)) = turn.step() {
-                                let (_, _, view) = endpoint.inspect(handle).expect("live alias");
-                                let output = view.output();
-                                if prior.is_none()
-                                    || output.activity.amplification_received
-                                        >= received + initial.len() as u64
+                        wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                            let (_, _, view) = endpoint.inspect(handle).expect("live alias");
+                            let output = view.output();
+                            if prior.is_none()
+                                || output.activity.amplification_received
+                                    >= received + initial.len() as u64
+                            {
+                                if output.recovery.rtt.smoothed_rtt.is_some() {
+                                    assert_eq!(endpoint.sole(), Some(handle));
+                                    assert_eq!(endpoint.handler().created, row + 1);
+                                    endpoint
+                                        .connections(step.now())
+                                        .try_close(handle)
+                                        .expect("own handle");
+                                    return true;
+                                }
+                                if let Some(wire) = udp::recv(&socket, remote, &mut buffer)
+                                    .expect("receive datagram")
                                 {
-                                    if output.recovery.rtt.smoothed_rtt.is_some() {
-                                        assert_eq!(endpoint.sole(), Some(handle));
-                                        assert_eq!(endpoint.handler().created, row + 1);
-                                        endpoint
-                                            .connections(step.now())
-                                            .try_close(handle)
-                                            .expect("own handle");
-                                        turn.finish().expect("closed");
-                                        break;
-                                    }
-                                    if let Some(wire) = udp::recv(&socket, remote, &mut buffer)
-                                        .expect("receive datagram")
-                                    {
-                                        let _ = peer
-                                            .receive(wire, &socket, remote, None)
-                                            .expect("TLS flight");
-                                    }
+                                    let _ = peer
+                                        .receive(wire, &socket, remote, None)
+                                        .expect("TLS flight");
                                 }
                             }
-                            turn.wait(bound, Duration::from_millis(10)).expect("wait");
-                        }
+                            false
+                        })
+                        .expect("own close");
                         loop {
                             let mut turn = app.turn(bound).expect("retire");
                             if let Some((mut endpoint, step)) = turn.step()
@@ -280,12 +272,9 @@ fn shares_server_cid() {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let mut events = Counter::default();
             let endpoint = plan.bind(&mut events, core.driver()).expect("install");
             let remote = endpoint.local_addr();

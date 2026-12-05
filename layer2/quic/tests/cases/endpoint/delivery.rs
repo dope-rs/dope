@@ -19,7 +19,7 @@ use dope::{
             route::Id,
             settings::{self, claim::Needs},
         },
-        executor::{Build as _, session::Session},
+        executor::session::Session,
     },
     runtime::shutdown,
 };
@@ -33,6 +33,7 @@ use dope_quic::{
     },
     wire::stream,
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{observe::VecCellExt as _, peer::udp::Socket, scenario::TIMEOUT};
 use std::rc::Rc;
 
@@ -64,12 +65,9 @@ fn deferred_reset() {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -81,17 +79,20 @@ fn deferred_reset() {
             let endpoint = plan.bind(defer, core.driver()).expect("install");
             let remote = endpoint.local_addr();
             Session::run_for(core, endpoint, TIMEOUT, |app| {
-                let _ = cid::handshake(app, &mut peer, &socket, remote, &initial, deadline).expect("peer exchange");
+                let _ = cid::handshake(app, &mut peer, &socket, remote, &initial, deadline)
+                    .expect("peer exchange");
                 while state.established.is_empty() {
                     cid::advance(app, deadline).expect("peer exchange");
                 }
                 let [handle] = <[_; 1]>::try_from(state.established.take())
                     .expect("one established connection");
                 let batch = [0x0b, 4, 1, b'a', 0x0b, 8, 1, b'b'];
-                udp::send(&socket, remote, &peer.packet(&batch).expect("two requests")).expect("send datagram");
+                udp::send(&socket, remote, &peer.packet(&batch).expect("two requests"))
+                    .expect("send datagram");
                 let mut buffer = [0; 2048];
                 loop {
-                    if let Some(wire) = udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
+                    if let Some(wire) =
+                        udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
                         && let Some(short) = peer
                             .receive(wire, &socket, remote, None)
                             .expect("server flight")
@@ -150,7 +151,8 @@ fn deferred_reset() {
                     &socket,
                     remote,
                     &peer.packet(b"\x0a\x00\x06leased").expect("STREAM"),
-                ).expect("send datagram");
+                )
+                .expect("send datagram");
                 let key = loop {
                     let history = state.attempts.take();
                     let key = history.iter().find_map(|&(owner, event, key)| {
@@ -171,7 +173,8 @@ fn deferred_reset() {
                     &peer
                         .packet(&[0x04, 0, 0x40, 0x5a, 6])
                         .expect("RESET_STREAM"),
-                ).expect("send datagram");
+                )
+                .expect("send datagram");
                 loop {
                     let history = state.attempts.take();
                     let mut resets = history.iter().filter(|&&(owner, event, _)| {

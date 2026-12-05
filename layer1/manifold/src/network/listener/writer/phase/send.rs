@@ -1,7 +1,7 @@
-use crate::network::listener::handler::events;
 use crate::network::conn::egress::metadata::pool::store::index::Index;
 use crate::network::conn::slot::types::Readiness;
 use crate::network::listener::conn::deadline::Kind;
+use crate::network::listener::handler::events;
 use crate::network::wire::receive::Policy;
 use crate::network::wire::receive::reserve::Kind as _;
 use dope_core::dope_sys::io::reactor::event::{Report, kind};
@@ -28,11 +28,7 @@ use crate::{
         },
         listener::{
             self, conn, handler,
-            writer::{
-                self,
-                memory::{self, release::Gate},
-                phase,
-            },
+            writer::{self, memory, phase},
         },
         wire::{self, send::Availability},
     },
@@ -281,7 +277,7 @@ pub(super) fn acknowledge<'w, 'd: 'w, ID, A>(
     key: pool::Key<'d, ID>,
     queue: listener::Queue<'_, 'd, A::Egress, A::EgressTag, A::EgressMode>,
     (head, mut bytes): (Index<'d>, Len),
-    headers: &Gate<'d, memory::Header, ID>,
+    headers: &listener::raw::Gate<'d, memory::Header, ID>,
     driver: &mut driver::Local<'d>,
 ) where
     ID: Identity + 'd,

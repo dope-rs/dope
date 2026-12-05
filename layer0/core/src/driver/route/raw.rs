@@ -99,8 +99,7 @@ unsafe impl<'a, T, Tag: route::Tag> depot::raw::Project<indices::SlotIndex, entr
 
     unsafe fn project(self, index: indices::SlotIndex) -> Self::Output {
         // SAFETY: the consumed proof retains this identical backing allocation.
-        let live = unsafe { depot::raw::Proof::new((self.inner, index.raw())) };
-        Slot(live.into())
+        Slot(unsafe { depot::raw::Proof::new((self.inner, index.raw())) })
     }
 }
 

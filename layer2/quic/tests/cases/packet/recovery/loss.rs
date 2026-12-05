@@ -1,4 +1,6 @@
+use crate::assert_live;
 use crate::common::runtime::relay;
+use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::suite::peers::packet::{
     bytes,
     frames::{Frames, Item},
@@ -30,23 +32,17 @@ fn retires_lossy_datagrams() {
             options,
             Duration::from_secs(10),
             |app, peer, socket, remote, handle, buffer, bound| {
-                loop {
-                    let mut turn = app.turn(bound).expect("queue turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        endpoint.connections(step.now()).run(handle, |conn| {
-                            let (_, mut conn) = conn.expect("server access");
-                            assert!(conn.view().output().activity.peer_address_validated);
-                            for index in 0..1000 {
-                                conn.packets().try_datagram(format!("dg-{index:06}").into_bytes())
-                                    .expect("datagram admission");
-                            }
-                        });
-                        let _ = turn.finish().expect("finish queue admission");
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("queue wait");
-                }
+                once(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                        assert!(conn.view().output().activity.peer_address_validated);
+                        for index in 0..1000 {
+                            conn.packets()
+                                .try_datagram(format!("dg-{index:06}").into_bytes())
+                                .expect("datagram admission");
+                        }
+                    });
+                })
+                .expect("queue");
                 let mut random = 0xDEAD_BEEF_CAFE_BABEu64;
                 let mut received = 0;
                 let mut discard = 0;

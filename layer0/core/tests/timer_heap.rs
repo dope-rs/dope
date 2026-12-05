@@ -32,8 +32,7 @@ fn keeps_lease_identity() {
             {
                 let min = heap.minimum().expect("armed minimum");
                 assert_eq!(*min.priority(), 3);
-                let fired = min.fire();
-                assert_eq!(*fired.resident(), 10);
+                assert_eq!(*min.fire(), 10);
             }
             assert!((heap.state(&first)) == (State::Fired));
             heap.clear(&first);
@@ -78,7 +77,7 @@ fn drops_values_once() {
                         .minimum()
                         .expect("the first lease must be minimum")
                         .fire();
-                    assert!(Rc::ptr_eq(fired.resident(), &item0));
+                    assert!(Rc::ptr_eq(fired, &item0));
                     assert_eq!(Rc::strong_count(&prio0), 1);
                 }
                 assert_eq!(heap.priority(&second), Some(&prio1));
@@ -139,7 +138,7 @@ fn matches_schedule_model() {
                         if let Some((index, prio)) = want {
                             let min = heap.minimum().expect("model minimum");
                             assert_eq!(*min.priority(), prio);
-                            assert_eq!(*min.fire().resident(), index as u64);
+                            assert_eq!(*min.fire(), index as u64);
                             prios[index] = None;
                             fired[index] = true;
                         }

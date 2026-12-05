@@ -1,3 +1,6 @@
+use crate::assert_live;
+use crate::common::peer::udp::recv;
+use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     recovery,
     retry::BIND,
@@ -12,7 +15,6 @@ use crate::common::{
         },
     },
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::{
@@ -36,11 +38,8 @@ use dope_quic::{
     },
     wire::{packet::cid, stream},
 };
-use dope_test::harness::{
-    observe::VecCellExt as _,
-    peer::{self, udp::Socket},
-    scenario::TIMEOUT,
-};
+use dope_test::harness::Executor;
+use dope_test::harness::{observe::VecCellExt as _, peer::udp::Socket, scenario::TIMEOUT};
 use std::{num::NonZero, rc::Rc, sync::Arc, time::Duration};
 
 const ENDPOINT: Config = Config {
@@ -90,12 +89,9 @@ fn parks_until_established() {
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let defer = Defer::default();
                 let events = Rc::clone(&defer.state);
                 let endpoint = pool::Binding::<0>::new(&pool)
@@ -117,15 +113,12 @@ fn parks_until_established() {
                     }
                     loop {
                         let turn = app.turn(bound).expect("server handshake turn");
-                        match socket.recv_from(&mut buffer) {
-                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("server handshake wire");
-                                assert_eq!(from, remote);
-                                let _ = client
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("server handshake input");
-                            }
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("server handshake wire")
+                        {
+                            let _ = client
+                                .receive(wire, &socket, remote, None)
+                                .expect("server handshake input");
                         }
                         if !client.tls.is_handshaking() {
                             let _ = turn.finish().expect("handshake settlement");
@@ -187,13 +180,19 @@ fn parks_until_established() {
                                 assert!(reads == [first, first]);
                                 events.attempts.set(attempts);
                                 let mut payload = Vec::new();
-                                endpoint.connections(step.now()).run(handle, |conn| {
-                                    let (_, mut conn) = conn.expect("established peer");
-                                    let stream =
-                                        conn.registry().resolve_recv(stream).expect("same early stream");
-                                    conn.receiver().recv(stream, &mut payload)
-                                        .expect("retained early bytes");
-                                });
+                                assert_live(
+                                    endpoint.connections(step.now()),
+                                    handle,
+                                    |mut conn| {
+                                        let stream = conn
+                                            .registry()
+                                            .resolve_recv(stream)
+                                            .expect("same early stream");
+                                        conn.receiver()
+                                            .recv(stream, &mut payload)
+                                            .expect("retained early bytes");
+                                    },
+                                );
                                 assert_eq!(payload, b"retained");
                                 assert!(!events.certificates.get());
                                 true
@@ -208,41 +207,31 @@ fn parks_until_established() {
                     } else {
                         loop {
                             let turn = app.turn(bound).expect("ticket turn");
-                            match socket.recv_from(&mut buffer) {
-                                Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                                result => {
-                                    let (len, from) = result.expect("server ticket wire");
-                                    assert_eq!(from, remote);
-                                    if let Some(wire) = client
-                                        .receive(&mut buffer[..len], &socket, remote, None)
-                                        .expect("server ticket epochs")
-                                    {
-                                        let opened =
-                                            client.open(wire).expect("Application ticket keys");
-                                        let number = opened.number();
-                                        for item in Frames::new(opened.body()) {
-                                            match item.expect("ticket frame") {
-                                                Item::Padding
-                                                | Item::Ping
-                                                | Item::Done
-                                                | Item::Ack { .. }
-                                                | Item::NewToken(_)
-                                                | Item::NewCid { .. } => {}
-                                                Item::Crypto { offset, data } => client
-                                                    .crypto_data(Epoch::Application, offset, data)
-                                                    .expect("same TLS session ticket"),
-                                                item => panic!("unexpected ticket frame {item:?}"),
-                                            }
-                                        }
-                                        let ack =
-                                            bytes::ack(number.get()).expect("ticket packet number");
-                                        let ack = client.packet(&ack).expect("ticket ACK");
-                                        assert_eq!(
-                                            socket.send_to(&ack, remote).expect("ticket ACK send"),
-                                            ack.len()
-                                        );
+                            if let Some(opened) =
+                                recv_open(&mut client, &socket, remote, &mut buffer)
+                                    .expect("Application ticket keys")
+                            {
+                                let number = opened.number();
+                                for item in Frames::new(opened.body()) {
+                                    match item.expect("ticket frame") {
+                                        Item::Padding
+                                        | Item::Ping
+                                        | Item::Done
+                                        | Item::Ack { .. }
+                                        | Item::NewToken(_)
+                                        | Item::NewCid { .. } => {}
+                                        Item::Crypto { offset, data } => client
+                                            .crypto_data(Epoch::Application, offset, data)
+                                            .expect("same TLS session ticket"),
+                                        item => panic!("unexpected ticket frame {item:?}"),
                                     }
                                 }
+                                let ack = bytes::ack(number.get()).expect("ticket packet number");
+                                let ack = client.packet(&ack).expect("ticket ACK");
+                                assert_eq!(
+                                    socket.send_to(&ack, remote).expect("ticket ACK send"),
+                                    ack.len()
+                                );
                             }
                             if matches!(&client.tls, rustls::quic::Connection::Client(client)
                             if client.tls13_tickets_received() > 0)

@@ -45,10 +45,9 @@ pub struct Trace {
     pub(crate) received: Gate,
 }
 
-pub struct App<F> {
+pub struct App<const SLOT_ZERO: bool> {
     pub(crate) trace: Rc<Trace>,
     pub(crate) gate: Gate,
-    pub(crate) observe: F,
 }
 
 #[pin_project::pin_project]
@@ -63,30 +62,13 @@ pub struct Pair<A, B> {
     pub second: B,
 }
 
-pub enum Event<'a, 'd, ID: route::Identity> {
-    Accept(&'a Connection<'d, ID>),
-    Close(&'a Connection<'d, ID>, conn::Id<'d, ID>),
-}
-
 pub enum Connection<'d, ID: route::Identity> {
     Opening,
     Accepted(conn::Id<'d, ID>),
 }
 
-impl<ID: route::Identity> Event<'_, '_, ID> {
-    pub fn check(self) {
-        match self {
-            Event::Accept(state) => assert!(matches!(state, Connection::Opening)),
-            Event::Close(state, key) => {
-                assert!(matches!(state, Connection::Accepted(id) if *id == key));
-                assert_eq!(key.index().into_usize(), 0);
-            }
-        }
-    }
-}
-
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Application<'w, 'd, ID>
-    for App<F>
+impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd, ID>
+    for App<SLOT_ZERO>
 {
     type Build = convert::Infallible;
     type Conn = Connection<'d, ID>;
@@ -121,7 +103,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Appl
             Fallible,
         >,
     ) -> Outcome {
-        (self.observe)(Event::Accept(state));
+        assert!(matches!(state, Connection::Opening));
         *state = Connection::Accepted(conn.id());
         let this = self.as_ref().get_ref();
         this.trace.accepted.set(this.trace.accepted.get() + 1);
@@ -159,12 +141,15 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Appl
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> events::Closing<'w, 'd, ID, Self>
-    for App<F>
+impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> events::Closing<'w, 'd, ID, Self>
+    for App<SLOT_ZERO>
 {
     fn closing(self: Pin<&mut Self>, state: &mut Connection<'d, ID>, end: events::End<'_, 'd, ID>) {
         if let events::End::Closing(id) = end {
-            (self.observe)(Event::Close(state, id));
+            assert!(matches!(state, Connection::Accepted(key) if *key == id));
+            if SLOT_ZERO {
+                assert_eq!(id.index().into_usize(), 0);
+            }
             self.as_ref().get_ref().trace.closed.hit();
         }
     }

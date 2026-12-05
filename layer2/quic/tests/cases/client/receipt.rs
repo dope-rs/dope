@@ -1,3 +1,4 @@
+use crate::common::suite::drive::{Step, once, wait_for};
 use crate::common::{
     peer,
     receive::client::{DatagramApp, Pull, Server},
@@ -118,7 +119,7 @@ fn retains_stage_receipt() {
                                         assert_eq!(second.payload(), &[2; 32]);
                                         assert_eq!(arena.available(), 0);
                                         assert_eq!(ends.client.take(), Receipt::Idle);
-                                        let _ = turn.finish()?;
+                                        turn.finish()?;
                                         break second;
                                     }
                                     Err(SendFailure::Full(returned)) => packet = returned,
@@ -128,34 +129,21 @@ fn retains_stage_receipt() {
                         }
                         turn.wait((), Duration::from_millis(1))?;
                     };
-                    loop {
-                        let mut turn = app.turn(())?;
-                        if let Some((ends, step)) = turn.step() {
-                            assert!(!timeout.is_due(step.now()), "native return timed out");
-                            assert_eq!(ends.client.failure(), None);
-                            if arena.available() == 1 {
-                                let _ = turn.finish()?;
-                                break;
-                            }
-                        }
-                        turn.wait((), Duration::from_millis(1))?;
-                    }
+                    wait_for(app, (), Duration::from_millis(1), |Step(ends, step)| {
+                        assert!(!timeout.is_due(step.now()), "native return timed out");
+                        assert_eq!(ends.client.failure(), None);
+                        arena.available() == 1
+                    })?;
                     for expected in [Receipt::Ready, Receipt::Idle] {
-                        loop {
-                            let mut turn = app.turn(())?;
-                            if let Some((mut ends, step)) = turn.step() {
-                                assert!(!timeout.is_due(step.now()), "receipt turn timed out");
-                                assert_eq!(ends.client.take(), expected);
-                                if expected == Receipt::Ready {
-                                    assert_eq!(ends.client.take(), Receipt::Idle);
-                                } else {
-                                    ends.client.seal();
-                                }
-                                let _ = turn.finish()?;
-                                break;
+                        once(app, (), Duration::from_millis(1), |Step(mut ends, step)| {
+                            assert!(!timeout.is_due(step.now()), "receipt turn timed out");
+                            assert_eq!(ends.client.take(), expected);
+                            if expected == Receipt::Ready {
+                                assert_eq!(ends.client.take(), Receipt::Idle);
+                            } else {
+                                ends.client.seal();
                             }
-                            turn.wait((), Duration::from_millis(1))?;
-                        }
+                        })?;
                     }
                     assert_eq!(retained.payload(), &[2; 32]);
                     assert_eq!(arena.available(), 1);

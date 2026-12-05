@@ -1,5 +1,5 @@
 use dope_core::driver::settings;
-use dope_core::executor::Build as _;
+use dope_test::harness::Executor;
 use std::pin;
 
 use dope_core::driver::schedule::{
@@ -21,12 +21,13 @@ pub mod common;
 #[test]
 fn drain_carries_admission() {
     let mut reported = Reported(false);
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    )
+    .run(
         &mut reported,
-        |_, _, core| {
+        |core| {
             let driver = core.driver().driver_ref();
             let slot = driver
                 .ready()

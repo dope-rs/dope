@@ -178,8 +178,8 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         slab::Store::discard(unsafe {
             depot::raw::Proof::<_, Unborrowed<P>>::new((&arena.slots, index.into()))
         });
-        if reserved && order.contains(lane) {
-            let _ = order.insert::<1>(lane.into());
+        if reserved && order.contains::<0>(lane) {
+            let _ = order.insert::<1>(lane);
         }
         lane
     }

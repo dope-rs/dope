@@ -1,9 +1,10 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::session::Session;
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time, time::Duration};
 
 use dope_manifold::timing::interval::Interval;
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::signals::{Gate, Progress as _},
@@ -19,12 +20,9 @@ use crate::common::{
 fn reuses_route_after_ticks() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        Runtime::throughput().config(),
-        (),
-        (),
+    Executor((), Runtime::throughput().config()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let armed = Interval::every_second(&mut session.driver()).expect("interval ready slot");
             let result = Session::run_for(
                 session,
@@ -78,12 +76,9 @@ fn reuses_route_after_ticks() {
 fn observes_manual_time() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        Runtime::throughput().config(),
-        (),
-        (),
+    Executor((), Runtime::throughput().config()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let start = session
                 .driver()
                 .driver_ref()

@@ -1,6 +1,5 @@
 use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope::core::driver::settings::Config;
-use dope::core::executor::Build as _;
 use dope::manifold::timing::Throughput;
 use o3::base::num::Epoch;
 use std::pin::pin;
@@ -14,6 +13,7 @@ use dope::core::executor::task::{
     context::Context,
     wait::{Capacity, Notifier, Queue, Registration, Waiter},
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 
 pub mod common;
@@ -24,12 +24,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn wakes_after_cancellation() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             let (_, context, control) = scope.split();
             let turn = control.begin();
             let driver = context.context();

@@ -1,6 +1,7 @@
-use core::{mem, mem::ManuallyDrop, pin, task::Poll};
+use core::{mem, mem::ManuallyDrop, pin, pin::Pin, ptr, task::Poll};
+use o3::depot::array;
 
-use crate::{executor::task::Fiber, executor::task::context, executor::task::storage::slots};
+use crate::executor::task::{Fiber, batch, context, group};
 
 /// Exact phase of the value retained by one task slot.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -145,14 +146,6 @@ impl<F, O> Entry<F, O> {
         }
     }
 
-    pub(crate) fn live(self: pin::Pin<&mut Self>) -> Option<Live<'_, F, O>> {
-        if self.state != State::Live {
-            return None;
-        }
-        // SAFETY: this state selects the original initialized pinned fiber.
-        Some(unsafe { Live::exact(self) })
-    }
-
     /// # Safety
     /// The exclusive owner must retain this slot's live, pinned fiber.
     unsafe fn vacate(&mut self) {
@@ -175,33 +168,52 @@ impl<F, O> Drop for Entry<F, O> {
     }
 }
 
-/// Exclusive access to one entry with no initialized fiber or output.
-#[repr(transparent)]
-pub(in crate::executor::task) struct Vacant<'a, F, O> {
-    slot: &'a mut Entry<F, O>,
+pub(in crate::executor::task) fn insert<F, O>(slot: batch::Vacant<'_, F, O>, fiber: F) {
+    // SAFETY: the batch lends its next unpinned vacant entry, with no payload to drop.
+    unsafe { ptr::write(slot.into_slot(), Entry::new(fiber)) };
 }
 
-impl<'a, F, O> Vacant<'a, F, O> {
-    /// # Safety
-    /// This exact table entry must have no initialized fiber or output;
-    /// its bounded index alone does not prove that phase.
-    pub(in crate::executor::task) unsafe fn new<'d, const N: usize>(
-        table: &'a mut slots::Table<'d, F, O, N>,
-        index: slots::Index<N>,
-    ) -> Self {
-        // SAFETY: Index<N> is in bounds; the enclosing owner proves vacancy.
-        // This capability retains the exact exclusive entry until consumption.
-        let slot = unsafe { table.slots.get_unchecked_mut(index.get()) };
-        Self { slot }
-    }
+pub(in crate::executor::task) fn live<F, O>(slot: batch::Running<'_, F, O>) -> Live<'_, F, O> {
+    // SAFETY: the first poll owns an admitted fiber; a resumed or cancelled registration
+    // belongs to its exact still-live entry, before the fiber is dropped in place.
+    unsafe { Live::exact(slot.into_slot()) }
+}
 
-    pub(in crate::executor::task) fn insert(self, fiber: F) {
-        self.slot.value.fiber = ManuallyDrop::new(fiber);
-        self.slot.state = State::Live;
+pub(in crate::executor::task) fn prefix<T, const N: usize>(
+    items: Pin<&mut [T; N]>,
+    len: array::Len<N>,
+) -> impl Iterator<Item = Pin<&mut T>> {
+    // SAFETY: the borrowed prefix stays in place for every disjoint element loan.
+    unsafe { len.prefix_mut(items.get_unchecked_mut()) }
+        .iter_mut()
+        .map(|item| unsafe { Pin::new_unchecked(item) })
+}
+
+pub(in crate::executor::task) fn outputs<F, O, const N: usize>(
+    complete: batch::Completed<'_, F, O, N>,
+) -> array::IntoIter<O, N> {
+    let (mut entries, len) = complete.into_parts();
+    array::Vec::from_fn(len, |position| {
+        // SAFETY: completion owns this pinned table's staged prefix. Each position is visited once.
+        let entry = unsafe {
+            entries
+                .as_mut()
+                .map_unchecked_mut(|items| position.get_mut(items))
+        };
+        unsafe { Done::exact(entry) }.take()
+    })
+    .into_iter()
+}
+
+pub(in crate::executor::task) fn member<F>(slot: group::Live<'_, F>) -> Pin<&mut F> {
+    // SAFETY: group membership or a matched registered wake proves the pinned fiber is live.
+    unsafe {
+        slot.into_slot()
+            .map_unchecked_mut(|value| value.assume_init_mut())
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Vacant<'static, (), ()>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Option<Vacant<'static, (), ()>>>() == mem::size_of::<usize>());
-};
+pub(in crate::executor::task) fn discard<F>(slot: group::Live<'_, F>) {
+    // SAFETY: the exclusively owned fiber has been removed from scheduling and drops in place.
+    unsafe { slot.into_slot().get_unchecked_mut().assume_init_drop() };
+}

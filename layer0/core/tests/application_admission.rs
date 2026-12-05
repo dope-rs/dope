@@ -1,5 +1,5 @@
 use dope_core::driver::settings;
-use dope_core::executor::Build as _;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 pub mod common;
 
@@ -12,12 +12,13 @@ use crate::common::rt::profile;
 #[test]
 fn is_atomic() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             {
                 let (_, _, schedule) = core.split();
                 {

@@ -15,7 +15,7 @@ use std::{
 use dope_core::{
     Backend,
     driver::{self, life::Lifecycle, retained::flight, route, schedule, settings},
-    executor::{self, boot},
+    executor,
     io::{
         event::Selected,
         fd::handles::Descriptor,
@@ -157,16 +157,6 @@ impl Message {
             )
                 .retain()
         }
-    }
-}
-
-pub struct Flushed;
-
-impl<'d> boot::Root<'d> for Flushed {
-    type Output = ();
-
-    fn poll(self, _: boot::Context<'_, 'd>) -> boot::Poll<Self, ()> {
-        boot::Poll::Ready(())
     }
 }
 

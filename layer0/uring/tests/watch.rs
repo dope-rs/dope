@@ -8,10 +8,11 @@ use dope::{
             settings::{self, claim::Needs},
             storage::Resident,
         },
-        executor::{Build as _, session::Session, task::Task},
+        executor::{session::Session, task::Task},
     },
     manifold::file::read::{self, Operation},
 };
+use dope_test::harness::Executor;
 use dope_test::{fibers, reclaim::Events};
 use o3::{
     buffer::{resident, storage::Owned},
@@ -71,37 +72,33 @@ fn watch_registration() -> io::Result<()> {
     })
     .expect("file fixture");
     fs::write(dir.path().join("data"), b"abc")?;
-    let native = <Backend as Directory>::Watch::try_new(dir.as_ref())
-        .expect("watch admission");
+    let native = <Backend as Directory>::Watch::try_new(dir.as_ref()).expect("watch admission");
     fs::rename(dir.path().join("data"), dir.path().join("first")).expect("bootstrap event");
     let layout = read::Layout::<KeyTag<43>>::try_new(NonZero::<u32>::MIN).expect("one request");
     let mut reports = Events::default();
-    ().run(
+    Executor(
+        (),
         Needs::from_tree(&layout)
             .and_then(|needs| needs.apply_to(CONFIG))
             .expect("watch layout"),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let port = layout
                 .try_port::<read::Release<Owned<resident::Budget<'_>>>>()
                 .expect("request slots");
-            let reader =
-                read::Reader::<KeyTag<43>>::try_new(&port, core.driver()).expect("reader");
+            let reader = read::Reader::<KeyTag<43>>::try_new(&port, core.driver()).expect("reader");
             let budget = core
                 .driver()
                 .storage()
                 .budget(Resident::bytes(512))
                 .expect("resident budget");
             let output = Owned::try_allocate(&budget, 8).expect("small output");
-            let request = read::Read::try_new(
-                native,
-                Lease::open(read::Release::default(), output),
-                (),
-            )
-            .map_err(Rejected::discard)
-            .expect("nonempty read");
+            let request =
+                read::Read::try_new(native, Lease::open(read::Release::default(), output), ())
+                    .map_err(Rejected::discard)
+                    .expect("nonempty read");
             Session::run_for(core, reader, LIMIT, |app| {
                 let result = app
                     .drive_on(LIMIT, Operation::new(&port, request))
@@ -114,23 +111,17 @@ fn watch_registration() -> io::Result<()> {
                 drop(output);
                 let output = Owned::try_allocate(&budget, 512).expect("record buffer");
                 let address = output.as_ref().as_ptr();
-                let mut request = read::Read::try_new(
-                    native,
-                    Lease::open(read::Release::default(), output),
-                    (),
-                )
-                .map_err(Rejected::discard)
-                .expect("record capacity");
+                let mut request =
+                    read::Read::try_new(native, Lease::open(read::Release::default(), output), ())
+                        .map_err(Rejected::discard)
+                        .expect("record capacity");
                 for name in [c"first", c"second"] {
                     let mut op = Task::new(Operation::new(&port, request));
                     if name == c"second" {
                         assert!(
-                            app.drive_on(
-                                LIMIT,
-                                fibers::TEST.poll_once(Pin::new(&mut op)),
-                            )
-                            .expect("empty read admitted")
-                            .is_none()
+                            app.drive_on(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
+                                .expect("empty read admitted")
+                                .is_none()
                         );
                         assert!(matches!(
                             app.run(Duration::from_millis(1)),
@@ -173,19 +164,16 @@ fn watch_registration() -> io::Result<()> {
                 );
                 let (native, output, ()) = batch.into_read().into_parts();
                 drop(native);
-                let native = <Backend as Directory>::Watch::try_new(dir.as_ref())
-                    .expect("new registration");
+                let native =
+                    <Backend as Directory>::Watch::try_new(dir.as_ref()).expect("new registration");
                 let request = read::Read::try_new(native, output, ())
                     .map_err(Rejected::discard)
                     .expect("reuse buffer");
                 let mut op = Task::new(Operation::new(&port, request));
                 assert!(
-                    app.drive_on(
-                        LIMIT,
-                        fibers::TEST.poll_once(Pin::new(&mut op)),
-                    )
-                    .expect("empty read admitted")
-                    .is_none()
+                    app.drive_on(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
+                        .expect("empty read admitted")
+                        .is_none()
                 );
                 assert!(matches!(
                     app.run(Duration::from_millis(1)),

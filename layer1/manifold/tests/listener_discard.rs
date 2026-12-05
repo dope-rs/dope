@@ -1,6 +1,3 @@
-use dope_core::driver::{life::creation::Cause, settings::errors::Claim};
-use dope_test::reclaim::Reports;
-use std::convert::Infallible;
 pub mod common;
 
 use std::{
@@ -15,7 +12,7 @@ use common::{
     manifold::listener::pipeline::discard::{
         ACK, Discard, Event, Finish, PAYLOAD, PREFIX, Payload, REQUEST,
     },
-    scenario::case::{Failure, Listener},
+    scenario::case::Listener,
 };
 use dope_core::driver::route::KeyTag;
 use dope_core::executor;
@@ -29,7 +26,7 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
-use dope_test::fibers::{self, Run};
+use dope_test::fibers;
 use dope_test::harness::{
     GUARD,
     peer::{self, Peer},
@@ -51,54 +48,11 @@ fn payload_modes() {
             }
         ),
     };
-    for result in [
-        run::<receive::Borrowed, _>(observe, |native| {
-            native
-                .expect("native lifecycle")
-                .expect("application lifecycle")
-        }),
-        run::<receive::Owned, _>(observe, |native| {
-            native
-                .expect("native lifecycle")
-                .expect("application lifecycle")
-        }),
-    ] {
-        let (reports, outcome) = result.expect("listener layout");
-        let (wait, reply, closed) = outcome
-            .expect("application executed")
-            .expect("spawn payload peer");
-        wait.expect("drive progress");
-        assert_eq!(
-            reply.expect("finish client peer").expect("client peer"),
-            PAYLOAD
-        );
-        assert_eq!(closed, 1);
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+    run::<receive::Borrowed, _>(observe);
+    run::<receive::Owned, _>(observe);
 }
 
-fn run<I, F: for<'a> Fn(Event<'a>)>(
-    observe: F,
-    finish: impl for<'e> FnOnce(Result<Result<(), Failure<()>>, Cause<'e, &'e Infallible>>),
-) -> Result<
-    (
-        Reports<1>,
-        Option<
-            Result<
-                (
-                    Result<(), Run>,
-                    Result<Result<Vec<u8>, peer::Exchange>, peer::Finish>,
-                    u32,
-                ),
-                peer::Spawn,
-            >,
-        >,
-    ),
-    Claim,
->
+fn run<I, F: for<'a> Fn(Event<'a>)>(observe: F)
 where
     I: receive::Mode<Identity>,
     for<'d> Payload<I, F>: Application<'d, 'd, KeyTag<0>, Wire = Identity, Input = I>,
@@ -108,7 +62,7 @@ where
     let gate = Gate::new();
     let retired = Gate::new();
     let setup = Listener::<I>::new::<64>(Default::default());
-    let (logic, wiring) = (
+    let run = setup.run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
         Payload {
             gate: gate.clone(),
             retired: retired.clone(),
@@ -116,24 +70,30 @@ where
             observe,
         },
         Identity,
-    );
-    let mut outcome = None;
-    let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-        logic,
-        wiring,
         |case| {
             let mut request = PREFIX.to_vec();
             request.extend_from_slice(PAYLOAD);
-            outcome = Some(
-                Peer::at(case.inspect().local_addr()).exchange(request, |peer| {
-                    let wait = fibers::TEST.try_wait(case, &retired, 1);
-                    (wait, peer.finish(), gate.hits())
-                }),
-            );
+            Peer::at(case.inspect().local_addr()).exchange(request, |peer| {
+                let wait = fibers::TEST.try_wait(case, &retired, 1);
+                (wait, peer.finish(), gate.hits())
+            })
         },
-        finish,
-    )?;
-    Ok((reports, outcome))
+    );
+    let (wait, reply, closed) = run
+        .result()
+        .expect("listener lifecycle")
+        .as_ref()
+        .expect("spawn payload peer");
+    wait.as_ref().expect("drive progress");
+    assert_eq!(
+        reply
+            .as_ref()
+            .expect("finish client peer")
+            .as_ref()
+            .expect("client peer"),
+        PAYLOAD
+    );
+    assert_eq!(*closed, 1);
 }
 
 #[test]
@@ -158,7 +118,7 @@ fn partial_prefix_finishes() {
         } else {
             Timing::Disabled
         };
-        let (logic, wiring) = (
+        setup.run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
             Discard {
                 gate: closed.clone(),
                 retired: retired.clone(),
@@ -179,66 +139,54 @@ fn partial_prefix_finishes() {
                 },
             },
             Identity,
-        );
-        {
-            let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-                logic,
-                wiring,
-                |case| {
-                    Peer::at(case.inspect().local_addr())
-                        .with(
-                            move |socket| -> Result<(Option<Instant>, Vec<u8>), peer::Error> {
-                                socket.write_all(REQUEST)?;
-                                let mut ack = [0; ACK.len()];
-                                socket.read_exact(&mut ack)?;
-                                assert_eq!(ack, ACK);
-                                if !timeout {
-                                    socket.write_all(&PREFIX[..PREFIX.len() - 1])?;
-                                    socket.read_wait(Some(Duration::from_millis(20)))?;
-                                    let error = socket.read(&mut [0]).err().expect(
-                                        "incomplete prefix must keep the connection open",
-                                    );
-                                    assert!(matches!(error, peer::Error::TimedOut)
-                                        || matches!(error, peer::Error::Syscall(error) if error.is_block()));
-                                    socket.read_wait(Some(GUARD))?;
-                                }
-                                let released = (!timeout).then(Instant::now);
-                                if complete {
-                                    socket.write_all(&PREFIX[PREFIX.len() - 1..])?;
-                                } else if eof {
-                                    socket.shutdown(Shutdown::Write)?;
-                                }
-                                let mut trailing = Vec::new();
-                                socket.read_to_end(&mut trailing)?;
-                                Ok((released, trailing))
-                            },
-                            |peer| {
-                                fibers::TEST.try_wait(case, &retired, 1).expect("retirement");
-                                let (released, trailing) = peer
-                                    .finish()
-                                    .expect("finish prefix peer")
-                                    .expect("prefix peer");
-                                assert!(trailing.is_empty());
-                                if let Some(released) = released {
-                                    assert!(
-                                        close_at.get().expect("close timestamp") >= released,
-                                        "incomplete prefix closed early"
-                                    );
-                                }
-                                assert_eq!(closed.hits(), 1);
-                                assert_eq!(expired.hits(), u32::from(timeout));
-                                assert_eq!(dropped.get(), u32::from(complete));
-                            },
-                        )
-                        .expect("spawn prefix peer");
-                },
-                |native| native.expect("native lifecycle").expect("application lifecycle"),
-            )
-                .expect("listener layout");
-            assert!(
-                reports.events().expect("reclaimed events").is_empty(),
-                "{reports:?}"
-            );
-        }
+            |case| {
+                Peer::at(case.inspect().local_addr())
+                    .with(
+                        move |socket| -> Result<(Option<Instant>, Vec<u8>), peer::Error> {
+                            socket.write_all(REQUEST)?;
+                            let mut ack = [0; ACK.len()];
+                            socket.read_exact(&mut ack)?;
+                            assert_eq!(ack, ACK);
+                            if !timeout {
+                                socket.write_all(&PREFIX[..PREFIX.len() - 1])?;
+                                socket.read_wait(Some(Duration::from_millis(20)))?;
+                                let error = socket.read(&mut [0]).err().expect(
+                                    "incomplete prefix must keep the connection open",
+                                );
+                                assert!(matches!(error, peer::Error::TimedOut)
+                                    || matches!(error, peer::Error::Syscall(error) if error.is_block()));
+                                socket.read_wait(Some(GUARD))?;
+                            }
+                            let released = (!timeout).then(Instant::now);
+                            if complete {
+                                socket.write_all(&PREFIX[PREFIX.len() - 1..])?;
+                            } else if eof {
+                                socket.shutdown(Shutdown::Write)?;
+                            }
+                            let mut trailing = Vec::new();
+                            socket.read_to_end(&mut trailing)?;
+                            Ok((released, trailing))
+                        },
+                        |peer| {
+                            fibers::TEST.try_wait(case, &retired, 1).expect("retirement");
+                            let (released, trailing) = peer
+                                .finish()
+                                .expect("finish prefix peer")
+                                .expect("prefix peer");
+                            assert!(trailing.is_empty());
+                            if let Some(released) = released {
+                                assert!(
+                                    close_at.get().expect("close timestamp") >= released,
+                                    "incomplete prefix closed early"
+                                );
+                            }
+                            assert_eq!(closed.hits(), 1);
+                            assert_eq!(expired.hits(), u32::from(timeout));
+                            assert_eq!(dropped.get(), u32::from(complete));
+                        },
+                    )
+                    .expect("spawn prefix peer");
+            },
+        ).result().expect("listener lifecycle");
     }
 }

@@ -14,12 +14,13 @@ use dope_core::{
         route::{KeyTag, Tag, indices::SlotIndex},
         settings::FileSlots,
     },
-    executor::{Build as _, session::Session},
+    executor::session::Session,
     io::{
         event::net::accept::Failure,
         socket::{Backlog, Unix, install::Install, peer::Query, pending},
     },
 };
+use dope_test::harness::Executor;
 use dope_test::{harness::support::file::Directory, reclaim::Reports};
 use o3::mem::slot;
 
@@ -47,12 +48,9 @@ fn uid_and_retirement() {
     let config =
         Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<1, 1>());
     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let listener =
                 Install::bind_unix(driver, &address, Backlog::fixed::<2>()).expect("Unix listener");

@@ -2,18 +2,16 @@ use dope_core::dope_sys::engine::Pending as _;
 use dope_core::driver::settings::Config;
 
 use crate::common::{contract::Scope, rt::profile};
-use dope_core::{
-    driver::{
-        Local,
-        route::{Identity, KeyTag, lease},
-    },
-    executor::Build as _,
+use dope_core::driver::{
+    Local,
+    route::{Identity, KeyTag, lease},
 };
 pub mod common;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 
 #[test]
@@ -22,12 +20,9 @@ fn reuses_quiescent_config() {
     let receive = config.receive();
     let mut events = Events(Vec::new());
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut events,
-        |_, _, core| {
+        |core| {
             core.quiesce();
             let ((), alloc) = Tracker::usage(|| {
                 core.quiesce();
@@ -49,12 +44,9 @@ fn reuses_quiescent_config() {
 fn retains_live_route() {
     let mut events = Events(Vec::new());
 
-    ().run(
-        Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
         &mut events,
-        |_, _, core| {
+        |core| {
             {
                 let owner = {
                     let driver = core.driver();
@@ -86,12 +78,9 @@ fn retains_live_route() {
 fn retains_deferred_route() {
     let mut events = Events(Vec::new());
 
-    ().run(
-        Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
         &mut events,
-        |_, _, core| {
+        |core| {
             for owned in [false, true] {
                 let retired = {
                     let claim = lease::Owner::<KeyTag<17>>::try_reserve(core.driver())
@@ -148,12 +137,9 @@ fn retires_route_words() {
         ));
     }
 
-    ().run(
-        Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
         &mut events,
-        |_, _, core| {
+        |core| {
             for _ in 0..2 {
                 {
                     let driver = core.driver();
@@ -190,12 +176,9 @@ fn retires_route_words() {
 fn retains_dropping_value() {
     let mut events = Events(Vec::new());
 
-    ().run(
-        Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
         &mut events,
-        |_, _, core| {
+        |core| {
             let retired = {
                 let claim = lease::Owner::<KeyTag<17>>::try_reserve(core.driver())
                     .expect("the protected value can reserve its route")

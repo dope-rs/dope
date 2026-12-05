@@ -8,6 +8,7 @@ use dope_core::driver::{
     route::{Identity, table::conn},
 };
 use o3::depot::queue::tagged::entry;
+use o3::mem::slot;
 use receive::{discard, mode};
 
 use crate::network::wire::{self, receive, terminal};
@@ -154,7 +155,7 @@ pub trait Park<'d, ID: Identity, M: storage::raw::Mode>: Sized {
         storage: &mut M::Bound<'s, 'd, C>,
         rearm: &mut recv::Rearm<'_, 'd, ID>,
         engine: &mut Duplex<'d, D>,
-        event: event::Data<'d, C>,
+        input: (slot::Occupied<'_, crate::Received<'d>>, C),
     ) -> event::ParkRecv
     where
         'd: 's;
@@ -166,7 +167,7 @@ impl<'d, ID: Identity, M: storage::raw::Mode> Park<'d, ID, M> for Infallible {
         _: &mut M::Bound<'s, 'd, C>,
         _: &mut recv::Rearm<'_, 'd, ID>,
         _: &mut Duplex<'d, D>,
-        _: event::Data<'d, C>,
+        _: (slot::Occupied<'_, crate::Received<'d>>, C),
     ) -> event::ParkRecv
     where
         'd: 's,
@@ -183,7 +184,7 @@ impl<'d, ID: Identity, B: Wait<'d, ID>> Park<'d, ID, mode::Enabled> for Waiting<
         storage: &mut storage::Loan<'s, 'd, C>,
         rearm: &mut recv::Rearm<'_, 'd, ID>,
         engine: &mut Duplex<'d, D>,
-        event: event::Data<'d, C>,
+        input: (slot::Occupied<'_, crate::Received<'d>>, C),
     ) -> event::ParkRecv
     where
         'd: 's,
@@ -202,9 +203,10 @@ impl<'d, ID: Identity, B: Wait<'d, ID>> Park<'d, ID, mode::Enabled> for Waiting<
             Err(cause) => return event::ParkRecv::Failed(event::ParkError::Register(cause)),
         };
         let Some(vacant) = storage.events.vacant() else {
-            drop(event);
+            drop(input);
             return event::ParkRecv::Failed(event::ParkError::Full);
         };
+        let event = event::Data::new(input.0.into_inner(), input.1);
         vacant.append(event::Completion::Data(event));
         entry.commit();
         if cancel {

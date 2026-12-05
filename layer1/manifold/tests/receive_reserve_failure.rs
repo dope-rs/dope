@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::session::Session;
 pub mod common;
 
 use std::time::Duration;
@@ -19,6 +19,7 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_runtime::random::HashState;
+use dope_test::harness::Executor;
 use dope_test::{fibers, harness::peer::Peer, reclaim::Reports};
 
 #[test]
@@ -31,12 +32,9 @@ fn batched_keeps_cause() {
             .resolve::<Throughput>()
             .expect("driver layout");
         let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        ().run(
-            runtime,
-            (),
-            (),
+        Executor((), runtime).run(
             &mut reports,
-            |(), _, scope| {
+            |scope| {
                 let state = State::new(retry);
                 let hash = HashState::new(scope.driver(), listener::Domain::DEFAULT);
                 {
@@ -82,12 +80,9 @@ fn scoped_keeps_cause() {
             .resolve::<Throughput>()
             .expect("driver layout");
         let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        ().run(
-            runtime,
-            (),
-            (),
+        Executor((), runtime).run(
             &mut reports,
-            |(), _, scope| {
+            |scope| {
                 let state = State::new(retry);
                 let hash = HashState::new(scope.driver(), listener::Domain::DEFAULT);
                 {

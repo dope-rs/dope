@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::{
     peer::{self, udp},
     protocol, recovery,
@@ -16,7 +18,6 @@ use dope::{
     core::{
         driver::route::Id,
         executor::{
-            Build as _,
             drive::clock::{Bound, Span},
             session,
         },
@@ -42,6 +43,7 @@ use dope_quic::{
         packet::{cid, kind},
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use dope_tls::config::keys;
 use rustls::{
@@ -415,16 +417,15 @@ fn early_credit_and_output() {
                 let peer = socket.local_addr().expect("server address");
                 let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
                 let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-                source.run(
-                    settings,
-                    (),
-                    (),
-                    &mut teardown,
-                    |(), _, core| {
+                Executor(source, settings).run(&mut teardown, |core| {
                     let (endpoint, bound) = {
                         let driver = core.driver();
                         let bound: Bound<Span> = Duration::from_secs(2).into();
-                        (plan.bind::<_, owner::Owned>(Auth::default(), driver).expect("client endpoint"), bound)
+                        (
+                            plan.bind::<_, owner::Owned>(Auth::default(), driver)
+                                .expect("client endpoint"),
+                            bound,
+                        )
                     };
                     let remote = endpoint.local_addr();
                     session::Session::run_for(core, endpoint, TIMEOUT, |app| {
@@ -437,9 +438,7 @@ fn early_credit_and_output() {
                                     vec![0x33; queued]
                                 }
                             });
-                            let (handle, stream) = loop {
-                                let mut turn = app.turn(bound).expect("connect turn");
-                                if let Some((mut endpoint, step)) = turn.step() {
+                            let (handle, stream) = once(app, bound, WAIT, |Step(mut endpoint, step)| {
                                     let handle = {
                                         let policy = if resumed { selected.take() } else { None };
                                         let policy = policy.map(|(config, name)| {
@@ -475,8 +474,7 @@ fn early_credit_and_output() {
                                         });
                                         assert_eq!(stream.is_ok(), matches!(policy, Some(Same | Alpn)));
                                         if policy == Some(Same) {
-                                            endpoint.connections(step.now()).run(handle, |link| {
-                                                let (_, mut conn) = link.expect("same early client");
+                                            assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                                                 let stream = conn
                                                     .registry().resolve_bidi(*stream.as_ref().expect("native cached credit"))
                                                     .expect("opened stream");
@@ -493,8 +491,7 @@ fn early_credit_and_output() {
                                         }
                                         stream.ok()
                                     } else if resumed && queued != 0 {
-                                        Some(endpoint.connections(step.now()).run(handle, |link| {
-                                            let (_, mut conn) = link.expect("cached client");
+                                        Some(assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                                             let stream = conn.sender().open_bidi().expect("cached stream credit");
                                             if reject.is_none_or(|(_, early)| early) {
                                                 assert!(matches!(
@@ -512,12 +509,8 @@ fn early_credit_and_output() {
                                     } else {
                                         None
                                     };
-                                    let _ = turn.finish().expect("finish connect turn");
-                                    break (handle, stream);
-                                }
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("connect wait");
-                            };
+                                    (handle, stream)
+}).expect("connect");
                             let mut early: Option<Key<kind::ZeroRtt, origin::Peer, op::Open>> = None;
                             let mut earlypkt = 0;
                             let mut arrived = 0;
@@ -651,8 +644,7 @@ fn early_credit_and_output() {
                                                     "independent cache rejected the ticket"
                                                 );
                                                 if let Some(payload) = payload.take() {
-                                                    endpoint.connections(step.now()).run(handle, |link| {
-                                                        let (_, mut conn) = link.expect("fresh established credit");
+                                                    assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                                                         let stream = conn
                                                             .registry().resolve_bidi(stream.expect("original opened stream"))
                                                             .expect("same stream after rejected resumption");
@@ -703,9 +695,7 @@ fn early_credit_and_output() {
                             stop.fire().expect("shutdown");
                             app.run(TIMEOUT).map(|_| ())
                     }).expect("native retirement").expect("application");
-                },
-                |result| result.expect("driver retirement"),
-            );
+                }, |native| native.expect("driver retirement"));
                 teardown.verify().expect("endpoint retirement");
                 if !resumed {
                     let ticket = cache

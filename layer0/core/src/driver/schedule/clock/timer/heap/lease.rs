@@ -2,7 +2,7 @@ use std::{marker, num};
 
 use o3::base::marker::ThreadBound;
 
-use crate::driver::schedule::clock::timer::heap::tokens::Slot;
+use crate::driver::schedule::clock::timer::heap;
 
 /// Linear ownership of one resident slot within its owning store brand.
 #[repr(transparent)]
@@ -13,18 +13,16 @@ pub struct Lease<'id, Tag = ()> {
 }
 
 impl<'id, Tag> Lease<'id, Tag> {
-    pub(in crate::driver::schedule::clock::timer::heap) fn from_slot(slot: Slot) -> Self {
-        let slot = slot.raw() + 1;
+    pub(super) fn new(slot: num::NonZero<u32>) -> Self {
         Self {
-            // SAFETY: the live slot stays below u32::MAX, so the increment cannot wrap.
-            slot: unsafe { num::NonZero::<u32>::new_unchecked(slot) },
+            slot,
             thread: ThreadBound::NEW,
             brand: marker::PhantomData,
         }
     }
 
-    pub(in crate::driver::schedule::clock::timer::heap) const fn slot(&self) -> Slot {
-        Slot::from_stored(self.slot.get() - 1)
+    pub(super) const fn slot(&self) -> heap::Slot {
+        heap::Slot::from_one(self.slot)
     }
 }
 

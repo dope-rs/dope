@@ -1,3 +1,5 @@
+use crate::common::peer::udp::recv;
+use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{BIND, ENDPOINT, Events},
@@ -7,7 +9,6 @@ use dope::{
     core::{
         driver::route::Id,
         executor::{
-            Build as _,
             drive::clock::{Bound, Span},
             session,
         },
@@ -22,11 +23,8 @@ use dope_quic::{
     },
     wire::packet::QUIC_V1,
 };
-use dope_test::harness::{
-    peer::{Error, udp::Socket},
-    scenario::TIMEOUT,
-};
-use std::time::Duration;
+use dope_test::harness::Executor;
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 
 #[test]
 fn routes_initial_dcids() {
@@ -60,12 +58,9 @@ fn routes_initial_dcids() {
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let mut events = Counter::default();
                 let endpoint = plan
                     .bind(&mut events, core.driver())
@@ -88,30 +83,23 @@ fn routes_initial_dcids() {
                                 wire.len(),
                             );
                         }
-                        loop {
-                            let mut turn = app.turn(bound).expect("Initial admission turn");
-                            if let Some((endpoint, _)) = turn.step() {
-                                match socket.recv_from(&mut buffer) {
-                                    Err(Error::Syscall(error)) if error.is_block() => {}
-                                    response => {
-                                        let (len, from) = response.expect("negotiation response");
-                                        assert_eq!(from, remote);
-                                        assert_eq!(&buffer[..len], expected);
-                                        assert_eq!(endpoint.len(), count);
-                                        assert_eq!(endpoint.handler().created, count);
-                                        assert!(
-                                            endpoint.handler().received.is_none(),
-                                            "{:?}",
-                                            endpoint.handler().received,
-                                        );
-                                        let _ = turn.finish().expect("Initial settlement");
-                                        break;
-                                    }
-                                }
+                        wait_for(app, bound, WAIT, |Step(endpoint, _)| {
+                            if let Some(wire) =
+                                recv(&socket, remote, &mut buffer).expect("negotiation response")
+                            {
+                                assert_eq!(&*wire, expected);
+                                assert_eq!(endpoint.len(), count);
+                                assert_eq!(endpoint.handler().created, count);
+                                assert!(
+                                    endpoint.handler().received.is_none(),
+                                    "{:?}",
+                                    endpoint.handler().received,
+                                );
+                                return true;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("Initial admission wait");
-                        }
+                            false
+                        })
+                        .expect("Initial admission");
                     }
                     stop.fire().expect("shutdown");
                     app.run(TIMEOUT).map(|_| ())

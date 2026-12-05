@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     crate::common::{
         manifold::datagram::{
@@ -11,7 +12,7 @@ use {
             route::{FrameworkTag, KeyTag, Tag, kind, lease},
             settings,
         },
-        executor::{Build as _, drive, session::Session},
+        executor::{drive, session::Session},
         io::socket::install,
     },
     dope_manifold::{
@@ -49,12 +50,9 @@ fn binds_concurrently() {
             let config = scenario::Runtime::quic::<4096, 2048>().config();
             let mut events1 = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-            let result = ().run(
-                config,
-                (),
-                (),
+            let result = Executor((), config).run(
                 &mut events1,
-                |(), _, first| {
+                |first| {
                     let endpoint =
                         handler::Handler::idle(received.clone(), addr, &errors, first.driver())?;
                     let result = Session::run_for(first, endpoint, Duration::from_secs(2), |_| {
@@ -62,12 +60,9 @@ fn binds_concurrently() {
                         let mut events2 =
                             Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-                        ().run(
-                            config,
-                            (),
-                            (),
+                        Executor((), config).run(
                             &mut events2,
-                            |(), _, second| {
+                            |second| {
                                 let endpoint = handler::Handler::idle(
                                     received.clone(),
                                     addr,
@@ -129,12 +124,9 @@ fn finish_reuses_slot() {
     let received = Gate::new();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             for _ in 0..8 {
                 let endpoint = {
                     let driver = session.driver();
@@ -172,12 +164,9 @@ fn reinstall_keeps_identity() {
     let received = Cell::new(Vec::new());
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let send = plan::Config::new(2, 2, 1).expect("send bounds");
             let mut queued = Vec::new();
             let mut flights = Vec::new();
@@ -255,12 +244,9 @@ fn retains_exhaustion() {
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             {
                 let driver = session.driver();
                 let owner = lease::Owner::<KeyTag<0>>::try_reserve(driver)
@@ -318,11 +304,16 @@ fn shutdown_reaps_slot() {
     let received = Gate::new();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run( config, (), (), &mut reports, |(), _, session| {
+    Executor((), config).run(&mut reports, |session| {
         let endpoint = {
             let driver = session.driver();
-            handler::Handler::idle(received.clone(), (Ipv4Addr::LOCALHOST, 0).into(), &errors, driver)
-                .expect("first endpoint bind failed")
+            handler::Handler::idle(
+                received.clone(),
+                (Ipv4Addr::LOCALHOST, 0).into(),
+                &errors,
+                driver,
+            )
+            .expect("first endpoint bind failed")
         };
         let result = Session::run_for(session, endpoint, Duration::ZERO, |_| {});
         assert_eq!(errors.take(), []);
@@ -333,12 +324,17 @@ fn shutdown_reaps_slot() {
 
         let endpoint = {
             let driver = session.driver();
-            handler::Handler::idle(received.clone(), (Ipv4Addr::LOCALHOST, 0).into(), &errors, driver)
-                .expect("forced endpoint must release its only fixed slot")
+            handler::Handler::idle(
+                received.clone(),
+                (Ipv4Addr::LOCALHOST, 0).into(),
+                &errors,
+                driver,
+            )
+            .expect("forced endpoint must release its only fixed slot")
         };
         let result = Session::run_for(session, endpoint, Duration::from_secs(2), |_| {});
-assert_eq!(errors.take(), []);
-assert!(result.is_ok(), "endpoint teardown");
+        assert_eq!(errors.take(), []);
+        assert!(result.is_ok(), "endpoint teardown");
     }, |native| native.expect("native lifecycle"));
     assert!(
         reports.events().expect("reclaim validation").is_empty(),

@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     common::{
         manifold::datagram::{
@@ -9,7 +10,7 @@ use {
     },
     dope_core::{
         driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
-        executor::{Build as _, session::Session},
+        executor::session::Session,
     },
     dope_manifold::network::datagram::{
         group::Plan,
@@ -37,12 +38,9 @@ fn charges_complete_slot() {
     let bytes = config.receive().buffer_len();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let config = Config::new(1, bytes.into_nonzero().get() as usize - 1, 1)
                 .expect("valid send bounds rejected");
             let sender =
@@ -115,12 +113,9 @@ fn completion_releases() {
     let config = scenario::Runtime::quic::<4096, 2048>().config();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let config = Config::new(2, bytes, 2).expect("send bounds must be valid");
             let endpoint = {
                 let driver = session.driver();

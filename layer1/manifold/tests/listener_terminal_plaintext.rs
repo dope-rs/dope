@@ -33,58 +33,50 @@ fn resumes_owned_plaintext() {
         Mode::CleanOnEof { control: false },
     ));
     let setup = Listener::<receive::Coupled>::new::<1>(Default::default()).direct(0);
-    let (logic, wiring) = (
-        Probe {
-            close: close.clone(),
-            retired: retired.clone(),
-            events: Rc::clone(&events),
-            ingress: Ingress::Owned(Some(
-                egress::NonEmpty::try_new(
-                    storage::Shared::try_copy(OWNED_REPLY).expect("owned reply"),
-                )
-                .expect("nonempty owned reply"),
-            )),
-            observe: |event: Observation<'_>| assert!(matches!(event, Observation::Owned(Ok(())))),
-        },
-        Rc::clone(&wire),
-    );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
-                logic,
-                wiring,
-                |case| {
-                    Peer::at(case.inspect().local_addr())
-                        .with(
-                            |stream| -> Result<_, peer::Error> {
-                                stream.write_all(b"x")?;
-                                let mut response = [0; OWNED_REPLY.len()];
-                                stream.read_exact(&mut response)?;
-                                Ok(response)
-                            },
-                            |peer| {
-                                fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
-                                fibers::TEST.try_wait(case, &retired, 1).expect("drive progress");
-                                assert_eq!(
-                                    &peer.finish().expect("peer finish").expect("peer I/O"),
-                                    OWNED_REPLY
-                                );
-                            },
-                        )
-                        .expect("peer");
+    setup
+        .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
+            Probe {
+                close: close.clone(),
+                retired: retired.clone(),
+                events: Rc::clone(&events),
+                ingress: Ingress::Owned(Some(
+                    egress::NonEmpty::try_new(
+                        storage::Shared::try_copy(OWNED_REPLY).expect("owned reply"),
+                    )
+                    .expect("nonempty owned reply"),
+                )),
+                observe: |event: Observation<'_>| {
+                    assert!(matches!(event, Observation::Owned(Ok(()))))
                 },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+            },
+            Rc::clone(&wire),
+            |case| {
+                Peer::at(case.inspect().local_addr())
+                    .with(
+                        |stream| -> Result<_, peer::Error> {
+                            stream.write_all(b"x")?;
+                            let mut response = [0; OWNED_REPLY.len()];
+                            stream.read_exact(&mut response)?;
+                            Ok(response)
+                        },
+                        |peer| {
+                            fibers::TEST
+                                .try_wait(case, &close, 1)
+                                .expect("drive progress");
+                            fibers::TEST
+                                .try_wait(case, &retired, 1)
+                                .expect("drive progress");
+                            assert_eq!(
+                                &peer.finish().expect("peer finish").expect("peer I/O"),
+                                OWNED_REPLY
+                            );
+                        },
+                    )
+                    .expect("peer");
+            },
+        )
+        .result()
+        .expect("listener lifecycle");
     wire.check();
     assert!(
         events.take().as_slice()
@@ -105,47 +97,39 @@ fn retires_plaintext() {
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::CleanOnData));
     let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
-    let (logic, wiring) = (
-        Probe {
-            close: close.clone(),
-            retired: retired.clone(),
-            events: events.clone(),
-            ingress: Ingress::Reply,
-            observe: |event: Observation<'_>| assert!(matches!(event, Observation::Write(Ok(())))),
-        },
-        Rc::clone(&wire),
-    );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
-                logic,
-                wiring,
-                |case| {
-                    Peer::at(case.inspect().local_addr())
-                        .exchange(b"terminal".to_vec(), |peer| {
-                            fibers::TEST.try_wait(case, &close, 1).expect("drive progress");
-                            fibers::TEST.try_wait(case, &retired, 1).expect("drive progress");
-                            assert!(
-                                peer.finish()
-                                    .expect("peer finish")
-                                    .expect("peer I/O")
-                                    .is_empty()
-                            );
-                        })
-                        .expect("peer");
+    setup
+        .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
+            Probe {
+                close: close.clone(),
+                retired: retired.clone(),
+                events: events.clone(),
+                ingress: Ingress::Reply,
+                observe: |event: Observation<'_>| {
+                    assert!(matches!(event, Observation::Write(Ok(()))))
                 },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+            },
+            Rc::clone(&wire),
+            |case| {
+                Peer::at(case.inspect().local_addr())
+                    .exchange(b"terminal".to_vec(), |peer| {
+                        fibers::TEST
+                            .try_wait(case, &close, 1)
+                            .expect("drive progress");
+                        fibers::TEST
+                            .try_wait(case, &retired, 1)
+                            .expect("drive progress");
+                        assert!(
+                            peer.finish()
+                                .expect("peer finish")
+                                .expect("peer I/O")
+                                .is_empty()
+                        );
+                    })
+                    .expect("peer");
+            },
+        )
+        .result()
+        .expect("listener lifecycle");
     wire.check();
     assert!(
         events.take().as_slice()

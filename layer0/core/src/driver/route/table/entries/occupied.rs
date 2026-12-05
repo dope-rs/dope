@@ -1,7 +1,4 @@
-use o3::depot::arena::slab::{
-    entries,
-    external::{Occupied, Withdrawn},
-};
+use o3::depot::arena::slab::{entries, external};
 
 use crate::driver::{
     route,
@@ -10,8 +7,8 @@ use crate::driver::{
 
 #[repr(transparent)]
 pub struct Entry<'a, T, Tag: route::Tag>(
-    pub(in crate::driver::route::table) 
-        Occupied<'a, T, route::Epoch, Tag, entries::Exclusive<true>, PARTITIONS>,
+    pub(in crate::driver::route::table)
+        external::Occupied<'a, T, route::Epoch, Tag, entries::Exclusive<true>, PARTITIONS>,
 );
 
 impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
@@ -43,7 +40,7 @@ impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
         self.0.remove()
     }
 
-    pub fn retire(self) -> Withdrawn<'a, T, route::Epoch, Tag, PARTITIONS> {
+    pub fn retire(self) -> external::raw::Withdrawn<'a, T, route::Epoch, PARTITIONS, true> {
         self.0.retire()
     }
 

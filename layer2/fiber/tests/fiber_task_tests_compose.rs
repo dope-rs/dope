@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::base::{Either, num::Epoch};
 use std::{
@@ -15,7 +16,6 @@ use dope::core::driver::{
     schedule::{self, ready::Capacity},
     settings::Config,
 };
-use dope::core::executor::Build as _;
 use dope::core::executor::task::{
     Fiber, Join, PollFn, Race, Ready, Task,
     context::{Context, PollResult},
@@ -88,12 +88,9 @@ where
 #[test]
 fn awaits_share_ceiling() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -135,12 +132,9 @@ fn awaits_share_ceiling() {
 fn returns_keep_admission() {
     for failed in [false, true] {
         let mut reports = Events::default();
-        ().run(
-            Config::for_profile::<Throughput>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Throughput>()).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let (_, context, control) = session.split();
                 let turn = control.begin();
                 let driver = context.context();
@@ -190,12 +184,9 @@ fn returns_keep_admission() {
 #[test]
 fn lazy_waits_for_admission() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -244,12 +235,9 @@ fn lazy_waits_for_admission() {
 fn owned_retains_state() {
     for complete in [false, true] {
         let mut reports = Events::default();
-        ().run(
-            Config::for_profile::<Throughput>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Throughput>()).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let (_, context, control) = session.split();
                 let turn = control.begin();
                 let driver = context.context();
@@ -309,12 +297,9 @@ fn owned_retains_state() {
 #[test]
 fn pins_preserve_admission() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -345,12 +330,9 @@ fn pins_preserve_admission() {
 #[test]
 fn stream_retires_once() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -401,12 +383,9 @@ fn stream_retires_once() {
 #[test]
 fn nested_completion() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -473,12 +452,9 @@ fn race_restores_left() {
     let left = Rc::new(Cell::new(0));
     let right = Rc::new(Cell::new(0));
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -504,12 +480,9 @@ fn race_restores_left() {
 #[test]
 fn race_resumes_skipped() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             {
                 let (_, context, control) = scope.split();
                 let core = context.driver_ref();
@@ -579,12 +552,9 @@ fn nested_race_restores() {
     let back = Rc::new(Cell::new(0));
     let ready = Rc::new(Cell::new(false));
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -642,12 +612,9 @@ fn join_rotates_first() {
     let left = Rc::new(Cell::new(0));
     let right = Rc::new(Cell::new(0));
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -670,12 +637,9 @@ fn join_rotates_first() {
 #[test]
 fn join_retains_completion() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();

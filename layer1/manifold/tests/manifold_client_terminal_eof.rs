@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     crate::common::{
         manifold::{
@@ -17,7 +18,7 @@ use {
             route::{KeyTag, Tag},
             schedule::clock::Deadline,
         },
-        executor::{Build as _, session::Session},
+        executor::session::Session,
     },
     dope_manifold::{
         app::{env::Bundle, receive},
@@ -72,15 +73,11 @@ fn eof_retries_finish() {
 
             {
                 let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-                let output = ().run(
-                    config,
-                    (),
-                    (),
+                let output = Executor((), config).run(
                     &mut reports,
-                    |(), _, session| {
-                        let app = eof::Eof {
+                    |session| {
+                        let app = audit.case(eof::Eof {
                             target: Cell::new(None),
-                            audit: Rc::clone(&audit),
                             decode: decode::Decode {
                                 parses: parses.clone(),
                                 finishes: finishes.clone(),
@@ -93,7 +90,7 @@ fn eof_retries_finish() {
                                 closed: closed.clone(),
                             },
                             deferred: None,
-                        };
+                        });
 
                         let host = Connector::build::<
                             KeyTag<0>,
@@ -169,15 +166,11 @@ fn eof_waits_and_cancels() {
                     .expect("prepare blocked EOF client");
                 {
                     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-                    let output = ().run(
-                        config,
-                        (),
-                        (),
+                    let output = Executor((), config).run(
                         &mut reports,
-                        |(), _, session| {
-                            let app = eof::Eof {
+                        |session| {
+                            let app = audit.case(eof::Eof {
                                 target: Cell::new(None),
-                                audit: Rc::clone(&audit),
                                 decode: decode::Decode {
                                     parses,
                                     finishes: finishes.clone(),
@@ -194,7 +187,7 @@ fn eof_waits_and_cancels() {
                                     release: release.clone(),
                                     cancel,
                                 }),
-                            };
+                            });
 
                             let host = Connector::build::<
                                 KeyTag<0>,
@@ -286,12 +279,9 @@ fn eof_commits_then_settles() {
 
         let stream = {
             let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-            let output = ().run(
-                config,
-                (),
-                (),
+            let output = Executor((), config).run(
                 &mut reports,
-                |(), _, session| {
+                |session| {
                     let host = Connector::build::<
                         KeyTag<0>,
                         _,

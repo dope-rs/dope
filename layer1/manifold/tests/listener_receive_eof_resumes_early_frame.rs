@@ -47,66 +47,52 @@ fn eof_resumes_early_frame() {
         }
     };
     let setup = Listener::new::<1>(Default::default()).direct(1);
-    let (logic, wiring) = (
-        preamble::App {
-            frames: &FRAMES[..1],
-            gate: closed.clone(),
-            observe: observe.clone(),
-        },
-        preamble::Runtime(observe, true),
-    );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, preamble::Preamble<_>, Throughput>, _, _>(
-                logic,
-                wiring,
-                |case| {
-                    let peer = Peer::at(case.inspect().local_addr())
-                        .try_connect()
-                        .expect("connect peer");
-                    fibers::TEST
-                        .try_wait(case, &admitted, 1)
-                        .expect("admitted early frame");
-                    assert_eq!(wrote.hits(), 0);
-                    peer.write_all(HANDSHAKE).expect("final wire input");
-                    fibers::TEST
-                        .try_wait(case, &closed, 1)
-                        .expect("flushed EOF close");
-                    assert_eq!(eof.hits(), 1);
-                    let want: Vec<_> = iter::once(PREFIX)
-                        .chain(FRAMES[0].iter().copied())
-                        .collect();
-                    peer.nonblock(true);
-                    let started = Instant::now();
-                    let mut reply = Vec::new();
-                    let mut bytes = [0; 64];
-                    loop {
-                        assert!(started.elapsed() < GUARD, "peer did not observe EOF");
-                        match peer.read(&mut bytes) {
-                            Ok(0) => break,
-                            Ok(count) => reply.extend_from_slice(&bytes[..count]),
-                            Err(error) => {
-                                assert!(
-                                    matches!(error, peer::Error::Syscall(error)
-                if error.is_block() || error.is_intr()),
-                                    "read peer EOF: {error:?}"
-                                );
-                                case.drive(fibers::Yield::new()).expect("drive peer EOF");
-                            }
+    setup
+        .run::<Bundle<Tcp, preamble::Preamble<_>, Throughput>, _, _, _>(
+            preamble::App {
+                frames: &FRAMES[..1],
+                gate: closed.clone(),
+                observe: observe.clone(),
+            },
+            preamble::Runtime(observe, true),
+            |case| {
+                let peer = Peer::at(case.inspect().local_addr())
+                    .try_connect()
+                    .expect("connect peer");
+                fibers::TEST
+                    .try_wait(case, &admitted, 1)
+                    .expect("admitted early frame");
+                assert_eq!(wrote.hits(), 0);
+                peer.write_all(HANDSHAKE).expect("final wire input");
+                fibers::TEST
+                    .try_wait(case, &closed, 1)
+                    .expect("flushed EOF close");
+                assert_eq!(eof.hits(), 1);
+                let want: Vec<_> = iter::once(PREFIX)
+                    .chain(FRAMES[0].iter().copied())
+                    .collect();
+                peer.nonblock(true);
+                let started = Instant::now();
+                let mut reply = Vec::new();
+                let mut bytes = [0; 64];
+                loop {
+                    assert!(started.elapsed() < GUARD, "peer did not observe EOF");
+                    match peer.read(&mut bytes) {
+                        Ok(0) => break,
+                        Ok(count) => reply.extend_from_slice(&bytes[..count]),
+                        Err(error) => {
+                            assert!(
+                                matches!(error, peer::Error::Syscall(error)
+            if error.is_block() || error.is_intr()),
+                                "read peer EOF: {error:?}"
+                            );
+                            case.drive(fibers::Yield::new()).expect("drive peer EOF");
                         }
                     }
-                    assert_eq!(reply, want);
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+                }
+                assert_eq!(reply, want);
+            },
+        )
+        .result()
+        .expect("listener lifecycle");
 }

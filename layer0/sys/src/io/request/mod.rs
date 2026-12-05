@@ -18,7 +18,7 @@ pub trait Request<'a>: Sized {
     type Options;
     type Metadata;
 
-    fn options(flags: file::Open, mode: file::Mode) -> Self::Options;
+    fn options<const NO_SYMLINKS: bool>(flags: file::Open, mode: file::Mode) -> Self::Options;
     fn open(dir: fd::BorrowedFd<'a>, path: &'a std::ffi::CStr, options: &'a Self::Options) -> Self;
     fn metadata(file: fd::BorrowedFd<'a>, output: &'a mut Self::Metadata) -> Self;
     fn read(

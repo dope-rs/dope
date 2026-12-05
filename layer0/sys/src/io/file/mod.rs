@@ -1,5 +1,5 @@
 use std::{
-    mem::{self, MaybeUninit},
+    mem::MaybeUninit,
     os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
     slice,
 };
@@ -9,7 +9,6 @@ use o3::{
     base::num::bounded::{self, U64},
     buffer::bytes::{self, bounded::MAX},
 };
-pub use sync::Sync;
 
 use crate::{
     Errno,
@@ -26,9 +25,13 @@ mod sync;
 pub mod watch;
 
 pub use kind::Kind;
-use metadata::Metadata;
 pub use mode::Mode;
 pub use open::Open;
+pub use sync::Sync;
+
+use metadata::Metadata;
+
+const _: () = assert!(libc::off_t::MAX as u64 == i64::MAX as u64);
 
 /// An absolute file position, excluding native current-position sentinels.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -56,6 +59,24 @@ impl Offset {
         match self.0.checked_sub(value) {
             Some(value) => Some(Self(value)),
             None => None,
+        }
+    }
+
+    pub fn read<'a, S: kernel::raw::Source + ?Sized, E: From<Errno>>(
+        self,
+        file: BorrowedFd<'_>,
+        output: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], E> {
+        // SAFETY: pread initializes the completed prefix of the borrowed output,
+        // or returns -1 with errno. The admitted offset fits off_t.
+        unsafe {
+            let result = libc::pread(
+                file.as_raw_fd(),
+                output.as_mut_ptr().cast(),
+                output.len(),
+                self.get() as libc::off_t,
+            );
+            Ok(io::raw::Buffer::try_native::<S, E>(output, result)?.assume_init_mut())
         }
     }
 }
@@ -121,38 +142,39 @@ pub trait File: errno::Source + raw::Directory {
         Self: 'a;
 
     fn open<E: From<Errno>>(path: &std::ffi::CStr, flags: Open, mode: Mode) -> Result<OwnedFd, E> {
-        let raw = unsafe {
-            libc::open(
+        // SAFETY: the terminated path and promoted mode are valid for open;
+        // success transfers a new descriptor and failure preserves errno.
+        unsafe {
+            let result = libc::open(
                 path.as_ptr(),
                 flags.raw(),
                 mode.raw() as libc::mode_t as libc::c_uint,
-            )
-        };
-        unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Self, E>(raw) }
+            );
+            <OwnedFd as fd::raw::Adopt>::try_adopt::<Self, E>(result)
+        }
     }
 
     fn metadata<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<Metadata, E> {
-        let mut value = mem::MaybeUninit::uninit();
-        let raw = unsafe { libc::fstat(file.as_raw_fd(), value.as_mut_ptr()) };
-        // SAFETY: fstat returns zero after filling value or -1 on failure.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }?;
-        Ok(Metadata::new(unsafe { value.assume_init() }))
+        let mut output = MaybeUninit::uninit();
+        // SAFETY: fstat initializes this destination on zero or leaves this thread's errno on -1.
+        unsafe {
+            let result = libc::fstat(file.as_raw_fd(), output.as_mut_ptr());
+            raw::metadata::<Self, E>(result, &output)
+        }
     }
 
     fn stat<E: From<Errno>>(path: &std::ffi::CStr) -> Result<Metadata, E> {
-        let mut value = mem::MaybeUninit::uninit();
-        let raw = unsafe { libc::stat(path.as_ptr(), value.as_mut_ptr()) };
-        // SAFETY: stat returns zero after filling value or -1 on failure.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }?;
-        Ok(Metadata::new(unsafe { value.assume_init() }))
+        let mut output = MaybeUninit::uninit();
+        // SAFETY: the path is terminated and stat initializes this output on success.
+        unsafe {
+            let result = libc::stat(path.as_ptr(), output.as_mut_ptr());
+            raw::metadata::<Self, E>(result, &output)
+        }
     }
 
     fn mkdir<E: From<Errno>>(path: &std::ffi::CStr, mode: Mode) -> Result<(), E> {
         // SAFETY: the terminated path stays borrowed; mkdir returns zero or -1.
-        unsafe {
-            kernel::raw::Status::new(libc::mkdir(path.as_ptr(), mode.raw() as libc::mode_t))
-                .try_zero::<Self, E>()
-        }
+        unsafe { raw::status::<Self, E>(libc::mkdir(path.as_ptr(), mode.raw() as libc::mode_t)) }
     }
 
     /// Classifies the named entry itself while retaining its parent directory.
@@ -160,76 +182,56 @@ pub trait File: errno::Source + raw::Directory {
         dir: Option<BorrowedFd<'_>>,
         name: &std::ffi::CStr,
     ) -> Result<Metadata, E> {
-        let mut value = mem::MaybeUninit::uninit();
-        // SAFETY: the parent, name and complete native metadata output stay live.
-        let raw = unsafe {
-            libc::fstatat(
-                dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd()),
+        let mut output = MaybeUninit::uninit();
+        // SAFETY: the borrowed parent and name select the entry without following its final link.
+        unsafe {
+            let result = libc::fstatat(
+                raw::parent(dir),
                 name.as_ptr(),
-                value.as_mut_ptr(),
+                output.as_mut_ptr(),
                 libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        // SAFETY: fstatat returns zero with initialized metadata or -1 with errno.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }?;
-        Ok(Metadata::new(unsafe { value.assume_init() }))
+            );
+            raw::metadata::<Self, E>(result, &output)
+        }
     }
 
     fn unlink<E: From<Errno>>(path: &std::ffi::CStr) -> Result<(), E> {
         // SAFETY: path is terminated and retained; unlink returns zero or -1.
-        unsafe { kernel::raw::Status::new(libc::unlink(path.as_ptr())).try_zero::<Self, E>() }
+        unsafe { raw::status::<Self, E>(libc::unlink(path.as_ptr())) }
     }
 
     fn rename<E: From<Errno>>(from: &std::ffi::CStr, to: &std::ffi::CStr) -> Result<(), E> {
         // SAFETY: both terminated paths remain borrowed; rename returns zero or -1.
-        unsafe {
-            kernel::raw::Status::new(libc::rename(from.as_ptr(), to.as_ptr())).try_zero::<Self, E>()
-        }
+        unsafe { raw::status::<Self, E>(libc::rename(from.as_ptr(), to.as_ptr())) }
     }
 
     /// Attempts an exclusive advisory lock without waiting for its current owner.
     fn try_lock<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<(), E> {
         // SAFETY: the descriptor remains borrowed; nonblocking flock returns zero or -1.
         unsafe {
-            kernel::raw::Status::new(libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB))
-                .try_zero::<Self, E>()
+            raw::status::<Self, E>(libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB))
         }
     }
 
     fn sync<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<(), E> {
         // SAFETY: the descriptor remains borrowed; fsync returns zero or -1.
-        unsafe { kernel::raw::Status::new(libc::fsync(file.as_raw_fd())).try_zero::<Self, E>() }
+        unsafe { raw::status::<Self, E>(libc::fsync(file.as_raw_fd())) }
     }
 
     fn truncate<E: From<Errno>>(file: BorrowedFd<'_>, len: i64) -> Result<(), E> {
         // SAFETY: the descriptor remains borrowed; ftruncate returns zero or -1.
-        unsafe {
-            kernel::raw::Status::new(libc::ftruncate(file.as_raw_fd(), len)).try_zero::<Self, E>()
-        }
+        unsafe { raw::status::<Self, E>(libc::ftruncate(file.as_raw_fd(), len)) }
     }
 
     fn unlink_at<E: From<Errno>>(dir: BorrowedFd<'_>, name: &std::ffi::CStr) -> Result<(), E> {
-        // SAFETY: the descriptor and terminated name remain borrowed; unlinkat returns zero or -1.
-        unsafe {
-            kernel::raw::Status::new(libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0))
-                .try_zero::<Self, E>()
-        }
+        raw::unlink_at::<Self, E>(Some(dir), name, 0)
     }
 
     fn rmdir_at<E: From<Errno>>(
         dir: Option<BorrowedFd<'_>>,
         name: &std::ffi::CStr,
     ) -> Result<(), E> {
-        // SAFETY: the parent and terminated name remain borrowed; unlinkat removes
-        // only an empty directory and returns zero or -1 with this thread's errno.
-        unsafe {
-            kernel::raw::Status::new(libc::unlinkat(
-                dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd()),
-                name.as_ptr(),
-                libc::AT_REMOVEDIR,
-            ))
-            .try_zero::<Self, E>()
-        }
+        raw::unlink_at::<Self, E>(dir, name, libc::AT_REMOVEDIR)
     }
 
     fn open_at<E: From<Errno>>(
@@ -238,15 +240,17 @@ pub trait File: errno::Source + raw::Directory {
         flags: Open,
         mode: Mode,
     ) -> Result<OwnedFd, E> {
-        let raw = unsafe {
-            libc::openat(
+        // SAFETY: openat borrows the descriptor and terminated name;
+        // success transfers a new descriptor and failure preserves errno.
+        unsafe {
+            let result = libc::openat(
                 dir.as_raw_fd(),
                 name.as_ptr(),
                 flags.raw(),
                 mode.raw() as libc::mode_t as libc::c_uint,
-            )
-        };
-        unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Self, E>(raw) }
+            );
+            <OwnedFd as fd::raw::Adopt>::try_adopt::<Self, E>(result)
+        }
     }
 
     fn rename_at<E: From<Errno>>(
@@ -256,13 +260,12 @@ pub trait File: errno::Source + raw::Directory {
     ) -> Result<(), E> {
         // SAFETY: the descriptor and terminated names remain borrowed; renameat returns zero or -1.
         unsafe {
-            kernel::raw::Status::new(libc::renameat(
+            raw::status::<Self, E>(libc::renameat(
                 dir.as_raw_fd(),
                 old.as_ptr(),
                 dir.as_raw_fd(),
                 new.as_ptr(),
             ))
-            .try_zero::<Self, E>()
         }
     }
 
@@ -284,41 +287,17 @@ pub trait File: errno::Source + raw::Directory {
     ) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
         use kernel::raw::Status;
 
-        const { assert!(libc::off_t::MAX as u64 == i64::MAX as u64) };
         let input = input.as_slice();
-        // SAFETY: the offset's admitted nonnegative range fits the native ABI.
-        let raw = unsafe {
-            libc::pwrite(
+        // SAFETY: the offset fits off_t. This borrowed prefix limits a successful
+        // write to i32::MAX, and failure returns -1 with the current errno.
+        unsafe {
+            let result = libc::pwrite(
                 file.as_raw_fd(),
                 input.as_ptr().cast(),
                 input.len(),
                 offset.get() as libc::off_t,
-            )
-        };
-        // SAFETY: pwrite returns -1 or a count within this Prefix's i32::MAX-bound
-        // input; failure reads the unchanged errno on this thread.
-        Ok(unsafe { Status::from_count(raw).try_count::<Self, E>() }?.bounded())
-    }
-}
-
-impl Offset {
-    pub fn read<'a, S: kernel::raw::Source + ?Sized, E: From<Errno>>(
-        self,
-        file: BorrowedFd<'_>,
-        output: &'a mut [MaybeUninit<u8>],
-    ) -> Result<&'a mut [u8], E> {
-        const { assert!(libc::off_t::MAX as u64 == i64::MAX as u64) };
-        // SAFETY: the descriptor stays borrowed, output owns its writable extent,
-        // and the admitted nonnegative offset fits the ABI.
-        let raw = unsafe {
-            libc::pread(
-                file.as_raw_fd(),
-                output.as_mut_ptr().cast(),
-                output.len(),
-                self.get() as libc::off_t,
-            )
-        };
-        // SAFETY: pread returns -1 or initializes at most this exact extent.
-        Ok(unsafe { io::raw::Buffer::try_native::<S, E>(output, raw)?.assume_init_mut() })
+            );
+            Ok(Status::from_count(result).try_count::<Self, E>()?.bounded())
+        }
     }
 }

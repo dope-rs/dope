@@ -1,5 +1,4 @@
 use o3::base::num::Epoch;
-use dope::core::executor::Build as _;
 use std::{num::NonZero, pin};
 
 use dope::core::{
@@ -16,13 +15,14 @@ use dope::core::{
             fixed::{
                 local::Removal,
                 schedule::{
-                    Storage,
+                    Pool,
                     queue::{Error, OwnerError},
                 },
             },
         },
     },
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc, alloc::Tracker, reclaim::Events};
 use o3::{base::cell::region, depot::capacity::Count};
 
@@ -39,12 +39,9 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn keeps_vacancy() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Tasks>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let view = core.driver().driver_ref();
                 let targets = view.targets::<KeyTag<0>>();
                 let ready = view
@@ -52,7 +49,7 @@ fn keeps_vacancy() {
                     .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
                     .expect("ready slot");
                 let parent = RootWaker::from(ready.target());
-                let plane = Storage::<'_, Ready<()>, (), u8, owner::Tasks>::try_owned(
+                let plane = Pool::<'_, Ready<()>, (), u8, owner::Tasks>::try_owned(
                     Count::new(1),
                     Capacity::new(NonZero::<u32>::MIN),
                 )
@@ -109,12 +106,9 @@ fn keeps_vacancy() {
 fn abandoned_admission() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Tasks>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let view = core.driver().driver_ref();
                 let targets = view.targets::<KeyTag<0>>();
                 let ready = view
@@ -122,7 +116,7 @@ fn abandoned_admission() {
                     .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
                     .expect("ready slot");
                 let parent = RootWaker::from(ready.target());
-                let plane = Storage::<'_, Ready<()>, (), u8, owner::Tasks>::try_owned(
+                let plane = Pool::<'_, Ready<()>, (), u8, owner::Tasks>::try_owned(
                     Count::new(1),
                     Capacity::new(NonZero::<u32>::MIN),
                 )

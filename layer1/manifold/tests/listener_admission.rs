@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     common::{
         manifold::listener::{
@@ -10,7 +11,7 @@ use {
     dope_core::{
         dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
         driver::route::{FrameworkTag, KeyTag, Tag, kind},
-        executor::{Build as _, session::Session},
+        executor::session::Session,
         io::socket::option,
     },
     dope_manifold::{
@@ -35,16 +36,6 @@ use {
 
 pub mod common;
 
-fn observe(event: trace::Event<'_, '_, KeyTag<0>>) {
-    match event {
-        trace::Event::Accept(state) => assert!(matches!(state, trace::Connection::Opening)),
-        trace::Event::Close(state, current) => assert!(
-            matches!(state, trace::Connection::Accepted(id) if *id == current),
-            "only the original accepted connection may enter application close"
-        ),
-    }
-}
-
 #[test]
 fn readiness_activates() {
     let hits = Rc::new(Cell::new(0));
@@ -57,34 +48,18 @@ fn readiness_activates() {
         },
         Identity,
     );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-                logic,
-                wire,
-                |case| {
-                    let peer = (Peer::at(case.inspect().local_addr()).try_connect())
-                        .expect("connect acceptance peer");
-                    fibers::TEST
-                        .try_wait(case, &gate, 1)
-                        .expect("drive progress");
-                    assert_eq!(hits.get(), 1);
-                    assert!(
-                        matches!(peer.peer_addr(), Ok(addr) if addr == case.inspect().local_addr())
-                    );
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(logic, wire, |case| {
+            let peer = (Peer::at(case.inspect().local_addr()).try_connect())
+                .expect("connect acceptance peer");
+            fibers::TEST
+                .try_wait(case, &gate, 1)
+                .expect("drive progress");
+            assert_eq!(hits.get(), 1);
+            assert!(matches!(peer.peer_addr(), Ok(addr) if addr == case.inspect().local_addr()));
+        })
+        .result()
+        .expect("listener lifecycle");
 }
 
 #[test]
@@ -99,35 +74,27 @@ fn accepts_once() {
                 ..Default::default()
             });
         let (logic, wire) = (
-            App {
+            App::<false> {
                 trace: trace.clone(),
                 gate: gate.clone(),
-                observe,
             },
             Identity,
         );
-        {
-            let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-                logic,
-                wire,
-                |case| {
-                    let peer = (Peer::at(case.inspect().local_addr()).try_connect())
-                        .expect("connect acceptance peer");
-                    fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
+        setup
+            .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(logic, wire, |case| {
+                let peer = (Peer::at(case.inspect().local_addr()).try_connect())
+                    .expect("connect acceptance peer");
+                fibers::TEST
+                    .try_wait(case, &gate, 1)
+                    .expect("drive progress");
 
-                    assert_eq!(trace.accepted.get(), 1, "accept must fire exactly once");
-                    assert!(
-                        matches!(peer.peer_addr(), Ok(addr) if addr == case.inspect().local_addr())
-                    );
-                },
-                |native| native.expect("native lifecycle").expect("application lifecycle"),
-            )
-                .expect("listener layout");
-            assert!(
-                reports.events().expect("reclaimed events").is_empty(),
-                "{reports:?}"
-            );
-        }
+                assert_eq!(trace.accepted.get(), 1, "accept must fire exactly once");
+                assert!(
+                    matches!(peer.peer_addr(), Ok(addr) if addr == case.inspect().local_addr())
+                );
+            })
+            .result()
+            .expect("listener lifecycle");
     }
 }
 
@@ -145,22 +112,18 @@ fn shutdown_cancels_tuning() {
 
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, sess| {
+        |sess| {
             let hash = random::HashState::new(sess.driver(), listener::Domain::DEFAULT);
 
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                 One::config(),
                 Identity,
             );
-            let logic = App {
+            let logic = App::<false> {
                 trace: Rc::clone(&app),
                 gate: Gate::new(),
-                observe,
             };
             let watch = listener::Watch::new();
             let prepared = install
@@ -228,22 +191,18 @@ fn recovers_exhaustion() {
         reports,
         failures: &failures,
     };
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut report,
-        |(), _, session| {
+        |session| {
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
             let mut config = One::config();
             config.stream = StreamConfig::default();
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                 config, Identity,
             );
-            let logic = App {
+            let logic = App::<false> {
                 trace: app.clone(),
                 gate: accepted.clone(),
-                observe,
             };
             let watch = listener::Watch::new();
             let prepared = install
@@ -341,84 +300,69 @@ fn ip_release_keeps_peers() {
     let gate = Gate::new();
     let setup = Listener::new::<8>(Default::default()).per_ip(PerIp::fixed::<2>());
     let (logic, wire) = (
-        App {
+        App::<false> {
             trace: trace.clone(),
             gate: gate.clone(),
-            observe,
         },
         Identity,
     );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-                logic,
-                wire,
-                |case| {
-                    let mut peers = case
-                        .inspect()
-                        .local_addr()
-                        .connect_n(2)
-                        .expect("fill IP quota");
-                    fibers::TEST
-                        .try_wait(case, &gate, 2)
-                        .expect("drive progress");
-                    peers.truncate(1);
-                    fibers::TEST
-                        .try_wait(case, &trace.closed, 1)
-                        .expect("drive progress");
-                    peers.push(
-                        Peer::at(case.inspect().local_addr())
-                            .try_connect()
-                            .expect("replace one peer"),
-                    );
-                    fibers::TEST
-                        .try_wait(case, &gate, 3)
-                        .expect("drive progress");
-                    peers.push(
-                        Peer::at(case.inspect().local_addr())
-                            .try_connect()
-                            .expect("excess peer socket"),
-                    );
-                    assert!(case.drive(Turns(64)).is_ok());
-                    assert_eq!(
-                        trace.accepted.get(),
-                        3,
-                        "the surviving peer still occupies quota"
-                    );
-                    peers.clear();
-                    fibers::TEST
-                        .try_wait(case, &trace.closed, 3)
-                        .expect("drive progress");
-                    let mut peers = case
-                        .inspect()
-                        .local_addr()
-                        .connect_n(2)
-                        .expect("reuse the retired IP entry");
-                    fibers::TEST
-                        .try_wait(case, &gate, 5)
-                        .expect("drive progress");
-                    assert_eq!(
-                        trace.accepted.get(),
-                        5,
-                        "last release retires the exact IP entry"
-                    );
-                    peers.clear();
-                    fibers::TEST
-                        .try_wait(case, &trace.closed, 5)
-                        .expect("drive progress");
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(logic, wire, |case| {
+            let mut peers = case
+                .inspect()
+                .local_addr()
+                .connect_n(2)
+                .expect("fill IP quota");
+            fibers::TEST
+                .try_wait(case, &gate, 2)
+                .expect("drive progress");
+            peers.truncate(1);
+            fibers::TEST
+                .try_wait(case, &trace.closed, 1)
+                .expect("drive progress");
+            peers.push(
+                Peer::at(case.inspect().local_addr())
+                    .try_connect()
+                    .expect("replace one peer"),
+            );
+            fibers::TEST
+                .try_wait(case, &gate, 3)
+                .expect("drive progress");
+            peers.push(
+                Peer::at(case.inspect().local_addr())
+                    .try_connect()
+                    .expect("excess peer socket"),
+            );
+            assert!(case.drive(Turns(64)).is_ok());
+            assert_eq!(
+                trace.accepted.get(),
+                3,
+                "the surviving peer still occupies quota"
+            );
+            peers.clear();
+            fibers::TEST
+                .try_wait(case, &trace.closed, 3)
+                .expect("drive progress");
+            let mut peers = case
+                .inspect()
+                .local_addr()
+                .connect_n(2)
+                .expect("reuse the retired IP entry");
+            fibers::TEST
+                .try_wait(case, &gate, 5)
+                .expect("drive progress");
+            assert_eq!(
+                trace.accepted.get(),
+                5,
+                "last release retires the exact IP entry"
+            );
+            peers.clear();
+            fibers::TEST
+                .try_wait(case, &trace.closed, 5)
+                .expect("drive progress");
+        })
+        .result()
+        .expect("listener lifecycle");
 }
 
 #[test]
@@ -427,40 +371,25 @@ fn admission_ignores_timing() {
     let gate = Gate::new();
     let setup = Listener::new::<64>(Default::default());
     let (logic, wire) = (
-        App {
+        App::<false> {
             trace: trace.clone(),
             gate: gate.clone(),
-            observe,
         },
         Identity,
     );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Identity, Throughput, Throughput, One>, _, _>(
-                logic,
-                wire,
-                |case| {
-                    let mut peers =
-                        (case.inspect().local_addr().connect_n(2)).expect("connect quota peers");
-                    fibers::TEST
-                        .try_wait(case, &gate, 1)
-                        .expect("drive progress");
-                    assert!(case.drive(Turns(64)).is_ok());
-                    assert_eq!(trace.accepted.get(), 1);
-                    peers.clear();
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput, Throughput, One>, _, _, _>(logic, wire, |case| {
+            let mut peers =
+                (case.inspect().local_addr().connect_n(2)).expect("connect quota peers");
+            fibers::TEST
+                .try_wait(case, &gate, 1)
+                .expect("drive progress");
+            assert!(case.drive(Turns(64)).is_ok());
+            assert_eq!(trace.accepted.get(), 1);
+            peers.clear();
+        })
+        .result()
+        .expect("listener lifecycle");
 }
 
 #[test]
@@ -477,43 +406,27 @@ fn wire_failure_releases_ip() {
         },
         Runtime(Cell::new(true)),
     );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Wire, Throughput>, _, _>(
-                logic,
-                wire,
-                |case| {
-                    {
-                        let addr = case.inspect().local_addr();
-                        let first =
-                            (Peer::at(addr).try_connect()).expect("connect first admission peer");
-                        fibers::TEST
-                            .try_wait(case, &failed, 1)
-                            .expect("drive progress");
-                        let second =
-                            (Peer::at(addr).try_connect()).expect("connect second admission peer");
-                        fibers::TEST
-                            .try_wait(case, &gate, 1)
-                            .expect("drive progress");
-                        assert!(matches!(first.peer_addr(), Ok(observed) if observed == addr));
-                        assert!(matches!(second.peer_addr(), Ok(observed) if observed == addr));
-                    }
+    setup
+        .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(logic, wire, |case| {
+            {
+                let addr = case.inspect().local_addr();
+                let first = (Peer::at(addr).try_connect()).expect("connect first admission peer");
+                fibers::TEST
+                    .try_wait(case, &failed, 1)
+                    .expect("drive progress");
+                let second = (Peer::at(addr).try_connect()).expect("connect second admission peer");
+                fibers::TEST
+                    .try_wait(case, &gate, 1)
+                    .expect("drive progress");
+                assert!(matches!(first.peer_addr(), Ok(observed) if observed == addr));
+                assert!(matches!(second.peer_addr(), Ok(observed) if observed == addr));
+            }
 
-                    assert_eq!(accepted.get(), 1);
-                    assert_eq!(failed.hits(), 1);
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+            assert_eq!(accepted.get(), 1);
+            assert_eq!(failed.hits(), 1);
+        })
+        .result()
+        .expect("listener lifecycle");
 }
 
 #[test]
@@ -535,45 +448,29 @@ fn alloc_error_releases_ip() {
         },
         Identity,
     );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-                logic,
-                wire,
-                |case| {
-                    {
-                        let addr = case.inspect().local_addr();
-                        let first =
-                            (Peer::at(addr).try_connect()).expect("connect first admission peer");
-                        fibers::TEST
-                            .try_wait(case, &failed, 1)
-                            .expect("drive progress");
-                        let second =
-                            (Peer::at(addr).try_connect()).expect("connect second admission peer");
-                        fibers::TEST
-                            .try_wait(case, &gate, 1)
-                            .expect("drive progress");
-                        fibers::TEST
-                            .try_wait(case, &closed, 1)
-                            .expect("drive progress");
-                        assert!(matches!(first.peer_addr(), Ok(observed) if observed == addr));
-                        assert!(matches!(second.peer_addr(), Ok(observed) if observed == addr));
-                    }
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(logic, wire, |case| {
+            {
+                let addr = case.inspect().local_addr();
+                let first = (Peer::at(addr).try_connect()).expect("connect first admission peer");
+                fibers::TEST
+                    .try_wait(case, &failed, 1)
+                    .expect("drive progress");
+                let second = (Peer::at(addr).try_connect()).expect("connect second admission peer");
+                fibers::TEST
+                    .try_wait(case, &gate, 1)
+                    .expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &closed, 1)
+                    .expect("drive progress");
+                assert!(matches!(first.peer_addr(), Ok(observed) if observed == addr));
+                assert!(matches!(second.peer_addr(), Ok(observed) if observed == addr));
+            }
 
-                    assert_eq!(accepted.get(), 1);
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+            assert_eq!(accepted.get(), 1);
+        })
+        .result()
+        .expect("listener lifecycle");
     assert_eq!(
         &*causes.values().expect("allocation error observations"),
         &[Error::Overflow]

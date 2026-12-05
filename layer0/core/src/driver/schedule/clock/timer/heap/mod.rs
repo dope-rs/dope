@@ -1,19 +1,27 @@
 //! Fixed-capacity minimum heap with independently leased resident storage.
 
-pub use min::{Min, vacancy::Vacancy};
-pub use minimum::{Minimum, fired::Fired};
-pub use tokens::{lease::Lease, state::State};
+use o3::base::num::bounded;
 
-use self::core::Core;
+pub use lease::Lease;
+pub use min::{Min, vacancy::Vacancy};
+pub use minimum::Minimum;
 
 pub mod raw;
 
-mod capacity;
-mod core;
+mod lease;
 mod min;
 mod minimum;
-mod tokens;
 
 const FREE: u32 = u32::MAX;
 const IDLE: u32 = u32::MAX - 1;
 const FIRED: u32 = u32::MAX - 2;
+
+type Slot = bounded::raw::U32<0, { u32::MAX - 1 }>;
+
+/// Scheduling state of a leased slot.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum State<P> {
+    Idle,
+    Armed(P),
+    Fired,
+}

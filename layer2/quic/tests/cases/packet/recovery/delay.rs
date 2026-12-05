@@ -1,3 +1,4 @@
+use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     peer::Config,
     runtime::relay,
@@ -8,7 +9,6 @@ use dope_quic::{
     conn::Epoch,
     wire::frame::{self, decode::Cursor},
 };
-use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
@@ -57,62 +57,50 @@ fn wraps_and_retires() {
                 };
                 let ack = loop {
                     let mut ack = None;
-                    match socket.recv_from(buffer) {
-                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                        result => {
-                            let (len, from) = result.expect("ACK ciphertext");
-                            assert_eq!(from, remote);
-                            if let Some(wire) = peer
-                                .receive(&mut buffer[..len], socket, remote, None)
-                                .expect("long input")
-                            {
-                                let packet = peer.open(wire).expect("Application protection");
-                                let mut frames = Frames::new(packet.body());
-                                while let Some((&tag, tail)) = frames.rest().split_first() {
-                                    if matches!(tag, frame::TYPE_ACK | frame::TYPE_ACK_ECN) {
-                                        let mut cursor = Cursor::new(tail);
-                                        let largest = cursor.varint().expect("ACK largest");
-                                        cursor.skip().expect("ACK delay");
-                                        let count = cursor.varint().expect("ACK count");
-                                        let range = cursor.varint().expect("ACK first");
-                                        let encoded = cursor.rest();
-                                        let ranges = cursor
-                                            .ranges(count, largest, range)
-                                            .expect("ACK ranges");
-                                        let range = range.get();
-                                        if ranges.largest() == target
-                                            && (input != 516 || range == 512)
-                                        {
-                                            if input == 514 {
-                                                assert_eq!(
-                                                    &encoded[..encoded.len() - cursor.rest().len()],
-                                                    &[0, 0, 0, 0x41, 0xfc],
-                                                );
-                                            }
-                                            ack = Some((range, count.get()));
-                                        }
-                                        if tag == frame::TYPE_ACK_ECN {
-                                            for _ in 0..3 {
-                                                cursor.skip().expect("ECN");
-                                            }
-                                        }
-                                        frames = Frames::new(cursor.rest());
-                                    } else {
-                                        match frames.read().expect("window frame") {
-                                            Some(
-                                                Item::Padding
-                                                | Item::Ping
-                                                | Item::Done
-                                                | Item::NewToken(_)
-                                                | Item::NewCid { .. },
-                                            ) => {}
-                                            Some(Item::Crypto { offset, data }) => {
-                                                peer.crypto_data(Epoch::Application, offset, data)
-                                                    .expect("TLS input");
-                                            }
-                                            item => panic!("unexpected window frame: {item:?}"),
-                                        }
+                    if let Some(packet) =
+                        recv_open(peer, socket, remote, buffer).expect("Application protection")
+                    {
+                        let mut frames = Frames::new(packet.body());
+                        while let Some((&tag, tail)) = frames.rest().split_first() {
+                            if matches!(tag, frame::TYPE_ACK | frame::TYPE_ACK_ECN) {
+                                let mut cursor = Cursor::new(tail);
+                                let largest = cursor.varint().expect("ACK largest");
+                                cursor.skip().expect("ACK delay");
+                                let count = cursor.varint().expect("ACK count");
+                                let range = cursor.varint().expect("ACK first");
+                                let encoded = cursor.rest();
+                                let ranges =
+                                    cursor.ranges(count, largest, range).expect("ACK ranges");
+                                let range = range.get();
+                                if ranges.largest() == target && (input != 516 || range == 512) {
+                                    if input == 514 {
+                                        assert_eq!(
+                                            &encoded[..encoded.len() - cursor.rest().len()],
+                                            &[0, 0, 0, 0x41, 0xfc],
+                                        );
                                     }
+                                    ack = Some((range, count.get()));
+                                }
+                                if tag == frame::TYPE_ACK_ECN {
+                                    for _ in 0..3 {
+                                        cursor.skip().expect("ECN");
+                                    }
+                                }
+                                frames = Frames::new(cursor.rest());
+                            } else {
+                                match frames.read().expect("window frame") {
+                                    Some(
+                                        Item::Padding
+                                        | Item::Ping
+                                        | Item::Done
+                                        | Item::NewToken(_)
+                                        | Item::NewCid { .. },
+                                    ) => {}
+                                    Some(Item::Crypto { offset, data }) => {
+                                        peer.crypto_data(Epoch::Application, offset, data)
+                                            .expect("TLS input");
+                                    }
+                                    item => panic!("unexpected window frame: {item:?}"),
                                 }
                             }
                         }

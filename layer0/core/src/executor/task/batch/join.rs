@@ -5,15 +5,12 @@ use o3::depot::array;
 use crate::{
     driver::schedule::{
         app,
-        ready::{
-            task,
-            task::{pool, topology},
-        },
+        ready::task::{self, Index, pool},
     },
-    executor::task::context::{self, wake},
+    executor::task::context,
     executor::task::{Fiber, Ready},
     executor::task::{
-        batch::{Error, Index, Pool, RootError, Tag, state},
+        batch::{Completed, Error, Pool, RootError, Running, Vacant, state},
         storage::slots,
     },
 };
@@ -26,8 +23,8 @@ where
     F: Fiber<'d>,
 {
     #[pin]
-    table: slots::Table<'d, F, F::Output, N>,
-    pool: &'pool Pool<'d, N>,
+    entries: [slots::raw::Entry<F, F::Output>; N],
+    bindings: task::raw::Bindings<'d, &'pool task::raw::Scheduler<'d, N>, N>,
     state: state::State<N>,
     root: Option<pool::Root<'d>>,
 }
@@ -38,7 +35,11 @@ where
 {
     /// Builds an empty fixed-capacity batch.
     pub fn new(pool: &'pool mut Pool<'d, N>) -> Self {
-        Self::from_table(pool, slots::Table::vacant(), array::Len::ZERO)
+        Self::from_table(
+            pool,
+            [const { slots::raw::Entry::vacant() }; N],
+            array::Len::ZERO,
+        )
     }
 
     /// Builds a batch containing every fiber in array order.
@@ -50,24 +51,32 @@ where
     pub fn from_map<P>(
         pool: &'pool mut Pool<'d, N>,
         input: [P; N],
-        make: impl FnMut(P) -> F,
+        mut make: impl FnMut(P) -> F,
     ) -> Self {
-        Self::from_table(pool, slots::Table::from_map(input, make), array::Len::MAX)
+        Self::from_table(
+            pool,
+            input.map(|value| slots::raw::Entry::new(make(value))),
+            array::Len::MAX,
+        )
     }
 
     /// Builds a full batch without materializing an intermediate fiber array.
-    pub fn from_fn(pool: &'pool mut Pool<'d, N>, make: impl FnMut(Index<N>) -> F) -> Self {
-        Self::from_table(pool, slots::Table::from_fn(make), array::Len::MAX)
+    pub fn from_fn(pool: &'pool mut Pool<'d, N>, mut make: impl FnMut(Index<N>) -> F) -> Self {
+        Self::from_table(
+            pool,
+            task::raw::map(|index| slots::raw::Entry::new(make(index))),
+            array::Len::MAX,
+        )
     }
 
     fn from_table(
         pool: &'pool mut Pool<'d, N>,
-        table: slots::Table<'d, F, F::Output, N>,
+        entries: [slots::raw::Entry<F, F::Output>; N],
         len: array::Len<N>,
     ) -> Self {
         Self {
-            table,
-            pool,
+            entries,
+            bindings: pool.0.borrow_slots(),
             state: state::State::new(len),
             root: None,
         }
@@ -77,14 +86,8 @@ where
         let Some(state) = self.state.vacancy() else {
             return Err(fiber);
         };
-        let index = slots::Index::from_vacant(state.slot());
-        // SAFETY: only this owner pairs its table and admitted prefix. Empty
-        // construction initializes every entry as vacant; full construction has
-        // no vacancy. Each insertion fills exactly the next entry and commits
-        // that same prefix. This exclusive borrow cannot overlap a pinned poll,
-        // cancellation, or another insertion.
-        let entry = unsafe { slots::raw::Vacant::new(&mut self.table, index) };
-        entry.insert(fiber);
+        let entry = state.slot().get_mut(&mut self.entries);
+        slots::raw::insert(Vacant(entry), fiber);
         state.commit();
         Ok(())
     }
@@ -93,68 +96,37 @@ where
         mut self: pin::Pin<&mut Self>,
         error: Error,
     ) -> Poll<Result<array::IntoIter<F::Output, N>, Error>> {
-        let root = self.as_mut().project().root.take();
-        if let Some(root) = root {
-            self.cancel(root);
+        if self.as_mut().project().root.take().is_some() {
+            self.cancel();
         }
         Poll::Ready(Err(error))
     }
 
-    fn cancel(self: pin::Pin<&mut Self>, root: pool::Root<'d>) {
-        let mut this = self.project();
-        let pool = *this.pool;
-        for index in slots::Index::until(this.state.next()) {
-            let (slot, bindings) = this.table.as_mut().parts(index);
-            if let Some(live) = slot.live() {
-                if let Some(bound) = task::raw::Binding::get(bindings.at(index)) {
-                    // SAFETY: this node was admitted by this exact pool and root.
-                    unsafe { bound.reclaim_pool(&pool.tasks, root) };
-                }
-                live.discard();
+    fn cancel(self: pin::Pin<&mut Self>) {
+        let this = self.project();
+        let end = this.state.next();
+        let (_, bindings) = this.bindings.split();
+        for (slot, claim) in slots::raw::prefix(this.entries, end).zip(bindings.drain(end)) {
+            if claim.is_some() {
+                slots::raw::live(Running(slot)).discard();
             }
         }
     }
 }
 
-fn poll_slot<'turn, 'd: 'turn, F, const N: usize>(
-    mut table: pin::Pin<&mut slots::Table<'d, F, F::Output, N>>,
-    context: &mut context::Context<'turn, 'd>,
-    index: slots::Index<N>,
-    edge: topology::Edge<'_, 'd, slots::Index<N>>,
-    pool: &pool::Pool<'d, Tag, N>,
-    root: pool::Root<'d>,
-) -> Result<state::Completion, task::Error>
-where
-    F: Fiber<'d>,
-{
-    let (slot, bindings) = table.as_mut().parts(index);
-    let Some(mut live) = slot.live() else {
-        return Ok(state::Completion::Pending);
-    };
-    let node = bindings.at(edge.local());
-    let bound = match task::raw::Binding::get(node) {
-        Some(bound) => bound,
-        None => {
-            let admit = pool.try_admit(root)?;
-            // SAFETY: this vacant pinned node and edge belong to this pool.
-            unsafe { task::raw::Binding::bind_leased(node, admit, edge) }
+fn poll_slot<'d, F: Fiber<'d>>(
+    slot: Running<'_, F, F::Output>,
+    context: &mut context::Context<'_, 'd>,
+    binding: impl task::raw::Binding<'d>,
+) -> state::Completion {
+    let mut live = slots::raw::live(slot);
+    match slots::poll(live.fiber(), context, binding) {
+        Poll::Pending => state::Completion::Pending,
+        Poll::Ready((output, _reclaim)) => {
+            live.complete(output);
+            state::Completion::Ready
         }
-    };
-    let wake = wake::Waker::from_parent(bound.waker());
-    let poll = {
-        let mut child = context.child(wake);
-        F::poll(context::PollCall {
-            fiber: live.fiber(),
-            context: &mut child,
-        })
-    };
-    let Poll::Ready(output) = poll else {
-        return Ok(state::Completion::Pending);
-    };
-    // SAFETY: this node was admitted by this exact pool and root.
-    unsafe { bound.reclaim_pool(pool, root) };
-    live.complete(output);
-    Ok(state::Completion::Ready)
+    }
 }
 
 impl<'pool, 'd, F, const N: usize> Fiber<'d> for Join<'pool, 'd, F, N>
@@ -168,19 +140,19 @@ where
         let done = 'complete: {
             let mut this = owner.as_mut().project();
             if let Some(done) = this.state.completed() {
-                break 'complete done;
+                break 'complete Ok(done);
             }
 
-            let pool = *this.pool;
+            let (sched, mut bindings) = this.bindings.split();
             let root = match pool::Root::try_new(context.waker().0) {
                 Ok(root) => root,
-                Err(error) => return owner.fail(Error::Root(RootError::Invalid(error))),
+                Err(error) => break 'complete Err(Error::Root(RootError::Invalid(error))),
             };
             match *this.root {
                 None => *this.root = Some(root),
                 Some(active) if active == root => {}
                 Some(active) => {
-                    return owner.fail(Error::Root(RootError::Changed {
+                    break 'complete Err(Error::Root(RootError::Changed {
                         active: active.id(),
                         observed: root.id(),
                     }));
@@ -189,39 +161,35 @@ where
 
             let mut initial = true;
             while let Some(fresh) = this.state.fresh() {
-                let index = slots::Index::from_vacant(fresh.slot());
+                let index = task::raw::from_vacant(fresh.slot());
                 if initial {
                     initial = false;
                 } else if matches!(context.try_continue(), context::Continue::Exhausted) {
-                    context.requeue();
                     return Poll::Pending;
                 }
-                let attach = pool.ready.attach(index);
-                let complete = match poll_slot(
-                    this.table.as_mut(),
-                    &mut *context,
-                    index,
-                    attach,
-                    &pool.tasks,
-                    root,
-                ) {
-                    Ok(complete) => complete,
-                    Err(error) => return owner.fail(Error::Task(error)),
+                let binding = match bindings.start(root, index) {
+                    Ok(binding) => binding,
+                    Err(error) => break 'complete Err(Error::Task(error)),
                 };
+                let complete = poll_slot(
+                    Running(task::raw::project(index, this.entries.as_mut())),
+                    context,
+                    binding,
+                );
                 if let state::Status::Done(done) = fresh.commit(complete) {
-                    break 'complete done;
+                    break 'complete Ok(done);
                 }
             }
 
-            let Some(mut drain) = pool.ready.drain() else {
+            let Some(mut drain) = sched.ready.drain() else {
                 return Poll::Pending;
             };
             loop {
                 let pending = match this.state.pending() {
                     state::PendingState::Live(pending) => pending,
-                    state::PendingState::Done(done) => break 'complete done,
+                    state::PendingState::Done(done) => break 'complete Ok(done),
                 };
-                let index = if initial {
+                let wake = if initial {
                     let Some(index) = drain.pop() else {
                         break;
                     };
@@ -238,33 +206,35 @@ where
                         }
                     }
                 };
-                let attach = pool.ready.attach(index);
-                let complete = match poll_slot(
-                    this.table.as_mut(),
-                    &mut *context,
-                    index,
-                    attach,
-                    &pool.tasks,
-                    root,
-                ) {
-                    Ok(complete) => complete,
-                    Err(error) => {
-                        drop(drain);
-                        return owner.fail(Error::Task(error));
-                    }
+                let index = wake.local();
+                let Some(binding) = bindings.resume(wake) else {
+                    continue;
                 };
+                let complete = poll_slot(
+                    Running(task::raw::project(index, this.entries.as_mut())),
+                    context,
+                    binding,
+                );
                 if let state::Status::Done(done) = pending.commit(complete) {
-                    break 'complete done;
+                    break 'complete Ok(done);
                 }
             }
-            if !pool.ready.is_empty() {
+            if !sched.ready.is_empty() {
                 drop(drain);
                 context.requeue();
             }
             return Poll::Pending;
         };
-        let output = owner.as_mut().project().table.drain_exact(done);
-        *owner.as_mut().project().root = None;
+        let done = match done {
+            Ok(done) => done,
+            Err(error) => return owner.fail(error),
+        };
+        let this = owner.project();
+        *this.root = None;
+        let output = slots::raw::outputs(Completed {
+            entries: this.entries,
+            len: done,
+        });
         Poll::Ready(Ok(output))
     }
 }
@@ -274,10 +244,9 @@ impl<'d, F, const N: usize> PinnedDrop for Join<'_, 'd, F, N>
 where
     F: Fiber<'d>,
 {
-    fn drop(mut self: pin::Pin<&mut Self>) {
-        let root = self.as_mut().project().root.take();
-        if let Some(root) = root {
-            self.cancel(root);
+    fn drop(self: pin::Pin<&mut Self>) {
+        if self.root.is_some() {
+            self.cancel();
         }
     }
 }
@@ -286,6 +255,8 @@ const _: () = {
     use core::mem;
 
     let word = mem::size_of::<usize>();
+    assert!(mem::size_of::<Vacant<'static, (), ()>>() == word);
+    assert!(mem::size_of::<Option<Vacant<'static, (), ()>>>() == word);
     assert!(mem::size_of::<Join<'static, 'static, Ready<()>, 0>>() == 4 * word);
     assert!(mem::align_of::<Join<'static, 'static, Ready<()>, 0>>() == word);
     assert!(mem::size_of::<Option<Join<'static, 'static, Ready<()>, 0>>>() == 4 * word);

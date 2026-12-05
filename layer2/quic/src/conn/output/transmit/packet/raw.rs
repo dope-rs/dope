@@ -1,4 +1,7 @@
-use crate::conn::output::transmit::packet::records::{self, Record};
+use crate::conn::output::transmit::packet::{
+    records::{self, Record},
+    seals,
+};
 use crate::conn::output::{
     Count,
     control::{
@@ -12,10 +15,7 @@ use crate::conn::output::{
         effects, permit,
     },
 };
-use crate::conn::stream::state::transmit::{
-    self,
-    log::{self, RetryWork, journal},
-};
+use crate::conn::stream::state::transmit::log::{self, RetryWork, journal};
 use crate::conn::wire::{
     crypto::tx::stores::table::prepared::Prepared,
     packet::{self, Destination},
@@ -46,13 +46,14 @@ pub(super) unsafe fn seal<
     const PTO: bool,
     const ACK: bool,
     const DATAGRAM: bool,
-    const INSPECT: bool,
+    const CHOSEN: usize,
     const DOMAIN: u8,
     B: stream::Recv,
     const TRACKED: usize,
     const C: usize,
     const S: usize,
     const RANGE: usize,
+    const P: usize,
     O: packet::raw::Sink<RANGE>,
 >(
     conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
@@ -65,125 +66,38 @@ pub(super) unsafe fn seal<
     width: Width,
     number: numbers::Packet,
     route: OutputRoute,
-    probe: Option<pmtud::Probe>,
-    space: usize,
+    probes: [pmtud::Probe; P],
     start: usize,
-    body: usize,
-    limit: usize,
 ) -> Result<Option<(bool, bool, [usize; RANGE])>, Admission> {
+    let body = out.len();
+    let limit = body + out.remaining();
     let mut ack = numbers::AckCommit::NONE;
     let mut elicit = false;
     let mut selected = None;
     let mut fresh = 0;
     let mut done = false;
     if !CLOSE {
-        if probe.is_some() {
-            let end = body + space;
-            // SAFETY: the original PMTU fit leaves one PING byte after this ACK extent.
-            ack = unsafe {
-                ack::append::<kind::OneRtt, false, _>(
-                    &conn.receive.packet_numbers,
-                    now,
-                    &mut out,
-                    end,
-                )
-            }?;
-            let padding = end - out.len();
-            unsafe {
-                frame::raw::Writer::<false>::write(&mut out, [&[frame::TYPE_PING]])?;
-                out.fill_exact(padding, frame::TYPE_PADDING)?;
+        let track = CHOSEN != 0 && permit::can_track(&conn.egress);
+        let capacity = if track {
+            conn.egress.recovery.packet_journals.pools.budget()
+        } else {
+            journals::Demand {
+                controls: Count::ZERO,
+                streams: Count::ZERO,
             }
-            elicit = true;
-        } else if DATAGRAM {
-            let Some(data) = conn.egress.datagrams.pending_datagrams.front() else {
-                return Ok(None);
-            };
-            let needed = Payload::new(data.len() + 1, width).get();
-            ack = unsafe {
-                ack::append::<kind::OneRtt, false, _>(
-                    &conn.receive.packet_numbers,
-                    now,
-                    &mut out,
-                    limit.saturating_sub(needed),
-                )
-            }?;
-            elicit = needed <= limit.saturating_sub(out.len());
-            if elicit {
-                let plain = out.len() - body + data.len() + 1;
-                let padding = Payload::padding(plain, width);
-                // SAFETY: this DATAGRAM admitted includes its padding and complete payload.
-                unsafe {
-                    out.fill_exact(padding, frame::TYPE_PADDING)?;
-                    frame::raw::Writer::<false>::write(&mut out, [&[frame::TYPE_DATAGRAM], data])?;
-                }
-            }
-            if out.len() == body {
-                return Ok(None);
-            }
-        } else if ACK {
-            if PTO {
-                return Ok(None);
-            }
-            ack = unsafe {
-                ack::append::<kind::OneRtt, true, _>(
-                    &conn.receive.packet_numbers,
-                    now,
-                    &mut out,
-                    limit,
-                )
-            }?;
-            if out.len() == body {
-                return Ok(None);
-            }
-        } else if PTO {
-            ack = unsafe {
-                ack::append::<kind::OneRtt, false, _>(
-                    &conn.receive.packet_numbers,
-                    now,
-                    &mut out,
-                    limit.saturating_sub(1),
-                )
-            }?;
-            selected = unsafe {
-                conn.handshake.crypto.write::<true, _>(
-                    conn::Epoch::Application,
-                    limit.saturating_sub(out.len()),
-                    &mut out,
-                )
-            }?;
-            elicit = selected.is_some();
-            encode::probes(
+        };
+        if CHOSEN != 0 && route.path().is_some() {
+            if !encode::ready::<{ control::PATH_RESPONSE }, false, _, C>(
                 &conn.control,
                 controls,
+                capacity.controls,
                 &conn.path,
+                route,
                 &mut out,
                 limit,
                 &mut elicit,
-            )?;
-            if !unsafe {
-                self::probe(
-                    &mut conn.streams.state.transmit,
-                    streams,
-                    &mut out,
-                    limit,
-                    elicit,
-                )
-            }? {
-                return Ok(None);
-            }
-            elicit = true;
-        } else {
-            let track = permit::can_track(&conn.egress);
-            let capacity = if track {
-                conn.egress.recovery.packet_journals.pools.budget()
-            } else {
-                journals::Demand {
-                    controls: Count::ZERO,
-                    streams: Count::ZERO,
-                }
-            };
-            if route.path().is_some() {
-                if !encode::ready::<{ control::PATH_RESPONSE }, false, _, C>(
+            )? {
+                encode::ready::<{ control::PATH_CHALLENGE }, false, _, C>(
                     &conn.control,
                     controls,
                     capacity.controls,
@@ -192,27 +106,87 @@ pub(super) unsafe fn seal<
                     &mut out,
                     limit,
                     &mut elicit,
-                )? {
-                    encode::ready::<{ control::PATH_CHALLENGE }, false, _, C>(
-                        &conn.control,
-                        controls,
-                        capacity.controls,
-                        &conn.path,
-                        route,
-                        &mut out,
-                        limit,
-                        &mut elicit,
-                    )?;
-                }
+                )?;
+            }
+        } else {
+            let datagram = if DATAGRAM {
+                let Some(data) = conn.egress.datagrams.pending_datagrams.front() else {
+                    return Ok(None);
+                };
+                Some(data)
             } else {
-                ack = unsafe {
-                    ack::append::<kind::OneRtt, false, _>(
-                        &conn.receive.packet_numbers,
-                        now,
+                None
+            };
+            let ack_end = if let Some(probe) = probes.first() {
+                start + probe.get() - (conn::TAG_LEN + 1)
+            } else if let Some(data) = datagram {
+                limit.saturating_sub(Payload::new(data.len() + 1, width).get())
+            } else if PTO {
+                limit.saturating_sub(1)
+            } else {
+                limit
+            };
+            // SAFETY: this bound leaves the reserved PING, DATAGRAM or probe padding
+            // in the same packet. Only the ACK-only batch operation requires a due ACK.
+            ack = unsafe {
+                ack::append::<kind::OneRtt, ACK, _>(
+                    &conn.receive.packet_numbers,
+                    now,
+                    &mut out,
+                    ack_end,
+                )
+            }?;
+            if P != 0 {
+                let padding = ack_end - out.len();
+                unsafe {
+                    frame::raw::Writer::<false>::write(&mut out, [&[frame::TYPE_PING]])?;
+                    out.fill_exact(padding, frame::TYPE_PADDING)?;
+                }
+                elicit = true;
+            } else if let Some(data) = datagram {
+                elicit = out.len() <= ack_end;
+                if elicit {
+                    let plain = out.len() - body + data.len() + 1;
+                    let padding = Payload::padding(plain, width);
+                    // SAFETY: the admitted space includes padding and the complete DATAGRAM.
+                    unsafe {
+                        out.fill_exact(padding, frame::TYPE_PADDING)?;
+                        frame::raw::Writer::<false>::write(
+                            &mut out,
+                            [&[frame::TYPE_DATAGRAM], data],
+                        )?;
+                    }
+                }
+            } else if PTO {
+                selected = unsafe {
+                    conn.handshake.crypto.write::<true, _>(
+                        conn::Epoch::Application,
+                        limit.saturating_sub(out.len()),
                         &mut out,
-                        limit,
                     )
                 }?;
+                elicit = selected.is_some();
+                encode::probes(
+                    &conn.control,
+                    controls,
+                    &conn.path,
+                    &mut out,
+                    limit,
+                    &mut elicit,
+                )?;
+                if !unsafe {
+                    seals::raw::probe(
+                        &mut conn.streams.state.transmit,
+                        streams,
+                        &mut out,
+                        limit,
+                        elicit,
+                    )
+                }? {
+                    return Ok(None);
+                }
+                elicit = true;
+            } else if CHOSEN != 0 {
                 let control = track && conn.control.storage.has_sendable();
                 if control {
                     encode::ready::<{ control::PREFIX }, false, _, C>(
@@ -313,14 +287,13 @@ pub(super) unsafe fn seal<
                     }?;
                 }
             }
-            if out.len() == body {
-                return Ok(None);
-            }
+        }
+        if !PTO && P == 0 && out.len() == body {
+            return Ok(None);
         }
     }
-    if O::PAD && !PTO && !DATAGRAM && !CLOSE && probe.is_none() && elicit && out.len() < limit {
-        let needed = limit - out.len();
-        unsafe { out.fill_exact(needed, frame::TYPE_PADDING) }?;
+    if O::PAD && !PTO && !DATAGRAM && !CLOSE && P == 0 && elicit && out.len() < limit {
+        out.fill(frame::TYPE_PADDING);
     }
     if controls.as_slice().iter().any(|record| {
         matches!(
@@ -347,11 +320,7 @@ pub(super) unsafe fn seal<
         }
     }
     let tracked = !CLOSE
-        && (elicit
-            || !controls.is_empty()
-            || !streams.is_empty()
-            || selected.is_some()
-            || probe.is_some());
+        && (elicit || !controls.is_empty() || !streams.is_empty() || selected.is_some() || P != 0);
     let admitted = if tracked {
         Some(Record::reserve(
             &mut conn.streams.state.transmit,
@@ -427,35 +396,10 @@ pub(super) unsafe fn seal<
         tx,
         bytes.get(),
         route,
-        probe,
+        probes.first().copied(),
         number,
         amp,
         now,
     );
-    Ok(Some((INSPECT && done, elicit, [0; RANGE])))
-}
-
-pub(super) unsafe fn probe<W: encode::Transaction, const S: usize>(
-    state: &mut transmit::State<'_>,
-    streams: &mut array::Vec<journal::Entry, S>,
-    out: &mut W,
-    limit: usize,
-    mut elicit: bool,
-) -> Result<bool, W::ExactError> {
-    let mut work = state.deliveries.probe_work();
-    while let Some(vacant) = streams.vacancy() {
-        let Some(next) = (unsafe { log::probe(state, &mut work, vacant.as_slice(), out, limit) })?
-        else {
-            break;
-        };
-        vacant.insert(journal::Entry::Probe(next));
-        elicit = true;
-    }
-    if !elicit {
-        if out.as_ref().len() >= limit {
-            return Ok(false);
-        }
-        unsafe { frame::raw::Writer::<false>::write(out, [&[frame::TYPE_PING]]) }?;
-    }
-    Ok(true)
+    Ok(Some((done, elicit, [0; RANGE])))
 }

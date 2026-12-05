@@ -1,6 +1,3 @@
-use std::convert::Infallible;
-use dope_core::driver::{life::creation::Cause, settings::errors::Claim};
-use dope_test::reclaim::Reports;
 pub mod common;
 
 use std::{
@@ -11,7 +8,7 @@ use std::{
 
 use common::{
     manifold::listener::coupled::{App, BODY_LEN, BorrowedApp, BorrowedWire, DynamicApp, State},
-    scenario::case::{Failure, Listener},
+    scenario::case::Listener,
 };
 use dope_core::io::socket::option;
 use dope_manifold::network::conn::egress::NonEmpty;
@@ -43,35 +40,32 @@ fn send_replays_receive() {
         let seen = Rc::new(Trace::new());
         let setup = Listener::<receive::Coupled>::new::<4>(Default::default())
             .direct(direct)
-            .egress(egress::Config::shared(
-                egress::Credit::fixed::<4, { BODY_LEN as u32 }>(),
-            ))
+            .egress(egress::Config::shared(egress::Credit::fixed::<
+                4,
+                { BODY_LEN as u32 },
+            >()))
             .stream(tcp::StreamConfig {
                 send_buffer_size: Some(setting),
                 no_delay: Some(option::Switch::On),
                 ..Default::default()
             });
-        let (logic, wiring) = (
-            App {
-                state: State::First(
-                    match State::try_body().expect("segmented body") {
-                        Some(body) => NonEmpty::try_new(body).ok(),
-                        None => None,
-                    }
-                    .expect("nonempty body"),
-                ),
-                opened: opened.clone(),
-                first: first.clone(),
-                second: second.clone(),
-                closed: closed.clone(),
-                seen: seen.clone(),
-            },
-            Identity,
-        );
-        {
-            let reports = setup.try_run::<Bundle<tcp::Tcp, Identity, Throughput>, _, _>(
-                logic,
-                wiring,
+        setup
+            .run::<Bundle<tcp::Tcp, Identity, Throughput>, _, _, _>(
+                App {
+                    state: State::First(
+                        match State::try_body().expect("segmented body") {
+                            Some(body) => NonEmpty::try_new(body).ok(),
+                            None => None,
+                        }
+                        .expect("nonempty body"),
+                    ),
+                    opened: opened.clone(),
+                    first: first.clone(),
+                    second: second.clone(),
+                    closed: closed.clone(),
+                    seen: seen.clone(),
+                },
+                Identity,
                 |case| {
                     let peer = Peer::at(case.inspect().local_addr())
                         .try_connect()
@@ -79,7 +73,9 @@ fn send_replays_receive() {
                     peer.set_nodelay(true).expect("peer nodelay");
                     peer.write_wait(Some(GUARD)).expect("peer write timeout");
                     peer.write_all(b"A").expect("first input");
-                    fibers::TEST.try_wait(case, &first, 1).expect("drive progress");
+                    fibers::TEST
+                        .try_wait(case, &first, 1)
+                        .expect("drive progress");
                     peer.write_all(b"B").expect("second input");
                     peer.shutdown(Shutdown::Write).expect("peer half-close");
                     fibers::TEST
@@ -105,7 +101,7 @@ fn send_replays_receive() {
                             Err(error) => {
                                 assert!(
                                     matches!(error, peer::Error::Syscall(error)
-                    if error.is_block() || error.is_intr()),
+                if error.is_block() || error.is_intr()),
                                     "read peer: {error:?}"
                                 );
                                 case.drive(fibers::Yield::new()).expect("drive peer");
@@ -113,17 +109,16 @@ fn send_replays_receive() {
                         }
                     }
                     assert_eq!(received, BODY_LEN);
-                    fibers::TEST.try_wait(case, &second, 1).expect("drive progress");
-                    fibers::TEST.try_wait(case, &closed, 1).expect("drive progress");
+                    fibers::TEST
+                        .try_wait(case, &second, 1)
+                        .expect("drive progress");
+                    fibers::TEST
+                        .try_wait(case, &closed, 1)
+                        .expect("drive progress");
                 },
-                |native| native.expect("native lifecycle").expect("application lifecycle"),
             )
-                .expect("listener layout");
-            assert!(
-                reports.events().expect("reclaimed events").is_empty(),
-                "{reports:?}"
-            );
-        }
+            .result()
+            .expect("listener lifecycle");
         assert_eq!(
             (opened.hits(), first.hits(), second.hits(), closed.hits()),
             (1, 1, 1, 1)
@@ -138,37 +133,16 @@ fn send_replays_receive() {
 #[test]
 fn drain_keeps_receive() {
     for gate in [true, false] {
-        {
-            let reports = receive_gated::<true>(gate, |native| {
-                native.expect("native lifecycle").expect("application lifecycle")
-            })
-                .expect("listener layout");
-            assert!(
-                reports.events().expect("reclaimed events").is_empty(),
-                "{reports:?}"
-            );
-        }
+        receive_gated::<true>(gate);
     }
 }
 
 #[test]
 fn gated_receive_keeps_send() {
-    {
-        let reports = receive_gated::<false>(true, |native| {
-            native.expect("native lifecycle").expect("application lifecycle")
-        })
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+    receive_gated::<false>(true);
 }
 
-fn receive_gated<const DRAIN: bool>(
-    gate: bool,
-    finish: impl for<'e> FnOnce(Result<Result<(), Failure<()>>, Cause<'e, &'e Infallible>>),
-) -> Result<Reports<1>, Claim> {
+fn receive_gated<const DRAIN: bool>(gate: bool) {
     let setting = option::Buffer::try_from(1024_usize);
     let setting = setting.expect("socket buffer size");
     let first = Gate::new();
@@ -184,83 +158,93 @@ fn receive_gated<const DRAIN: bool>(
             no_delay: Some(option::Switch::On),
             ..Default::default()
         });
-    let (logic, wiring) = (
-        DynamicApp::<DRAIN> {
-            gated: gate,
-            first: first.clone(),
-            prefix: prefix.clone(),
-            drained: drain.clone(),
-            second: second.clone(),
-            closed: closed.clone(),
-            seen: seen.clone(),
-        },
-        Identity,
-    );
-    setup.try_run::<Bundle<tcp::Tcp, Identity, Throughput>, _, _>(
-        logic,
-        wiring,
-        move |case| {
-            let peer = Peer::at(case.inspect().local_addr())
-                .try_connect()
-                .expect("connect peer");
-            peer.set_nodelay(true).expect("peer nodelay");
-            peer.write_wait(Some(GUARD)).expect("peer write timeout");
-            peer.write_all(b"A").expect("first input");
-            fibers::TEST.try_wait(case, &first, 1).expect("drive progress");
-            peer.write_all(b"B").expect("second input");
-            fibers::TEST.try_wait(case, &prefix, 1).expect("drive progress");
-            fibers::TEST
-                .try_pause(case, Duration::from_millis(100))
-                .expect("drive pause");
-            if !gate {
-                fibers::TEST.try_wait(case, &second, 1).expect("drive progress");
-            }
-            assert_eq!(
-                &*seen.values().expect("gated observations"),
-                &if gate {
-                    vec![Ok(b"A".to_vec())]
-                } else {
-                    vec![Ok(b"A".to_vec()), Ok(b"B".to_vec())]
+    setup
+        .run::<Bundle<tcp::Tcp, Identity, Throughput>, _, _, _>(
+            DynamicApp::<DRAIN> {
+                gated: gate,
+                first: first.clone(),
+                prefix: prefix.clone(),
+                drained: drain.clone(),
+                second: second.clone(),
+                closed: closed.clone(),
+                seen: seen.clone(),
+            },
+            Identity,
+            move |case| {
+                let peer = Peer::at(case.inspect().local_addr())
+                    .try_connect()
+                    .expect("connect peer");
+                peer.set_nodelay(true).expect("peer nodelay");
+                peer.write_wait(Some(GUARD)).expect("peer write timeout");
+                peer.write_all(b"A").expect("first input");
+                fibers::TEST
+                    .try_wait(case, &first, 1)
+                    .expect("drive progress");
+                peer.write_all(b"B").expect("second input");
+                fibers::TEST
+                    .try_wait(case, &prefix, 1)
+                    .expect("drive progress");
+                fibers::TEST
+                    .try_pause(case, Duration::from_millis(100))
+                    .expect("drive pause");
+                if !gate {
+                    fibers::TEST
+                        .try_wait(case, &second, 1)
+                        .expect("drive progress");
                 }
-            );
-            assert_eq!(drain.hits(), 0, "prefix progress forged a drain proof");
-            peer.nonblock(true);
-            let started = Instant::now();
-            let mut received = 0;
-            let mut bytes = [0; 4096];
-            loop {
-                assert!(started.elapsed() < GUARD, "peer drain timeout");
-                match peer.read(&mut bytes) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        assert!(bytes[..count].iter().all(|byte| *byte == 0x6b));
-                        received += count;
+                assert_eq!(
+                    &*seen.values().expect("gated observations"),
+                    &if gate {
+                        vec![Ok(b"A".to_vec())]
+                    } else {
+                        vec![Ok(b"A".to_vec()), Ok(b"B".to_vec())]
                     }
-                    Err(error) => {
-                        assert!(
-                            matches!(error, peer::Error::Syscall(error)
+                );
+                assert_eq!(drain.hits(), 0, "prefix progress forged a drain proof");
+                peer.nonblock(true);
+                let started = Instant::now();
+                let mut received = 0;
+                let mut bytes = [0; 4096];
+                loop {
+                    assert!(started.elapsed() < GUARD, "peer drain timeout");
+                    match peer.read(&mut bytes) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            assert!(bytes[..count].iter().all(|byte| *byte == 0x6b));
+                            received += count;
+                        }
+                        Err(error) => {
+                            assert!(
+                                matches!(error, peer::Error::Syscall(error)
             if error.is_block() || error.is_intr()),
-                            "read peer: {error:?}"
-                        );
-                        case.drive(fibers::Yield::new()).expect("drive peer");
+                                "read peer: {error:?}"
+                            );
+                            case.drive(fibers::Yield::new()).expect("drive peer");
+                        }
                     }
                 }
-            }
-            assert_eq!(received, BODY_LEN);
-            fibers::TEST.try_wait(case, &drain, 1).expect("drive progress");
-            fibers::TEST.try_wait(case, &second, 1).expect("drive progress");
-            fibers::TEST.try_wait(case, &closed, 1).expect("drive progress");
-            assert_eq!(
-                &*seen.values().expect("gated observations"),
-                &if gate {
-                    vec![Ok(b"A".to_vec()), Ok(b"A".to_vec()), Ok(b"B".to_vec())]
-                } else {
-                    vec![Ok(b"A".to_vec()), Ok(b"B".to_vec())]
-                }
-            );
-        },
-        finish,
-    )
+                assert_eq!(received, BODY_LEN);
+                fibers::TEST
+                    .try_wait(case, &drain, 1)
+                    .expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &second, 1)
+                    .expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &closed, 1)
+                    .expect("drive progress");
+                assert_eq!(
+                    &*seen.values().expect("gated observations"),
+                    &if gate {
+                        vec![Ok(b"A".to_vec()), Ok(b"A".to_vec()), Ok(b"B".to_vec())]
+                    } else {
+                        vec![Ok(b"A".to_vec()), Ok(b"B".to_vec())]
+                    }
+                );
+            },
+        )
+        .result()
+        .expect("listener lifecycle");
 }
 
 #[test]
@@ -281,22 +265,18 @@ fn reservation_tracks_send() {
             no_delay: Some(option::Switch::On),
             ..Default::default()
         });
-    let (logic, wiring) = (
-        BorrowedApp {
-            first: first.clone(),
-            second: second.clone(),
-            sent: sent.clone(),
-            closed: closed.clone(),
-            seen: Rc::clone(&seen),
-            written: Rc::clone(&written),
-            released: Rc::clone(&released),
-        },
-        BorrowedWire(Rc::clone(&reserves)),
-    );
-    {
-        let reports = setup.try_run::<Bundle<tcp::Tcp, BorrowedWire, Throughput>, _, _>(
-            logic,
-            wiring,
+    setup
+        .run::<Bundle<tcp::Tcp, BorrowedWire, Throughput>, _, _, _>(
+            BorrowedApp {
+                first: first.clone(),
+                second: second.clone(),
+                sent: sent.clone(),
+                closed: closed.clone(),
+                seen: Rc::clone(&seen),
+                written: Rc::clone(&written),
+                released: Rc::clone(&released),
+            },
+            BorrowedWire(Rc::clone(&reserves)),
             |case| {
                 let peer = Peer::at(case.inspect().local_addr())
                     .try_connect()
@@ -304,13 +284,17 @@ fn reservation_tracks_send() {
                 peer.set_nodelay(true).expect("peer nodelay");
                 peer.write_wait(Some(GUARD)).expect("peer write timeout");
                 peer.write_all(b"A").expect("first input");
-                fibers::TEST.try_wait(case, &first, 1).expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &first, 1)
+                    .expect("drive progress");
                 assert_eq!(&*written.values().expect("write result"), &[true]);
                 fibers::TEST
                     .try_pause(case, Duration::from_millis(100))
                     .expect("drive blocked send");
                 peer.write_all(b"B").expect("second input");
-                fibers::TEST.try_wait(case, &second, 1).expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &second, 1)
+                    .expect("drive progress");
                 assert_eq!(
                     &*reserves.values().expect("receive reservations"),
                     &[true, false],
@@ -333,14 +317,16 @@ fn reservation_tracks_send() {
                         Err(error) => {
                             assert!(
                                 matches!(error, peer::Error::Syscall(error)
-                if error.is_block() || error.is_intr()),
+            if error.is_block() || error.is_intr()),
                                 "read peer: {error:?}"
                             );
                             case.drive(fibers::Yield::new()).expect("drive peer");
                         }
                     }
                 }
-                fibers::TEST.try_wait(case, &sent, 1).expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &sent, 1)
+                    .expect("drive progress");
                 assert_eq!(
                     &*released.values().expect("send release"),
                     &[true],
@@ -349,7 +335,9 @@ fn reservation_tracks_send() {
                 peer.nonblock(false);
                 peer.write_all(b"C").expect("completed input");
                 peer.shutdown(Shutdown::Write).expect("peer half-close");
-                fibers::TEST.try_wait(case, &closed, 1).expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &closed, 1)
+                    .expect("drive progress");
                 peer.nonblock(true);
                 let started = Instant::now();
                 loop {
@@ -362,7 +350,7 @@ fn reservation_tracks_send() {
                         Err(error) => {
                             assert!(
                                 matches!(error, peer::Error::Syscall(error)
-                if error.is_block() || error.is_intr()),
+            if error.is_block() || error.is_intr()),
                                 "read peer EOF: {error:?}"
                             );
                             case.drive(fibers::Yield::new()).expect("drive peer EOF");
@@ -370,14 +358,9 @@ fn reservation_tracks_send() {
                     }
                 }
             },
-            |native| native.expect("native lifecycle").expect("application lifecycle"),
         )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+        .result()
+        .expect("listener lifecycle");
     assert_eq!(&*seen.values().expect("borrowed input"), b"ABC");
     assert_eq!(
         &*reserves.values().expect("receive reservations"),

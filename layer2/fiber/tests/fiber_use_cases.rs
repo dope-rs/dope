@@ -1,10 +1,10 @@
 use dope::core::driver::schedule::ready::wake::store::Slot;
-use dope::core::executor::Build as _;
 use dope::core::executor::task::{
     context::wake::{RootWaker, Waker},
     storage::{Scope, fixed::schedule},
 };
 use dope::core::{driver::schedule::clock::Sample, executor::session::Session};
+use dope_test::harness::Executor;
 use dope_test::{harness::scenario, reclaim::Events};
 use o3::base::num::Epoch;
 use o3::{base::cell::region, depot::capacity::Count};
@@ -45,12 +45,9 @@ use crate::common::{
 fn preserves_batch_child() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Tasks>()).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let count = (((Session::run_for(session, (), scenario::TIMEOUT, |app| {
                     app.drive(dope_fiber::fiber!('_ => async move {
                         const N: usize = LIMIT;
@@ -82,12 +79,9 @@ fn preserves_batch_child() {
 fn binds_exact_waker() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Tasks>()).run(
             &mut reports,
-            |(), _, sess| {
+            |sess| {
                 let driver = sess.driver().driver_ref();
                 let targets = driver.targets::<KeyTag<0>>();
                 let first = (driver
@@ -122,76 +116,70 @@ fn binds_exact_waker() {
 fn admits_one_task() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Tasks>(), (), (), &mut reports,
-            |(), _, core| {
-                let (_, context, schedule) = core.split();
-                let turn = schedule.begin_at(Sample::new(
-                    Instant::now(),
-                ));
-                let driver = context.context();
-                let core = driver.driver_ref();
-                let targets = core.targets::<KeyTag<0>>();
-                let ready = (core
-                    .ready()
-                    .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch()))
-                .expect("ready slot");
-                let parent = RootWaker::from(ready.target());
-                for count in [0, 3, 16385] {
-                    let pool = schedule::Pool::<'_, Ready<()>, (), usize, owner::Tasks>::try_owned(
-                        Count::new(count),
-                        Capacity::new(num::NonZero::<u32>::MIN),
-                    )
-                    .expect("schedule task pool allocation");
-                    let mut slab = pin::pin!(pool);
-                    region::Token::scope_pinned(slab.as_mut(), |token, source| {
-                        let mut slab = Scope::new(source, token);
-                        let owner =
-                            Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
-                        assert!(slab.as_ref().owners().register(owner).is_ok());
-                        assert_eq!(slab.try_admit(owner, parent).is_ok(), count != 0);
-                        let admitted = count.min(3) as usize;
-                        for target in 0..admitted {
-                            let _id = slab
-                                .try_admit(owner, parent)
-                                .ok()
-                                .expect("fixed task slot")
-                                .insert((Ready::new(()), target));
-                        }
-                        if count <= 3 {
-                            let full = slab
-                                .try_admit(owner, parent)
-                                .err()
-                                .expect("every fixed slot is occupied");
-                            assert!(matches!(
-                                &full,
-                                schedule::queue::Error::Task(Error::Capacity { requested, available: 0 })
-                                    if *requested == num::NonZero::<usize>::MIN,
-                            ));
-                        }
-                        for expected in 0..admitted {
-                            let admitted =
-                                match slab.as_mut().select(Exact(owner), turn.turn().app()) {
-                                    Selection::Ready(admitted) => Some(admitted),
-                                    Selection::Idle | Selection::Yielded => None,
-                                }
-                                .expect("task must be ready");
-                            let outcome = policies::poll(admitted, &mut *driver);
-                            slab.as_mut().wake(Exact(owner));
-                            assert!(matches!(
-                                outcome,
-                                (target, Poll::Ready(())) if target == expected
-                            ));
-                        }
+        Executor((), Config::for_profile::<Tasks>()).run(&mut reports, |core| {
+            let (_, context, schedule) = core.split();
+            let turn = schedule.begin_at(Sample::new(Instant::now()));
+            let driver = context.context();
+            let core = driver.driver_ref();
+            let targets = core.targets::<KeyTag<0>>();
+            let ready = (core
+                .ready()
+                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch()))
+            .expect("ready slot");
+            let parent = RootWaker::from(ready.target());
+            for count in [0, 3, 16385] {
+                let pool = schedule::Pool::<'_, Ready<()>, (), usize, owner::Tasks>::try_owned(
+                    Count::new(count),
+                    Capacity::new(num::NonZero::<u32>::MIN),
+                )
+                .expect("schedule task pool allocation");
+                let mut slab = pin::pin!(pool);
+                region::Token::scope_pinned(slab.as_mut(), |token, source| {
+                    let mut slab = Scope::new(source, token);
+                    let owner =
+                        Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
+                    assert!(slab.as_ref().owners().register(owner).is_ok());
+                    assert_eq!(slab.try_admit(owner, parent).is_ok(), count != 0);
+                    let admitted = count.min(3) as usize;
+                    for target in 0..admitted {
+                        let _id = slab
+                            .try_admit(owner, parent)
+                            .ok()
+                            .expect("fixed task slot")
+                            .insert((Ready::new(()), target));
+                    }
+                    if count <= 3 {
+                        let full = slab
+                            .try_admit(owner, parent)
+                            .err()
+                            .expect("every fixed slot is occupied");
                         assert!(matches!(
-                            slab.as_mut().select(Exact(owner), turn.turn().app()),
-                            Selection::Idle
+                            &full,
+                            schedule::queue::Error::Task(Error::Capacity { requested, available: 0 })
+                                if *requested == num::NonZero::<usize>::MIN,
                         ));
-                    });
-                }
-            },
-            |native| native.expect("native lifecycle"),
-        );
+                    }
+                    for expected in 0..admitted {
+                        let admitted =
+                            match slab.as_mut().select(Exact(owner), turn.turn().app()) {
+                                Selection::Ready(admitted) => Some(admitted),
+                                Selection::Idle | Selection::Yielded => None,
+                            }
+                            .expect("task must be ready");
+                        let outcome = policies::poll(admitted, &mut *driver);
+                        slab.as_mut().wake(Exact(owner));
+                        assert!(matches!(
+                            outcome,
+                            (target, Poll::Ready(())) if target == expected
+                        ));
+                    }
+                    assert!(matches!(
+                        slab.as_mut().select(Exact(owner), turn.turn().app()),
+                        Selection::Idle
+                    ));
+                });
+            }
+        }, |native| native.expect("native lifecycle"));
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -205,12 +193,9 @@ fn admits_one_task() {
 fn revokes_plane_bindings() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Tasks>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let driver = core.driver();
                 let core = driver.driver_ref();
                 let targets = core.targets::<KeyTag<0>>();
@@ -256,12 +241,9 @@ fn revokes_plane_bindings() {
 fn consumes_exact_wake() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<WakeProfile>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<WakeProfile>()).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let wake = Slot::empty();
                 let state = Rc::new(WakeState {
                     allowed: Cell::new(false),

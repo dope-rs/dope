@@ -131,12 +131,12 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
 
     pub fn activate(self, token: &mut region::Token<region::Identity<'d>>) {
         let order = token.borrow_mut(&self.arena.order);
-        if order.insert::<0>(self.index.into()).is_break() {
+        if order.insert::<0>(self.index).is_break() {
             return;
         }
         let credit = pool::Lane::new(self);
         if credit.has_reserve() {
-            let _ = order.insert::<1>(self.index.into());
+            let _ = order.insert::<1>(self.index);
         }
     }
 
@@ -251,7 +251,7 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         let order = token.borrow_mut(&self.arena.order);
         let capacity = pool::Lane::new(self);
         if !capacity.has_reserve() {
-            order.remove::<1>(self.index.into());
+            order.remove::<1>(self.index);
         }
         let lane = order.route(self.index);
         let prior = lane.ends.back();

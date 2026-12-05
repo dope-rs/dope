@@ -1,19 +1,18 @@
 use crate::client::life::{
-    Capacity, due,
+    Capacity, attempt,
     endpoint::{Endpoint, Live, Payload, Phase},
 };
 use crate::{
-    client::{self, build},
+    client,
     conn::{id, life},
     errors,
 };
 use o3::{
-    alloc::{self, BoxSliceExt as _},
+    alloc,
     base::cell::region::Identity,
-    depot::{self, heap, queue::links},
+    depot::{heap, queue::links},
 };
 use std::{
-    mem::MaybeUninit,
     ptr::{NonNull, drop_in_place},
     time,
 };
@@ -25,12 +24,28 @@ pub(in crate::client) struct Bound {
 }
 
 impl Bound {
+    fn new<'d, const DOMAIN: u8>(
+        endpoint: &Endpoint<'d, DOMAIN>,
+        index: links::Index,
+        handle: id::Handle<id::Driver<'d>, DOMAIN>,
+    ) -> Option<Self> {
+        let (phase, current) = endpoint.live()?;
+        if current != handle {
+            return None;
+        }
+        Some(Self {
+            index,
+            attempt: endpoint.attempt,
+            phase,
+        })
+    }
+
     pub(in crate::client) fn scope(
         self,
         scope: Identity<'_>,
         domain: id::Domain,
     ) -> client::SlotScope<'_> {
-        let slot = client::SlotId::from_index(self.index.get() as u32);
+        let slot = client::SlotId::from_index(self.index.raw());
         client::SlotScope::new(scope, self.attempt.id(domain, slot))
     }
 }
@@ -45,53 +60,9 @@ pub struct Table<'d, const DOMAIN: u8> {
 }
 
 impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
-    pub(super) fn try_new(capacity: Capacity, now: time::Instant) -> Result<Self, build::Error> {
-        let extent = heap::raw::Capacity::<
-            (links::Index, time::Instant),
-            u32,
-            Endpoint<'d, DOMAIN>,
-            Capacity,
-        >::try_new(capacity)
-        .map_err(build::Error::Storage)?;
-        let mut memory = alloc::raw::Uninit::try_new(extent).map_err(|error| {
-            build::Error::Storage(heap::Error::Allocation {
-                capacity,
-                layout: alloc::raw::Shape::layout(&extent),
-                error,
-            })
-        })?;
-        let (entries, slots, rows, _) = memory.planes_mut();
-        for (offset, ((entry, position), row)) in entries
-            .iter_mut()
-            .zip(slots.iter_mut())
-            .zip(rows.iter_mut())
-            .enumerate()
-        {
-            // SAFETY: The admitted capacity excludes the sentinel from every issued index.
-            let index = unsafe { <links::Index as depot::raw::Word>::from_offset(offset) };
-            entry.write((index, now));
-            position.write(offset as u32);
-            row.write(Endpoint {
-                attempt: client::AttemptState::initial(),
-                reconnect: None,
-                hook: links::Hook::new(index),
-                phase: Phase::Scheduled,
-                payload: MaybeUninit::uninit(),
-            });
-        }
-        let rows = NonNull::from(rows).cast::<Endpoint<'d, DOMAIN>>();
-        // SAFETY: Every root, reverse position and auxiliary row was initialized in this allocation.
-        let entries = unsafe { memory.finish(capacity.get() as u32, rows) };
-        let reverse = Box::try_repeat(capacity.get(), None).map_err(build::Error::Reverse)?;
-        Ok(Self {
-            rows: entries,
-            reverse,
-        })
-    }
-
     pub(in crate::client) fn bind_due(
         &mut self,
-        due: due::Due,
+        due: attempt::Attempt,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
     ) {
         let Some(index) = Endpoint::scheduled(self.rows.values(), &due) else {
@@ -112,23 +83,34 @@ impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
         *reverse = Some(index);
     }
 
-    pub(super) fn bound(&self, handle: id::Handle<id::Driver<'d>, DOMAIN>) -> Option<Bound> {
-        let index = self
-            .reverse
-            .get(handle.index() as usize)
-            .copied()
-            .flatten()?;
+    fn index(&self, handle: id::Handle<id::Driver<'d>, DOMAIN>) -> Option<links::Index> {
+        self.reverse.get(handle.index() as usize).copied().flatten()
+    }
+
+    fn bound(&self, handle: id::Handle<id::Driver<'d>, DOMAIN>) -> Option<Bound> {
+        let index = self.index(handle)?;
         // SAFETY: bind_due records only indices admitted by this table.
         let endpoint = unsafe { self.rows.resident(index) };
-        let (phase, current) = endpoint.live()?;
-        if current != handle {
-            return None;
-        }
-        Some(Bound {
-            index,
-            attempt: endpoint.attempt,
-            phase,
-        })
+        Bound::new(endpoint, index, handle)
+    }
+
+    pub(super) fn bound_mut(
+        &mut self,
+        handle: id::Handle<id::Driver<'d>, DOMAIN>,
+    ) -> Option<(Bound, &mut Endpoint<'d, DOMAIN>)> {
+        let index = self.index(handle)?;
+        // SAFETY: this reverse entry was installed from the same table.
+        let endpoint = unsafe { self.rows.resident_mut(index) };
+        Some((Bound::new(endpoint, index, handle)?, endpoint))
+    }
+
+    pub(super) fn retire(&mut self, handle: id::Handle<id::Driver<'d>, DOMAIN>) -> Option<Bound> {
+        let reverse = self.reverse.get_mut(handle.index() as usize)?;
+        let index = (*reverse)?;
+        // SAFETY: bind_due issued this table's index. Clear it only for its exact native generation.
+        let bound = Bound::new(unsafe { self.rows.resident(index) }, index, handle)?;
+        *reverse = None;
+        Some(bound)
     }
 
     pub(in crate::client) fn reconnect(
@@ -136,15 +118,14 @@ impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
         again: Option<life::Reconnect>,
     ) -> Option<Bound> {
-        let bound = self.bound(handle)?;
-        // SAFETY: bound authenticated this exact live row and native generation.
-        unsafe { self.rows.resident_mut(bound.index) }.reconnect = again;
+        let (bound, endpoint) = self.bound_mut(handle)?;
+        endpoint.reconnect = again;
         Some(bound)
     }
 
     pub(in crate::client) fn saved(
         &mut self,
-        due: &due::Due,
+        due: &attempt::Attempt,
     ) -> Option<&mut Option<life::Reconnect>> {
         let row = self.rows.values_mut().get_mut(due.slot.index() as usize)?;
         match row.phase {
@@ -157,7 +138,7 @@ impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
         &self,
         domain: id::Domain,
         now: time::Instant,
-    ) -> Option<due::Due> {
+    ) -> Option<attempt::Attempt> {
         let (index, deadline) = unsafe { self.rows.heap_first() }?;
         if *deadline > now {
             return None;
@@ -166,9 +147,9 @@ impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
         if !matches!(endpoint.phase, Phase::Scheduled) {
             return None;
         }
-        Some(due::Due {
+        Some(attempt::Attempt {
             domain,
-            slot: client::SlotId::from_index(index.get() as u32),
+            slot: client::SlotId::from_index(index.raw()),
             attempt: endpoint.attempt,
         })
     }
@@ -229,12 +210,6 @@ impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
             return Ok(None);
         }
         Ok(Some(bound.scope(brand, handle.domain().identity())))
-    }
-}
-
-unsafe impl<const DOMAIN: u8> depot::raw::Hooks for Table<'_, DOMAIN> {
-    unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        &unsafe { self.rows.resident(index) }.hook
     }
 }
 

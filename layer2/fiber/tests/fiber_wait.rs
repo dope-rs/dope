@@ -1,4 +1,5 @@
 use dope_test::alloc;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 pub mod common;
 
@@ -10,7 +11,6 @@ use dope::core::driver::{
     schedule::clock::Sample,
     settings::Config,
 };
-use dope::core::executor::Build as _;
 use dope::core::executor::task::{
     context::Context,
     wait::{Capacity, Error, Queue, Registration, Slot, Waiter, WakeStatus},
@@ -28,12 +28,9 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn moves_waiter() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let site = session.driver_ref();
             let targets = site.targets::<KeyTag<0>>();
             let start = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -112,12 +109,9 @@ fn moves_waiter() {
 fn keeps_replacement_order() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -188,12 +182,9 @@ fn keeps_replacement_order() {
 fn preserves_full_source() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -263,12 +254,9 @@ fn preserves_full_source() {
 fn unlinks_on_drop() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -322,12 +310,9 @@ fn unlinks_on_drop() {
 fn keeps_exhausted_waiter() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -376,12 +361,9 @@ fn keeps_exhausted_waiter() {
 fn replaces_occupied_slot() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();

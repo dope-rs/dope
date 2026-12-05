@@ -19,6 +19,10 @@ impl Open {
     pub const NONBLOCK: Self = Self(libc::O_NONBLOCK);
     pub const CLOSE_ON_EXEC: Self = Self(libc::O_CLOEXEC);
 
+    pub const fn from_raw(bits: libc::c_int) -> Self {
+        Self(bits)
+    }
+
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }

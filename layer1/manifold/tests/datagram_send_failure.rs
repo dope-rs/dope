@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     crate::common::{
         manifold::datagram::{handler, owners::*, *},
@@ -9,7 +10,7 @@ use {
             retained::flight,
             route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
         },
-        executor::{Build as _, session::Session},
+        executor::session::Session,
         io::socket::install::Install,
     },
     dope_manifold::network::datagram::{
@@ -48,12 +49,9 @@ fn settles_exact_owner() {
     let config = scenario::Runtime::quic::<64, 2048>().config();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let config = Config::new(1, 4096, 1).expect("single-slot send bounds rejected");
             let endpoint = {
                 let driver = core.driver();

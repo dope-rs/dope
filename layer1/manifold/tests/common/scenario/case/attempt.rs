@@ -7,7 +7,7 @@ use o3::{base::cell::region, buffer::storage::Shared};
 
 use dope_core::driver::{
     self,
-    route::{Identity, KeyTag, table::conn::Capacity},
+    route::{self, Identity, KeyTag, table::conn::Capacity},
     schedule::ready,
     settings::{self, claim, errors},
     storage,
@@ -32,7 +32,11 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::{Transport as _, link::egress::Config, tcp};
-use o3::depot::capacity;
+use dope_test::harness::observe;
+use o3::depot::{
+    arena::slab::{self, key::Parts},
+    capacity,
+};
 
 #[derive(Debug)]
 pub enum Failure<'d, ID: Identity> {
@@ -154,8 +158,57 @@ pub struct Observe<'a, F> {
     pub trace: &'a Trace,
 }
 
-type Receipt<'a, 'source, 'd, C, O> =
-    attempt::Completion<'a, 'd, KeyTag<0>, &'source mailbox::Domain<'d, tcp::Tcp, C, O>>;
+type Receipt<'a, 'source, 'd, C, O, ID = KeyTag<0>> =
+    attempt::Completion<'a, 'd, ID, &'source mailbox::Domain<'d, tcp::Tcp, C, O, ID>>;
+
+type Key = (route::Id, Parts);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settlement {
+    Queue(slab::Vacancy),
+    Index { key: Key, len: usize },
+    Busy(Key),
+    Vacant(Key),
+    Pending { key: Key, current: Key },
+    Settled { key: Key, current: Key },
+}
+
+impl<ID: Identity> From<mailbox::Error<'_, ID>> for Settlement {
+    fn from(cause: mailbox::Error<'_, ID>) -> Self {
+        let parts =
+            |id: attempt::Id<'_, ID>| (ID::ID, Parts::new(id.index().get(), id.generation()));
+        match cause {
+            mailbox::Error::Queue(cause) => Self::Queue(cause),
+            mailbox::Error::Index { key, len } => Self::Index {
+                key: parts(key),
+                len,
+            },
+            mailbox::Error::Slot(cause) => match cause {
+                mailbox::Conflict::Busy(key) => Self::Busy(parts(key)),
+                mailbox::Conflict::Vacant(key) => Self::Vacant(parts(key)),
+                mailbox::Conflict::Pending { key, current } => Self::Pending {
+                    key: parts(key),
+                    current: parts(current),
+                },
+                mailbox::Conflict::Settled { key, current } => Self::Settled {
+                    key: parts(key),
+                    current: parts(current),
+                },
+            },
+        }
+    }
+}
+
+pub(crate) fn settle<'d, C, ID: Identity, E: From<Settlement>, const N: usize>(
+    receipt: Receipt<'_, '_, 'd, C, (), ID>,
+    events: &observe::Trace<E, N>,
+) {
+    match receipt.try_settle(()) {
+        Ok((_, Some(waiter))) => waiter.wake(),
+        Ok((_, None)) => {}
+        Err((cause, ())) => events.record(Settlement::from(cause).into()),
+    }
+}
 
 impl<'test, F> Observe<'test, F> {
     pub fn prepare<'source: 'w, 'w, 'd: 'w, C, O>(

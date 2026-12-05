@@ -1,5 +1,5 @@
 use dope_core::driver::settings;
-use dope_core::executor::Build as _;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::depot::queue::resident;
 
@@ -28,12 +28,9 @@ fn registries_use_backing() {
     const LANE_BYTES: usize = 16;
 
     let mut reports = Events(Vec::new());
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let driver = driver.driver_ref();
             let (fanout, alloc) = Tracker::usage(|| Set::try_new(driver, CAPACITY));

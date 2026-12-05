@@ -1,3 +1,6 @@
+use crate::common::peer::udp::recv;
+use crate::common::suite::drive::WAIT;
+use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     peer, recovery, retry,
     runtime::{self, loopback},
@@ -33,6 +36,7 @@ use dope_quic::{
     },
     wire::{stream::Id, varint::VarInt},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use dope_tls::config::keys;
 use std::{net::SocketAddr, time::Duration};
@@ -104,11 +108,10 @@ fn reused_slot_is_clear() {
                             .client
                             .connect(step.now(), remote, &auth, params, vec![0x42; 8])
                             .expect("client connection");
-                        let _ = turn.finish().map_err(runtime::Error::Drive)?;
+                        turn.finish().map_err(runtime::Error::Drive)?;
                         break key;
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .map_err(runtime::Error::Drive)?;
+                    turn.wait(bound, WAIT).map_err(runtime::Error::Drive)?;
                 };
                 slot::reused(app, key, bound)?;
                 let streams = backing::released(app, key, bound)?;
@@ -139,7 +142,7 @@ fn releases_final_size_hold() {
         frames::{Frames, Item},
     };
     use dope_quic::wire::frame;
-    use dope_test::harness::peer::{Error, udp::Socket};
+    use dope_test::harness::peer::udp::Socket;
 
     let mut limits = peer::Config::new(5, 5, 1, 0);
     limits.local = Some([0, 0]);
@@ -162,12 +165,9 @@ fn releases_final_size_hold() {
     let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
     let mut events = Events(None);
     let mut driven = Ok(());
-    ().run(
-        settings,
-        (),
-        (),
+    Executor((), settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let server = plan
                 .bind(&mut events, core.driver())
                 .expect("receiver endpoint");
@@ -187,17 +187,14 @@ fn releases_final_size_hold() {
                                 break 'input;
                             }
                         }
-                        match socket.recv_from(&mut buffer) {
-                            Err(Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("native TLS output");
-                                assert_eq!(from, remote);
-                                if let Some(wire) = peer
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("TLS flight")
-                                {
-                                    peer.open(wire).expect("native application protection");
-                                }
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("native TLS output")
+                        {
+                            if let Some(wire) = peer
+                                .receive(wire, &socket, remote, None)
+                                .expect("TLS flight")
+                            {
+                                peer.open(wire).expect("native application protection");
                             }
                         }
                         if !peer.tls.is_handshaking() {
@@ -245,7 +242,10 @@ fn releases_final_size_hold() {
                             }
                             let held = endpoint.connections(step.now()).run(handle, |conn| {
                                 let (terminal, mut conn) = conn.expect("live terminal owner");
-                                let receive = conn.registry().resolve_recv(stream).expect("receive direction");
+                                let receive = conn
+                                    .registry()
+                                    .resolve_recv(stream)
+                                    .expect("receive direction");
                                 let (held, eof) = conn.receiver().hold_eof(receive);
                                 let Some(held) = held else { return false };
                                 assert!(eof);
@@ -253,44 +253,37 @@ fn releases_final_size_hold() {
                                 assert!(matches!(conn.receiver().hold_eof(receive), (None, true)));
                                 terminal.0.push(held.detach(&mut conn));
                                 assert!(terminal.1.is_empty());
-                                let send = conn.registry().resolve_send(stream).expect("reply direction");
+                                let send = conn
+                                    .registry()
+                                    .resolve_send(stream)
+                                    .expect("reply direction");
                                 conn.sender().finish(send).expect("reply FIN");
                                 true
                             });
                             if held {
-                                let _ = turn.finish()?;
+                                turn.finish()?;
                                 break;
                             }
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
+                        turn.wait(bound, WAIT)?;
                     }
                     loop {
                         let mut turn = app.turn(bound)?;
-                        match socket.recv_from(&mut buffer) {
-                            Err(Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("native reply output");
-                                assert_eq!(from, remote);
-                                if let Some(wire) = peer
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("reply epochs")
-                                {
-                                    let packet = peer.open(wire).expect("authenticated reply");
-                                    let largest = VarInt::try_from(packet.number().get())
-                                        .expect("ACK packet number")
-                                        .pack();
-                                    let width = largest.as_ref().len();
-                                    let mut ack = [0; 12];
-                                    ack[0] = frame::TYPE_ACK;
-                                    ack[1..1 + width].copy_from_slice(largest.as_ref());
-                                    let ack =
-                                        peer.packet(&ack[..width + 4]).expect("reply ACK packet");
-                                    assert_eq!(
-                                        socket.send_to(&ack, remote).expect("reply ACK send"),
-                                        ack.len()
-                                    );
-                                }
-                            }
+                        if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
+                            .expect("authenticated reply")
+                        {
+                            let largest = VarInt::try_from(packet.number().get())
+                                .expect("ACK packet number")
+                                .pack();
+                            let width = largest.as_ref().len();
+                            let mut ack = [0; 12];
+                            ack[0] = frame::TYPE_ACK;
+                            ack[1..1 + width].copy_from_slice(largest.as_ref());
+                            let ack = peer.packet(&ack[..width + 4]).expect("reply ACK packet");
+                            assert_eq!(
+                                socket.send_to(&ack, remote).expect("reply ACK send"),
+                                ack.len()
+                            );
                         }
                         if let Some((endpoint, _)) = turn.step() {
                             if matches!(&endpoint.handler().0, Some(Err(_))) {
@@ -323,27 +316,15 @@ fn releases_final_size_hold() {
                             }
                         }
                         let mut acked = None;
-                        match socket.recv_from(&mut buffer) {
-                            Err(Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("native duplicate output");
-                                assert_eq!(from, remote);
-                                if let Some(wire) = peer
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("duplicate output epochs")
-                                {
-                                    let packet =
-                                        peer.open(wire).expect("authenticated duplicate ACK");
-                                    let body = packet.body();
-                                    if matches!(
-                                        body.first(),
-                                        Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN)
-                                    ) && let Some(Item::Ack { largest, .. }) =
-                                        Frames::new(body).read().expect("ACK ranges")
-                                    {
-                                        acked = Some(largest);
-                                    }
-                                }
+                        if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
+                            .expect("authenticated duplicate ACK")
+                        {
+                            let body = packet.body();
+                            if matches!(body.first(), Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN))
+                                && let Some(Item::Ack { largest, .. }) =
+                                    Frames::new(body).read().expect("ACK ranges")
+                            {
+                                acked = Some(largest);
                             }
                         }
                         if acked == Some(number) {
@@ -360,17 +341,20 @@ fn releases_final_size_hold() {
                             }
                             endpoint.connections(step.now()).run(handle, |conn| {
                                 let (terminal, mut conn) = conn.expect("same terminal owner");
-                                let receive = conn.registry().resolve_recv(stream).expect("receive direction");
+                                let receive = conn
+                                    .registry()
+                                    .resolve_recv(stream)
+                                    .expect("receive direction");
                                 assert!(matches!(conn.receiver().hold_eof(receive), (None, true)));
                                 assert_eq!(conn.view().try_done(stream), Ok(true));
                                 assert_eq!(terminal.0.len(), 1);
                                 assert_eq!(terminal.0[0].as_ref(), b"held!");
                                 assert!(terminal.1.is_empty());
                             });
-                            let _ = turn.finish()?;
+                            turn.finish()?;
                             break;
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
+                        turn.wait(bound, WAIT)?;
                     }
                     let reset = peer
                         .packet(bytes::HELD_BAD_RESET)
@@ -389,12 +373,12 @@ fn releases_final_size_hold() {
                                 .connections(step.now())
                                 .run(handle, |result| result.map(drop));
                             if access == Err(errors::Access::InvalidHandle) {
-                                let _ = turn.finish()?;
+                                turn.finish()?;
                                 break;
                             }
                             assert!(matches!(access, Ok(()) | Err(errors::Access::Closed)));
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
+                        turn.wait(bound, WAIT)?;
                     }
                 }
                 Ok::<(), drive::Error>(())

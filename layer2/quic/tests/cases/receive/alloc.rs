@@ -1,4 +1,6 @@
-use dope_quic::conn::Packets;
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once, until};
+use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     peer::Connections,
     runtime::relay,
@@ -7,6 +9,7 @@ use crate::common::{
         frames::{Frames, Item},
     },
 };
+use dope_quic::conn::Packets;
 use dope_quic::{
     conn::life::options::{self, Options},
     errors::detail::{Diagnostic, Unavailable},
@@ -14,7 +17,7 @@ use dope_quic::{
     runtime::receive,
     wire::{frame, packet::cid, stream::Id},
 };
-use dope_test::{alloc::Tracker, harness::peer};
+use dope_test::alloc::Tracker;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -35,15 +38,18 @@ fn allocates_payload_once() {
     .expect("peer handshake");
     for measured in [false, true] {
         client.access(|mut conn| {
-            conn.packets().try_datagram(vec![0x51]).expect("single datagram");
+            conn.packets()
+                .try_datagram(vec![0x51])
+                .expect("single datagram");
         });
         let now = client.view().send_at(Instant::now());
         let (packets, result) = Packets::new(&mut client).send(now);
         result.expect("datagram protection");
         let mut received = 0;
         for mut packet in packets {
-            let (result, activity) =
-                Tracker::activity(|| Packets::new(&mut server).recv(&mut work, packet.as_mut(), now));
+            let (result, activity) = Tracker::activity(|| {
+                Packets::new(&mut server).recv(&mut work, packet.as_mut(), now)
+            });
             result.expect("native packet receive");
             let payload = server.access(|mut conn| {
                 let payload = conn.packets().pop_datagram();
@@ -94,26 +100,17 @@ fn queue_alloc_retry() {
                 let last = peer.numbers[2] - 1;
                 let mut warmed = false;
                 loop {
-                    match socket.recv_from(buffer) {
-                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                        result => {
-                            let (len, from) = result.expect("existing datagram ACK");
-                            assert_eq!(from, remote);
-                            if let Some(wire) = peer
-                                .receive(&mut buffer[..len], socket, remote, None)
-                                .expect("existing datagram epoch")
+                    if let Some(packet) =
+                        recv_open(peer, socket, remote, buffer).expect("ACK protection")
+                    {
+                        for frame in Frames::new(packet.body()) {
+                            if let Item::Ack {
+                                largest,
+                                first: count,
+                                ..
+                            } = frame.expect("native ACK frame")
                             {
-                                let packet = peer.open(wire).expect("ACK protection");
-                                for frame in Frames::new(packet.body()) {
-                                    if let Item::Ack {
-                                        largest,
-                                        first: count,
-                                        ..
-                                    } = frame.expect("native ACK frame")
-                                    {
-                                        warmed |= largest == last && count >= last - first;
-                                    }
-                                }
+                                warmed |= largest == last && count >= last - first;
                             }
                         }
                     }
@@ -137,23 +134,16 @@ fn queue_alloc_retry() {
                 let wire = peer.packet(&frames).expect("mixed receive packet");
                 relay::send(socket, remote, None, &wire).expect("mixed receive send");
                 let failure = Tracker::fail_after(budget, || {
-                    loop {
-                        let mut turn = app.turn(bound).expect("injected receive turn");
-                        if let Some((mut endpoint, step)) = turn.step() {
-                            assert!(endpoint.handler().received.is_empty());
-                            let failure = endpoint.view().get_mut().diagnostics.take();
-                            let applied = endpoint.connections(step.now()).run(handle, |conn| {
-                                let (_, conn) = conn.expect("original receive connection");
+                    until(app, bound, WAIT, |Step(mut endpoint, step)| {
+                        assert!(endpoint.handler().received.is_empty());
+                        let failure = endpoint.view().get_mut().diagnostics.take();
+                        let applied =
+                            assert_live(endpoint.connections(step.now()), handle, |conn| {
                                 conn.registry().handle(id).is_some()
                             });
-                            if failure.is_some() || applied {
-                                let _ = turn.finish().expect("finish injected receive");
-                                break failure;
-                            }
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("injected receive wait");
-                    }
+                        (failure.is_some() || applied).then_some(failure)
+                    })
+                    .expect("injected receive")
                 });
                 let Some(Diagnostic::Datagram(Unavailable::Queue {
                     requested: size, ..
@@ -162,48 +152,50 @@ fn queue_alloc_retry() {
                     return;
                 };
                 assert_eq!(size, 32);
-                loop {
-                    let mut turn = app.turn(bound).expect("rejected queue turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        endpoint.connections(step.now()).run(handle, |conn| {
-                            let (_, mut conn) = conn.expect("same receive connection");
-                            assert!(conn.registry().handle(id).is_none());
-                            for byte in old {
-                                assert_eq!(conn.packets().pop_datagram().as_deref(), Some([byte].as_slice()));
-                            }
-                            assert!(conn.packets().pop_datagram().is_none());
-                        });
-                        assert!(endpoint.handler().diagnostics.is_none());
-                        let _ = turn.finish().expect("finish rejected queue");
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("rejected queue wait");
-                }
+                once(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                        assert!(conn.registry().handle(id).is_none());
+                        for byte in old {
+                            assert_eq!(
+                                conn.packets().pop_datagram().as_deref(),
+                                Some([byte].as_slice())
+                            );
+                        }
+                        assert!(conn.packets().pop_datagram().is_none());
+                    });
+                    assert!(endpoint.handler().diagnostics.is_none());
+                })
+                .expect("rejected queue");
                 relay::send(socket, remote, None, &wire).expect("same ciphertext retry");
                 loop {
                     let mut turn = app.turn(bound).expect("queue retry turn");
                     if let Some((mut endpoint, step)) = turn.step() {
                         assert!(endpoint.handler().received.is_empty());
                         assert!(endpoint.handler().diagnostics.is_none());
-                        let read = endpoint.connections(step.now()).run(handle, |conn| {
-                            let (_, mut conn) = conn.expect("same receive connection");
-                            if conn.registry().handle(id).is_none() {
-                                return false;
-                            }
-                            for byte in 0..32 {
-                                assert_eq!(conn.packets().pop_datagram().as_deref(), Some([byte].as_slice()));
-                            }
-                            assert!(conn.packets().pop_datagram().is_none());
-                            let stream = conn.registry().resolve_recv(id).expect("retried peer stream");
-                            assert_eq!(
-                                conn.receiver().recv(stream, ()).as_deref(),
-                                Some(b"stream".as_slice())
-                            );
-                            assert!(conn.registry().is_recv_eof(stream));
-                            assert!(conn.receiver().recv(stream, ()).is_none());
-                            true
-                        });
+                        let read =
+                            assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                                if conn.registry().handle(id).is_none() {
+                                    return false;
+                                }
+                                for byte in 0..32 {
+                                    assert_eq!(
+                                        conn.packets().pop_datagram().as_deref(),
+                                        Some([byte].as_slice())
+                                    );
+                                }
+                                assert!(conn.packets().pop_datagram().is_none());
+                                let stream = conn
+                                    .registry()
+                                    .resolve_recv(id)
+                                    .expect("retried peer stream");
+                                assert_eq!(
+                                    conn.receiver().recv(stream, ()).as_deref(),
+                                    Some(b"stream".as_slice())
+                                );
+                                assert!(conn.registry().is_recv_eof(stream));
+                                assert!(conn.receiver().recv(stream, ()).is_none());
+                                true
+                            });
                         if read {
                             let _ = turn.finish().expect("finish queue retry");
                             found = true;

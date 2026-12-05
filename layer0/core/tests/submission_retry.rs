@@ -10,20 +10,18 @@ use common::{
 use dope_core::{
     driver::{
         result::{SubmitCause, poll::Commit},
-        retained::{
-            flight::{self, cancel},
-            raw,
-        },
+        retained::flight::{self, cancel},
         route::{KeyTag, Tag, indices::SlotIndex},
         settings,
     },
-    executor::{Build as _, session::Session},
+    executor::session::Session,
     io::{
         fd::handles::Descriptor,
         socket::{Inet, install::Install, option, pending},
         transfer,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::{Matches as _, Reports};
 use o3::mem::slot;
 use std::{array, cell::Cell, mem::MaybeUninit, net::UdpSocket, time::Duration};
@@ -41,12 +39,9 @@ fn full_queue_retries_once() {
         let config = Config::for_profile::<profile::Datagram<64, 2048>>()
             .with_queues(settings::QueueLayout::fixed::<8, 16>());
         let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |_, _, core| {
+            |core| {
                 let events = Cell::new(0);
                 let (owner, expected) = {
                     let (_, driver, schedule) = core.split();
@@ -178,12 +173,9 @@ fn cancel_retries_once() {
     let config = Config::for_profile::<profile::Datagram<64, 2048>>()
         .with_queues(settings::QueueLayout::fixed::<8, 8>());
     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let events = Cell::new(0);
             let (owner, expected) = {
                 let (_, driver, schedule) = core.split();
@@ -293,12 +285,9 @@ fn socket_retries_once() {
             config,
             [<KeyTag<0> as Tag>::ROUTE, <KeyTag<1> as Tag>::ROUTE],
         );
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |_, _, core| {
+            |core| {
                 let events = Cell::new(0);
                 let mut places =
                     [const { MaybeUninit::<pending::raw::Owner<'_, kind::Connect, ()>>::uninit() };
@@ -361,9 +350,8 @@ fn socket_retries_once() {
                             // SAFETY: address and exact descriptor remain retained through
                             // terminal completion or the application's native quiescence.
                             match unsafe {
-                                raw::connect(
+                                controls.try_connect(
                                     driver.context(),
-                                    &controls,
                                     target,
                                     &fd,
                                     &options,

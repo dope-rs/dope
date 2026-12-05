@@ -1,7 +1,7 @@
-use o3::base::num::Epoch;
-use dope::core::executor::Build as _;
 use dope::core::executor::task::{Ready, context::wake::RootWaker, storage::Scope};
 use dope_test::alloc;
+use dope_test::harness::Executor;
+use o3::base::num::Epoch;
 use std::task::Poll;
 
 use crate::common::runtime::profile::Tasks;
@@ -38,12 +38,9 @@ fn drop_requeues_task() {
         let config = Config::for_profile::<Tasks>();
         {
             let mut reports = Events(Vec::new());
-            ().run(
-                config,
-                (),
-                (),
+            Executor((), config).run(
                 &mut reports,
-                |(), _, core| {
+                |core| {
                     let (_, context, schedule) = core.split();
                     let turn = schedule.begin_at(Sample::new(Instant::now()));
                     let driver = context.context();
@@ -118,12 +115,9 @@ fn forgotten_keeps_order() {
         let config = Config::for_profile::<Tasks>();
         {
             let mut reports = Events(Vec::new());
-            ().run(
-                config,
-                (),
-                (),
+            Executor((), config).run(
                 &mut reports,
-                |(), _, core| {
+                |core| {
                     let (_, context, schedule) = core.split();
                     let turn = schedule.begin_at(Sample::new(Instant::now()));
                     let driver = context.context();

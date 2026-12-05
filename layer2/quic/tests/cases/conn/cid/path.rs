@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once, until};
 use crate::common::{
     peer::udp,
     protocol,
@@ -15,7 +17,7 @@ use crate::common::{
 use dope::{
     core::{
         driver::{route::Id, schedule::clock::Deadline},
-        executor::{Build as _, session},
+        executor::session,
     },
     runtime::shutdown,
 };
@@ -29,6 +31,7 @@ use dope_quic::{
     security::crypto::error,
     wire::{frame, packet::cid},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
@@ -43,8 +46,7 @@ fn receive_datagram<'d>(
         if let Some((mut end, step)) = turn.step() {
             assert!(!deadline.is_due(step.now()));
             assert!(end.handler().errors.is_empty());
-            if end.connections(step.now()).run(handle, |access| {
-                let (_, mut conn) = access.expect("live connection");
+            if assert_live(end.connections(step.now()), handle, |mut conn| {
                 let Some(buffer) = conn.packets().pop_datagram() else {
                     return false;
                 };
@@ -78,12 +80,9 @@ fn retain_cid_path_owners() {
         let target = probe.local_addr().expect("candidate address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
         let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let deadline = core
                     .driver_ref()
                     .clock()
@@ -122,35 +121,31 @@ fn retain_cid_path_owners() {
                     };
                     let _ = settle(app, &mut peer, &active, remote, deadline, handle, numbers)
                         .expect("initial ACK settlement");
-                    let (old, new) = loop {
-                        let mut turn = app.turn(()).expect("local CID turn");
-                        if let Some((end, step)) = turn.step() {
-                            let now = step.now();
-                            assert!(!deadline.is_due(now));
-                            let (_, _, view) = end.inspect(handle).expect("connection");
-                            if wanted == 1 {
-                                assert!(view.output().recovery.rtt.smoothed_rtt.is_some());
-                                assert!(view.output().recovery.rtt.min_rtt.is_some());
-                                assert!(view.output().activity.peer_address_validated);
-                                assert!(view.next_timer().is_none_or(|due| due > now.into_raw()));
-                            }
-                            let ids: Vec<_> = view
-                                .path()
-                                .local
-                                .cids()
-                                .map(|(n, id)| (n.get(), cid::Id::try_from(id).expect("local CID")))
-                                .collect();
-                            if ids.len() == limit as usize {
-                                assert!(ids.iter().map(|(n, _)| *n).eq(0..limit));
-                                let first = ids[0].1;
-                                let next = ids[1].1;
-                                let _ = turn.finish().expect("finish publication");
-                                break (first, next);
-                            }
+                    let (old, new) = until(app, (), WAIT, |Step(end, step)| {
+                        let now = step.now();
+                        assert!(!deadline.is_due(now));
+                        let (_, _, view) = end.inspect(handle).expect("connection");
+                        if wanted == 1 {
+                            assert!(view.output().recovery.rtt.smoothed_rtt.is_some());
+                            assert!(view.output().recovery.rtt.min_rtt.is_some());
+                            assert!(view.output().activity.peer_address_validated);
+                            assert!(view.next_timer().is_none_or(|due| due > now.into_raw()));
                         }
-                        turn.wait((), Duration::from_millis(10))
-                            .expect("publication wait");
-                    };
+                        let ids: Vec<_> = view
+                            .path()
+                            .local
+                            .cids()
+                            .map(|(n, id)| (n.get(), cid::Id::try_from(id).expect("local CID")))
+                            .collect();
+                        if ids.len() == limit as usize {
+                            assert!(ids.iter().map(|(n, _)| *n).eq(0..limit));
+                            let first = ids[0].1;
+                            let next = ids[1].1;
+                            return Some((first, next));
+                        }
+                        None
+                    })
+                    .expect("local CID");
                     peer.target = old;
                     let stale = if wanted == 1 {
                         None
@@ -292,10 +287,9 @@ fn retain_cid_path_owners() {
                                         replies.push(u64::from_be_bytes(token))
                                     }
                                     Item::Padding => {
-                                        assert!(
-                                            frames.all(|item| item.expect("native frame")
-                                                == Item::Padding)
-                                        );
+                                        assert!(frames.all(
+                                            |item| item.expect("native frame") == Item::Padding
+                                        ));
                                         break;
                                     }
                                     frame => {
@@ -371,23 +365,20 @@ fn retain_cid_path_owners() {
                     let stream = if wanted == 1 {
                         None
                     } else {
-                        Some(loop {
-                            let mut turn = app.turn(()).expect("stream admission");
-                            if let Some((mut end, step)) = turn.step() {
+                        Some(
+                            once(app, (), WAIT, |Step(mut end, step)| {
                                 assert!(!deadline.is_due(step.now()));
-                                let id = end.connections(step.now()).run(handle, |access| {
-                                    let (_, mut conn) = access.expect("active connection");
+                                assert_live(end.connections(step.now()), handle, |mut conn| {
                                     let stream = conn.sender().open_uni().expect("stream");
-                                    conn.sender().send(stream, b"active-after-expiry").expect("send");
+                                    conn.sender()
+                                        .send(stream, b"active-after-expiry")
+                                        .expect("send");
                                     conn.sender().finish(stream).expect("FIN");
                                     stream.id().get()
-                                });
-                                let _ = turn.finish().expect("finish admission");
-                                break id;
-                            }
-                            turn.wait((), Duration::from_millis(10))
-                                .expect("stream wait");
-                        })
+                                })
+                            })
+                            .expect("stream admission"),
+                        )
                     };
                     let mut found = false;
                     loop {
@@ -508,8 +499,10 @@ fn retain_cid_path_owners() {
                                             replies.push(u64::from_be_bytes(token))
                                         }
                                         Item::Padding => {
-                                            assert!(frames.all(|item| item.expect("native frame")
-                                                == Item::Padding));
+                                            assert!(
+                                                frames.all(|item| item.expect("native frame")
+                                                    == Item::Padding)
+                                            );
                                             break;
                                         }
                                         frame => assert!(matches!(frame, Item::Challenge(_))),

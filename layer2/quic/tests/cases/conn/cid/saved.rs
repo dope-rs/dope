@@ -1,20 +1,13 @@
+use crate::common::suite::drive::{Step, WAIT, once, until};
 use crate::common::{
     peer::udp,
     protocol,
     recovery::Teardown,
     retry::{BIND, ENDPOINT, Events},
-    suite::peers::{
-        cid::advance,
-        config::Parameters as _,
-        packet,
-        tls::Auth,
-    },
+    suite::peers::{cid::advance, config::Parameters as _, packet, tls::Auth},
 };
 use dope::{
-    core::{
-        driver::route::Id,
-        executor::{Build as _, session},
-    },
+    core::{driver::route::Id, executor::session},
     runtime::shutdown,
 };
 use dope_quic::{
@@ -30,9 +23,10 @@ use dope_quic::{
         packet::{cid, long},
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use rustls::{client::ClientSessionStore as _, pki_types::ServerName};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 #[test]
 fn reuses_opaque_peer_cid() {
@@ -59,12 +53,9 @@ fn reuses_opaque_peer_cid() {
         let settings = Events::settings(32, plan.as_ref()).expect("claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
         let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let deadline = core
                     .driver_ref()
                     .clock()
@@ -76,47 +67,42 @@ fn reuses_opaque_peer_cid() {
                     .expect("bind");
                 let remote = endpoint.local_addr();
                 session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                    let handle = loop {
-                        let mut turn = app.turn(()).expect("connect");
-                        if let Some((mut end, step)) = turn.step() {
-                            let now = step.now();
-                            let handle = if resumed {
-                                let saved = again.take().expect("saved connection");
-                                let failure = end
-                                    .reconnect(
-                                        now,
-                                        Options::try_datagram::<1500>().expect("transport options"),
-                                        saved,
-                                        routing::Shard::from_index(0x64),
-                                    )
-                                    .err()
-                                    .expect("wrong shard");
-                                assert!(matches!(failure.error(), errors::Connect::InvalidConfig));
-                                let saved = failure.into_parts().1.expect("same owner");
-                                let handle = end
-                                    .reconnect(now, options, saved, routing::Plain)
-                                    .map_err(|failure| failure.into_parts().0)
-                                    .expect("plain reconnect");
-                                assert!(
-                                    end.inspect(handle)
-                                        .expect("reconnect")
-                                        .2
-                                        .peer()
-                                        .transport_params
-                                        .as_ref()
-                                        .is_some()
-                                );
-                                handle
-                            } else {
-                                end.connect(now, addr, &auth, options, packet::CID.to_vec())
-                                    .expect("plain connection")
-                            };
-                            let _ = turn.finish().expect("finish connect");
-                            break handle;
-                        }
-                        turn.wait((), Duration::from_millis(10))
-                            .expect("connect wait");
-                    };
+                    let handle = once(app, (), WAIT, |Step(mut end, step)| {
+                        let now = step.now();
+                        let handle = if resumed {
+                            let saved = again.take().expect("saved connection");
+                            let failure = end
+                                .reconnect(
+                                    now,
+                                    Options::try_datagram::<1500>().expect("transport options"),
+                                    saved,
+                                    routing::Shard::from_index(0x64),
+                                )
+                                .err()
+                                .expect("wrong shard");
+                            assert!(matches!(failure.error(), errors::Connect::InvalidConfig));
+                            let saved = failure.into_parts().1.expect("same owner");
+                            let handle = end
+                                .reconnect(now, options, saved, routing::Plain)
+                                .map_err(|failure| failure.into_parts().0)
+                                .expect("plain reconnect");
+                            assert!(
+                                end.inspect(handle)
+                                    .expect("reconnect")
+                                    .2
+                                    .peer()
+                                    .transport_params
+                                    .as_ref()
+                                    .is_some()
+                            );
+                            handle
+                        } else {
+                            end.connect(now, addr, &auth, options, packet::CID.to_vec())
+                                .expect("plain connection")
+                        };
+                        handle
+                    })
+                    .expect("connect");
                     let mut buf = [0; 2048];
                     let mut server = loop {
                         if let Some(wire) =
@@ -126,7 +112,8 @@ fn reuses_opaque_peer_cid() {
                             assert_eq!(packet.token(), if resumed { &[0x45][..] } else { &[] });
                             let (mut server, _) = packet::accept(
                                 &policy, &params, opaque, None, packet, &socket, remote,
-                            ).expect("Initial");
+                            )
+                            .expect("Initial");
                             server.send(&socket, remote).expect("handshake flight");
                             break server;
                         }
@@ -172,44 +159,34 @@ fn reuses_opaque_peer_cid() {
                                     .expect("token packet"),
                             )
                             .expect("send datagram");
-                            loop {
-                                let mut turn = app.turn(()).expect("save");
-                                if let Some((mut end, step)) = turn.step() {
-                                    let now = step.now();
-                                    assert!(!deadline.is_due(now));
-                                    assert!(end.handler().errors.is_empty());
-                                    let saved = end
-                                        .connections(now)
-                                        .run(handle, |conn| {
-                                            conn.expect("live connection").1.try_saved()
-                                        })
-                                        .expect("save");
-                                    if let Some(saved) = saved {
-                                        if value == 0x45 {
-                                            let failure = end
-                                                .reconnect(
-                                                    now,
-                                                    Options::try_datagram::<1500>()
-                                                        .expect("transport options"),
-                                                    saved,
-                                                    routing::Plain,
-                                                )
-                                                .err()
-                                                .expect("occupied client");
-                                            assert!(matches!(
-                                                failure.error(),
-                                                errors::Connect::Capacity
-                                            ));
-                                            again = Some(
-                                                failure.into_parts().1.expect("retained owner"),
-                                            );
-                                        }
-                                        let _ = turn.finish().expect("finish save");
-                                        break;
-                                    }
+                            until(app, (), WAIT, |Step(mut end, step)| {
+                                let now = step.now();
+                                assert!(!deadline.is_due(now));
+                                assert!(end.handler().errors.is_empty());
+                                let saved = end
+                                    .connections(now)
+                                    .run(handle, |conn| {
+                                        conn.expect("live connection").1.try_saved()
+                                    })
+                                    .expect("save");
+                                let saved = saved?;
+                                if value == 0x45 {
+                                    let failure = end
+                                        .reconnect(
+                                            now,
+                                            Options::try_datagram::<1500>()
+                                                .expect("transport options"),
+                                            saved,
+                                            routing::Plain,
+                                        )
+                                        .err()
+                                        .expect("occupied client");
+                                    assert!(matches!(failure.error(), errors::Connect::Capacity));
+                                    again = Some(failure.into_parts().1.expect("retained owner"));
                                 }
-                                turn.wait((), Duration::from_millis(10)).expect("save wait");
-                            }
+                                Some(())
+                            })
+                            .expect("save");
                         }
                     }
                     stop.fire().expect("shutdown");

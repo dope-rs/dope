@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, until, wait_for};
 use crate::common::{
     peer::udp, recovery::Teardown, runtime::relay::Events, suite::peers::packet::Session,
 };
@@ -113,49 +115,45 @@ pub(super) fn exhaust<'d>(
         udp::send(socket, remote, &raw[..9]).expect("send datagram");
         rxbytes += 9;
     }
-    let appwire = loop {
-        let mut turn = app.turn(bound).expect("early credit turn");
-        if let Some((mut endpoint, step)) = turn.step() {
-            let now = step.now();
-            super::healthy(endpoint.handler());
-            let (_, _, view) = endpoint.inspect(handle).expect("same blocked owner");
-            assert!(!view.output().lifecycle.state.is_ready());
-            let credited = observed(view.output(), rxbytes);
-            if credited == rxbytes {
-                assert!((1..29).contains(&(3 * credited - sent)));
-                assert_eq!(view.next_timer(), None);
-                let appwire = view
-                    .output()
-                    .recovery
-                    .packet_journals
-                    .count(Epoch::Application);
-                endpoint.connections(now).run(handle, |link| {
-                    let (_, mut conn) = link.expect("early receive owner");
-                    if close.is_some() {
-                        conn.close(Code::ZERO, Vec::new());
-                        let life = &conn.view().output().lifecycle;
-                        assert_eq!(life.state, State::Closing);
-                        assert!(matches!(
-                            &life.pending_close,
-                            Some(Close::LocalApplication { error_code, reason })
-                                if *error_code == Code::ZERO && reason.is_empty()
-                        ));
-                    } else {
-                        let id = conn
-                            .registry().resolve_recv(Id::new(0).expect("early bidirectional stream"))
-                            .expect("incoming stream direction");
-                        let mut bytes = Vec::new();
-                        assert_eq!(conn.receiver().recv(id, &mut bytes), Ok(4));
-                        assert_eq!(bytes, b"lane");
-                    }
-                });
-                let _ = turn.finish().expect("finish early credit return");
-                break appwire;
-            }
+    let appwire = until(app, bound, WAIT, |Step(mut endpoint, step)| {
+        let now = step.now();
+        super::healthy(endpoint.handler());
+        let (_, _, view) = endpoint.inspect(handle).expect("same blocked owner");
+        assert!(!view.output().lifecycle.state.is_ready());
+        let credited = observed(view.output(), rxbytes);
+        if credited == rxbytes {
+            assert!((1..29).contains(&(3 * credited - sent)));
+            assert_eq!(view.next_timer(), None);
+            let appwire = view
+                .output()
+                .recovery
+                .packet_journals
+                .count(Epoch::Application);
+            assert_live(endpoint.connections(now), handle, |mut conn| {
+                if close.is_some() {
+                    conn.close(Code::ZERO, Vec::new());
+                    let life = &conn.view().output().lifecycle;
+                    assert_eq!(life.state, State::Closing);
+                    assert!(matches!(
+                        &life.pending_close,
+                        Some(Close::LocalApplication { error_code, reason })
+                            if *error_code == Code::ZERO && reason.is_empty()
+                    ));
+                } else {
+                    let id = conn
+                        .registry()
+                        .resolve_recv(Id::new(0).expect("early bidirectional stream"))
+                        .expect("incoming stream direction");
+                    let mut bytes = Vec::new();
+                    assert_eq!(conn.receiver().recv(id, &mut bytes), Ok(4));
+                    assert_eq!(bytes, b"lane");
+                }
+            });
+            return Some(appwire);
         }
-        turn.wait(bound, Duration::from_millis(10))
-            .expect("positive credit wait");
-    };
+        None
+    })
+    .expect("early credit");
     if let Some(peer) = close {
         let (deadline, bound) = loop {
             assert!(
@@ -244,35 +242,27 @@ pub(super) fn exhaust<'d>(
         }
         return;
     }
-    loop {
-        let mut turn = app.turn(bound).expect("blocked control turn");
-        if let Some((endpoint, step)) = turn.step() {
-            let now = step.now();
-            super::healthy(endpoint.handler());
-            let (_, _, view) = endpoint
-                .inspect(handle)
-                .expect("same pending flow-control owner");
-            assert_eq!(observed(view.output(), rxbytes), rxbytes);
-            assert!(!view.output().lifecycle.state.is_ready());
-            assert_eq!(view.next_timer(), None);
-            assert_eq!(
-                view.output()
-                    .recovery
-                    .packet_journals
-                    .count(Epoch::Application),
-                appwire
-            );
-            if endpoint
-                .deadline(now)
-                .is_none_or(|due| due > now.into_raw())
-            {
-                let _ = turn.finish().expect("finish idle native control turn");
-                break;
-            }
-        }
-        turn.wait(bound, Duration::from_millis(10))
-            .expect("blocked control wait");
-    }
+    wait_for(app, bound, WAIT, |Step(endpoint, step)| {
+        let now = step.now();
+        super::healthy(endpoint.handler());
+        let (_, _, view) = endpoint
+            .inspect(handle)
+            .expect("same pending flow-control owner");
+        assert_eq!(observed(view.output(), rxbytes), rxbytes);
+        assert!(!view.output().lifecycle.state.is_ready());
+        assert_eq!(view.next_timer(), None);
+        assert_eq!(
+            view.output()
+                .recovery
+                .packet_journals
+                .count(Epoch::Application),
+            appwire
+        );
+        endpoint
+            .deadline(now)
+            .is_none_or(|due| due > now.into_raw())
+    })
+    .expect("blocked control");
     udp::send(socket, remote, &raw).expect("send datagram");
     rxbytes += raw.len() as u64;
     let mut control = 0u64;
@@ -311,19 +301,12 @@ pub(super) fn exhaust<'d>(
     }
     udp::send(socket, remote, initial).expect("send datagram");
     rxbytes += initial.len() as u64;
-    loop {
-        let mut turn = app.turn(bound).expect("Initial replay accounting turn");
-        if let Some((endpoint, _)) = turn.step() {
-            super::healthy(endpoint.handler());
-            let (_, _, view) = endpoint
-                .inspect(handle)
-                .expect("same replayed Initial owner");
-            if observed(view.output(), rxbytes) == rxbytes {
-                let _ = turn.finish().expect("finish Initial replay accounting");
-                break;
-            }
-        }
-        turn.wait(bound, Duration::from_millis(10))
-            .expect("Initial replay accounting wait");
-    }
+    wait_for(app, bound, WAIT, |Step(endpoint, _)| {
+        super::healthy(endpoint.handler());
+        let (_, _, view) = endpoint
+            .inspect(handle)
+            .expect("same replayed Initial owner");
+        observed(view.output(), rxbytes) == rxbytes
+    })
+    .expect("Initial replay accounting");
 }

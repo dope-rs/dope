@@ -1,3 +1,7 @@
+use crate::assert_live;
+use crate::common::peer::udp::recv;
+use crate::common::suite::drive::WAIT;
+use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     retry,
     suite::{
@@ -9,7 +13,7 @@ use crate::common::{
     },
 };
 use dope::core::executor::drive::clock::{Bound, Span};
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::session::Session;
 use dope_quic::conn::life::options::capacity::Capacity;
 use dope_quic::{
     conn::State,
@@ -21,6 +25,7 @@ use dope_quic::{
         stream,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::peer::Error;
 use dope_tls::config::keys;
 use std::time::Duration;
@@ -68,12 +73,9 @@ fn releases_queued_payloads() {
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
     let mut events = QueuedClose(Ok(()));
     let mut driven = Ok(());
-    ().run(
-        settings,
-        (),
-        (),
+    Executor((), settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let server = plan
                 .bind(&mut events, core.driver())
                 .expect("installed queue receiver");
@@ -93,17 +95,14 @@ fn releases_queued_payloads() {
                                 break 'input;
                             }
                         }
-                        match socket.recv_from(&mut buffer) {
-                            Err(Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("server TLS output");
-                                assert_eq!(from, remote);
-                                if let Some(wire) = peer
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("native TLS flight")
-                                {
-                                    peer.open(wire).expect("authenticated native output");
-                                }
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("server TLS output")
+                        {
+                            if let Some(wire) = peer
+                                .receive(wire, &socket, remote, None)
+                                .expect("native TLS flight")
+                            {
+                                peer.open(wire).expect("authenticated native output");
                             }
                         }
                         if !peer.tls.is_handshaking() {
@@ -152,26 +151,15 @@ fn releases_queued_payloads() {
                             }
                         }
                         let mut acked = None;
-                        match socket.recv_from(&mut buffer) {
-                            Err(Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("native seed output");
-                                assert_eq!(from, remote);
-                                if let Some(wire) = peer
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("seed output epochs")
-                                {
-                                    let opened = peer.open(wire).expect("authenticated seed ACK");
-                                    let body = opened.body();
-                                    if matches!(
-                                        body.first(),
-                                        Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN)
-                                    ) && let Some(Item::Ack { largest, first, .. }) =
-                                        Frames::new(body).read().expect("ACK range bounds")
-                                    {
-                                        acked = Some((largest, first));
-                                    }
-                                }
+                        if let Some(opened) = recv_open(&mut peer, &socket, remote, &mut buffer)
+                            .expect("authenticated seed ACK")
+                        {
+                            let body = opened.body();
+                            if matches!(body.first(), Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN))
+                                && let Some(Item::Ack { largest, first, .. }) =
+                                    Frames::new(body).read().expect("ACK range bounds")
+                            {
+                                acked = Some((largest, first));
                             }
                         }
                         if acked == Some((0, 0)) {
@@ -186,24 +174,25 @@ fn releases_queued_payloads() {
                             if endpoint.handler().0.is_err() {
                                 break 'input;
                             }
-                            endpoint.connections(step.now()).run(handle, |found| {
-                                let (_, mut conn) = found.expect("seed receiver");
+                            assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                                 let stream = conn
-                                    .registry().resolve_recv(stream::Id::new(2).expect("open stream"))
+                                    .registry()
+                                    .resolve_recv(stream::Id::new(2).expect("open stream"))
                                     .expect("receive direction");
                                 let held = conn.receiver().hold(stream).expect("original prefix");
                                 assert_eq!(held.release(&mut conn).as_ref(), b"held");
                                 let stream = conn
-                                    .registry().resolve_recv(stream::Id::new(10).expect("completed stream"))
+                                    .registry()
+                                    .resolve_recv(stream::Id::new(10).expect("completed stream"))
                                     .expect("completed receive direction");
                                 let mut cached = Vec::with_capacity(1024);
                                 assert_eq!(conn.receiver().recv(stream, &mut cached), Ok(1));
                                 assert_eq!(cached, b"c");
                             });
-                            let _ = turn.finish()?;
+                            turn.finish()?;
                             break;
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
+                        turn.wait(bound, WAIT)?;
                     }
                     let mut frames = vec![0x0e, 2, 4, 0x44, 0];
                     frames.resize(5 + 1024, 0x53);
@@ -231,26 +220,15 @@ fn releases_queued_payloads() {
                             }
                         }
                         let mut acked = None;
-                        match socket.recv_from(&mut buffer) {
-                            Err(Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("native queued output");
-                                assert_eq!(from, remote);
-                                if let Some(wire) = peer
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("queued output epochs")
-                                {
-                                    let opened = peer.open(wire).expect("authenticated queued ACK");
-                                    let body = opened.body();
-                                    if matches!(
-                                        body.first(),
-                                        Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN)
-                                    ) && let Some(Item::Ack { largest, first, .. }) =
-                                        Frames::new(body).read().expect("ACK range bounds")
-                                    {
-                                        acked = Some((largest, first));
-                                    }
-                                }
+                        if let Some(opened) = recv_open(&mut peer, &socket, remote, &mut buffer)
+                            .expect("authenticated queued ACK")
+                        {
+                            let body = opened.body();
+                            if matches!(body.first(), Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN))
+                                && let Some(Item::Ack { largest, first, .. }) =
+                                    Frames::new(body).read().expect("ACK range bounds")
+                            {
+                                acked = Some((largest, first));
                             }
                         }
                         if acked == Some((3, 3)) {
@@ -265,19 +243,19 @@ fn releases_queued_payloads() {
                             if endpoint.handler().0.is_err() {
                                 break 'input;
                             }
-                            endpoint.connections(step.now()).run(handle, |found| {
-                                let (_, mut conn) = found.expect("queued receiver");
-                                conn.packets().try_datagram(vec![0x53; 1024])
+                            assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                                conn.packets()
+                                    .try_datagram(vec![0x53; 1024])
                                     .expect("original outbound queue");
                                 assert_eq!(conn.view().output().datagrams.len(), 1);
                                 conn.close(Code::ZERO, Vec::new());
                                 assert_eq!(conn.view().output().datagrams.len(), 0);
                                 assert_eq!(conn.view().output().lifecycle.state, State::Closing);
                             });
-                            let _ = turn.finish()?;
+                            turn.finish()?;
                             break;
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
+                        turn.wait(bound, WAIT)?;
                     }
                 }
                 Ok::<(), drive::Error>(())
@@ -327,12 +305,9 @@ fn initial_close_floor() {
     let plan = client::Plan::<0>::new(retry::BIND, retry::ENDPOINT).expect("native client plan");
     let settings = retry::Events::settings(32, plan.as_ref()).expect("client claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    ().run(
-        settings,
-        (),
-        (),
+    Executor((), settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let client = plan
                 .bind::<_, owner::Owned>(Initial, core.driver())
                 .expect("native client");
@@ -450,12 +425,9 @@ fn retains_first_cause() {
         let socket = Socket::bind(retry::BIND).expect("original wire peer");
         socket.nonblock(true);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        ().run(
-            settings,
-            (),
-            (),
+        Executor((), settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let server = plan
                     .bind(
                         PeerClosing {
@@ -476,17 +448,14 @@ fn retains_first_cause() {
                     );
                     loop {
                         let turn = app.turn(bound).expect("peer close handshake turn");
-                        match socket.recv_from(&mut buffer) {
-                            Err(Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("native TLS output");
-                                assert_eq!(from, remote);
-                                if let Some(packet) = peer
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("native TLS flight")
-                                {
-                                    peer.open(packet).expect("authenticated native output");
-                                }
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("native TLS output")
+                        {
+                            if let Some(packet) = peer
+                                .receive(wire, &socket, remote, None)
+                                .expect("native TLS flight")
+                            {
+                                peer.open(packet).expect("authenticated native output");
                             }
                         }
                         if !peer.tls.is_handshaking() {

@@ -1,20 +1,22 @@
+use dope_core::dope_sys::io::reactor::event::kind;
 use dope_core::driver::settings::Config;
 pub mod common;
 
 use common::{
-    driver::{support::Targets as _, tuning::Tuned},
+    driver::{
+        support::Targets as _,
+        tuning::{self, Tuned},
+    },
     rt::profile,
-    wake::Seen,
 };
 use dope_core::{
     Backend, Errno,
     dope_sys::io::socket::option::{Kind, Source, Value},
     driver::{
         retained::flight,
-        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
+        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind::Any},
         settings::QueueLayout,
     },
-    executor::{Build as _, session::Session},
     io::{
         fd::handles::Descriptor,
         socket::{
@@ -24,22 +26,20 @@ use dope_core::{
         },
     },
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
 use o3::mem::slot;
-use std::{cell::Cell, mem::MaybeUninit, net::UdpSocket, os::fd::AsFd as _, time::Duration};
+use std::{mem::MaybeUninit, net::UdpSocket, os::fd::AsFd as _};
 
 #[test]
 fn empty_preserves_flight() {
     let setting = option::Buffer::try_from(4096_usize).expect("valid buffer size");
     let options = option::Set::new(Some(setting), Some(setting), None, None, None, None, None);
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -63,50 +63,9 @@ fn empty_preserves_flight() {
             let tuning = Tuning::try_new(driver, &flights, owner, socket, options)
                 .map_err(|rejected| rejected.into_parts().1)
                 .expect("empty tuning leaves the flight slot available");
-            let socket = match tuning {
-                Tuning::Applied(socket) => socket,
-                Tuning::Pending(pending) => {
-                    let mut place = MaybeUninit::uninit();
-                    let mut pending = [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
-                    let mut done = Ok([None]);
-                    let count = Cell::new(0);
-                    Session::run(
-                        core,
-                        Tuned {
-                            pending: &mut pending,
-                            targets: [target],
-                            done: &mut done,
-                            count: &count,
-                        },
-                        |app| {
-                            app.drive_on(
-                                Duration::from_secs(1),
-                                Seen {
-                                    count: &count,
-                                    expected: 1,
-                                    first: None,
-                                },
-                            )
-                            .expect("tuning completion");
-                        },
-                    )
-                    .expect("tuning owner retirement");
-                    let done = done
-                        .as_mut()
-                        .map_err(|event| {
-                            let token = event.token();
-                            (token.route(), token.slot(), token.epoch(), event.outcome())
-                        })
-                        .expect("matching tuning completion");
-                    let done = done[0].take().expect("typed tuning completion");
-                    let pending = pending[0].take().expect("original tuning owner");
-                    let (socket, outcome) = option::Tuning::complete(pending, &done)
-                        .ok()
-                        .expect("matching tuning authority");
-                    assert_eq!(outcome, Ok(()));
-                    socket.into_inner()
-                }
-            };
+            let (socket, outcome) =
+                Tuned::try_settle(core, target, tuning).expect("matching tuning completion");
+            assert_eq!(outcome, Ok(()));
             core.split().1.release(socket);
         },
         |native| native.expect("native retirement"),
@@ -123,13 +82,10 @@ fn settled_reuses_flight() {
     let options = option::Set::new(Some(setting), None, None, None, None, None, None);
     let config =
         Config::for_profile::<profile::Datagram<2, 8>>().with_queues(QueueLayout::fixed::<8, 8>());
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -159,41 +115,9 @@ fn settled_reuses_flight() {
                                 .expect("typed tuning cancellation");
                         }
                         let mut place = MaybeUninit::uninit();
-                        let mut pending =
-                            [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
-                        let mut done = Ok([None]);
-                        let count = Cell::new(0);
-                        Session::run(
-                            core,
-                            Tuned {
-                                pending: &mut pending,
-                                targets: [target],
-                                done: &mut done,
-                                count: &count,
-                            },
-                            |app| {
-                                app.drive_on(
-                                    Duration::from_secs(1),
-                                    Seen {
-                                        count: &count,
-                                        expected: 1,
-                                        first: None,
-                                    },
-                                )
-                                .expect("tuning completion");
-                            },
-                        )
-                        .expect("tuning owner retirement");
-                        let done = done
-                            .as_mut()
-                            .map_err(|event| {
-                                let token = event.token();
-                                (token.route(), token.slot(), token.epoch(), event.outcome())
-                            })
-                            .expect("matching tuning completion");
-                        let done = done[0].take().expect("typed tuning completion");
-                        let pending = pending[0].take().expect("original tuning owner");
-                        let mut pending = pending;
+                        let mut pending = slot::raw::Vacant::new(&mut place).insert(pending);
+                        let [done] = tuning::try_wait(core, [Some(target)])
+                            .expect("tuning completion and owner retirement");
                         if round == 1 {
                             let driver = core.split().1;
                             for _ in 0..8 {
@@ -210,9 +134,8 @@ fn settled_reuses_flight() {
                                 .try_cancel(driver.context())
                                 .expect("settled tuning needs no SQ capacity");
                         }
-                        let (socket, outcome) = option::Tuning::complete(pending, &done)
-                            .ok()
-                            .expect("matching tuning authority");
+                        let (socket, outcome) =
+                            tuning::try_complete(pending, done).expect("matching tuning authority");
                         if round == 0 {
                             assert!(outcome.is_ok() || outcome == Err(Errno::CANCELED));
                         } else {
@@ -244,13 +167,10 @@ fn failure_reuses_slot() {
     let options = option::Set::new(Some(setting), None, None, None, None, None, None);
     let invalid = option::Set::new(None, None, Some(option::Switch::On), None, None, None, None);
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -274,7 +194,7 @@ fn failure_reuses_slot() {
                 .driver_ref()
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
-            let failed = match Tuning::try_new(driver, &flights, owner, socket, invalid) {
+            let (socket, error) = match Tuning::try_new(driver, &flights, owner, socket, invalid) {
                 Err(rejected) => {
                     let (socket, cause) = rejected.into_parts();
                     let error = match cause {
@@ -282,54 +202,14 @@ fn failure_reuses_slot() {
                         _ => None,
                     }
                     .expect("invalid option preserves its native error");
-                    Some((socket, error))
+                    (socket, error)
                 }
-                Ok(Tuning::Pending(pending)) => {
-                    let mut place = MaybeUninit::uninit();
-                    let mut pending = [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
-                    let mut done = Ok([None]);
-                    let count = Cell::new(0);
-                    Session::run(
-                        core,
-                        Tuned {
-                            pending: &mut pending,
-                            targets: [target],
-                            done: &mut done,
-                            count: &count,
-                        },
-                        |app| {
-                            app.drive_on(
-                                Duration::from_secs(1),
-                                Seen {
-                                    count: &count,
-                                    expected: 1,
-                                    first: None,
-                                },
-                            )
-                            .expect("tuning completion");
-                        },
-                    )
-                    .expect("tuning owner retirement");
-                    let done = done
-                        .as_mut()
-                        .map_err(|event| {
-                            let token = event.token();
-                            (token.route(), token.slot(), token.epoch(), event.outcome())
-                        })
-                        .expect("matching tuning completion");
-                    let done = done[0].take().expect("typed tuning completion");
-                    let pending = pending[0].take().expect("original tuning owner");
-                    let (socket, outcome) = option::Tuning::complete(pending, &done)
-                        .ok()
-                        .expect("matching failed tuning authority");
-                    Some((
-                        socket.into_inner(),
-                        outcome.err().expect("TCP option on a UDP socket"),
-                    ))
+                Ok(tuning) => {
+                    let (socket, outcome) = Tuned::try_settle(core, target, tuning)
+                        .expect("matching failed tuning completion");
+                    (socket, outcome.err().expect("TCP option on a UDP socket"))
                 }
-                Ok(Tuning::Applied(_)) => None,
             };
-            let (socket, error) = failed.expect("invalid option must fail");
             assert_eq!(error, expected);
             assert_eq!(socket.index(), index);
             let owner = core
@@ -340,50 +220,9 @@ fn failure_reuses_slot() {
             let tuning = Tuning::try_new(core.driver(), &next, owner, socket, options)
                 .map_err(|rejected| rejected.into_parts().1)
                 .expect("failed tuning releases its transaction");
-            let socket = match tuning {
-                Tuning::Applied(socket) => socket,
-                Tuning::Pending(pending) => {
-                    let mut place = MaybeUninit::uninit();
-                    let mut pending = [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
-                    let mut done = Ok([None]);
-                    let count = Cell::new(0);
-                    Session::run(
-                        core,
-                        Tuned {
-                            pending: &mut pending,
-                            targets: [target],
-                            done: &mut done,
-                            count: &count,
-                        },
-                        |app| {
-                            app.drive_on(
-                                Duration::from_secs(1),
-                                Seen {
-                                    count: &count,
-                                    expected: 1,
-                                    first: None,
-                                },
-                            )
-                            .expect("tuning completion");
-                        },
-                    )
-                    .expect("tuning owner retirement");
-                    let done = done
-                        .as_mut()
-                        .map_err(|event| {
-                            let token = event.token();
-                            (token.route(), token.slot(), token.epoch(), event.outcome())
-                        })
-                        .expect("matching tuning completion");
-                    let done = done[0].take().expect("typed tuning completion");
-                    let pending = pending[0].take().expect("original tuning owner");
-                    let (socket, outcome) = option::Tuning::complete(pending, &done)
-                        .ok()
-                        .expect("matching next-route authority");
-                    assert_eq!(outcome, Ok(()));
-                    socket.into_inner()
-                }
-            };
+            let (socket, outcome) =
+                Tuned::try_settle(core, target, tuning).expect("matching next-route completion");
+            assert_eq!(outcome, Ok(()));
             assert_eq!(socket.index(), index);
             core.split().1.release(socket);
         },

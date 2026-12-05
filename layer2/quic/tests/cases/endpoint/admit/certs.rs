@@ -1,3 +1,5 @@
+use crate::common::peer::udp::recv;
+use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     peer::raw,
     recovery,
@@ -10,7 +12,6 @@ use crate::common::{
         },
     },
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{driver::route::Id, executor::session},
     runtime::shutdown,
@@ -21,6 +22,7 @@ use dope_quic::{
     proto::param,
     runtime::{endpoint::server, receive},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{self, udp::Socket},
     scenario::TIMEOUT,
@@ -113,12 +115,9 @@ fn authenticate(kind: Kind, corrupt: bool) {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -141,19 +140,18 @@ fn authenticate(kind: Kind, corrupt: bool) {
                 );
                 let finish = loop {
                     let mut buffer = [0; 2048];
-                    let finished = match socket.recv_from(&mut buffer) {
-                        Err(peer::Error::Syscall(error)) if error.is_block() => None,
-                        result => {
-                            let (len, from) = result.expect("native server handshake output");
-                            assert_eq!(from, remote);
-                            let _ = peer
-                                .receive(&mut buffer[..len], &socket, remote, None)
-                                .expect("independent peer receives server flight");
-                            match peer.finish(corrupt.then_some(kind.oid())) {
-                                Err(packet::Error::NotDone) => None,
-                                result => Some(result.expect("client certificate flight")),
-                            }
+                    let finished = if let Some(wire) =
+                        recv(&socket, remote, &mut buffer).expect("native server handshake output")
+                    {
+                        let _ = peer
+                            .receive(wire, &socket, remote, None)
+                            .expect("independent peer receives server flight");
+                        match peer.finish(corrupt.then_some(kind.oid())) {
+                            Err(packet::Error::NotDone) => None,
+                            result => Some(result.expect("client certificate flight")),
                         }
+                    } else {
+                        None
                     };
                     let mut turn = app.turn(()).expect("native handshake turn");
                     if let Some((endpoint, step)) = turn.step() {
@@ -174,51 +172,41 @@ fn authenticate(kind: Kind, corrupt: bool) {
                         .expect("certificate flight send"),
                     finish.len(),
                 );
-                loop {
-                    let mut turn = app.turn(()).expect("native authentication turn");
-                    let observed = if let Some((endpoint, step)) = turn.step() {
-                        assert!(!timeout.is_due(step.now()), "authentication deadline");
-                        let auth = endpoint.handler();
-                        if corrupt {
-                            if auth.errors.is_empty() {
-                                false
-                            } else {
-                                assert!(matches!(
-                                    auth.errors.as_slice(),
-                                    [errors::Receive::Packet(conn::Error::Handshake(Handshake {
-                                        error: Error::InvalidCertificate(cause),
-                                        alert,
-                                    }))] if *cause == kind.error() && *alert == Some(kind.alert())
-                                ));
-                                assert_eq!(
-                                    auth.certificates.as_slice(),
-                                    &[Error::InvalidCertificate(kind.error())],
-                                );
-                                assert!(auth.ready.is_none());
-                                true
-                            }
+                wait_for(app, (), WAIT, |Step(endpoint, step)| {
+                    assert!(!timeout.is_due(step.now()), "authentication deadline");
+                    let auth = endpoint.handler();
+                    if corrupt {
+                        if auth.errors.is_empty() {
+                            false
                         } else {
-                            assert!(auth.errors.is_empty());
-                            assert!(auth.certificates.is_empty());
-                            if let Some(handle) = auth.ready {
-                                let (_, _, view) =
-                                    endpoint.inspect(handle).expect("authenticated connection");
-                                assert!(view.output().lifecycle.state.is_ready());
-                                true
-                            } else {
-                                false
-                            }
+                            assert!(matches!(
+                                auth.errors.as_slice(),
+                                [errors::Receive::Packet(conn::Error::Handshake(Handshake {
+                                    error: Error::InvalidCertificate(cause),
+                                    alert,
+                                }))] if *cause == kind.error() && *alert == Some(kind.alert())
+                            ));
+                            assert_eq!(
+                                auth.certificates.as_slice(),
+                                &[Error::InvalidCertificate(kind.error())],
+                            );
+                            assert!(auth.ready.is_none());
+                            true
                         }
                     } else {
-                        false
-                    };
-                    if observed {
-                        let _ = turn.finish().expect("finish authentication turn");
-                        break;
+                        assert!(auth.errors.is_empty());
+                        assert!(auth.certificates.is_empty());
+                        if let Some(handle) = auth.ready {
+                            let (_, _, view) =
+                                endpoint.inspect(handle).expect("authenticated connection");
+                            assert!(view.output().lifecycle.state.is_ready());
+                            true
+                        } else {
+                            false
+                        }
                     }
-                    turn.wait((), Duration::from_millis(10))
-                        .expect("native authentication wait");
-                }
+                })
+                .expect("native authentication turn");
                 stop.fire().expect("shutdown");
                 app.run(TIMEOUT).map(|_| ())
             })
@@ -264,12 +252,9 @@ fn schedules_initial_close() {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver

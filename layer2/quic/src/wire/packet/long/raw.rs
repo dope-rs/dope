@@ -4,12 +4,18 @@ use std::{
 };
 
 use dope::manifold::network::datagram::packet::{Head, Packet};
-use o3::buffer::storage::provided;
 use o3::buffer::write::consume;
+use o3::buffer::{self, storage::provided};
 
+use crate::security::{
+    crypto::{self, error, op},
+    qkdf::origin,
+};
 use crate::wire::packet::header::widths;
+use crate::wire::packet::long::{Admission, Datagram, Decrypted, Initial, Proof, Protected, Route};
 use crate::wire::packet::{self, cid, decode, header, kind, long};
 use crate::{conn, wire::varint};
+
 /// # Safety
 /// Successful operations lend the exact initialized prefix and retain the disjoint suffix.
 /// `take(len)` lends exactly `len` bytes while preserving the original storage borrow.
@@ -43,6 +49,91 @@ unsafe impl<'a> Sequence for &'a mut &mut [u8] {
         *self = tail;
         Ok(head)
     }
+}
+
+pub(super) fn fields<P: buffer::raw::Source>(admit: &Admission<P>) -> (packet::Ids<'_>, &[u8]) {
+    // SAFETY: the decoded route and token belong to this unchanged datagram.
+    let input = unsafe { admit.packet.as_ref().get_unchecked(admit.route.start..) };
+    let token = unsafe { input.get_unchecked(admit.route.token.clone()) };
+    (
+        packet::Ids {
+            input,
+            dcid: admit.route.dcid,
+            scid: admit.route.scid,
+        },
+        token,
+    )
+}
+
+pub(super) fn open<P: buffer::raw::Mutable>(
+    mut admit: Admission<P>,
+    key: &crypto::Key<kind::Initial, origin::Peer, op::Open>,
+) -> Result<(Admission<Datagram<P>>, Option<error::Error>), conn::Error> {
+    let dcid = admit.route.dcid;
+    let mut failure = None;
+    loop {
+        let start = admit.route.start;
+        let len = admit.route.len.saturating_add(start);
+        // SAFETY: the decoded extent belongs to this unchanged datagram owner.
+        let packet = unsafe { admit.packet.as_mut().get_unchecked_mut(start..len.get()) };
+        let plain = Protected::<kind::Initial, _>::new(
+            packet,
+            Proof {
+                scid: admit.route.scid,
+                pn_offset: admit.route.pn_offset,
+            },
+        )
+        .decrypt(key, 0);
+        let error = match plain {
+            Ok(plain) => {
+                let (number, _, body) = plain.into_bound();
+                let body = start + body.start..start + body.end;
+                return Ok((
+                    Admission {
+                        packet: Datagram {
+                            packet: admit.packet,
+                            initial: Some(Initial { len, number, body }),
+                        },
+                        route: admit.route,
+                    },
+                    failure,
+                ));
+            }
+            Err(error) if error.is_skippable() => error,
+            Err(error) => return Err(error.into()),
+        };
+        let bytes = admit.packet.as_ref();
+        // SAFETY: decryption does not change the admitted first packet's CID bytes.
+        let original = unsafe { dcid.get(bytes) };
+        match Route::next(bytes, len.get(), original) {
+            Ok(Some(route)) => {
+                failure.get_or_insert(error);
+                admit.route = route;
+            }
+            Ok(None) | Err(_) => {
+                let error = match failure {
+                    Some(first) => first,
+                    None => error,
+                };
+                return Err(error.into());
+            }
+        }
+    }
+}
+
+// SAFETY: shared access forwards the original source unchanged; cursor mutation is exclusive.
+unsafe impl<P: buffer::raw::Source> buffer::raw::Source for Datagram<P> {}
+
+pub(super) fn scid<K: kind::Long, P: buffer::raw::Source>(
+    packet: &Protected<K, P>,
+) -> cid::Ref<'_> {
+    // SAFETY: parsing binds the decoded extent to this exact stable source.
+    unsafe { packet.proof.scid.get(packet.packet.as_ref()) }
+}
+
+pub(super) fn body<K: kind::Long, P: buffer::raw::Source>(packet: &Decrypted<K, P>) -> &[u8] {
+    // SAFETY: successful open_long admitted this range in this unchanged stable source.
+    unsafe { packet.packet.as_ref().get_unchecked(packet.body.clone()) }
 }
 
 pub(crate) struct Fields<'wire> {

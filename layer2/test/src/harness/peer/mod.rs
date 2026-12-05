@@ -273,7 +273,7 @@ impl<'a> TcpAcceptor<'a> {
     }
 
     pub fn accept(&self) -> Result<Stream<'a>, Error> {
-        self.next(None)
+        self.accept_in(None)
     }
 
     pub fn try_accept(&self) -> Result<Option<Stream<'a>>, Error> {
@@ -281,14 +281,14 @@ impl<'a> TcpAcceptor<'a> {
     }
 
     pub fn accept_for(&self, timeout: time::Duration) -> Result<Option<Stream<'a>>, Error> {
-        match self.next(Some(timeout)) {
+        match self.accept_in(Some(timeout)) {
             Ok(stream) => Ok(Some(stream)),
             Err(Error::TimedOut) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    fn next(&self, timeout: Option<time::Duration>) -> Result<Stream<'a>, Error> {
+    pub fn accept_in(&self, timeout: Option<time::Duration>) -> Result<Stream<'a>, Error> {
         let start = time::Instant::now();
         loop {
             if scripts::ready(

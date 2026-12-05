@@ -1,4 +1,3 @@
-use dope_core::executor::Build as _;
 pub mod common;
 
 #[global_allocator]
@@ -9,6 +8,7 @@ use dope_core::driver::{
     schedule::ready::wake::Waker,
     settings,
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 use o3::base::num::Epoch;
 use settings::demands::slots;
@@ -22,12 +22,9 @@ fn reuses_slot_no_alloc() {
         config.schedule().ready(),
         slots::Slots::fixed::<1>(),
     ));
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, life, schedule) = core.split();
             let mut turn = schedule.begin();
             let driver = life.context();

@@ -8,15 +8,28 @@ use o3::{
 use crate::{
     driver::schedule::{
         app,
-        ready::task::{self, topology},
+        ready::task::{self, Index, pool, topology},
     },
     executor::task::Fiber,
     executor::task::context,
     executor::task::context::wake,
-    executor::task::storage::slots::{Bindings, Index},
+    executor::task::storage::slots,
 };
 
-enum DomainTag {}
+type Bindings<'d, const N: usize> = task::raw::Bindings<'d, task::raw::Scheduler<'d, N>, N>;
+
+pub(in crate::executor::task) struct Live<'a, F>(pin::Pin<&'a mut MaybeUninit<F>>);
+
+impl<'a, F> Live<'a, F> {
+    pub(in crate::executor::task) fn into_slot(self) -> pin::Pin<&'a mut MaybeUninit<F>> {
+        self.0
+    }
+}
+
+enum Member<'d, const N: usize> {
+    Fresh(Index<N>),
+    Woken(topology::Wake<'d, Index<N>>),
+}
 
 /// Failure to reserve the exact driver task domain for a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,11 +55,9 @@ impl<const N: usize> Drive<N> {
 pub struct Group<'d, F, const N: usize> {
     #[pin]
     slots: [MaybeUninit<F>; N],
-    #[pin]
     bindings: Bindings<'d, N>,
-    #[pin]
-    ready: Ready<'d, N>,
-    domain: task::Domain<'d, DomainTag, N>,
+    ready: Ready<N>,
+    root: pool::Root<'d>,
 }
 
 /// Exclusive proof that one group slot remains vacant.
@@ -67,42 +78,40 @@ impl Error {
 impl<'d, F, const N: usize> Group<'d, F, N> {
     /// Reserves the exact driver task domain without allocating group storage.
     pub fn try_new<'a>(
-        mut target: slot::raw::Vacant<'a, Self>,
+        target: slot::raw::Vacant<'a, Self>,
         parent: wake::RootWaker<'d>,
     ) -> Result<slot::Occupied<'a, Self>, Error> {
-        let (ready, domain) = Self::admit(parent, bits::Set::EMPTY)?;
-        let pointer = target.get_mut().as_mut_ptr();
-        // SAFETY: this vacant slot is exclusive; slots contains only MaybeUninit.
-        // Every other field is initialized before the occupied owner is issued.
-        unsafe {
-            (&raw mut (*pointer).bindings).write(Bindings::new());
-            (&raw mut (*pointer).ready).write(ready);
-            (&raw mut (*pointer).domain).write(domain);
-            Ok(target.assume_init())
-        }
+        let (bindings, root) = Self::admit(parent)?;
+        Ok(target.insert(Self {
+            slots: [const { MaybeUninit::uninit() }; N],
+            bindings,
+            ready: Ready::new(bits::Set::EMPTY),
+            root,
+        }))
     }
 
     /// Reserves the task domain and schedules every input in array order.
-    pub fn try_with(parent: wake::RootWaker<'d>, fibers: [F; N]) -> Result<Self, Error> {
-        let (ready, domain) = Self::admit(parent, bits::Set::EMPTY.complement())?;
-        domain.wake_parent();
-        Ok(Self {
+    pub fn try_with<'a>(
+        target: slot::raw::Vacant<'a, Self>,
+        parent: wake::RootWaker<'d>,
+        fibers: [F; N],
+    ) -> Result<slot::Occupied<'a, Self>, Error> {
+        let (bindings, root) = Self::admit(parent)?;
+        bindings.owner().wake(root);
+        Ok(target.insert(Self {
             slots: fibers.map(MaybeUninit::new),
-            bindings: Bindings::new(),
-            ready,
-            domain,
-        })
+            bindings,
+            ready: Ready::new(bits::Set::EMPTY.complement()),
+            root,
+        }))
     }
 
-    fn admit(
-        parent: wake::RootWaker<'d>,
-        live: bits::Set<Index<N>, N>,
-    ) -> Result<(Ready<'d, N>, task::Domain<'d, DomainTag, N>), Error> {
+    fn admit(parent: wake::RootWaker<'d>) -> Result<(Bindings<'d, N>, pool::Root<'d>), Error> {
         const { assert!(N > 0 && N <= 16) };
         let parent: wake::Waker<'d> = parent.into();
-        let ready = Ready::try_new(parent.0, live).map_err(Error)?;
-        let domain = task::Domain::try_new(parent.0).map_err(Error)?;
-        Ok((ready, domain))
+        let ready = topology::Endpoint::try_new(parent.0).map_err(Error)?;
+        let (pool, root) = pool::Pool::try_rooted(parent.0).map_err(Error)?;
+        Ok((task::raw::Scheduler::new(pool, ready).into_slots(), root))
     }
 
     pub fn len(&self) -> array::Len<N> {
@@ -111,7 +120,7 @@ impl<'d, F, const N: usize> Group<'d, F, N> {
 
     /// Whether an inserted or woken member is ready for a stable batch.
     pub fn is_ready(&self) -> bool {
-        self.ready.is_ready()
+        self.ready.is_ready() || !self.bindings.owner().ready.is_empty()
     }
 
     /// Borrows the group exclusively only when one inline slot is available.
@@ -152,11 +161,10 @@ impl<'group, 'd, F, const N: usize> Vacant<'group, 'd, F, N> {
     /// Fills the proven task-domain vacancy and schedules its initial poll.
     pub fn insert(self, fiber: F) {
         let this = self.group.project();
-        let slot = self.slot.index().project(this.slots);
-        // SAFETY: this group's vacancy excludes initialized and retired slots.
-        unsafe { slot.get_unchecked_mut() }.write(fiber);
-        this.ready.as_ref().fill(self.slot);
-        this.domain.wake_parent();
+        let mut slot = task::raw::project(self.slot.index(), this.slots);
+        slot.set(MaybeUninit::new(fiber));
+        this.ready.fill(self.slot);
+        this.bindings.owner().wake(*this.root);
     }
 }
 
@@ -165,15 +173,11 @@ impl<'d, F, const N: usize> PinnedDrop for Group<'d, F, N> {
     fn drop(self: pin::Pin<&mut Self>) {
         let mut this = self.project();
         let mut live = this.ready.live();
+        let (_, mut bindings) = this.bindings.split();
         while let Some(index) = live.first() {
             live.remove(index);
-            if let Some(bound) = task::raw::Binding::get(this.bindings.as_ref().at(index)) {
-                // SAFETY: this node was admitted by this group's exact domain.
-                let _ = unsafe { bound.reclaim(this.domain) };
-            }
-            let slot = index.project(this.slots.as_mut());
-            // SAFETY: live retains each initialized fiber until this sole drop.
-            unsafe { slot.get_unchecked_mut().assume_init_drop() };
+            let _reclaim = bindings.cancel(index);
+            slots::raw::discard(Live(task::raw::project(index, this.slots.as_mut())));
         }
     }
 }
@@ -188,9 +192,8 @@ struct State<const N: usize> {
     live: bits::Set<Index<N>, N>,
 }
 
-struct Ready<'d, const N: usize> {
+struct Ready<const N: usize> {
     members: cell::Cell<State<N>>,
-    endpoint: topology::Endpoint<'d, Index<N>>,
 }
 
 #[repr(transparent)]
@@ -204,9 +207,9 @@ impl<const N: usize> Vacancy<N> {
 
 pub struct Drain<'group, 'out, 'call, 'turn, 'd: 'turn, F, const N: usize> {
     slots: pin::Pin<&'group mut [MaybeUninit<F>; N]>,
-    bindings: pin::Pin<&'group Bindings<'d, N>>,
-    ready: pin::Pin<&'group Ready<'d, N>>,
-    domain: &'group mut task::Domain<'d, DomainTag, N>,
+    bindings: task::raw::Slots<'group, 'd, N>,
+    ready: &'group Ready<N>,
+    root: pool::Root<'d>,
     endpoint: Option<topology::Drain<'group, 'd, Index<N>>>,
     context: &'call mut context::Context<'turn, 'd>,
     output: slot::Occupied<'out, Drive<N>>,
@@ -223,7 +226,8 @@ impl<'group, 'out, 'call, 'turn, 'd: 'turn, F, const N: usize>
         initial: bool,
     ) -> Self {
         let this = group.project();
-        let ready = this.ready.into_ref();
+        let ready = this.ready;
+        let (sched, bindings) = this.bindings.split();
         let mut state = ready.members.get();
         if state.current.is_empty() {
             let next = state.next.intersect(state.live);
@@ -235,10 +239,10 @@ impl<'group, 'out, 'call, 'turn, 'd: 'turn, F, const N: usize>
         }
         Self {
             slots: this.slots,
-            bindings: this.bindings.into_ref(),
+            bindings,
             ready,
-            domain: this.domain,
-            endpoint: ready.get_ref().endpoint.drain(),
+            root: *this.root,
+            endpoint: sched.ready.drain(),
             context,
             output: output.insert(Drive {
                 completed: bits::Set::EMPTY,
@@ -273,11 +277,11 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let mut state = self.ready.members.get();
-            let index = if self.initial {
-                let index = if let Some(index) = state.current.first() {
+            let member = if self.initial {
+                let member = if let Some(index) = state.current.first() {
                     state.current.remove(index);
                     self.ready.members.set(state);
-                    index
+                    Member::Fresh(index)
                 } else {
                     let Some(endpoint) = self.endpoint.as_mut() else {
                         break;
@@ -285,10 +289,10 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
                     let Some(index) = endpoint.pop() else {
                         break;
                     };
-                    index
+                    Member::Woken(index)
                 };
                 self.initial = false;
-                index
+                member
             } else if let Some(index) = state.current.first() {
                 let Some(_permit) = self.context.work().permit() else {
                     self.context.requeue();
@@ -296,13 +300,13 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
                 };
                 state.current.remove(index);
                 self.ready.members.set(state);
-                index
+                Member::Fresh(index)
             } else {
                 let Some(endpoint) = self.endpoint.as_mut() else {
                     break;
                 };
                 match endpoint.next(self.context.work()) {
-                    app::Next::Item(index, _permit) => index,
+                    app::Next::Item(wake, _permit) => Member::Woken(wake),
                     app::Next::Empty => break,
                     app::Next::Exhausted(_) => {
                         self.context.requeue();
@@ -310,14 +314,11 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
                     }
                 }
             };
-            let attach = self.ready.attach(index);
-            let mut slot = index.project(self.slots.as_mut());
-            let node = self.bindings.at(index);
-            let bound = match task::raw::Binding::get(node) {
-                Some(bound) => bound,
-                None => {
-                    let admit = match self.domain.try_admit() {
-                        Ok(admit) => admit,
+
+            let (index, slot, poll) = match member {
+                Member::Fresh(index) => {
+                    let binding = match self.bindings.start(self.root, index) {
+                        Ok(binding) => binding,
                         Err(error) => {
                             let mut state = self.ready.members.get();
                             state.next.insert(index);
@@ -326,28 +327,19 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
                             return None;
                         }
                     };
-                    // SAFETY: this vacant pinned node and edge belong to this domain.
-                    unsafe { task::raw::Binding::bind_leased(node, admit, attach) }
+                    poll_member(index, self.slots.as_mut(), self.context, binding)
+                }
+                Member::Woken(wake) => {
+                    let index = wake.local();
+                    let Some(binding) = self.bindings.resume(wake) else {
+                        continue;
+                    };
+                    poll_member(index, self.slots.as_mut(), self.context, binding)
                 }
             };
-            let wake = wake::Waker::from_parent(bound.waker());
-            let poll = {
-                // SAFETY: selection retains this initialized fiber in its final pinned slot.
-                let fiber = unsafe {
-                    slot.as_mut()
-                        .map_unchecked_mut(|slot| slot.assume_init_mut())
-                };
-                let mut child = self.context.child(wake);
-                F::poll(context::PollCall {
-                    fiber,
-                    context: &mut child,
-                })
-            };
-            let Poll::Ready(output) = poll else {
+            let Poll::Ready((output, claim)) = poll else {
                 continue;
             };
-            // SAFETY: this node was admitted by this group's exact domain.
-            let claim = unsafe { bound.reclaim(self.domain) };
             let mut state = self.ready.members.get();
             match claim {
                 task::Reclaim::Reusable => state.next.remove(index),
@@ -355,31 +347,38 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
             }
             state.live.remove(index);
             self.ready.members.set(state);
-            // SAFETY: reclaim detached this exact live slot before its sole drop.
-            unsafe { slot.get_unchecked_mut().assume_init_drop() };
+            slots::raw::discard(slot);
             self.output.get_mut().completed.insert(index);
             return Some(output);
         }
-        if self.ready.is_ready() {
+        if self.ready.is_ready() || self.bindings.has_ready() {
             self.context.requeue();
         }
         None
     }
 }
 
-impl<'d, const N: usize> Ready<'d, N> {
-    fn try_new(
-        parent: task::Parent<'d>,
-        live: bits::Set<Index<N>, N>,
-    ) -> Result<Self, task::Error> {
-        Ok(Self {
+fn poll_member<'a, 'd, F: Fiber<'d>, const N: usize>(
+    index: Index<N>,
+    slots: pin::Pin<&'a mut [MaybeUninit<F>; N]>,
+    context: &mut context::Context<'_, 'd>,
+    binding: impl task::raw::Binding<'d>,
+) -> (Index<N>, Live<'a, F>, Poll<(F::Output, task::Reclaim)>) {
+    let mut slot = Live(task::raw::project(index, slots));
+    let fiber = slots::raw::member(Live(slot.0.as_mut()));
+    let poll = slots::poll(fiber, context, binding);
+    (index, slot, poll)
+}
+
+impl<const N: usize> Ready<N> {
+    fn new(live: bits::Set<Index<N>, N>) -> Self {
+        Self {
             members: cell::Cell::new(State {
                 current: bits::Set::EMPTY,
                 next: live,
                 live,
             }),
-            endpoint: topology::Endpoint::try_new(parent)?,
-        })
+        }
     }
 
     fn vacant(&self) -> Option<Vacancy<N>> {
@@ -388,21 +387,17 @@ impl<'d, const N: usize> Ready<'d, N> {
         Some(Vacancy(index))
     }
 
-    fn fill(self: pin::Pin<&Self>, slot: Vacancy<N>) {
+    fn fill(&self, slot: Vacancy<N>) {
         let mut state = self.members.get();
         state.live.insert(slot.0);
         state.next.insert(slot.0);
         self.members.set(state);
     }
 
-    fn attach<'a>(self: pin::Pin<&'a Self>, index: Index<N>) -> topology::Edge<'a, 'd, Index<N>> {
-        self.get_ref().endpoint.attach(index)
-    }
-
     fn is_ready(&self) -> bool {
         let state = self.members.get();
         let ready = state.current.union(state.next).intersect(state.live);
-        !ready.is_empty() || !self.endpoint.is_empty()
+        !ready.is_empty()
     }
 
     fn len(&self) -> array::Len<N> {
@@ -418,5 +413,5 @@ const _: () = {
     assert!(core::mem::size_of::<State<16>>() == core::mem::size_of::<u64>());
     assert!(core::mem::align_of::<State<16>>() == core::mem::align_of::<u64>());
     assert!(core::mem::size_of::<cell::Cell<State<16>>>() == core::mem::size_of::<u64>());
-    assert!(core::mem::size_of::<Ready<'static, 16>>() == 3 * core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<Ready<16>>() == core::mem::size_of::<u64>());
 };

@@ -1,8 +1,8 @@
 use dope::core::driver::settings::Config;
-use dope::core::executor::Build as _;
 use dope::manifold::timing::Throughput;
 use dope_fiber::reply::{self, recv::attach::Error, usage};
 use dope_test::reclaim::Events;
+use dope_test::harness::Executor;
 
 pub mod common;
 
@@ -115,12 +115,7 @@ fn terminal_follows_values() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout =
                 support::layout(1, 1, [[4, 2 * SCALAR.len() + 1, 4]; 2]).expect("reply layout");
@@ -207,11 +202,7 @@ fn terminal_follows_values() {
                 .expect("reply registration");
                 next.retire();
             };
-        },
-        |result| {
-            result.expect("driver lifecycle");
-        },
-    );
+        }, |native| native.expect("driver lifecycle"));
     reports.assert_stop();
 
     assert_eq!(drops.count(), 3);
@@ -222,12 +213,7 @@ fn reuse_waits_for_owner() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(1, 1, [[4, 1, 4]; 2]).expect("reply layout");
             {
@@ -308,11 +294,7 @@ fn reuse_waits_for_owner() {
                 );
                 next.retire();
             };
-        },
-        |result| {
-            result.expect("driver lifecycle");
-        },
-    );
+        }, |native| native.expect("driver lifecycle"));
     reports.assert_stop();
 
     assert_eq!(drops.count(), 2);
@@ -323,12 +305,7 @@ fn releases_stay_distinct() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
@@ -368,10 +345,6 @@ fn releases_stay_distinct() {
                 let released = drain.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0, 1]));
             };
-        },
-        |result| {
-            result.expect("driver lifecycle");
-        },
-    );
+        }, |native| native.expect("driver lifecycle"));
     reports.assert_stop();
 }

@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::session::Session;
 pub mod common;
 
 use crate::common::{
@@ -7,11 +7,14 @@ use crate::common::{
         root::Until,
     },
     scenario::{
-        case::attempt::Observe,
+        case::attempt::{Observe, Settlement},
         ports::{self, Counted as _, Loopback},
     },
 };
-use dope_core::driver::{route::KeyTag, settings::Config};
+use dope_core::driver::{
+    route::{self, KeyTag},
+    settings::Config,
+};
 use dope_manifold::{
     client::attempt::{
         Completion, ConnectFault,
@@ -20,8 +23,12 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::tcp;
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, harness::GUARD, reclaim::Events};
-use o3::depot::{arena::slab::Vacancy, capacity::Count};
+use o3::depot::{
+    arena::slab::{Vacancy, key::Parts},
+    capacity::Count,
+};
 use std::{cell::Cell, mem, ptr, rc::Rc, time::Duration};
 
 #[global_allocator]
@@ -32,12 +39,9 @@ type Dropped<'a> = ports::Dropped<Box<dyn FnOnce() + 'a>>;
 fn pending_drop_pins() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Throughput>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Throughput>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let source = Rc::new(
                     Domain::<tcp::Tcp, Dropped<'_>, u8>::try_new(
                         Count::new(1),
@@ -119,12 +123,9 @@ fn pending_drop_pins() {
 fn rejected_keeps_owner() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Throughput>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Throughput>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let source = Rc::new(
                     Domain::<tcp::Tcp, (), Dropped<'_>>::try_new(
                         Count::new(1),
@@ -223,12 +224,9 @@ fn rejected_keeps_owner() {
 fn reclaims_forgotten() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Throughput>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Throughput>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let pending = Rc::new(Cell::new(0));
                 let context = Rc::new(Cell::new(0));
                 let outcome = Rc::new(Cell::new(0));
@@ -293,12 +291,9 @@ fn reclaims_forgotten() {
 fn retains_rejected_outcome() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<Throughput>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<Throughput>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let source = Domain::<tcp::Tcp, u64, Box<u64>>::try_new(
                     Count::new(1),
                     &mut core.driver().storage(),
@@ -346,6 +341,17 @@ fn retains_rejected_outcome() {
                             .expect("exact retired generation");
                             assert_eq!(next.index(), key.index());
                             assert_ne!(next, key);
+                            let route = route::Id::fixed::<0>();
+                            assert_eq!(
+                                Settlement::from(cause),
+                                Settlement::Pending {
+                                    key: (route, Parts::new(key.index().get(), key.generation())),
+                                    current: (
+                                        route,
+                                        Parts::new(next.index().get(), next.generation())
+                                    ),
+                                }
+                            );
                             current.set(Some(next));
                             assert_eq!(ptr::from_ref(value.as_ref()), address.get());
                             held.set(Some(value));

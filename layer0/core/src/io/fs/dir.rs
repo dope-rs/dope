@@ -49,12 +49,13 @@ impl Dir {
     }
 
     pub fn confine(&self, path: path::Owned) -> Result<path::Confined, rc::Error> {
-        Ok(path::Confined::new(
-            Self {
-                inner: self.inner.try_clone()?,
-            },
-            path,
-        ))
+        Ok(path::Confined::new(self.try_retain()?, path))
+    }
+
+    pub(super) fn try_retain(&self) -> Result<Self, rc::Error> {
+        Ok(Self {
+            inner: self.inner.try_clone()?,
+        })
     }
 
     pub fn entry<'a>(&'a self, name: &'a path::Owned) -> path::Entry<'a> {

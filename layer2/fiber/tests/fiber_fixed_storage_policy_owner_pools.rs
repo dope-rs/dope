@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::session::Session;
 use std::{cell::Cell, num::NonZero, pin, rc::Rc};
 
 use dope::core::driver::{
@@ -16,6 +16,7 @@ use dope::core::executor::task::{
         },
     },
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT, reclaim::Events};
 use o3::{
     base::{cell::region, num::Epoch},
@@ -39,12 +40,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn transfer_rearms_parent() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<profile::Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<profile::Tasks>()).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let view = session.driver().driver_ref();
                 let targets = view.targets::<KeyTag<0>>();
                 let routes = [0, 1].map(|index| {

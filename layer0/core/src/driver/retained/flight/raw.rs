@@ -3,7 +3,10 @@ use std::marker;
 use dope_sys::{
     engine::admit::{self, Guard},
     io::{
-        reactor::event::kind::{self, Native, Send},
+        reactor::event::{
+            Report,
+            kind::{self, Native, Send},
+        },
         request::Source,
         socket::addr,
     },
@@ -14,15 +17,16 @@ use crate::{
     Backend,
     driver::{
         self,
-        life::native::{self, host::Host},
-        result,
-        retained::flight::{
-            self, GENERATION_BITS, INDEX_BITS, Target,
-            storage::state::{self, Retiring},
+        life::{
+            finish::Finish,
+            native::{self, host::Host},
         },
+        result,
+        retained::flight::{self, GENERATION_BITS, INDEX_BITS, Target, storage},
         route::{self, indices::SlotIndex, kind::Class},
     },
     io::{
+        event::{Member, net::Owned},
         fd::handles,
         fs,
         socket::{self, msg, option, pending},
@@ -54,13 +58,13 @@ pub(in crate::driver) fn prepare<'a, 'd, Tags, const GROUPS: usize, B>(
 #[doc(hidden)]
 #[repr(transparent)]
 pub struct Slots<'d, Tag: route::Tag> {
-    slots: state::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
+    slots: storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
     driver: driver::Invariant<'d>,
     tag: marker::PhantomData<Tag>,
 }
 
 pub(crate) struct Front<'slot, 'd, Tag: route::Tag, C: Class> {
-    slot: state::Front<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
+    slot: storage::raw::Front<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
     target: Target,
     driver: driver::Invariant<'d>,
     class: marker::PhantomData<(Tag, C)>,
@@ -92,7 +96,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         })
     }
     pub(in crate::driver::retained::flight) fn new(
-        slots: state::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
+        slots: storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
         driver: driver::Invariant<'d>,
     ) -> Self {
         Self {
@@ -307,8 +311,76 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
     }
 }
 
+/// Owns initialized operation backing in the same physical native flight cells.
+pub struct Backing<'d, Tag: route::Tag, B> {
+    slots: storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
+    driver: driver::Invariant<'d>,
+    owner: marker::PhantomData<(Tag, B)>,
+}
+
+impl<'d, Tag: route::Tag, B> Backing<'d, Tag, B> {
+    pub(super) fn new(
+        slots: storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
+        driver: driver::Invariant<'d>,
+    ) -> Self {
+        Self {
+            slots,
+            driver,
+            owner: marker::PhantomData,
+        }
+    }
+
+    pub fn front(&mut self) -> Result<Vacant<'_, 'd, Tag, B>, slab::Vacancy> {
+        Ok(Vacant {
+            // SAFETY: this exclusive typed owner loan excludes group access.
+            slot: unsafe { self.slots.front()? },
+            owner: marker::PhantomData,
+        })
+    }
+
+    pub fn complete<'slot, 'event, S: route::Selection>(
+        &'slot mut self,
+        done: Member<'event, 'd, Owned<'d>, S>,
+    ) -> Result<
+        Option<slot::Occupied<'slot, storage::raw::Retiring<B, true>>>,
+        Member<'event, 'd, Owned<'d>, S>,
+    > {
+        match done.get().completion.attachment(&self.slots) {
+            Some(true) => {}
+            Some(false) => return Ok(None),
+            None => return Err(done),
+        }
+        let complete = Owned::consume(done.into_slot());
+        // SAFETY: same-group admission proves B's allocation layout; ATTACHED
+        // retains initialization after any intervening quiescent Finish.
+        Ok(Some(unsafe {
+            storage::raw::Retiring::occupy(complete.into_pointer())
+        }))
+    }
+
+    pub fn finish<'slot>(
+        &'slot mut self,
+        proof: &Finish<'_, 'd, impl Report<Event = crate::Reported>>,
+    ) -> storage::raw::Drain<'slot, B> {
+        self.driver = proof.brand();
+        // SAFETY: the matching driver is quiescent. The mutable group loan
+        // transfers only each backing's authority, preserving held completion loans.
+        unsafe { storage::raw::Drain::new(&mut self.slots) }
+    }
+}
+
+impl<Tag: route::Tag, B> Drop for Backing<'_, Tag, B> {
+    fn drop(&mut self) {
+        // SAFETY: unsafe native submission requires retaining this entire graph
+        // through terminal completion or quiescence. No loan survives this owner.
+        for entry in unsafe { storage::raw::Drain::<B>::new(&mut self.slots) } {
+            drop(entry);
+        }
+    }
+}
+
 pub struct Vacant<'slot, 'd, Tag: route::Tag, B> {
-    pub(super) slot: state::Front<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
+    pub(super) slot: storage::raw::Front<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
     pub(super) owner: marker::PhantomData<(&'slot mut B, Tag)>,
 }
 
@@ -329,11 +401,11 @@ impl<'slot, 'd, Tag: route::Tag, B> Vacant<'slot, 'd, Tag, B> {
     pub unsafe fn occupy(
         self,
         target: route::Operation<'d, Tag, Send>,
-    ) -> slot::Occupied<'slot, Retiring<B, true>> {
+    ) -> slot::Occupied<'slot, storage::raw::Retiring<B, true>> {
         let mut target = Target::new(target);
         target.kind = Native::SendOwned;
         let pointer = self.slot.occupy(target);
         // SAFETY: the caller initialized this exact backing before publication.
-        unsafe { Retiring::occupy(pointer) }
+        unsafe { storage::raw::Retiring::occupy(pointer) }
     }
 }

@@ -4,11 +4,11 @@ use dope::core::executor::task::time::{
     sleep::{Error, Sleep},
 };
 use dope::core::executor::{
-    Build as _,
     session::Session,
     task::{PollFn, Ready, Task},
 };
 use dope::manifold::timing::Throughput;
+use dope_test::harness::Executor;
 use dope_test::harness::scenario;
 use dope_test::reclaim::Events;
 
@@ -27,18 +27,16 @@ use dope::core::executor::task::time::{budget, clock::Clock};
 fn rejects_long_sleep() {
     let mut reports = Events::default();
 
-    ().run(
-        {
-            let config = Config::for_profile::<Throughput>();
-            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
-                config.schedule().ready(),
-                Slots::fixed::<1>(),
-            )))
-        },
-        (),
-        (),
+    Executor((), {
+        let config = Config::for_profile::<Throughput>();
+        config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+            config.schedule().ready(),
+            Slots::fixed::<1>(),
+        )))
+    })
+    .run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let timer = session.driver_ref().timer();
             assert!(
                 matches!(
@@ -59,18 +57,16 @@ fn rejects_long_sleep() {
 fn reuses_timer_slot() {
     let mut reports = Events::default();
 
-    ().run(
-        {
-            let config = Config::for_profile::<Throughput>();
-            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
-                config.schedule().ready(),
-                Slots::fixed::<1>(),
-            )))
-        },
-        (),
-        (),
+    Executor((), {
+        let config = Config::for_profile::<Throughput>();
+        config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+            config.schedule().ready(),
+            Slots::fixed::<1>(),
+        )))
+    })
+    .run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let timer = session.driver_ref().timer();
             let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
                 app.drive(dope_fiber::fiber!('_ => async move {
@@ -124,16 +120,15 @@ fn reuses_timer_slot() {
 fn checks_bound_first() {
     let mut reports = Events::default();
 
-    ().run({
-    let config = Config::for_profile::<Throughput>();
-    config.set_schedule(Schedule::fixed::<0, 0>().resolve(
-        Schedule::new(config.schedule().ready(), Slots::fixed::<1>())
-    ))
-    },
-        (),
-        (),
+    Executor((), {
+            let config = Config::for_profile::<Throughput>();
+            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+                config.schedule().ready(),
+                Slots::fixed::<1>(),
+            )))
+        }).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let timer = session.driver_ref().timer();
             let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
                 app.drive(dope_fiber::fiber!('_ => async move {
@@ -186,9 +181,7 @@ fn checks_bound_first() {
                 }))
             });
             assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        }, |native| native.expect("native lifecycle"));
     reports.assert_empty();
 }
 
@@ -196,18 +189,16 @@ fn checks_bound_first() {
 fn checks_ready_child_time() {
     let mut reports = Events::default();
 
-    ().run(
-        {
-            let config = Config::for_profile::<Throughput>();
-            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
-                config.schedule().ready(),
-                Slots::fixed::<1>(),
-            )))
-        },
-        (),
-        (),
+    Executor((), {
+        let config = Config::for_profile::<Throughput>();
+        config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+            config.schedule().ready(),
+            Slots::fixed::<1>(),
+        )))
+    })
+    .run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
                 app.drive(PollFn::new(|context| {
                     let driver = context.driver();

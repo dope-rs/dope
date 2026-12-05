@@ -1,3 +1,6 @@
+use crate::common::peer::udp::recv;
+use crate::common::suite::drive::{Step, WAIT, wait_for};
+use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::{raw, udp},
     receive::client::{PREFIX, RESET, STOPPED, SUFFIX, StreamPush},
@@ -11,7 +14,6 @@ use crate::common::{
         tls,
     },
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::route::Id,
@@ -35,6 +37,7 @@ use dope_quic::{
         varint::VarInt,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{self, udp::Socket},
     scenario::TIMEOUT,
@@ -63,12 +66,9 @@ fn resumes_buffered_owners() {
     let retry = Immediate::default();
     let mut received = StreamPush::default();
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let (client, bound) = {
                 let driver = core.driver();
                 let bound: Bound<Span> = Duration::from_secs(5).into();
@@ -120,18 +120,17 @@ fn resumes_buffered_owners() {
                         turn.wait(bound, Duration::from_millis(10))?;
                     };
                     loop {
-                        let finished = match socket.recv_from(&mut buffer) {
-                            Err(peer::Error::Syscall(error)) if error.is_block() => false,
-                            result => {
-                                let (len, from) = result.expect("client handshake flight");
-                                assert_eq!(from, remote);
-                                let _ = peer
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("peer handshake input");
-                                let finished = !peer.tls.is_handshaking();
-                                peer.send(&socket, remote).expect("peer handshake output");
-                                finished
-                            }
+                        let finished = if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("client handshake flight")
+                        {
+                            let _ = peer
+                                .receive(wire, &socket, remote, None)
+                                .expect("peer handshake input");
+                            let finished = !peer.tls.is_handshaking();
+                            peer.send(&socket, remote).expect("peer handshake output");
+                            finished
+                        } else {
+                            false
                         };
                         let mut turn = app.turn(bound)?;
                         let _ = turn.step();
@@ -145,30 +144,20 @@ fn resumes_buffered_owners() {
                         .packet(&[frame::TYPE_HANDSHAKE_DONE])
                         .expect("HANDSHAKE_DONE");
                     udp::send(&socket, remote, &done).expect("handshake confirmation");
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        let ready = if let Some((mut client, step)) = turn.step() {
-                            if client.protocol().connects.len() == index + 1 {
-                                client.with_conn(step.now(), SlotId::from_index(0), |conn| {
-                                    conn.expect("live client")
-                                        .1
-                                        .view()
-                                        .output()
-                                        .lifecycle
-                                        .handshake_confirmed
-                                })
-                            } else {
-                                false
-                            }
+                    wait_for(app, bound, WAIT, |Step(mut client, step)| {
+                        if client.protocol().connects.len() == index + 1 {
+                            client.with_conn(step.now(), SlotId::from_index(0), |conn| {
+                                conn.expect("live client")
+                                    .1
+                                    .view()
+                                    .output()
+                                    .lifecycle
+                                    .handshake_confirmed
+                            })
                         } else {
                             false
-                        };
-                        if ready {
-                            let _ = turn.finish()?;
-                            break;
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
-                    }
+                    })?;
                     let mut frame = vec![frame::TYPE_STREAM_BASE | 2, 1, PREFIX.len() as u8];
                     frame.extend_from_slice(PREFIX);
                     let prefix = peer.packet(&frame).expect("prefix ciphertext");
@@ -186,43 +175,36 @@ fn resumes_buffered_owners() {
                         suffix.len()
                     );
                     loop {
-                        let acked = match socket.recv_from(&mut buffer) {
-                            Err(peer::Error::Syscall(error)) if error.is_block() => false,
-                            result => {
-                                let (len, from) = result.expect("native suffix acknowledgment");
-                                assert_eq!(from, remote);
-                                let mut included = false;
-                                if let Some(packet) = peer
-                                    .receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("native client input")
-                                {
-                                    let packet =
-                                        peer.open(packet).expect("native application packet");
-                                    let mut frames = Frames::new(packet.body());
-                                    while let Some(item) = frames.read().expect("native frame") {
-                                        match item {
-                                            Item::Ack { largest, first, .. } => {
-                                                if largest == tail_pn {
-                                                    assert_eq!(
-                                                        first, 0,
-                                                        "prefix has not been sent"
-                                                    );
-                                                    included = true;
-                                                }
+                        let acked = if let Some(wire) = recv(&socket, remote, &mut buffer)
+                            .expect("native suffix acknowledgment")
+                        {
+                            let mut included = false;
+                            if let Some(packet) = receive_open(&mut peer, wire, &socket, remote)
+                                .expect("native application packet")
+                            {
+                                let mut frames = Frames::new(packet.body());
+                                while let Some(item) = frames.read().expect("native frame") {
+                                    match item {
+                                        Item::Ack { largest, first, .. } => {
+                                            if largest == tail_pn {
+                                                assert_eq!(first, 0, "prefix has not been sent");
+                                                included = true;
                                             }
-                                            Item::Padding
-                                            | Item::Ping
-                                            | Item::NewCid { .. }
-                                            | Item::Retire(_) => {}
-                                            other => assert!(
-                                                other.is_flow(),
-                                                "unexpected native frame: {other:?}"
-                                            ),
                                         }
+                                        Item::Padding
+                                        | Item::Ping
+                                        | Item::NewCid { .. }
+                                        | Item::Retire(_) => {}
+                                        other => assert!(
+                                            other.is_flow(),
+                                            "unexpected native frame: {other:?}"
+                                        ),
                                     }
                                 }
-                                included
                             }
+                            included
+                        } else {
+                            false
                         };
                         let mut turn = app.turn(bound)?;
                         if let Some((client, _)) = turn.step() {
@@ -242,21 +224,10 @@ fn resumes_buffered_owners() {
                         socket.send_to(&prefix, remote).expect("prefix send"),
                         prefix.len()
                     );
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        let recv = if let Some((client, _)) = turn.step() {
-                            let state = client.protocol();
-                            state.bytes.len() == (index + 1) * 2
-                                && state.ends.len() == index * 2 + 1
-                        } else {
-                            false
-                        };
-                        if recv {
-                            let _ = turn.finish()?;
-                            break;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))?;
-                    }
+                    wait_for(app, bound, WAIT, |Step(client, _)| {
+                        let state = client.protocol();
+                        state.bytes.len() == (index + 1) * 2 && state.ends.len() == index * 2 + 1
+                    })?;
                     if let Some(packet) = stale.as_ref() {
                         assert_eq!(
                             socket.send_to(packet, remote).expect("stale terminal send"),
@@ -283,44 +254,33 @@ fn resumes_buffered_owners() {
                         packet.len()
                     );
                     stale = Some(packet);
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        let recv = if let Some((mut client, step)) = turn.step() {
-                            if client.protocol().terminals.len() == (index + 1) * 2
-                                && client.protocol().ends.len() == (index + 1) * 2
-                            {
-                                if index == 0 {
-                                    client.restart_all(step.now());
-                                } else {
-                                    let previous = client.protocol().terminals[0].0;
-                                    let now = step.now();
-                                    let (life, state) = client.connections();
-                                    let result = match life
-                                        .resolve(state.domain().identity(), previous)
-                                    {
-                                        Ok(handle) => {
-                                            Set::new(state, now.into_raw()).run(handle, |conn| {
-                                                let _ = conn?;
-                                                Ok(())
-                                            })
-                                        }
-                                        Err(error) => Err(error),
-                                    };
-                                    assert_eq!(result, Err(errors::Access::InvalidHandle));
-                                }
-                                true
+                    wait_for(app, bound, WAIT, |Step(mut client, step)| {
+                        if client.protocol().terminals.len() == (index + 1) * 2
+                            && client.protocol().ends.len() == (index + 1) * 2
+                        {
+                            if index == 0 {
+                                client.restart_all(step.now());
                             } else {
-                                false
+                                let previous = client.protocol().terminals[0].0;
+                                let now = step.now();
+                                let (life, state) = client.connections();
+                                let result = match life.resolve(state.domain().identity(), previous)
+                                {
+                                    Ok(handle) => {
+                                        Set::new(state, now.into_raw()).run(handle, |conn| {
+                                            let _ = conn?;
+                                            Ok(())
+                                        })
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                                assert_eq!(result, Err(errors::Access::InvalidHandle));
                             }
+                            true
                         } else {
                             false
-                        };
-                        if recv {
-                            let _ = turn.finish()?;
-                            break;
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
-                    }
+                    })?
                 }
                 stop.fire().expect("shutdown signal");
                 app.run(TIMEOUT).map(|_| ())

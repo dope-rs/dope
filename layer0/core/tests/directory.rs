@@ -96,6 +96,52 @@ fn concat_admission() {
 }
 
 #[test]
+fn relative_admission() {
+    use fs::path::{Component, Error, Relative, RelativeOpenError};
+
+    for (bytes, error) in [
+        (b"".as_slice(), Error::Empty),
+        (b"/x", Error::Empty),
+        (b"x/", Error::Empty),
+        (b"x//y", Error::Empty),
+        (b"x/.", Error::NoComponent { length: 1 }),
+        (b"x/..", Error::Parent { offset: 2 }),
+        (b"x/y\0", Error::Nul { position: 3 }),
+    ] {
+        assert_eq!(Relative::parse(bytes).err(), Some(error));
+    }
+    let mut bytes = [0xff; 258];
+    bytes[1] = b'/';
+    assert_eq!(
+        Relative::parse(&bytes).err(),
+        Some(Error::Component {
+            offset: 2,
+            length: 256,
+            limit: 255
+        })
+    );
+    let dir = fs::Dir::open(env!("CARGO_MANIFEST_DIR")).expect("package directory");
+    let suffix = Component::parse_bytes(b".gz").expect("suffix");
+    let options = open::Options::new(open::Access::Read);
+    let path = Relative::parse(&bytes[..255]).expect("253 byte leaf");
+    assert!(matches!(
+        Tracker::fail_after(0, || path.open(&dir, Some(suffix), options)),
+        Err(RelativeOpenError::Length {
+            length: 256,
+            limit: 255
+        })
+    ));
+    let path = Relative::parse(&bytes[..254]).expect("252 byte leaf");
+    assert!(matches!(
+        Tracker::fail_after(0, || path.open(&dir, None, options)),
+        Err(RelativeOpenError::Allocation(o3::alloc::Error::Exhausted))
+    ));
+    let (_, activity) =
+        Tracker::measure(|| drop(path.open(&dir, Some(suffix), options).expect("name")));
+    assert_eq!(activity, [1, 258, 1, 258]);
+}
+
+#[test]
 fn paths_retain_dir() {
     use fs::path;
 

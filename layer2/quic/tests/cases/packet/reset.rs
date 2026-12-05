@@ -1,3 +1,4 @@
+use crate::common::suite::drive::{Step, WAIT, until, wait_for};
 use crate::common::{
     peer::udp,
     protocol, recovery,
@@ -6,10 +7,7 @@ use crate::common::{
     suite::peers::packet::{self, Session},
 };
 use dope::{
-    core::{
-        driver::route::Id,
-        executor::{Build as _, session},
-    },
+    core::{driver::route::Id, executor::session},
     runtime::shutdown,
 };
 use dope_quic::{
@@ -18,6 +16,7 @@ use dope_quic::{
     runtime::{endpoint::server, receive},
     wire::packet::{cid, long},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
@@ -53,12 +52,9 @@ fn reset_identity_and_reuse() {
         short[1..1 + id.len()].copy_from_slice(id);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -78,29 +74,24 @@ fn reset_identity_and_reuse() {
                         if secret.is_none() {
                             continue;
                         }
-                        loop {
-                            let mut turn = app.turn(()).expect("reset turn");
-                            if let Some((server, step)) = turn.step() {
-                                assert!(!deadline.is_due(step.now()), "reset deadline");
-                                assert!(server.handler().created.is_empty());
-                                if let Some(wire) = udp::recv(&socket, remote, &mut buffer).expect("receive datagram") {
-                                    assert!((22..short.len()).contains(&wire.len()));
-                                    assert_eq!(wire[0] & 0xc0, 0x40);
-                                    let token = *wire.last_chunk::<16>().expect("reset token");
-                                    assert_ne!(token, [0; 16]);
-                                    if let Some(previous) = previous.replace(token) {
-                                        assert_eq!(token, previous);
-                                    }
-                                    if let Some((_, offered)) = issued {
-                                        assert_eq!(token == offered, secret == Some([0xa5; 32]));
-                                    }
-                                    let _ = turn.finish().expect("finish reset");
-                                    break;
-                                }
+                        until(app, (), WAIT, |Step(server, step)| {
+                            assert!(!deadline.is_due(step.now()), "reset deadline");
+                            assert!(server.handler().created.is_empty());
+                            let wire = udp::recv(&socket, remote, &mut buffer)
+                                .expect("receive datagram")?;
+                            assert!((22..short.len()).contains(&wire.len()));
+                            assert_eq!(wire[0] & 0xc0, 0x40);
+                            let token = *wire.last_chunk::<16>().expect("reset token");
+                            assert_ne!(token, [0; 16]);
+                            if let Some(previous) = previous.replace(token) {
+                                assert_eq!(token, previous);
                             }
-                            turn.wait((), Duration::from_millis(10))
-                                .expect("reset wait");
-                        }
+                            if let Some((_, offered)) = issued {
+                                assert_eq!(token == offered, secret == Some([0xa5; 32]));
+                            }
+                            Some(())
+                        })
+                        .expect("reset");
                     }
                     let mut unknown = [0; 30];
                     unknown[0] = 0xe0;
@@ -111,53 +102,46 @@ fn reset_identity_and_reuse() {
                     unknown[15..23].fill(0x92);
                     udp::send(&socket, remote, &[0xc0; 30]).expect("send datagram");
                     udp::send(&socket, remote, &unknown).expect("send datagram");
-                    udp::send(&socket, remote, &peer.initial().expect("client Initial")).expect("send datagram");
+                    udp::send(&socket, remote, &peer.initial().expect("client Initial"))
+                        .expect("send datagram");
                     let mut scid = None;
                     let mut sent = false;
-                    loop {
-                        let mut turn = app.turn(()).expect("handshake turn");
-                        if let Some((server, step)) = turn.step() {
-                            assert!(!deadline.is_due(step.now()), "handshake deadline");
-                            if !sent && let Some(wire) = udp::recv(&socket, remote, &mut buffer).expect("receive datagram") {
-                                assert_ne!(
-                                    wire[0] & 0x80,
-                                    0,
-                                    "unknown long header emitted a reset"
-                                );
-                                let output = if scid.is_none() {
-                                    let initial =
-                                        long::Admission::try_new(wire).expect("server Initial");
-                                    scid = Some(initial.scid().into_owned());
-                                    peer.read_initial(initial, &socket, remote, None)
-                                } else {
-                                    peer.receive(wire, &socket, remote, None)
-                                }
-                                .expect("server handshake flight");
-                                assert!(output.is_none());
-                                match peer.finish(None) {
-                                    Err(packet::Error::NotDone) => {}
-                                    finish => {
-                                        udp::send(
-                                            &socket,
-                                            remote,
-                                            &finish.expect("client Finished"),
-                                        ).expect("send datagram");
-                                        sent = true;
-                                    }
-                                }
+                    wait_for(app, (), WAIT, |Step(server, step)| {
+                        assert!(!deadline.is_due(step.now()), "handshake deadline");
+                        if !sent
+                            && let Some(wire) =
+                                udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
+                        {
+                            assert_ne!(wire[0] & 0x80, 0, "unknown long header emitted a reset");
+                            let output = if scid.is_none() {
+                                let initial =
+                                    long::Admission::try_new(wire).expect("server Initial");
+                                scid = Some(initial.scid().into_owned());
+                                peer.read_initial(initial, &socket, remote, None)
+                            } else {
+                                peer.receive(wire, &socket, remote, None)
                             }
-                            let events = server.handler();
-                            if !events.established.is_empty() {
-                                assert!(sent);
-                                assert_eq!(events.created.len(), 1);
-                                assert_eq!(events.established, events.created);
-                                let _ = turn.finish().expect("finish establishment");
-                                break;
+                            .expect("server handshake flight");
+                            assert!(output.is_none());
+                            match peer.finish(None) {
+                                Err(packet::Error::NotDone) => {}
+                                finish => {
+                                    udp::send(&socket, remote, &finish.expect("client Finished"))
+                                        .expect("send datagram");
+                                    sent = true;
+                                }
                             }
                         }
-                        turn.wait((), Duration::from_millis(10))
-                            .expect("handshake wait");
-                    }
+                        let events = server.handler();
+                        if !events.established.is_empty() {
+                            assert!(sent);
+                            assert_eq!(events.created.len(), 1);
+                            assert_eq!(events.established, events.created);
+                            return true;
+                        }
+                        false
+                    })
+                    .expect("handshake");
                     let params = param::Codec::decode(
                         peer.tls
                             .quic_transport_parameters()
@@ -184,7 +168,7 @@ fn reset_identity_and_reuse() {
                     events.socket_failures
                 );
             },
-            |result| result.expect("driver retirement"),
+            |native| native.expect("driver retirement"),
         );
         teardown.verify().expect("endpoint retirement");
     }

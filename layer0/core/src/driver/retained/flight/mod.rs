@@ -1,5 +1,4 @@
 use crate::driver::life::finish;
-mod backing;
 pub mod cancel;
 mod complete;
 mod echo;
@@ -7,7 +6,6 @@ pub mod raw;
 pub mod storage;
 use std::{marker, mem};
 
-pub use backing::Backing;
 pub use complete::Complete;
 use dope_sys::{
     engine::admit::{self, Cancelled},
@@ -21,7 +19,6 @@ use dope_sys::{
 pub use echo::Echo;
 use o3::base::num::Epoch;
 use route::table;
-use storage::state;
 use table::conn;
 
 use crate::driver::{
@@ -273,7 +270,7 @@ impl<'d, Tags, const GROUPS: usize, B> Prepared<'_, 'd, Tags, GROUPS, B> {
     fn commit(
         self,
     ) -> (
-        [state::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>; GROUPS],
+        [storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>; GROUPS],
         driver::Invariant<'d>,
     ) {
         let Self {
@@ -315,9 +312,12 @@ impl<'d, A: route::Tag, B: route::Tag, C: route::Tag> Prepared<'_, 'd, (A, B, C)
 }
 
 impl<'d, A: route::Tag, C: route::Tag, B> Prepared<'_, 'd, (A, C), 2, B> {
-    pub fn split(self) -> (raw::Slots<'d, A>, Backing<'d, C, B>) {
+    pub fn split(self) -> (raw::Slots<'d, A>, raw::Backing<'d, C, B>) {
         let ([first, second], driver) = self.commit();
-        (raw::Slots::new(first, driver), Backing::new(second, driver))
+        (
+            raw::Slots::new(first, driver),
+            raw::Backing::new(second, driver),
+        )
     }
 }
 

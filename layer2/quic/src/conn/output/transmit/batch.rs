@@ -1,5 +1,5 @@
 use crate::conn::output::transmit::permit::fit;
-use crate::conn::output::transmit::{packet::emit, permit, stage};
+use crate::conn::output::transmit::{packet::sealed::emit, permit, stage};
 use crate::conn::output::{control::encode, transmit};
 use crate::conn::stream::state::{receive::control, transmit::log::journal};
 use crate::conn::wire::packet;
@@ -52,7 +52,6 @@ pub(crate) fn fill<
                         false,
                         0,
                         true,
-                        false,
                         false,
                         false,
                         false,
@@ -200,7 +199,6 @@ impl<
         const PTO: bool,
         const ACK: bool,
         const DATAGRAM: bool,
-        const INSPECT: bool,
         const P: usize,
         const N: usize,
     >(
@@ -216,7 +214,6 @@ impl<
             PTO,
             ACK,
             DATAGRAM,
-            INSPECT,
             DOMAIN,
             B,
             TRACKED,
@@ -277,15 +274,17 @@ impl<
             };
             let emitted = match epoch {
                 conn::Epoch::Initial => {
-                    self.publish::<true, LONG_INITIAL, true, false, false, false, 0, 0>(max, [], [])
+                    self.publish::<true, LONG_INITIAL, true, false, false, 0, 0>(max, [], [])
                 }
-                conn::Epoch::Handshake => self
-                    .publish::<true, LONG_HANDSHAKE, true, false, false, false, 0, 0>(max, [], []),
+                conn::Epoch::Handshake => {
+                    self.publish::<true, LONG_HANDSHAKE, true, false, false, 0, 0>(max, [], [])
+                }
                 conn::Epoch::Application if self.conn.handshake.keys.has_write() => {
-                    self.publish::<false, 0, true, false, false, false, 0, 0>(max, [], [])
+                    self.publish::<false, 0, true, false, false, 0, 0>(max, [], [])
                 }
-                conn::Epoch::Application => self
-                    .publish::<true, LONG_ZERO_RTT, true, false, false, false, 0, 0>(max, [], []),
+                conn::Epoch::Application => {
+                    self.publish::<true, LONG_ZERO_RTT, true, false, false, 0, 0>(max, [], [])
+                }
             }?;
             if emitted.is_none() {
                 break;
@@ -320,10 +319,10 @@ impl<
             };
             let emitted = match intent {
                 permit::CryptoIntent::AckOnly => {
-                    self.publish::<true, TYPE, false, true, false, false, 0, 0>(max, [], [])
+                    self.publish::<true, TYPE, false, true, false, 0, 0>(max, [], [])
                 }
                 permit::CryptoIntent::CongestionControlledPacket => {
-                    self.publish::<true, TYPE, false, false, false, false, 0, 0>(max, [], [])
+                    self.publish::<true, TYPE, false, false, false, 0, 0>(max, [], [])
                 }
             }?;
             if emitted.is_none() {
@@ -350,7 +349,7 @@ impl<
                 break;
             };
             if self
-                .publish::<true, LONG_ZERO_RTT, false, false, false, false, 0, 0>(max, [], [])?
+                .publish::<true, LONG_ZERO_RTT, false, false, false, 0, 0>(max, [], [])?
                 .is_none()
             {
                 break;
@@ -398,7 +397,7 @@ impl<
             };
             let emitted = match intent {
                 permit::AppIntent::AckOnly => {
-                    self.publish::<false, 0, false, true, false, false, 0, 0>(max, [], [])
+                    self.publish::<false, 0, false, true, false, 0, 0>(max, [], [])
                 }
                 permit::AppIntent::CongestionControlledPacket => {
                     let Some(pn) = conn::Epoch::Application
@@ -407,7 +406,7 @@ impl<
                     else {
                         break;
                     };
-                    self.publish::<false, 0, false, false, false, true, 0, 1>(max, [], [pn])
+                    self.publish::<false, 0, false, false, false, 0, 1>(max, [], [pn])
                 }
                 permit::AppIntent::CongestionControlledDatagram => break,
             }?;
@@ -436,7 +435,7 @@ impl<
                 break;
             };
             if self
-                .publish::<false, 0, false, false, true, false, 0, 0>(max, [], [])?
+                .publish::<false, 0, false, false, true, 0, 0>(max, [], [])?
                 .is_none()
             {
                 break;
@@ -450,14 +449,14 @@ impl<
                 .is_ack_ready::<kind::OneRtt>(self.now)
             && let Some(max) = self.limit(mtu)
         {
-            self.publish::<false, 0, false, true, false, false, 0, 0>(max, [], [])?;
+            self.publish::<false, 0, false, true, false, 0, 0>(max, [], [])?;
         }
         if self.progress.remaining != 0
             && let Some(probe) = permit::next_probe(self.conn)
             && permit::can_send(self.conn, self.now)
             && let Some(max) = self.limit(max_len)
         {
-            self.publish::<false, 0, false, false, false, false, 1, 0>(max, [probe], [])?;
+            self.publish::<false, 0, false, false, false, 1, 0>(max, [probe], [])?;
         }
         Ok(false)
     }

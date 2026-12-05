@@ -139,7 +139,7 @@ impl<W> Registry<W> {
         W: Copy,
     {
         let Some(view) =
-            (unsafe { resident::raw::View::acquire(&self.free, self.entries.as_ref()) })
+            (unsafe { resident::raw::View::reserve_back(&self.free, self.entries.as_ref()) })
         else {
             return Err(storage::Reject::Full);
         };
@@ -168,7 +168,6 @@ impl<W> Registry<W> {
             self.draining.set(self.epoch.get());
         }
         self.free.recycle(vacant);
-        view.retire();
     }
 }
 
@@ -202,15 +201,6 @@ impl<W> Entry<W> {
         // SAFETY: PRESENT is the payload initialization tag.
         Step::Item(unsafe { self.value.take() })
     }
-    fn retire(&self) {
-        let state = self.delivered.get();
-        self.delivered.set(state & !PRESENT);
-        if state & PRESENT != 0 {
-            // SAFETY: PRESENT retains this slot's initialized payload.
-            unsafe { self.value.retire() };
-        }
-    }
-
     fn reset(&self) {
         self.delivered.set(self.delivered.get() & PRESENT);
     }

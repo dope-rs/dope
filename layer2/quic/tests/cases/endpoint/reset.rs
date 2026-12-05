@@ -1,3 +1,5 @@
+use crate::common::suite::drive::{Step, WAIT, once, wait_for};
+use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::{Initial, udp},
     protocol, recovery,
@@ -14,10 +16,7 @@ use crate::common::{
     },
 };
 use dope::{
-    core::{
-        driver::route::Id,
-        executor::{Build as _, session},
-    },
+    core::{driver::route::Id, executor::session},
     runtime::shutdown,
 };
 use dope_quic::{
@@ -37,9 +36,10 @@ use dope_quic::{
         packet::{cid, long},
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use rustls::Side;
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, sync::Arc};
 
 #[test]
 fn retires_client_reset() {
@@ -105,12 +105,9 @@ fn retires_client_reset() {
         let address = socket.local_addr().expect("server address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -130,24 +127,19 @@ fn retires_client_reset() {
                             cid::Id::try_from([0x83 + index as u8; 8]).expect("original CID");
                         let local = cid::Id::try_from([0xa5 + index as u8; 9]).expect("server CID");
                         let token = [0xc1 + index as u8; 16];
-                        let handle = loop {
-                            let mut turn = app.turn(()).expect("connect");
-                            if let Some((mut endpoint, step)) = turn.step() {
-                                assert!(!deadline.is_due(step.now()), "connect deadline");
-                                let key = endpoint
-                                    .connect(
-                                        step.now(),
-                                        address,
-                                        &auth,
-                                        Options::try_from(params.clone()).expect("options"),
-                                        original.as_slice().to_vec(),
-                                    )
-                                    .expect("connect");
-                                turn.finish().expect("connection admitted");
-                                break key;
-                            }
-                            turn.wait((), Duration::from_millis(10)).expect("wait");
-                        };
+                        let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
+                            assert!(!deadline.is_due(step.now()), "connect deadline");
+                            endpoint
+                                .connect(
+                                    step.now(),
+                                    address,
+                                    &auth,
+                                    Options::try_from(params.clone()).expect("options"),
+                                    original.as_slice().to_vec(),
+                                )
+                                .expect("connect")
+                        })
+                        .expect("connect");
                         loop {
                             if let Some(wire) =
                                 udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
@@ -168,8 +160,15 @@ fn retires_client_reset() {
                                         .expect("send datagram");
                                     }
                                     let (peer, tail) = packet::accept(
-                                        &server, &params, local, Some(&token), intro, &socket, remote,
-                                    ).expect("client Initial");
+                                        &server,
+                                        &params,
+                                        local,
+                                        Some(&token),
+                                        intro,
+                                        &socket,
+                                        remote,
+                                    )
+                                    .expect("client Initial");
                                     assert!(tail.is_none());
                                     peers.push((peer, handle, source));
                                 } else {
@@ -233,46 +232,36 @@ fn retires_client_reset() {
                         let dest = if collide { Some(peers[1].2) } else { None };
                         let packet = reset(first, dest, [0xc1; 16]);
                         udp::send(&socket, remote, &packet).expect("send datagram");
-                        loop {
-                            let mut turn = app.turn(()).expect("matching reset");
-                            if let Some((mut endpoint, step)) = turn.step() {
-                                assert!(!deadline.is_due(step.now()), "reset deadline");
-                                let access = endpoint
-                                    .connections(step.now())
-                                    .run(peers[0].1, |conn| conn.map(drop));
-                                if access == Err(errors::Access::Closed) {
-                                    turn.finish().expect("closed");
-                                    break;
-                                }
-                                access.expect("matching reset must retain the closing row");
+                        wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
+                            assert!(!deadline.is_due(step.now()), "reset deadline");
+                            let access = endpoint
+                                .connections(step.now())
+                                .run(peers[0].1, |conn| conn.map(drop));
+                            if access == Err(errors::Access::Closed) {
+                                return true;
                             }
-                            turn.wait((), Duration::from_millis(10)).expect("wait");
-                        }
+                            access.expect("matching reset must retain the closing row");
+                            false
+                        })
+                        .expect("matching reset");
                         if collide {
-                            loop {
-                                let mut turn = app.turn(()).expect("other connection");
-                                if let Some((mut endpoint, step)) = turn.step() {
-                                    assert!(!deadline.is_due(step.now()), "DATAGRAM deadline");
-                                    endpoint
-                                        .connections(step.now())
-                                        .try_datagram(peers[1].1, vec![7])
-                                        .expect("unrelated connection DATAGRAM");
-                                    turn.finish().expect("queued");
-                                    break;
-                                }
-                                turn.wait((), Duration::from_millis(10)).expect("wait");
-                            }
+                            once(app, (), WAIT, |Step(mut endpoint, step)| {
+                                assert!(!deadline.is_due(step.now()), "DATAGRAM deadline");
+                                endpoint
+                                    .connections(step.now())
+                                    .try_datagram(peers[1].1, vec![7])
+                                    .expect("unrelated connection DATAGRAM");
+                            })
+                            .expect("other connection");
                             'delivered: loop {
                                 if let Some(wire) = udp::recv(&socket, remote, &mut buffer)
                                     .expect("receive datagram")
                                 {
                                     let selected = peer_idx(wire);
                                     let peer = &mut peers[selected].0;
-                                    if let Some(short) =
-                                        peer.receive(wire, &socket, remote, None).expect("flight")
+                                    if let Some(opened) = receive_open(peer, wire, &socket, remote)
+                                        .expect("authenticated DATAGRAM")
                                     {
-                                        let opened =
-                                            peer.open(short).expect("authenticated DATAGRAM");
                                         let mut frames = Frames::new(opened.body());
                                         while let Some(&tag) = frames.rest().first() {
                                             match frames
@@ -319,21 +308,18 @@ fn retires_client_reset() {
                         }
                         if replace {
                             udp::send(&socket, remote, &packet).expect("send datagram");
-                            loop {
-                                let mut turn = app.turn(()).expect("duplicate reset");
-                                if let Some((mut endpoint, step)) = turn.step() {
-                                    assert!(!deadline.is_due(step.now()), "retirement deadline");
-                                    let access = endpoint
-                                        .connections(step.now())
-                                        .run(peers[0].1, |conn| conn.map(drop));
-                                    if access == Err(errors::Access::InvalidHandle) {
-                                        turn.finish().expect("retired");
-                                        break;
-                                    }
-                                    assert_eq!(access, Err(errors::Access::Closed));
+                            wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
+                                assert!(!deadline.is_due(step.now()), "retirement deadline");
+                                let access = endpoint
+                                    .connections(step.now())
+                                    .run(peers[0].1, |conn| conn.map(drop));
+                                if access == Err(errors::Access::InvalidHandle) {
+                                    return true;
                                 }
-                                turn.wait((), Duration::from_millis(10)).expect("wait");
-                            }
+                                assert_eq!(access, Err(errors::Access::Closed));
+                                false
+                            })
+                            .expect("duplicate reset");
                         }
                     }
                     assert_eq!(app.inspect().handler().created.len(), count);
@@ -419,22 +405,17 @@ fn checks_reset_tails() {
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
-            &mut teardown,
-            |(), _, core| {
-                let mut events = relay::Events::default();
-                let deadline = core
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(TIMEOUT)
-                    .expect("deadline");
-                let endpoint = plan.bind(&mut events, core.driver()).expect("install");
-                let remote = endpoint.local_addr();
-                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+        Executor(source, settings).run(&mut teardown, |core| {
+            let mut events = relay::Events::default();
+            let deadline = core
+                .driver_ref()
+                .clock()
+                .now()
+                .try_add(TIMEOUT)
+                .expect("deadline");
+            let endpoint = plan.bind(&mut events, core.driver()).expect("install");
+            let remote = endpoint.local_addr();
+            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     assert!(
                         handshake(app, &mut peer, &socket, remote, &initial, deadline).expect("peer exchange").is_empty()
                     );
@@ -585,50 +566,44 @@ fn checks_reset_tails() {
                         let (_, _, view) = endpoint.inspect(handle).expect("authenticated PING");
                         assert!(view.output().lifecycle.state.is_ready());
                     } else {
-                        loop {
-                            let mut turn = app.turn(()).expect("reset outcome");
-                            if let Some((mut endpoint, step)) = turn.step() {
-                                assert!(!deadline.is_due(step.now()), "reset deadline");
-                                let status = endpoint
-                                    .connections(step.now())
-                                    .run(handle, |conn| conn.map(drop));
-                                if status == Err(errors::Access::Closed) {
-                                    if form != BadFrame || !endpoint.handler().received.is_empty() {
-                                        turn.finish().expect("closed");
-                                        break;
-                                    }
-                                } else {
-                                    status.expect("pending reset");
+                        wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
+assert!(!deadline.is_due(step.now()), "reset deadline");
+                            let status = endpoint
+                                .connections(step.now())
+                                .run(handle, |conn| conn.map(drop));
+                            if status == Err(errors::Access::Closed) {
+                                if form != BadFrame || !endpoint.handler().received.is_empty() {
+                                    return true;
                                 }
+                            } else {
+                                status.expect("pending reset");
                             }
-                            turn.wait((), Duration::from_millis(10)).expect("wait");
-                        }
+false
+}).expect("reset outcome");
                     }
                     stop.fire().expect("shutdown");
                     app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");
+            assert!(
+                events.socket_failures.is_none(),
+                "{:?}",
+                events.socket_failures
+            );
+            if form == BadFrame {
                 assert!(
-                    events.socket_failures.is_none(),
+                    matches!(
+                        events.received.as_slice(),
+                        [errors::Receive::Packet(conn::Error::Frame(_))]
+                    ),
                     "{:?}",
-                    events.socket_failures
+                    events.received
                 );
-                if form == BadFrame {
-                    assert!(
-                        matches!(
-                            events.received.as_slice(),
-                            [errors::Receive::Packet(conn::Error::Frame(_))]
-                        ),
-                        "{:?}",
-                        events.received
-                    );
-                } else {
-                    assert!(events.received.is_empty(), "{:?}", events.received);
-                }
-            },
-            |native| native.expect("driver retirement"),
-        );
+            } else {
+                assert!(events.received.is_empty(), "{:?}", events.received);
+            }
+        }, |native| native.expect("driver retirement"));
         teardown.verify().expect("receive reclaimed");
     }
 }

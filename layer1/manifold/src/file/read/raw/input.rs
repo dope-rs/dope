@@ -22,9 +22,18 @@ impl<R: Return> Input<R> for fs::raw::OpenRequest {
     }
 }
 
+impl<R: Return> Input<R> for fs::raw::OpenRequest<()> {
+    type Result = Result<fs::File, Error>;
+    const KIND: read::raw::Kind = read::raw::Kind::Open;
+
+    unsafe fn complete(self, result: Self::Result) -> <Self as Request<R>>::Output {
+        result
+    }
+}
+
 impl<R: Return> Input<R> for fs::raw::OpenRequest<fs::Dir> {
     type Result = Result<fs::File, Error>;
-    const KIND: read::raw::Kind = read::raw::Kind::Directory;
+    const KIND: read::raw::Kind = read::raw::Kind::Open;
 
     unsafe fn complete(self, result: Self::Result) -> <Self as Request<R>>::Output {
         let result = match result {

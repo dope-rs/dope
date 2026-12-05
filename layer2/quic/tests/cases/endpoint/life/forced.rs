@@ -1,4 +1,3 @@
-use dope::core::executor::Build as _;
 use std::time::Duration;
 
 use crate::common::{
@@ -28,6 +27,7 @@ use dope_quic::{
     },
     stream::release::Cause,
 };
+use dope_test::harness::Executor;
 use dope_test::{harness::scenario::TIMEOUT, reclaim};
 
 #[test]
@@ -54,12 +54,9 @@ fn forced_finish_reclaims() {
     observed.stop.set(Some(stop));
     let settings = Events::settings(64, (server.as_ref(), client.as_ref())).expect("driver claims");
     let mut teardown = reclaim::Events::default();
-    let result = source.run(
-        settings,
-        (),
-        (),
+    let result = Executor(source, settings).run(
         &mut teardown,
-        |_, _, core| {
+        |core| {
             let (server, client) = {
                 let driver = core.driver();
                 let server = server.bind(Server(&observed), driver).expect("server");

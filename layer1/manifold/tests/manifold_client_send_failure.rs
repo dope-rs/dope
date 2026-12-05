@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     crate::common::{
         manifold::client::{
@@ -17,7 +18,7 @@ use {
             route::{Id, KeyTag, Tag},
             settings::claim::Needs,
         },
-        executor::{Build as _, session::Session},
+        executor::session::Session,
     },
     dope_manifold::{
         app::env::Bundle,
@@ -59,25 +60,20 @@ fn impossible_send() {
     let setup =
         Connector::<{ reject::MAX }>::new(address, Duration::from_secs(1), Duration::from_secs(1))
             .egress(Config::shared(Credit::fixed::<1, 1>()));
-    let logic = Reject {
-        audit: audit.clone(),
-
+    let logic = audit.case(Reject {
         pending: Cell::new(false),
         closed,
         reason: &reason,
-    };
+    });
     let (settings, plan, catalog) = setup
         .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Profile<2000>>>()
         .expect("prepare actual client layout");
 
     {
         let mut reports = Reports::new(settings, [<KeyTag<0> as Tag>::ROUTE]);
-        let output = ().run(
-            settings,
-            (),
-            (),
+        let output = Executor((), settings).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
                     plan,
                     catalog,
@@ -144,19 +140,16 @@ fn flight_flushes_input() {
                 Resident::new(PAYLOAD_BYTES as u32),
             )));
             let logic =
-                Flight::new(payload, canceled, closed, &reason, audit.clone()).blocked(flushed);
+                audit.case(Flight::new(payload, canceled, closed, &reason).blocked(flushed));
             let (settings, plan, catalog) = setup
                 .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Profile<2000>>>()
                 .expect("prepare actual client layout");
 
             {
                 let mut reports = Reports::new(settings, [<KeyTag<0> as Tag>::ROUTE]);
-                let output = ().run(
-                    settings,
-                    (),
-                    (),
+                let output = Executor((), settings).run(
                     &mut reports,
-                    |(), _, session| {
+                    |session| {
                         let host = Connector::build::<
                             KeyTag<0>,
                             _,
@@ -268,13 +261,10 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
     }
     .expect("client settings");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    ().run( runtime, (), (), &mut reports, |(), _, runtime| {
+    Executor((), runtime).run(&mut reports, |runtime| {
         let payload = Shared::try_copy(b"x").expect("request payload");
-        let app = Flight::new(payload, canceled, closed, &reason, audit.clone()).closing(
-            ready,
-            isolated,
-            shutdown,
-        );
+        let app = audit.case(Flight::new(payload, canceled, closed, &reason)
+            .closing(ready, isolated, shutdown));
         let wire = wire::Wire::waiting(entered.clone(), release.clone());
         let hash = random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
         let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
@@ -290,7 +280,8 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
                 )
                 .expect("client installation");
 
-            let result = Session::run_for(runtime,
+            let result = Session::run_for(
+                runtime,
                 queued::Host {
                     inner: host,
                     state: fault.clone(),
@@ -366,12 +357,9 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
         .resolve::<Profile<2000>>()
         .expect("client settings");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let probe = Probe::default();
             let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
             let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));

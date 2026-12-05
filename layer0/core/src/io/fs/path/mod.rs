@@ -1,12 +1,12 @@
 mod error;
 mod ffi;
 
-use std::{os::unix, path::Path};
+use std::{num::NonZeroU8, os::unix, path::Path};
 
 pub use error::Error;
-use o3::{alloc, alloc::VecExt, mem::rc};
+use o3::{alloc, mem::rc};
 
-use crate::io::fs::{self, metadata::Metadata};
+use crate::io::fs::{self, metadata::Metadata, open};
 
 const MAX_COMPONENT_BYTES: usize = 255;
 const _: () = assert!(MAX_COMPONENT_BYTES == u8::MAX as usize);
@@ -17,7 +17,13 @@ pub struct Component<'a> {
 }
 
 pub struct Owned {
-    bytes: Box<std::ffi::CStr>,
+    pub(super) bytes: Box<std::ffi::CStr>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Relative<'a> {
+    bytes: &'a [u8],
+    leaf_len: NonZeroU8,
 }
 
 pub struct Confined {
@@ -35,6 +41,13 @@ pub enum ConfineError {
 pub enum ConcatError {
     Length { length: usize, limit: usize },
     Allocation(alloc::Error),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelativeOpenError {
+    Length { length: usize, limit: usize },
+    Allocation(alloc::Error),
+    Retain(rc::Error),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,11 +69,7 @@ impl CStrExt for Box<std::ffi::CStr> {
                 position: prefix.to_bytes().len(),
             });
         }
-        let len = bytes
-            .len()
-            .checked_add(1)
-            .ok_or(CopyError::Allocation(alloc::Error::Overflow))?;
-        try_copy(bytes, &[], len).map_err(CopyError::Allocation)
+        ffi::copy(bytes, &[]).map_err(CopyError::Allocation)
     }
 }
 
@@ -82,58 +91,114 @@ impl<'a> Component<'a> {
         Self::parse_bytes(unix::ffi::OsStrExt::as_bytes(value))
     }
 
-    fn parse_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.is_empty() {
-            return Err(Error::Empty);
-        }
-        if bytes == b".." {
-            return Err(Error::Parent { offset: 0 });
-        }
-        if bytes == b"." {
-            return Err(Error::NoComponent { length: 1 });
-        }
-        if let Some(offset) = bytes.iter().position(|byte| *byte == b'/') {
+    pub const fn parse_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
+        if let Some(offset) = position(bytes, b'/') {
             return Err(Error::Nested { offset });
         }
-        if let Some(pos) = bytes.iter().position(|byte| *byte == 0) {
-            return Err(Error::Nul { position: pos });
+        if let Some(position) = position(bytes, 0) {
+            return Err(Error::Nul { position });
         }
-        if bytes.len() > MAX_COMPONENT_BYTES {
-            return Err(Error::Component {
-                offset: 0,
-                length: bytes.len(),
-                limit: MAX_COMPONENT_BYTES,
-            });
+        match component_len(bytes, 0) {
+            Ok(_) => Ok(Self { bytes }),
+            Err(cause) => Err(cause),
         }
-        Ok(Self { bytes })
     }
 
     pub fn try_to_owned(self) -> Result<Owned, alloc::Error> {
-        let bytes = try_copy(self.bytes, &[], self.bytes.len() + 1)?;
+        let bytes = ffi::copy(self.bytes, &[])?;
         Ok(Owned { bytes })
     }
 
     pub fn try_concat(self, suffix: Component<'_>) -> Result<Owned, ConcatError> {
-        let length = self.bytes.len() + suffix.bytes.len();
-        if length > MAX_COMPONENT_BYTES {
-            return Err(ConcatError::Length {
-                length,
-                limit: MAX_COMPONENT_BYTES,
-            });
-        }
-        let bytes =
-            try_copy(self.bytes, suffix.bytes, length + 1).map_err(ConcatError::Allocation)?;
+        let bytes = try_join(self.bytes, self.bytes.len(), suffix.bytes)?;
         Ok(Owned { bytes })
     }
 }
 
-/// Callers have rejected interior NULs before copying the admitted path bytes.
-fn try_copy(base: &[u8], suffix: &[u8], len: usize) -> Result<Box<std::ffi::CStr>, alloc::Error> {
-    let mut bytes: Vec<u8> = VecExt::try_new(len)?;
-    bytes.extend_from_slice(base);
-    bytes.extend_from_slice(suffix);
-    bytes.push(0);
-    Ok(ffi::finish(bytes))
+const fn position(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == needle {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+const fn component_len(bytes: &[u8], offset: usize) -> Result<NonZeroU8, Error> {
+    match bytes {
+        [b'.'] => Err(Error::NoComponent { length: 1 }),
+        [b'.', b'.'] => Err(Error::Parent { offset }),
+        _ if bytes.len() > MAX_COMPONENT_BYTES => Err(Error::Component {
+            offset,
+            length: bytes.len(),
+            limit: MAX_COMPONENT_BYTES,
+        }),
+        _ => match NonZeroU8::new(bytes.len() as u8) {
+            Some(len) => Ok(len),
+            None => Err(Error::Empty),
+        },
+    }
+}
+
+impl<'a> Relative<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut offset = 0;
+        for part in bytes.split_inclusive(|b| matches!(b, b'/' | 0)) {
+            match part.split_last() {
+                Some((&0, prefix)) => {
+                    return Err(Error::Nul {
+                        position: offset + prefix.len(),
+                    });
+                }
+                Some((&b'/', name)) => {
+                    component_len(name, offset)?;
+                    offset += part.len();
+                }
+                _ => {
+                    let leaf_len = component_len(part, offset)?;
+                    return Ok(Self { bytes, leaf_len });
+                }
+            }
+        }
+        Err(Error::Empty)
+    }
+
+    pub fn open(
+        self,
+        dir: &fs::Dir,
+        suffix: Option<Component<'_>>,
+        options: open::Options,
+    ) -> Result<fs::raw::OpenRequest<()>, RelativeOpenError> {
+        let suffix = suffix.map_or(&[][..], |part| part.bytes);
+        let bytes =
+            try_join(self.bytes, usize::from(self.leaf_len.get()), suffix).map_err(|error| {
+                match error {
+                    ConcatError::Length { length, limit } => {
+                        RelativeOpenError::Length { length, limit }
+                    }
+                    ConcatError::Allocation(cause) => RelativeOpenError::Allocation(cause),
+                }
+            })?;
+        let dir = dir.try_retain().map_err(RelativeOpenError::Retain)?;
+        Ok(fs::raw::OpenRequest::at::<true>(dir, bytes, options))
+    }
+}
+
+fn try_join(
+    base: &[u8],
+    leaf_len: usize,
+    suffix: &[u8],
+) -> Result<Box<std::ffi::CStr>, ConcatError> {
+    let length = leaf_len + suffix.len();
+    if length > MAX_COMPONENT_BYTES {
+        return Err(ConcatError::Length {
+            length,
+            limit: MAX_COMPONENT_BYTES,
+        });
+    }
+    ffi::copy(base, suffix).map_err(ConcatError::Allocation)
 }
 
 impl Owned {
@@ -150,12 +215,6 @@ impl Confined {
         }
     }
 
-    pub(crate) fn view(&self) -> Entry<'_> {
-        Entry::new(&self.directory, &self.path)
-    }
-}
-
-impl Confined {
     pub fn into_owned(self) -> Owned {
         self.path
     }

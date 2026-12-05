@@ -1,10 +1,11 @@
 use dope::{
     core::{
         driver::settings::Config,
-        executor::{Build as _, drive, session::Session, task::PollFn},
+        executor::{drive, session::Session, task::PollFn},
     },
     runtime::shutdown::Pair,
 };
+use dope_test::harness::Executor;
 use dope_test::{harness::scenario, reclaim::Events};
 use std::{convert::Infallible, task::Poll};
 
@@ -18,12 +19,9 @@ fn finishes_interrupted_app() {
     let (source, trigger) = pair.split();
     assert!(trigger.fire().is_ok(), "fire shutdown");
     let mut reports = Events::default();
-    source.run(
-        Config::for_profile::<Tasks>(),
-        (),
-        (),
+    Executor(source, Config::for_profile::<Tasks>()).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let result = Session::run_for(core, (), scenario::TIMEOUT, |app| {
                 app.drive(PollFn::new(|_| Poll::<Infallible>::Pending))
             })

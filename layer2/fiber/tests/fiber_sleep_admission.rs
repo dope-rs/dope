@@ -1,6 +1,6 @@
 use dope::core::driver::settings::{Config, Schedule};
-use dope::core::executor::Build as _;
 use dope::manifold::timing::Throughput;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::base::num::Epoch;
 use std::{pin::pin, task::Poll, time::Duration};
@@ -17,18 +17,16 @@ pub mod common;
 #[test]
 fn sleep_admission() {
     let mut reports = Events::default();
-    ().run(
-        {
-            let config = Config::for_profile::<Throughput>();
-            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
-                config.schedule().ready(),
-                Slots::fixed::<1>(),
-            )))
-        },
-        (),
-        (),
+    Executor((), {
+        let config = Config::for_profile::<Throughput>();
+        config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+            config.schedule().ready(),
+            Slots::fixed::<1>(),
+        )))
+    })
+    .run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             let (_, context, control) = scope.split();
             let turn = control.begin();
             let driver = context.context();
@@ -41,17 +39,14 @@ fn sleep_admission() {
                         .dispatch(),
                 )
                 .expect("ready slot");
-            let mut sleep = Sleep::new(core.timer(), Duration::ZERO).expect("timer slot");
-            let mut fiber = pin!(Task::new(PollFn::new(|context| {
-                let ready = sleep.poll_sleep(&mut *context);
-                assert_eq!(sleep.poll_sleep(context), Poll::Pending);
-                ready
-            })));
+            let sleep = Sleep::new(core.timer(), Duration::ZERO).expect("timer slot");
+            let mut fiber = pin!(Task::new(sleep));
             {
                 let work = turn.turn().app();
                 let _share = work.share::<{ schedule::LIMIT }>();
                 let mut context = Context::new(root.target(), work, driver);
                 assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(()));
+                assert_eq!(context.poll(fiber.as_mut()), Poll::Pending);
             }
         },
         |native| native.expect("native lifecycle"),
@@ -62,18 +57,16 @@ fn sleep_admission() {
 #[test]
 fn until_preserves_origin() {
     let mut reports = Events::default();
-    ().run(
-        {
-            let config = Config::for_profile::<Throughput>();
-            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
-                config.schedule().ready(),
-                Slots::fixed::<2>(),
-            )))
-        },
-        (),
-        (),
+    Executor((), {
+        let config = Config::for_profile::<Throughput>();
+        config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
+            config.schedule().ready(),
+            Slots::fixed::<2>(),
+        )))
+    })
+    .run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             let (_, driver, schedule) = scope.split();
             let driver = driver.context();
             let core = driver.driver_ref();

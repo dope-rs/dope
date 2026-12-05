@@ -12,6 +12,7 @@ use dope_core::{
     },
     io::socket,
 };
+use dope_manifold::client::attempt::queue::mailbox::Cancellation;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::network::wire::domain::Local;
 use dope_manifold::{
@@ -23,6 +24,7 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_runtime::random;
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{
@@ -35,11 +37,10 @@ use dope_test::{
 use o3::depot::capacity;
 
 use crate::common::{
-    contract::codec,
     manifold::client::connect::{
         Rejected,
         open::{
-            Counts, Deferred, DeferredWire, Failed, Wire,
+            Deferred, DeferredWire, Failed, Probe, Wire,
             parked::{self, Parked},
         },
         resolve::{self, Addr, Net},
@@ -80,7 +81,7 @@ fn reject_skips_callbacks() {
                 fibers::TEST.try_wait(case, &gate, 1).expect("progress")
             });
             let held = !source.has_room();
-            let _ = attempt.cancel();
+            assert!(matches!(attempt.cancel(), Cancellation::Pending));
             assert!(held, "terminal attempt lease: {output:?}");
             output.expect("application lifecycle");
         },
@@ -96,9 +97,10 @@ fn fatal_opens_report_once() {
     for count in [1, 16] {
         let runtime = settings::Config::for_profile::<Throughput>();
         let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-        let gate = Gate::new();
-        let audit = Rc::new(Report::default());
-        let counts = Rc::new(Counts::default());
+        let signal = LocalGate::new();
+        let gate = signal.handle();
+        let audit = Report::default();
+        let counts = Failed::default();
 
         ().run(
             runtime,
@@ -124,10 +126,10 @@ fn fatal_opens_report_once() {
                             Local::new(()),
                             (),
                             failures::Root,
-                            Failed {
-                                audit: audit.clone(),
-                                counts: Rc::clone(&counts),
-                                gate: gate.clone(),
+                            Probe {
+                                audit: &audit,
+                                gate,
+                                state: &counts,
                             },
                             source,
                             side::Disabled,
@@ -149,7 +151,7 @@ fn fatal_opens_report_once() {
                 };
                 assert!(!source.has_room(), "failed attempts retain their leases");
                 for attempt in attempts {
-                    let _ = attempt.cancel();
+                    assert!(matches!(attempt.cancel(), Cancellation::Settled(())));
                 }
             },
             |native| native.expect("native lifecycle"),
@@ -174,10 +176,12 @@ fn fatal_opens_report_once() {
 
 #[test]
 fn fresh_open_after_idle() {
+    let counts = Failed::default();
     let runtime = settings::Config::for_profile::<Throughput>();
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    let gate = Gate::new();
-    let audit = Rc::new(Report::default());
+    let signal = LocalGate::new();
+    let gate = signal.handle();
+    let audit = Report::default();
 
     ().run(
         runtime,
@@ -191,10 +195,10 @@ fn fresh_open_after_idle() {
                     Local::new(()),
                     (),
                     failures::Root,
-                    Failed {
-                        audit: audit.clone(),
-                        counts: Rc::new(Counts::default()),
-                        gate: gate.clone(),
+                    Probe {
+                        audit: &audit,
+                        gate,
+                        state: &counts,
                     },
                     source,
                     side::Disabled,
@@ -238,8 +242,9 @@ fn fresh_open_after_idle() {
 fn deferred_open_retries() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
     let addr = server.local_addr().expect("peer address");
-    let gate = Gate::new();
-    let audit = Rc::new(Report::default());
+    let signal = LocalGate::new();
+    let gate = signal.handle();
+    let audit = Report::default();
     let config = settings::Config::for_profile::<Throughput>();
     let mut reports = Reports::new(config, [Id::fixed::<1>()]);
 
@@ -252,9 +257,10 @@ fn deferred_open_retries() {
             let source = storage.pinned().get_ref();
             let (engine, attempt) = Attempt::new(addr)
                 .build::<KeyTag<1>, _, Bundle<Tcp, DeferredWire, Throughput>, _>(
-                    Deferred {
-                        audit: Rc::clone(&audit),
-                        gate: gate.clone(),
+                    Probe {
+                        audit: &audit,
+                        gate,
+                        state: Deferred,
                     },
                     source,
                     DeferredWire::default(),
@@ -291,7 +297,8 @@ fn rejected_credit_closes() {
         },
         |server| {
             let addr = server.addr();
-            let closed = Gate::new();
+            let signal = LocalGate::new();
+            let closed = signal.handle();
             let audit = Rc::new(Report::default());
             let dropped = Rc::new(Cell::new(0));
             let config = settings::Config::for_profile::<Throughput>();
@@ -306,10 +313,10 @@ fn rejected_credit_closes() {
                     let source = storage.pinned().get_ref();
                     let (engine, attempt) = Attempt::new(addr)
                         .build::<KeyTag<2>, _, Bundle<Tcp, parked::Wire, Throughput>, _>(
-                            Parked {
-                                audit: Rc::clone(&audit),
-                                closed: closed.clone(),
-                                live: Cell::new(false),
+                            Probe {
+                                audit: &audit,
+                                gate: closed,
+                                state: Parked::default(),
                             },
                             source,
                             parked::Wire {
@@ -364,12 +371,10 @@ fn owned_plan_reused() {
             },
         ),
     );
-    let node = resolve::State {
-        audit: Rc::clone(&audit),
-        codec: codec::Pending,
+    let node = audit.case(resolve::State {
         ready,
         peers: &peers,
-    };
+    });
     let binding = wire.clone();
     let plan = plan::Plan::<KeyTag<0>, 1>::new(
         1,
@@ -381,12 +386,9 @@ fn owned_plan_reused() {
         .and_then(|needs| needs.resolve::<Throughput>())
         .expect("prepare service connector layout");
     let mut reclaim1 = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    let result = ().run(
-        runtime,
-        (),
-        (),
+    let result = Executor((), runtime).run(
         &mut reclaim1,
-        |(), _, session| {
+        |session| {
             let wire = binding;
             let hash = random::HashState::new(session.driver(), health::Domain::for_id(0));
             let native = plan

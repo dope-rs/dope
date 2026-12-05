@@ -1,5 +1,5 @@
 use dope_core::driver::schedule::ready::task::{pool, topology};
-use dope_core::executor::Build as _;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 
 use crate::common::driver::support::{Configure as _, Targets as _};
@@ -21,12 +21,9 @@ fn wake_ceiling() {
     .expect("ready capacity");
 
     let mut reports = Events(Vec::new());
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -81,17 +78,14 @@ fn stale_wake() {
     .expect("ready capacity");
 
     let mut reports = Events(Vec::new());
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
 
-            let _held = pool::Pool::<(), 65_536>::try_new(root).expect("reserved prefix");
+            let _held = pool::Pool::<65_536>::try_new(root).expect("reserved prefix");
             let stale = {
                 let ready = Box::pin(topology::Slot::new());
                 let admit = (root.try_admit()).expect("first task slot");
@@ -145,12 +139,9 @@ fn drop_reclaims() {
     .expect("ready capacity");
 
     let mut reports = Events(Vec::new());
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -195,12 +186,9 @@ fn unbind_promotes() {
     .expect("ready capacity");
 
     let mut reports = Events(Vec::new());
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let dref = core.driver().driver_ref();
             let expected = dref.target();
             let slot = (dref.ready().make_slot(expected)).expect("root ready slot");

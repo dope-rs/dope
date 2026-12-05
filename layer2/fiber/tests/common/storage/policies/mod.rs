@@ -11,15 +11,11 @@ pub(crate) fn poll<'plane, 'turn, 'd, F: Fiber<'d>, T: Copy, Source: 'plane>(
     selected: schedule::raw::Item<'plane, 'turn, 'd, F, T, Source>,
     driver: &mut driver::Local<'d>,
 ) -> (T, Poll<F::Output>) {
-    let (mut state, context, permit) = selected.into_parts(driver);
-    let (result, requeue) = {
-        let mut context = context;
-        let admit = context.admitted(permit);
-        // SAFETY: Ready discards this same selected task before another poll.
-        let (result, _) = unsafe { admit.invoke(state.parts_mut().0.value()) };
-        let requeue = context.take_requeue();
-        (result, requeue)
-    };
+    let (mut state, mut context, permit) = selected.into_parts(driver);
+    let admit = context.admitted(permit);
+    // SAFETY: Ready discards this same selected task before another poll.
+    let (result, _) = unsafe { admit.invoke(state.parts_mut().0.value()) };
+    let requeue = context.into_requeue();
     let state = state.into_parts().0;
     let target = match &result {
         Poll::Ready(_) => state.discard(),

@@ -21,11 +21,9 @@ use dope_core::driver::{
 use dope_core::{
     Backend,
     dope_sys::io::fd::Fd,
-    executor::{
-        Build as _,
-        session::{self, Session},
-    },
+    executor::session::{self, Session},
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use settings::demands::slots::Slots;
 
@@ -35,12 +33,13 @@ use crate::common::{driver::support::ROUTE, rt::profile};
 fn preserves_nofile_limit() {
     let before = Backend::try_limit().expect("query open-file limit");
     let mut reports = Events::default();
-    ().run(
+    Executor(
+        (),
         Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, _| {
+        |_| {
             let after = Backend::try_limit().expect("query open-file limit");
             assert_eq!(after, before);
         },
@@ -57,12 +56,9 @@ fn outlives_scope_drop() {
         Slots::fixed::<3>(),
     )));
     let mut reports = Events::default();
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let timer = {
                 let mut scope = Session::admit::<(), (), ()>(core, (), None)
                     .map_err(session::Completed::finish)
@@ -92,12 +88,9 @@ fn due_work_spends_budget() {
     )));
 
     let mut reports = Events::default();
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, context, turn) = core.split();
             let timer = context.driver_ref().timer();
             let driver = context.driver_ref();
@@ -160,12 +153,9 @@ fn zero_capacity_rejects() {
     )));
 
     let mut reports = Events::default();
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let timer = core.driver_ref().timer();
             assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
         },
@@ -183,12 +173,9 @@ fn lease_gates_slot_reuse() {
     )));
 
     let mut reports = Events::default();
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, context, turn) = core.split();
             let timer = context.driver_ref().timer();
             let driver = context.driver_ref();
@@ -264,12 +251,9 @@ fn rearm_replaces_delivery() {
     )));
 
     let mut reports = Events::default();
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, context, turn) = core.split();
             let timer = context.driver_ref().timer();
             let driver = context.driver_ref();

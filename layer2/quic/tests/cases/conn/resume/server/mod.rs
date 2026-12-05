@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     peer::{raw, udp},
     protocol, recovery,
@@ -19,7 +21,6 @@ use dope::{
             settings::{self, claim::Needs},
         },
         executor::{
-            Build as _,
             drive::clock::{Bound, Span},
             session,
         },
@@ -44,6 +45,7 @@ use dope_quic::{
     },
     wire::{frame, packet::cid, stream::Id, varint::VarInt},
 };
+use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     harness::{peer::udp::Socket, scenario::TIMEOUT},
@@ -349,12 +351,9 @@ fn early_replay_and_tickets() {
                 };
                 let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
                 let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
-                source.run(
-                    settings,
-                    (),
-                    (),
+                Executor(source, settings).run(
                     &mut teardown,
-                    |(), _, core| {
+                    |core| {
                         let mut relaylog = relay::Events::default();
                         let (endpoint, bound) = {
                             let driver = core.driver();
@@ -399,7 +398,10 @@ fn early_replay_and_tickets() {
                             let mut tlsdone = None;
                             let mut received = Vec::new();
                             let (finish, handle) = loop {
-                                if read && let Some(wire) = udp::recv(&socket, remote, &mut input).expect("receive datagram") {
+                                if read
+                                    && let Some(wire) = udp::recv(&socket, remote, &mut input)
+                                        .expect("receive datagram")
+                                {
                                     peer.receive(wire, &socket, remote, None)
                                         .expect("handshake epochs");
                                     if tlsdone.is_none() {
@@ -418,24 +420,32 @@ fn early_replay_and_tickets() {
                                     if let Some(handle) =
                                         endpoint.handler().created.first().copied()
                                     {
-                                        endpoint.connections(now).run(handle, |link| {
-                                            let (_, mut conn) =
-                                                link.expect("same opening connection");
-                                            assert!(
-                                                !conn.view().output().lifecycle.state.is_ready()
-                                            );
-                                            if resumed {
-                                                let stream = conn
-                                                    .registry().resolve_recv(
-                                                        Id::new(0)
-                                                            .expect("peer bidirectional stream"),
-                                                    )
-                                                    .expect("incoming stream direction");
-                                                conn.receiver().recv(stream, &mut received)
-                                                    .expect("early receive capacity");
-                                                assert!(received.len() <= earlylen);
-                                            }
-                                        });
+                                        assert_live(
+                                            endpoint.connections(now),
+                                            handle,
+                                            |mut conn| {
+                                                assert!(
+                                                    !conn
+                                                        .view()
+                                                        .output()
+                                                        .lifecycle
+                                                        .state
+                                                        .is_ready()
+                                                );
+                                                if resumed {
+                                                    let stream =
+                                                        conn.registry()
+                                                            .resolve_recv(Id::new(0).expect(
+                                                                "peer bidirectional stream",
+                                                            ))
+                                                            .expect("incoming stream direction");
+                                                    conn.receiver()
+                                                        .recv(stream, &mut received)
+                                                        .expect("early receive capacity");
+                                                    assert!(received.len() <= earlylen);
+                                                }
+                                            },
+                                        );
                                         if resumed
                                             && limit.is_none()
                                             && counts != &[0]
@@ -471,67 +481,66 @@ fn early_replay_and_tickets() {
                                 assert_eq!(received, &expected[..earlylen]);
                             }
                             udp::send(&socket, remote, &finish).expect("send datagram");
-                            loop {
-                                let mut turn = app.turn(bound).expect("establishment turn");
-                                let ready = if let Some((mut endpoint, step)) = turn.step() {
-                                    let now = step.now();
-                                    healthy(endpoint.handler());
-                                    let (_, _, view) =
-                                        endpoint.inspect(handle).expect("same live connection");
-                                    if view.output().lifecycle.state.is_ready() {
-                                        if resumed {
-                                            assert_eq!(view.tls().peer.is_early(), earlylen != 0);
-                                        }
-                                        if resumed && limit.is_some() {
-                                            endpoint.connections(now).run(handle, |link| {
-                                                let (_, mut conn) =
-                                                    link.expect("same established connection");
+                            wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                                let now = step.now();
+                                healthy(endpoint.handler());
+                                let (_, _, view) =
+                                    endpoint.inspect(handle).expect("same live connection");
+                                if view.output().lifecycle.state.is_ready() {
+                                    if resumed {
+                                        assert_eq!(view.tls().peer.is_early(), earlylen != 0);
+                                    }
+                                    if resumed && limit.is_some() {
+                                        assert_live(
+                                            endpoint.connections(now),
+                                            handle,
+                                            |mut conn| {
                                                 for expected in [1, 5] {
                                                     assert_eq!(
-                                                        conn.sender().open_bidi()
+                                                        conn.sender()
+                                                            .open_bidi()
                                                             .map(|stream| stream.id().get()),
                                                         Ok(expected),
                                                     );
                                                 }
                                                 assert_eq!(
-                                                    conn.sender().open_bidi()
+                                                    conn.sender()
+                                                        .open_bidi()
                                                         .map(|stream| stream.id().get()),
                                                     Err(stream::Error::PeerLimit),
                                                 );
                                                 for expected in [3, 7] {
                                                     assert_eq!(
-                                                        conn.sender().open_uni()
+                                                        conn.sender()
+                                                            .open_uni()
                                                             .map(|stream| stream.id().get()),
                                                         Ok(expected),
                                                     );
                                                 }
                                                 assert_eq!(
-                                                    conn.sender().open_uni().map(|stream| stream.id().get()),
+                                                    conn.sender()
+                                                        .open_uni()
+                                                        .map(|stream| stream.id().get()),
                                                     Err(stream::Error::PeerLimit),
                                                 );
                                                 let stream = conn
-                                                    .registry().resolve_bidi(
+                                                    .registry()
+                                                    .resolve_bidi(
                                                         Id::new(0).expect("original peer stream"),
                                                     )
                                                     .expect("original response stream");
-                                                conn.sender().send(stream.send(), b"late-1rtt")
+                                                conn.sender()
+                                                    .send(stream.send(), b"late-1rtt")
                                                     .expect("established response credit");
-                                            });
-                                        }
-                                        true
-                                    } else {
-                                        false
+                                            },
+                                        );
                                     }
+                                    true
                                 } else {
                                     false
-                                };
-                                if ready {
-                                    let _ = turn.finish().expect("finish establishment turn");
-                                    break;
                                 }
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("establishment wait");
-                            }
+                            })
+                            .expect("establishment turn");
                             if resumed {
                                 let data = if limit.is_some() {
                                     &[frame::TYPE_MAX_STREAMS_BIDI, 3][..]
@@ -549,7 +558,8 @@ fn early_replay_and_tickets() {
                             'appwire: loop {
                                 if (!resumed || limit.is_some())
                                     && ackwire.is_none()
-                                    && let Some(wire) = udp::recv(&socket, remote, &mut input).expect("receive datagram")
+                                    && let Some(wire) = udp::recv(&socket, remote, &mut input)
+                                        .expect("receive datagram")
                                     && let Some(wire) = peer
                                         .receive(wire, &socket, remote, None)
                                         .expect("server packet epochs")
@@ -598,7 +608,8 @@ fn early_replay_and_tickets() {
                                             let _ = turn
                                                 .finish()
                                                 .expect("finish ticket retransmission turn");
-                                            udp::send(&socket, remote, &ack).expect("send datagram");
+                                            udp::send(&socket, remote, &ack)
+                                                .expect("send datagram");
                                             loop {
                                                 let mut turn =
                                                     app.turn(bound).expect("ticket ACK turn");
@@ -638,26 +649,31 @@ fn early_replay_and_tickets() {
                                         }
                                         false
                                     } else if resumed && limit.is_none() {
-                                        endpoint.connections(now).run(handle, |link| {
-                                            let (_, mut conn) =
-                                                link.expect("same rejected-early connection");
-                                            let stream = conn
-                                                .registry().resolve_recv(
-                                                    Id::new(0).expect("original peer stream"),
-                                                )
-                                                .expect("incoming stream direction");
-                                            conn.receiver().recv(stream, &mut late)
-                                                .expect("one-RTT receive capacity");
-                                            assert!(late.len() <= expected.len());
-                                            late.len() == expected.len()
-                                        })
+                                        assert_live(
+                                            endpoint.connections(now),
+                                            handle,
+                                            |mut conn| {
+                                                let stream = conn
+                                                    .registry()
+                                                    .resolve_recv(
+                                                        Id::new(0).expect("original peer stream"),
+                                                    )
+                                                    .expect("incoming stream direction");
+                                                conn.receiver()
+                                                    .recv(stream, &mut late)
+                                                    .expect("one-RTT receive capacity");
+                                                assert!(late.len() <= expected.len());
+                                                late.len() == expected.len()
+                                            },
+                                        )
                                     } else if resumed {
                                         if late.len() == 9 {
-                                            endpoint.connections(now).run(handle, |link| {
-                                                let (_, mut conn) =
-                                                    link.expect("same application connection");
-                                                match conn
-                                                    .sender().open_bidi()
+                                            assert_live(
+                                                endpoint.connections(now),
+                                                handle,
+                                                |mut conn| match conn
+                                                    .sender()
+                                                    .open_bidi()
                                                     .map(|stream| stream.id().get())
                                                 {
                                                     Ok(id) => {
@@ -669,8 +685,8 @@ fn early_replay_and_tickets() {
                                                         result.expect("one-RTT stream admission");
                                                         false
                                                     }
-                                                }
-                                            })
+                                                },
+                                            )
                                         } else {
                                             false
                                         }
@@ -716,7 +732,7 @@ fn early_replay_and_tickets() {
                         .expect("application");
                         healthy(&relaylog);
                     },
-                    |result| result.expect("driver retirement"),
+                    |native| native.expect("driver retirement"),
                 );
                 teardown.verify().expect("endpoint retirement");
             }

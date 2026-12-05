@@ -1,6 +1,6 @@
-use o3::base::num::Epoch;
 use dope_core::executor::Build as _;
 use dope_core::{driver::life::creation, executor::session::Session};
+use o3::base::num::Epoch;
 use std::convert::Infallible;
 pub mod common;
 
@@ -15,6 +15,7 @@ use dope_core::{
     io::datagram::{Cause, ReceiveError},
 };
 use dope_manifold::network::datagram::plan::{Config, Plan};
+use dope_test::harness::Executor;
 use dope_test::{fibers, harness::signals::Gate, reclaim::Reports};
 
 use crate::common::{
@@ -48,12 +49,9 @@ fn packet_return_resumes() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        runtime.config(),
-        (),
-        (),
+    Executor((), runtime.config()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let config = Config::new(1, 1, 1).expect("valid datagram bounds rejected");
             let config = config.retain_recv(2 * bytes.into_nonzero().get() as usize);
             let receiver = {

@@ -1,5 +1,6 @@
+use crate::assert_live;
 use crate::common::{peer, retry, runtime::loopback};
-use dope::core::{control, executor::Build as _};
+use dope::core::control;
 use dope::runtime::shutdown;
 use dope_quic::conn::life::options::capacity::Capacity;
 use dope_quic::runtime::mux::handler::Delivery;
@@ -17,6 +18,7 @@ use dope_quic::{
     stream::release,
     wire::stream,
 };
+use dope_test::harness::Executor;
 use o3::buffer::hold::evidence;
 use std::{net::SocketAddr, pin::Pin};
 
@@ -103,8 +105,7 @@ impl<'d> ControlRetry<'d> {
         };
         *this.pending = match progress {
             RetryProgress::Send => {
-                let ids = this.client.connections(now).run(client, |access| {
-                    let (_, mut conn) = access.expect("client connection");
+                let ids = assert_live(this.client.connections(now), client, |mut conn| {
                     let first = match conn.sender().open_uni() {
                         Err(Error::NotEstablished) => return None,
                         result => result.expect("first original stream"),
@@ -126,8 +127,7 @@ impl<'d> ControlRetry<'d> {
                 })
             }
             RetryProgress::Delivered { mut ids, mut seen } => {
-                this.server.connections(now).run(server, |access| {
-                    let (_, mut conn) = access.expect("receiving connection");
+                assert_live(this.server.connections(now), server, |mut conn| {
                     while let Some(event) = conn.receiver().poll_event() {
                         match event {
                             Item::Writable => {}
@@ -163,8 +163,7 @@ impl<'d> ControlRetry<'d> {
                 })
             }
             RetryProgress::Retired { mut events } => {
-                let next = this.client.connections(now).run(client, |access| {
-                    let (_, mut conn) = access.expect("stopped sender");
+                let next = assert_live(this.client.connections(now), client, |mut conn| {
                     while let Some(event) = conn.receiver().poll_event() {
                         match event {
                             Item::Writable => {}
@@ -199,8 +198,7 @@ impl<'d> ControlRetry<'d> {
                 })
             }
             RetryProgress::Read { id, mut bytes } => {
-                this.server.connections(now).run(server, |access| {
-                    let (_, mut conn) = access.expect("credit-restored receiver");
+                assert_live(this.server.connections(now), server, |mut conn| {
                     while let Some(event) = conn.receiver().poll_event() {
                         let stream = match event {
                             Item::Writable => continue,
@@ -273,12 +271,9 @@ fn recycles_control_credit() {
         .expect("both endpoint claims");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let (server, client) = {
                 let driver = core.driver();
                 (

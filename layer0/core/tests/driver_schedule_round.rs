@@ -1,4 +1,3 @@
-use dope_core::executor::Build as _;
 pub mod common;
 
 use o3::base::num::Epoch;
@@ -11,6 +10,7 @@ use dope_core::{
     },
     executor::session,
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 
 use common::{
@@ -49,12 +49,9 @@ fn ready_turn_contracts() {
             .with_ready(size + 1)
             .expect("application and root slots");
         let mut reports = Events(Vec::new());
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |_, _, core| {
+            |core| {
                 let driver = core.driver().driver_ref();
                 let slots = (0..size)
                     .map(|index| {

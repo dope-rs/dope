@@ -8,7 +8,6 @@ use dope_core::{
         settings::{self, demands::slots::Slots},
     },
     executor::{
-        Build as _,
         session::Session,
         task::{
             PollFn, Ready, Task,
@@ -17,6 +16,7 @@ use dope_core::{
         },
     },
 };
+use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     fibers::{Harness, Run, Yield},
@@ -30,12 +30,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn one_credit_progress() {
     let mut reports = Events::default();
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             let (_, context, control) = scope.split();
             let core = context.driver_ref();
             let root = core
@@ -86,7 +83,7 @@ fn one_credit_progress() {
                 assert_eq!(output, expected);
             }
         },
-        |result| result.expect("driver lifecycle"),
+        |native| native.expect("driver lifecycle"),
     );
     assert!(
         reports.0.is_empty(),
@@ -111,12 +108,9 @@ fn reports_timer_errors() {
         let config = settings::Config::default();
         let schedule = settings::Schedule::fixed::<0, 0>()
             .resolve(settings::Schedule::new(config.schedule().ready(), timers));
-        ().run(
-            config.set_schedule(schedule),
-            (),
-            (),
+        Executor((), config.set_schedule(schedule)).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 Session::run(core, (), |app| {
                     let harness = Harness::new(guard);
                     assert!(matches!(
@@ -131,7 +125,7 @@ fn reports_timer_errors() {
                 })
                 .expect("application drive and teardown");
             },
-            |result| result.expect("driver lifecycle"),
+            |native| native.expect("driver lifecycle"),
         );
         assert!(
             reports.0.is_empty(),

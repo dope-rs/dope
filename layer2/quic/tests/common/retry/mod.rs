@@ -190,6 +190,8 @@ pub struct Events<'a> {
 }
 
 impl<'a> Events<'a> {
+    pub const CONNECTIONS: u32 = 3;
+
     pub fn new(observed: &'a Observed, stop: shutdown::Trigger) -> Self {
         Self {
             observed,
@@ -249,8 +251,11 @@ impl<'d> protocol::Protocol<'d> for Events<'_> {
         notice: protocol::Notice<'_, 'd, DOMAIN, Self::Receive>,
     ) {
         match notice {
-            protocol::Notice::Closing(slot, state) if self.connected => {
-                assert!(state.tls().certs().is_some());
+            protocol::Notice::Closing(slot, state) => {
+                if self.connected {
+                    self.check_slot(&slot);
+                    assert!(state.tls().certs().is_some());
+                }
                 assert_eq!(self.project().closing.replace(slot.attempt_id()), None);
             }
             protocol::Notice::Diagnostic { .. } => self.as_ref().observe(),
@@ -277,7 +282,7 @@ impl<'d> protocol::Protocol<'d> for Events<'_> {
         let this = self.as_mut().project();
         *this.previous = this.current.replace(slot.attempt_id());
         *this.connected = true;
-        if count == 3 {
+        if count == Self::CONNECTIONS {
             self.stop();
         }
     }
@@ -305,7 +310,6 @@ impl<'d> protocol::Protocol<'d> for Events<'_> {
 
     fn close<'scope>(self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
         self.as_ref().observe();
-        self.check_slot(&slot);
         let this = self.project();
         assert_eq!(this.closing.take(), Some(slot.attempt_id()));
         *this.connected = false;

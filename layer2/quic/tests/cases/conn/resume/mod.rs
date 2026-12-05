@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::{
     peer::{raw, udp},
     protocol, recovery,
@@ -11,7 +13,6 @@ use dope::{
             settings::{self, claim::Needs},
         },
         executor::{
-            Build as _,
             drive::clock::{Bound, Span},
             session,
         },
@@ -29,6 +30,7 @@ use dope_quic::{
     proto::param,
     runtime::{endpoint::config::Config, receive::Copied},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use dope_tls::config::keys;
 use rustls::{
@@ -135,12 +137,9 @@ fn run_handshake(reject: Option<Rejection>) {
     let proxy = socket.local_addr().expect("relay address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let srv_obs = Capture::default();
             let srv_log = Rc::clone(&srv_obs.events);
             let cli_obs = Capture::default();
@@ -200,9 +199,8 @@ fn run_handshake(reject: Option<Rejection>) {
                     };
 
                     if let Some(reject) = reject {
-                        let (handle, stream, readable) = loop {
-                            let mut turn = app.turn(bound).expect("resumed connect turn");
-                            if let Some((mut ends, step)) = turn.step() {
+                        let (handle, stream, readable) =
+                            once(app, bound, WAIT, |Step(mut ends, step)| {
                                 ends.server
                                     .authority()
                                     .expect("same ticket authority")
@@ -219,45 +217,56 @@ fn run_handshake(reject: Option<Rejection>) {
                                         vec![0x43; 8],
                                     )
                                     .expect("resumed native client");
-                                let (stream, readable) =
-                                    ends.client.connections(step.now()).run(handle, |link| {
-                                        let (_, mut conn) = link.expect("resumed connection");
-                                        let stream = conn.sender().open_bidi().expect("cached early credit");
+                                let (stream, readable) = assert_live(
+                                    ends.client.connections(step.now()),
+                                    handle,
+                                    |mut conn| {
+                                        let stream =
+                                            conn.sender().open_bidi().expect("cached early credit");
                                         let readable = match reject {
                                             Rejection::Payload => {
-                                                conn.sender().send(stream.send(), b"rejected")
+                                                conn.sender()
+                                                    .send(stream.send(), b"rejected")
                                                     .expect("early payload");
-                                                conn.sender().finish(stream.send())
+                                                conn.sender()
+                                                    .finish(stream.send())
                                                     .expect("early input end");
                                                 stream.id()
                                             }
                                             Rejection::Reset { code, before } => {
-                                                conn.sender().send(stream.send(), b"discarded")
+                                                conn.sender()
+                                                    .send(stream.send(), b"discarded")
                                                     .expect("early bytes");
-                                                let witness =
-                                                    conn.sender().open_bidi().expect("early witness");
-                                                conn.sender().send(witness.send(), b"live")
+                                                let witness = conn
+                                                    .sender()
+                                                    .open_bidi()
+                                                    .expect("early witness");
+                                                conn.sender()
+                                                    .send(witness.send(), b"live")
                                                     .expect("witness bytes");
-                                                conn.sender().finish(witness.send()).expect("witness end");
+                                                conn.sender()
+                                                    .finish(witness.send())
+                                                    .expect("witness end");
                                                 if before {
-                                                    conn.sender().reset(stream.send(), code, &mut ())
+                                                    conn.sender()
+                                                        .reset(stream.send(), code, &mut ())
                                                         .expect("reset before early flight");
                                                 }
                                                 witness.id()
                                             }
                                         };
                                         (stream.id(), readable)
-                                    });
-                                let _ = turn.finish().expect("finish resumed connect");
-                                break (handle, stream, readable);
-                            }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("resumed connect wait");
-                        };
+                                    },
+                                );
+                                (handle, stream, readable)
+                            })
+                            .expect("resumed connect");
                         let mut held = Vec::new();
                         loop {
                             let turn = app.turn(bound).expect("early native flight turn");
-                            if let Some((wire, from)) = udp::recv_from(&socket, &mut buffer).expect("receive datagram") {
+                            if let Some((wire, from)) =
+                                udp::recv_from(&socket, &mut buffer).expect("receive datagram")
+                            {
                                 let target = other(from, [cli_addr, srv_addr]);
                                 let early = from == cli_addr
                                     && wire.first().is_some_and(|byte| byte & 0xf0 == 0xd0);
@@ -275,24 +284,24 @@ fn run_handshake(reject: Option<Rejection>) {
                             before: false,
                         } = reject
                         {
-                            loop {
-                                let mut turn =
-                                    app.turn(bound).expect("reset after early flight turn");
-                                if let Some((mut ends, step)) = turn.step() {
-                                    assert!(cli_log.borrow().rejected.is_empty());
-                                    ends.client.connections(step.now()).run(handle, |link| {
-                                        let (_, mut conn) = link.expect("same early connection");
+                            once(app, bound, WAIT, |Step(mut ends, step)| {
+                                assert!(cli_log.borrow().rejected.is_empty());
+                                assert_live(
+                                    ends.client.connections(step.now()),
+                                    handle,
+                                    |mut conn| {
                                         assert!(!conn.view().output().lifecycle.state.is_ready());
-                                        let stream =
-                                            conn.registry().resolve_send(stream).expect("live sender");
-                                        conn.sender().reset(stream, code, &mut ()).expect("reset after early flight");
-                                    });
-                                    let _ = turn.finish().expect("finish deferred reset");
-                                    break;
-                                }
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("deferred reset wait");
-                            }
+                                        let stream = conn
+                                            .registry()
+                                            .resolve_send(stream)
+                                            .expect("live sender");
+                                        conn.sender()
+                                            .reset(stream, code, &mut ())
+                                            .expect("reset after early flight");
+                                    },
+                                );
+                            })
+                            .expect("reset after early flight");
                         }
                         for (target, packet) in held {
                             udp::send(&socket, target, &packet).expect("send datagram");
@@ -328,16 +337,20 @@ fn run_handshake(reject: Option<Rejection>) {
                                         (ready, resets)
                                     };
                                     let eof = ready
-                                        && ends.server.connections(step.now()).run(peer, |link| {
-                                            let (_, mut conn) =
-                                                link.expect("replayed server connection");
-                                            let recv = conn
-                                                .registry().resolve_recv(readable)
-                                                .expect("replayed stream");
-                                            conn.receiver().recv(recv, &mut payload)
-                                                .expect("replayed payload");
-                                            conn.registry().is_recv_eof(recv)
-                                        });
+                                        && assert_live(
+                                            ends.server.connections(step.now()),
+                                            peer,
+                                            |mut conn| {
+                                                let recv = conn
+                                                    .registry()
+                                                    .resolve_recv(readable)
+                                                    .expect("replayed stream");
+                                                conn.receiver()
+                                                    .recv(recv, &mut payload)
+                                                    .expect("replayed payload");
+                                                conn.registry().is_recv_eof(recv)
+                                            },
+                                        );
                                     let expected = match reject {
                                         Rejection::Payload => b"rejected".as_slice(),
                                         Rejection::Reset { .. } => b"live".as_slice(),
@@ -395,7 +408,9 @@ fn run_handshake(reject: Option<Rejection>) {
                         };
                         loop {
                             let turn = app.turn(bound).expect("duplicate input turn");
-                            if let Some((wire, from)) = udp::recv_from(&socket, &mut buffer).expect("receive datagram") {
+                            if let Some((wire, from)) =
+                                udp::recv_from(&socket, &mut buffer).expect("receive datagram")
+                            {
                                 let target = other(from, [cli_addr, srv_addr]);
                                 udp::send(&socket, target, wire).expect("send datagram");
                                 if from == cli_addr {
@@ -441,15 +456,18 @@ fn run_handshake(reject: Option<Rejection>) {
                         let stream = loop {
                             let mut turn = app.turn(bound).expect("STREAM turn");
                             if let Some((mut ends, step)) = turn.step() {
-                                let stream =
-                                    ends.client.connections(step.now()).run(cli_h, |conn| {
-                                        let (_, mut conn) = conn.expect("client row");
+                                let stream = assert_live(
+                                    ends.client.connections(step.now()),
+                                    cli_h,
+                                    |mut conn| {
                                         let stream = conn.sender().open_bidi().expect("bidi slot");
-                                        conn.sender().send(stream.send(), b"hello stream")
+                                        conn.sender()
+                                            .send(stream.send(), b"hello stream")
                                             .expect("STREAM bytes");
                                         conn.sender().finish(stream.send()).expect("STREAM FIN");
                                         stream.id()
-                                    });
+                                    },
+                                );
                                 turn.wait(bound, Duration::from_millis(10))
                                     .expect("STREAM progress");
                                 break stream;
@@ -468,10 +486,12 @@ fn run_handshake(reject: Option<Rejection>) {
                                 {
                                     return false;
                                 }
-                                ends.server.connections(step.now()).run(srv_h, |conn| {
-                                    let (_, conn) = conn.expect("server row");
+                                assert_live(ends.server.connections(step.now()), srv_h, |conn| {
                                     assert!(conn.registry().resolve_recv(stream).is_ok());
-                                    assert_eq!(conn.view().output().activity.amplification_received, baseline);
+                                    assert_eq!(
+                                        conn.view().output().activity.amplification_received,
+                                        baseline
+                                    );
                                 });
                                 true
                             });

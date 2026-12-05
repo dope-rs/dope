@@ -1,8 +1,5 @@
-use crate::common::{
-    peer::udp,
-    runtime,
-    suite::peers::packet::{Session, receive_open},
-};
+use crate::common::suite::peers::packet::receive_open;
+use crate::common::{peer::udp, runtime, suite::peers::packet::Session};
 use dope::core::executor::drive::clock::{Bound, Span};
 use dope_quic::conn::id;
 use dope_test::harness::peer::{Error, udp::Socket};

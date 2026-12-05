@@ -1,3 +1,4 @@
+use crate::assert_live;
 use crate::common::{
     peer::udp,
     protocol, recovery,
@@ -11,7 +12,7 @@ use crate::common::{
 use dope::{
     core::{
         driver::route::Id,
-        executor::{Build as _, drive::clock::Bound, drive::clock::Span, session},
+        executor::{drive::clock::Bound, drive::clock::Span, session},
     },
     runtime::shutdown,
 };
@@ -29,6 +30,7 @@ use dope_quic::{
         varint::VarInt,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -91,12 +93,9 @@ fn check(widths: &[usize], targets: usize, lengths: &[usize], lost: usize) {
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let mut events = Events::default();
             let server = plan.bind(&mut events, core.driver()).expect("bound server");
             session::Session::run_for(core, server, TIMEOUT, |app| {
@@ -106,7 +105,8 @@ fn check(widths: &[usize], targets: usize, lengths: &[usize], lost: usize) {
                         &sockets[index % targets],
                         remote,
                         &peer.initial().expect("Initial"),
-                    ).expect("send datagram");
+                    )
+                    .expect("send datagram");
                 }
                 let owner = transfer(app, &sockets, remote, &mut peers, lengths, lost);
                 if targets == 1 && peers.len() == 4 {
@@ -120,7 +120,7 @@ fn check(widths: &[usize], targets: usize, lengths: &[usize], lost: usize) {
             assert!(events.error.is_none(), "{:?}", events.error);
             assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
         },
-        |result| result.expect("driver retirement"),
+        |native| native.expect("driver retirement"),
     );
     teardown.verify().expect("native receive retirement");
 }
@@ -144,7 +144,8 @@ fn transfer<'d>(
         for (slot, socket) in sockets.iter().enumerate() {
             let mut buffer = [0; 2048];
             for _ in 0..16 {
-                let Some(wire) = udp::recv(socket, remote, &mut buffer).expect("receive datagram") else {
+                let Some(wire) = udp::recv(socket, remote, &mut buffer).expect("receive datagram")
+                else {
                     break;
                 };
                 let Some((index, wire)) = short(peers, socket, remote, slot, sockets.len(), wire)
@@ -238,8 +239,11 @@ fn transfer<'d>(
                     udp::send(
                         socket,
                         remote,
-                        &peer.packet(&bytes::ack(number).expect("ACK number")).expect("ACK"),
-                    ).expect("send datagram");
+                        &peer
+                            .packet(&bytes::ack(number).expect("ACK number"))
+                            .expect("ACK"),
+                    )
+                    .expect("send datagram");
                 }
             }
         }
@@ -316,8 +320,7 @@ fn transfer<'d>(
                         0x80 | lost as u8
                     };
                     let payload = vec![value; lengths[index]];
-                    endpoint.connections(step.now()).run(handle, |conn| {
-                        let (_, mut conn) = conn.expect("sending connection");
+                    assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                         if lost == 0 {
                             conn.packets().try_datagram(payload).expect("datagram");
                         } else {
@@ -434,7 +437,8 @@ fn short<'wire>(
             (peer, before)
         };
         if before && !peer.tls.is_handshaking() {
-            udp::send(socket, remote, &peer.finish(None).expect("Finished")).expect("send datagram");
+            udp::send(socket, remote, &peer.finish(None).expect("Finished"))
+                .expect("send datagram");
         }
     }
     None
@@ -459,7 +463,8 @@ fn check_partial_receive<'d>(
         socket,
         remote,
         &peer.packet(&frames).expect("partial receive"),
-    ).expect("send datagram");
+    )
+    .expect("send datagram");
     let mut replies = Vec::new();
     loop {
         let mut buffer = [0; 2048];
@@ -487,10 +492,10 @@ fn check_partial_receive<'d>(
             );
             replies.sort_unstable();
             assert!(replies.into_iter().eq(1..=64));
-            endpoint.connections(step.now()).run(owner, |conn| {
-                let (_, mut conn) = conn.expect("receive owner");
+            assert_live(endpoint.connections(step.now()), owner, |mut conn| {
                 let id = conn
-                    .registry().resolve_recv(stream::Id::new(2).expect("peer uni stream"))
+                    .registry()
+                    .resolve_recv(stream::Id::new(2).expect("peer uni stream"))
                     .expect("read direction");
                 let mut data = Vec::new();
                 assert_eq!(conn.receiver().recv(id, &mut data), Ok(8));

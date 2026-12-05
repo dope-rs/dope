@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::drive::WAIT;
 use dope::core::executor::Build as _;
 
 use crate::common::retry;
@@ -146,10 +148,10 @@ fn slot_returns() {
                             )
                             .expect("native client connection");
                         drop(auth);
-                        let _ = turn.finish()?;
+                        turn.finish()?;
                         break handle;
                     }
-                    turn.wait(bound, Duration::from_millis(10))?;
+                    turn.wait(bound, WAIT)?;
                 };
                 loop {
                     let mut turn = app.turn(bound)?;
@@ -172,11 +174,11 @@ fn slot_returns() {
                             assert_eq!(packet.payload().as_ptr(), pointer);
                             assert_eq!(packet.payload(), PAYLOAD);
                             drop(packet);
-                            let _ = turn.finish()?;
+                            turn.finish()?;
                             break;
                         }
                     }
-                    turn.wait(bound, Duration::from_millis(10))?;
+                    turn.wait(bound, WAIT)?;
                 }
                 let mut packet = loop {
                     let mut turn = app.turn(bound)?;
@@ -187,8 +189,7 @@ fn slot_returns() {
                             return Ok(());
                         };
                         let now = step.now();
-                        let data = ends.client.connections(now).run(handle, |access| {
-                            let (_, mut conn) = access.expect("one-byte receiver");
+                        let data = assert_live(ends.client.connections(now), handle, |mut conn| {
                             let mut data = None;
                             while let Some(event) = conn.receiver().poll_event() {
                                 match event {
@@ -222,11 +223,11 @@ fn slot_returns() {
                             assert_eq!(packet.payload().as_ptr(), pointer);
                             assert_eq!(packet.payload(), PAYLOAD);
                             drop(data);
-                            let _ = turn.finish()?;
+                            turn.finish()?;
                             break packet;
                         }
                     }
-                    turn.wait(bound, Duration::from_millis(10))?;
+                    turn.wait(bound, WAIT)?;
                 };
                 loop {
                     let mut turn = app.turn(bound)?;
@@ -237,19 +238,20 @@ fn slot_returns() {
                             return Ok(());
                         };
                         let now = step.now();
-                        let ready = ends.client.connections(now).run(handle, |access| {
-                            let (_, mut conn) = access.expect("pooled retry connection");
-                            match conn.receiver().poll_event() {
+                        let ready = assert_live(
+                            ends.client.connections(now),
+                            handle,
+                            |mut conn| match conn.receiver().poll_event() {
                                 Some(Item::Writable) => true,
                                 None => false,
                                 _ => panic!("pooled retry event"),
-                            }
-                        });
+                            },
+                        );
                         if ready {
                             match ends.client.try_pooled(now, handle, packet) {
                                 Ok(()) => {
                                     assert_eq!(arena.available(), 0);
-                                    let _ = turn.finish()?;
+                                    turn.finish()?;
                                     break;
                                 }
                                 Err(SendFailure::Full(returned)) => packet = returned,
@@ -257,7 +259,7 @@ fn slot_returns() {
                             }
                         }
                     }
-                    turn.wait(bound, Duration::from_millis(10))?;
+                    turn.wait(bound, WAIT)?;
                 }
                 loop {
                     let mut turn = app.turn(bound)?;
@@ -270,15 +272,19 @@ fn slot_returns() {
                         let now = step.now();
                         let handle = (*srv).expect("stream sender");
                         let data = ends.server.connections(now).run(handle, |access| {
-                            access.expect("datagram receiver").1.packets().pop_datagram()
+                            access
+                                .expect("datagram receiver")
+                                .1
+                                .packets()
+                                .pop_datagram()
                         });
                         if let Some(data) = data {
                             assert_eq!(data, PAYLOAD);
-                            let _ = turn.finish()?;
+                            turn.finish()?;
                             break;
                         }
                     }
-                    turn.wait(bound, Duration::from_millis(10))?;
+                    turn.wait(bound, WAIT)?;
                 }
                 stop.fire().expect("shutdown");
                 app.run(TIMEOUT).map(|_| ())

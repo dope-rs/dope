@@ -1,7 +1,6 @@
 use std::num::NonZero;
 
 use dope_core::driver::settings;
-use dope_core::executor::Build as _;
 use o3::base::num::Epoch;
 use o3::{
     depot,
@@ -17,6 +16,7 @@ use dope_core::driver::{
     route::{KeyTag, indices::SlotIndex},
     schedule::ready::{Readiness, wake, wake::queue},
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 
 use crate::common::wake::{ONE_LANE, THREE_LANES, TWO_LANES};
@@ -24,20 +24,16 @@ use crate::common::wake::{ONE_LANE, THREE_LANES, TWO_LANES};
 #[test]
 fn scoped_index_wakes() {
     let mut reports = Events(Vec::new());
-    ().run(
-settings::Config::default(),
-(),
-(),
-&mut reports,
-|_, _, core| {
-let driver = core.driver();
+    Executor((), settings::Config::default()).run(&mut reports, |core| {
+        let driver = core.driver();
 
-            let driver = driver.driver_ref();
-            let target = driver.targets::<KeyTag<0>>()
-                .bind(SlotIndex::from(0_u16), Epoch::INITIAL)
-                .dispatch();
-            let slot = driver.ready().make_slot(target).expect("ready slot");
-            queue::Queue::try_with(driver, 1, TWO_LANES, (), |_, queue| {
+        let driver = driver.driver_ref();
+        let target = driver
+            .targets::<KeyTag<0>>()
+            .bind(SlotIndex::from(0_u16), Epoch::INITIAL)
+            .dispatch();
+        let slot = driver.ready().make_slot(target).expect("ready slot");
+        queue::Queue::try_with(driver, 1, TWO_LANES, (), |_, queue| {
                 let index = queue.try_index(1).expect("second lane");
                 assert!(matches!(queue.try_index(2), Err(resident::Bounds { index: 2, len }) if len.get() == 2));
                 let mut entry = queue::Registration::<Scope<'_>>::new();
@@ -47,22 +43,16 @@ let driver = core.driver();
                 assert!(matches!(slot.take(), Readiness::Ready));
                 assert!(!driver.ready().has_ready());
             }).expect("scoped queue");
-
-},
-|native| native.expect("native retirement"),
-);
+    }, |native| native.expect("native retirement"));
     reports.assert_empty();
 }
 
 #[test]
 fn cancel_wakes_successor() {
     let mut reports = Events(Vec::new());
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -109,12 +99,9 @@ fn cancel_wakes_successor() {
 fn lanes_keep_fifo() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -172,12 +159,9 @@ fn lanes_keep_fifo() {
 fn next_is_round_robin() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -228,12 +212,9 @@ fn next_is_round_robin() {
 fn wake_reserves_rearm() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -293,12 +274,9 @@ fn wake_reserves_rearm() {
 fn failed_move_keeps_owner() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -343,12 +321,9 @@ fn failed_move_keeps_owner() {
 fn hot_path_has_no_alloc() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();

@@ -20,7 +20,7 @@ use dope::{
             route::Id,
             settings::{self, claim::Needs},
         },
-        executor::{Build as _, session},
+        executor::session,
         io::datagram::payload::Len,
     },
     runtime::shutdown,
@@ -35,6 +35,7 @@ use dope_quic::{
     },
     wire::{frame, packet::cid},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
@@ -54,12 +55,9 @@ fn ack_recycles_cids() {
     active.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -169,9 +167,16 @@ fn challenge_owns_cid() {
     let other = third.local_addr().expect("third address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    source.run(settings, (), (), &mut teardown, |(), _, core| {
-        let deadline = core.driver_ref().clock().now().try_add(Duration::from_secs(2)).expect("deadline");
-        let endpoint = plan.bind(ReplyEvents::default(), core.driver()).expect("bind");
+    Executor(source, settings).run(&mut teardown, |core| {
+        let deadline = core
+            .driver_ref()
+            .clock()
+            .now()
+            .try_add(Duration::from_secs(2))
+            .expect("deadline");
+        let endpoint = plan
+            .bind(ReplyEvents::default(), core.driver())
+            .expect("bind");
         let remote = endpoint.local_addr();
         session::Session::run_for(core, endpoint, TIMEOUT, |app| {
             let mut received = handshake(app, &mut peer, &active, remote, &initial, deadline).expect("peer handshake");
@@ -254,12 +259,9 @@ fn accepts_opaque_peer_cids() {
     active.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let deadline = core
                 .driver_ref()
                 .clock()

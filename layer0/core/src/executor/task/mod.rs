@@ -49,6 +49,11 @@ pub trait Stream<'d>: Sized {
     type Item;
 
     fn poll_next(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>>;
+
+    /// True after an item if the next poll would immediately return `Ready(None)` without effects.
+    fn is_final(&self) -> bool {
+        false
+    }
 }
 
 impl<'d, F: Fiber<'d>> Fiber<'d> for pin::Pin<&mut Task<F>> {

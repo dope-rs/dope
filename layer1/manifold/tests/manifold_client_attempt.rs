@@ -23,6 +23,7 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
+use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     fibers,
@@ -49,12 +50,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn reserves_independently() {
     {
         let mut events = Events(Vec::new());
-        ().run(
-            settings::Config::for_profile::<Throughput>(),
-            (),
-            (),
+        Executor((), settings::Config::for_profile::<Throughput>()).run(
             &mut events,
-            |(), _, scope| {
+            |scope| {
                 let queue = mailbox::Domain::<Tcp, (), ()>::try_new(
                     capacity::Count::new(2),
                     &mut scope.driver().storage(),
@@ -103,12 +101,9 @@ fn capacity_mismatch() {
     let trace = Rc::new(Trace::default());
     {
         let mut events = Events(Vec::new());
-        ().run(
-            settings::Config::for_profile::<Throughput>(),
-            (),
-            (),
+        Executor((), settings::Config::for_profile::<Throughput>()).run(
             &mut events,
-            |(), _, scope| {
+            |scope| {
                 let source = mailbox::Domain::<Tcp, (), ()>::try_new(
                     capacity::Count::new(1),
                     &mut scope.driver().storage(),
@@ -332,12 +327,9 @@ fn late_connect_retires() {
         let runtime = settings::Config::for_profile::<Throughput>();
         let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-        ().run(
-            runtime,
-            (),
-            (),
+        Executor((), runtime).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let source = mailbox::Domain::<Tcp, (), ()>::try_new(
                     capacity::Count::new(1),
                     &mut session.driver().storage(),

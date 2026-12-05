@@ -1,10 +1,11 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{self, BIND, ENDPOINT},
     runtime::gso::{self, Events, Pair},
     suite::peers::tls,
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::route::Id,
@@ -23,6 +24,7 @@ use dope_quic::{
         receive,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use std::time::Duration;
 
@@ -55,49 +57,35 @@ fn groups_keep_storage() {
         let settings = retry::Events::settings(32, (serve.as_ref(), dial.as_ref()))
             .expect("actual native claims");
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        source.run(
-            settings,
-            (),
-            (),
-            &mut teardown,
-            |(), _, core| {
-                let mut srv_log = Events::default();
-                let mut cli_log = Events::default();
-                let (server, client, bound) = {
-                    let driver = core.driver();
-                    let bound: Bound<Span> = Duration::from_secs(5).into();
-                    let server = serve.bind(&mut srv_log, driver).expect("server endpoint");
-                    let client = dial.bind(&mut cli_log, driver).expect("client endpoint");
-                    (server, client, bound)
-                };
-                let remote = server.local_addr();
-                Session::run_for(core, Pair { server, client }, TIMEOUT, |app| {
-                    let handles = loop {
-                        let mut turn = app.turn(bound).expect("connection turn");
-                        if let Some((mut peers, step)) = turn.step() {
-                            let handles = (0..conns)
-                                .map(|ordinal| {
-                                    peers
-                                        .client
-                                        .connect(
-                                            step.now(),
-                                            remote,
-                                            &auth,
-                                            params.clone(),
-                                            (ordinal as u64 + 1).to_be_bytes().to_vec(),
-                                        )
-                                        .expect("native connection")
-                                })
-                                .collect::<Vec<_>>();
-                            let _ = turn.finish().expect("finish connections");
-                            break handles;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("connection wait");
-                    };
-                    loop {
-                        let mut turn = app.turn(bound).expect("handshake turn");
-                        let ready = if let Some((peers, _)) = turn.step() {
+        Executor(source, settings).run(&mut teardown, |core| {
+            let mut srv_log = Events::default();
+            let mut cli_log = Events::default();
+            let (server, client, bound) = {
+                let driver = core.driver();
+                let bound: Bound<Span> = Duration::from_secs(5).into();
+                let server = serve.bind(&mut srv_log, driver).expect("server endpoint");
+                let client = dial.bind(&mut cli_log, driver).expect("client endpoint");
+                (server, client, bound)
+            };
+            let remote = server.local_addr();
+            Session::run_for(core, Pair { server, client }, TIMEOUT, |app| {
+                    let handles = once(app, bound, WAIT, |Step(mut peers, step)| {
+                        (0..conns)
+                            .map(|ordinal| {
+                                peers
+                                    .client
+                                    .connect(
+                                        step.now(),
+                                        remote,
+                                        &auth,
+                                        params.clone(),
+                                        (ordinal as u64 + 1).to_be_bytes().to_vec(),
+                                    )
+                                    .expect("native connection")
+                            })
+                            .collect::<Vec<_>>()
+}).expect("connection");
+                    wait_for(app, bound, WAIT, |Step(peers, _)| {
                             peers.client.handler().established.len() == conns
                                 && peers.server.handler().established.len() == conns
                                 && handles.iter().all(|handle| {
@@ -129,16 +117,7 @@ fn groups_keep_storage() {
                                     == peers.client.handler().accepted.len()
                                 && peers.server.handler().settled.len()
                                     == peers.server.handler().accepted.len()
-                        } else {
-                            false
-                        };
-                        if ready {
-                            let _ = turn.finish().expect("finish handshake observations");
-                            break;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("handshake wait");
-                    }
+                        }).expect("handshake turn");
                     let rounds = if conns == 4 && !varied { 3 } else { 1 };
                     let mut previous = Vec::new();
                     for round in 0..rounds {
@@ -157,38 +136,28 @@ fn groups_keep_storage() {
                                 }
                             })
                             .collect();
-                        loop {
-                            let mut turn = app.turn(bound).expect("datagram input turn");
-                            if let Some((mut peers, step)) = turn.step() {
-                                peers.client.enable_gso().expect("native GSO");
-                                {
-                                    let mut events = peers.client.view();
-                                    let events = events.as_mut().get_mut();
-                                    events.accepted.clear();
-                                    events.settled.clear();
-                                }
-                                peers.server.view().get_mut().datagrams.clear();
-                                for (ordinal, (&handle, &len)) in
-                                    handles.iter().zip(&lengths).enumerate()
-                                {
-                                    peers.client.connections(step.now()).run(handle, |conn| {
-                                        let (_, mut conn) = conn.expect("sending connection");
-                                        assert_eq!(conn.view().output().datagrams.len(), 0);
-                                        conn.packets().try_datagram(vec![0xa0 + ordinal as u8; len])
-                                            .expect("original datagram admission");
-                                        assert_eq!(conn.view().output().datagrams.len(), 1);
-                                    });
-                                }
-                                let _ = turn.finish().expect("finish datagram input");
-                                break;
+                        once(app, bound, WAIT, |Step(mut peers, step)| {
+                            peers.client.enable_gso().expect("native GSO");
+                            {
+                                let mut events = peers.client.view();
+                                let events = events.as_mut().get_mut();
+                                events.accepted.clear();
+                                events.settled.clear();
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("datagram input wait");
-                        }
+                            peers.server.view().get_mut().datagrams.clear();
+                            for (ordinal, (&handle, &len)) in
+                                handles.iter().zip(&lengths).enumerate()
+                            {
+                                assert_live(peers.client.connections(step.now()), handle, |mut conn| {
+                                    assert_eq!(conn.view().output().datagrams.len(), 0);
+                                    conn.packets().try_datagram(vec![0xa0 + ordinal as u8; len])
+                                        .expect("original datagram admission");
+                                    assert_eq!(conn.view().output().datagrams.len(), 1);
+                                });
+                            }
+}).expect("datagram input");
                         let expected = handles.len();
-                        loop {
-                            let mut turn = app.turn(bound).expect("datagram completion turn");
-                            let done = if let Some((mut peers, _)) = turn.step() {
+                        wait_for(app, bound, WAIT, |Step(mut peers, _)| {
                                 let ready = peers.server.handler().datagrams.len() == expected
                                     && peers.client.handler().settled.len()
                                         == peers.client.handler().accepted.len()
@@ -259,29 +228,18 @@ fn groups_keep_storage() {
                                     assert!(seen.is_empty());
                                 }
                                 ready
-                            } else {
-                                false
-                            };
-                            if done {
-                                let _ = turn.finish().expect("finish native observations");
-                                break;
-                            }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("datagram completion wait");
-                        }
+                            }).expect("datagram completion turn")
                     }
                     stop.fire().expect("shutdown");
                     app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("session retirement")
                 .expect("native application");
-                assert!(srv_log.error.is_none(), "{:?}", srv_log.error);
-                assert!(srv_log.transmitted.is_empty(), "{:?}", srv_log.transmitted);
-                assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
-                assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
-            },
-            |native| native.expect("driver retirement"),
-        );
+            assert!(srv_log.error.is_none(), "{:?}", srv_log.error);
+            assert!(srv_log.transmitted.is_empty(), "{:?}", srv_log.transmitted);
+            assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
+            assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
+        }, |native| native.expect("driver retirement"));
         teardown.verify().expect("native retirement");
     }
 }

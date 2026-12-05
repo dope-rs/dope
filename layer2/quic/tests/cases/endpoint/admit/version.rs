@@ -1,3 +1,6 @@
+use crate::common::peer::udp::recv;
+use crate::common::suite::drive::{Step, WAIT, once};
+use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::{Initial, raw, sealer},
     recovery,
@@ -11,7 +14,6 @@ use crate::common::{
         },
     },
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::{
@@ -40,6 +42,7 @@ use dope_quic::{
         varint::VarInt,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{self, udp::Socket},
     scenario::TIMEOUT,
@@ -90,12 +93,9 @@ fn server_negotiates() {
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let mut events = relay::Events::default();
                 let endpoint = plan
                     .bind(&mut events, core.driver())
@@ -166,17 +166,11 @@ fn server_negotiates() {
                             }
                         }
                         _ => {
-                            loop {
-                                let mut turn = app.turn(bound).expect("seal turn");
-                                if let Some((mut endpoint, _)) = turn.step() {
-                                    endpoint.seal();
-                                    assert!(endpoint.is_sealed());
-                                    let _ = turn.finish().expect("seal settlement");
-                                    break;
-                                }
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("seal wait");
-                            }
+                            once(app, bound, WAIT, |Step(mut endpoint, _)| {
+                                endpoint.seal();
+                                assert!(endpoint.is_sealed());
+                            })
+                            .expect("seal");
                             let wire = peer.initial().expect("client Initial");
                             assert_eq!(
                                 socket.send_to(&wire, remote).expect("sealed Initial"),
@@ -224,25 +218,19 @@ fn server_negotiates() {
                             turn.wait(bound, Duration::from_millis(10))
                                 .expect("negotiation wait");
                         }
-                        loop {
-                            let mut turn = app.turn(bound).expect("admission observation");
-                            if let Some((endpoint, _)) = turn.step() {
-                                let expected = if mode == 1 { 4 } else { 0 };
-                                assert_eq!(endpoint.len(), expected);
-                                assert_eq!(endpoint.handler().created.len(), expected);
-                                assert_eq!(endpoint.handler().certificates, 0);
-                                assert!(endpoint.handler().received.is_empty());
-                                for handle in &endpoint.handler().created {
-                                    let (_, _, view) =
-                                        endpoint.inspect(*handle).expect("admitted owner");
-                                    assert!(view.output().lifecycle.state.is_opening());
-                                }
-                                let _ = turn.finish().expect("admission settlement");
-                                break;
+                        once(app, bound, WAIT, |Step(endpoint, _)| {
+                            let expected = if mode == 1 { 4 } else { 0 };
+                            assert_eq!(endpoint.len(), expected);
+                            assert_eq!(endpoint.handler().created.len(), expected);
+                            assert_eq!(endpoint.handler().certificates, 0);
+                            assert!(endpoint.handler().received.is_empty());
+                            for handle in &endpoint.handler().created {
+                                let (_, _, view) =
+                                    endpoint.inspect(*handle).expect("admitted owner");
+                                assert!(view.output().lifecycle.state.is_opening());
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("admission wait");
-                        }
+                        })
+                        .expect("admission observation");
                     }
                     if mode == 1 {
                         let crypto =
@@ -315,12 +303,9 @@ fn negotiates_retry() {
         let peer = socket.local_addr().expect("server address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let mut events = Counter::default();
                 let endpoint = plan
                     .bind::<_, owner::Owned>(&mut events, core.driver())
@@ -344,18 +329,15 @@ fn negotiates_retry() {
                     let mut buffer = [0; 2048];
                     let (original, local) = loop {
                         let turn = app.turn(bound).expect("Initial turn");
-                        match socket.recv_from(&mut buffer) {
-                            Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("client Initial");
-                                assert_eq!(from, remote);
-                                let header = long::Admission::try_new(&buffer[..len])
-                                    .expect("actual Initial header");
-                                let original = header.dcid().into_owned();
-                                let local = header.scid().into_owned();
-                                let _ = turn.finish().expect("Initial settlement");
-                                break (original, local);
-                            }
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("client Initial")
+                        {
+                            let header =
+                                long::Admission::try_new(&*wire).expect("actual Initial header");
+                            let original = header.dcid().into_owned();
+                            let local = header.scid().into_owned();
+                            let _ = turn.finish().expect("Initial settlement");
+                            break (original, local);
                         }
                         turn.wait(bound, Duration::from_millis(10))
                             .expect("Initial wait");
@@ -404,17 +386,14 @@ fn negotiates_retry() {
                         );
                         let retried = loop {
                             let turn = app.turn(bound).expect("Retry Initial turn");
-                            match socket.recv_from(&mut buffer) {
-                                Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                                result => {
-                                    let (len, from) = result.expect("retried native Initial");
-                                    assert_eq!(from, remote);
-                                    let header = long::Admission::try_new(&buffer[..len])
-                                        .expect("retried Initial header");
-                                    if header.dcid().into_slice() == retry_id.as_slice() {
-                                        let _ = turn.finish().expect("Retry settlement");
-                                        break len;
-                                    }
+                            if let Some(wire) =
+                                recv(&socket, remote, &mut buffer).expect("retried native Initial")
+                            {
+                                let header = long::Admission::try_new(&*wire)
+                                    .expect("retried Initial header");
+                                if header.dcid().into_slice() == retry_id.as_slice() {
+                                    let _ = turn.finish().expect("Retry settlement");
+                                    break wire.len();
                                 }
                             }
                             turn.wait(bound, Duration::from_millis(10))
@@ -444,22 +423,16 @@ fn negotiates_retry() {
                         server.send(&socket, remote).expect("server handshake");
                         loop {
                             let mut turn = app.turn(bound).expect("post-Retry handshake turn");
-                            match socket.recv_from(&mut buffer) {
-                                Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                                result => {
-                                    let (len, from) = result.expect("client handshake");
-                                    assert_eq!(from, remote);
-                                    if let Some(wire) = server
-                                        .receive(&mut buffer[..len], &socket, remote, None)
-                                        .expect("client handshake input")
-                                    {
-                                        let _ =
-                                            server.open(wire).expect("client Application input");
-                                    }
-                                    server
-                                        .send(&socket, remote)
-                                        .expect("server handshake output");
+                            if let Some(wire) =
+                                recv(&socket, remote, &mut buffer).expect("client handshake")
+                            {
+                                if let Some(_) = receive_open(&mut server, wire, &socket, remote)
+                                    .expect("client Application input")
+                                {
                                 }
+                                server
+                                    .send(&socket, remote)
+                                    .expect("server handshake output");
                             }
                             let ready = turn.step().is_some_and(|(endpoint, _)| {
                                 assert!(endpoint.handler().closed.is_empty());

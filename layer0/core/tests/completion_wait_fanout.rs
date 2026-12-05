@@ -1,5 +1,4 @@
 use dope_core::driver::settings;
-use dope_core::executor::Build as _;
 pub mod common;
 
 use dope_core::driver::{
@@ -11,18 +10,16 @@ use dope_core::driver::{
 };
 use o3::base::num::Epoch;
 
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 
 #[test]
 fn reuse_is_bounded() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();

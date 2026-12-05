@@ -1,3 +1,5 @@
+use crate::common::peer::udp::recv;
+use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::raw,
     recovery,
@@ -10,7 +12,6 @@ use crate::common::{
         tls::{self, Auth},
     },
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::{
@@ -35,10 +36,8 @@ use dope_quic::{
     },
     wire::{frame, packet::cid},
 };
-use dope_test::harness::{
-    peer::{self, udp::Socket},
-    scenario::TIMEOUT,
-};
+use dope_test::harness::Executor;
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
 #[test]
@@ -78,12 +77,9 @@ fn error_keeps_terminal() {
     let peer = socket.local_addr().expect("server address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let endpoint = plan
                 .bind::<_, owner::Owned>(Auth::default(), core.driver())
                 .expect("client endpoint");
@@ -113,21 +109,15 @@ fn error_keeps_terminal() {
                 let mut buffer = [0; 2048];
                 loop {
                     let mut turn = app.turn(bound).expect("handshake turn");
-                    match socket.recv_from(&mut buffer) {
-                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                        result => {
-                            let (len, from) = result.expect("client handshake wire");
-                            assert_eq!(from, remote);
-                            if let Some(wire) = server
-                                .receive(&mut buffer[..len], &socket, remote, None)
-                                .expect("client handshake input")
-                            {
-                                let _ = server.open(wire).expect("client protected input");
-                            }
-                            server
-                                .send(&socket, remote)
-                                .expect("server handshake output");
-                        }
+                    if let Some(wire) =
+                        recv(&socket, remote, &mut buffer).expect("client handshake wire")
+                    {
+                        if let Some(_) = receive_open(&mut server, wire, &socket, remote)
+                            .expect("client protected input")
+                        {}
+                        server
+                            .send(&socket, remote)
+                            .expect("server handshake output");
                     }
                     let ready = turn.step().is_some_and(|(endpoint, _)| {
                         assert!(endpoint.handler().errors.is_empty());
@@ -165,40 +155,37 @@ fn error_keeps_terminal() {
                 }
                 'terminal: loop {
                     let turn = app.turn(bound).expect("terminal wire turn");
-                    match socket.recv_from(&mut buffer) {
-                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                        result => {
-                            let (len, from) = result.expect("terminal datagram");
-                            assert_eq!(from, remote);
-                            let Some(wire) = server
-                                .receive(&mut buffer[..len], &socket, remote, None)
-                                .expect("terminal epoch")
-                            else {
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("terminal wire wait");
-                                continue;
-                            };
-                            let opened = server.open(wire).expect("authenticated terminal");
-                            let mut frames = Frames::new(opened.body());
-                            while let Some(frame) = frames.next() {
-                                let frame = frame.expect("authenticated frame");
-                                if let Item::AppClose { code, reason } = frame {
-                                    assert_eq!(code, 7);
-                                    assert_eq!(reason, b"normal error");
-                                    assert!(
-                                        frames
-                                            .rest()
-                                            .iter()
-                                            .all(|byte| *byte == frame::TYPE_PADDING)
-                                    );
-                                    let _ = turn.finish().expect("terminal wire settlement");
-                                    break 'terminal;
-                                }
+                    if let Some(wire) =
+                        recv(&socket, remote, &mut buffer).expect("terminal datagram")
+                    {
+                        let Some(wire) = server
+                            .receive(wire, &socket, remote, None)
+                            .expect("terminal epoch")
+                        else {
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("terminal wire wait");
+                            continue;
+                        };
+                        let opened = server.open(wire).expect("authenticated terminal");
+                        let mut frames = Frames::new(opened.body());
+                        while let Some(frame) = frames.next() {
+                            let frame = frame.expect("authenticated frame");
+                            if let Item::AppClose { code, reason } = frame {
+                                assert_eq!(code, 7);
+                                assert_eq!(reason, b"normal error");
                                 assert!(
-                                    matches!(frame, Item::Ping | Item::Padding | Item::Ack { .. }),
-                                    "unexpected pre-close frame: {frame:?}"
+                                    frames
+                                        .rest()
+                                        .iter()
+                                        .all(|byte| *byte == frame::TYPE_PADDING)
                                 );
+                                let _ = turn.finish().expect("terminal wire settlement");
+                                break 'terminal;
                             }
+                            assert!(
+                                matches!(frame, Item::Ping | Item::Padding | Item::Ack { .. }),
+                                "unexpected pre-close frame: {frame:?}"
+                            );
                         }
                     }
                     turn.wait(bound, Duration::from_millis(10))

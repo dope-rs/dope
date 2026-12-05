@@ -1,4 +1,8 @@
-use dope::core::executor::{Build as _, session};
+use crate::assert_live;
+use crate::common::peer::udp::recv;
+use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
+use crate::common::suite::peers::packet::recv_open;
+use dope::core::executor::session;
 use dope_quic::config::keys;
 
 use crate::common::{
@@ -25,7 +29,8 @@ use dope_quic::{
     runtime::{endpoint::server, receive},
     wire::{frame, packet::cid, stream::Id},
 };
-use dope_test::harness::{peer, peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::Executor;
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
 #[test]
@@ -53,12 +58,9 @@ fn retains_local_reset() {
     socket.nonblock(true);
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
     let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
-    ().run(
-        settings,
-        (),
-        (),
+    Executor((), settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let mut events = Events::default();
             let endpoint = plan
                 .bind(&mut events, core.driver())
@@ -73,21 +75,18 @@ fn retains_local_reset() {
                 );
                 let mut buffer = [0; 2048];
                 let finished = loop {
-                    match socket.recv_from(&mut buffer) {
-                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                        result => {
-                            let (len, from) = result.expect("server handshake");
-                            assert_eq!(from, remote);
-                            assert!(
-                                peer.receive(&mut buffer[..len], &socket, remote, None)
-                                    .expect("server TLS input")
-                                    .is_none()
-                            );
-                            match peer.finish(None) {
-                                Ok(finished) => break finished,
-                                Err(packet::Error::NotDone) => {}
-                                Err(error) => panic!("client Finished: {error:?}"),
-                            }
+                    if let Some(wire) =
+                        recv(&socket, remote, &mut buffer).expect("server handshake")
+                    {
+                        assert!(
+                            peer.receive(wire, &socket, remote, None)
+                                .expect("server TLS input")
+                                .is_none()
+                        );
+                        match peer.finish(None) {
+                            Ok(finished) => break finished,
+                            Err(packet::Error::NotDone) => {}
+                            Err(error) => panic!("client Finished: {error:?}"),
                         }
                     }
                     let mut turn = app.turn(bound).expect("handshake turn");
@@ -99,25 +98,21 @@ fn retains_local_reset() {
                     socket.send_to(&finished, remote).expect("Finished send"),
                     finished.len()
                 );
-                let server = loop {
-                    let mut turn = app.turn(bound).expect("server ready turn");
-                    if let Some((endpoint, _)) = turn.step() {
-                        assert!(
-                            endpoint.handler().transmitted.is_empty(),
-                            "{:?}",
-                            endpoint.handler().transmitted
-                        );
-                        if let Some(&handle) = endpoint.handler().established.first() {
-                            let (_, _, view) = endpoint.inspect(handle).expect("installed server");
-                            if view.output().lifecycle.state.is_ready() {
-                                let _ = turn.finish().expect("finish ready observation");
-                                break handle;
-                            }
+                let server = until(app, bound, WAIT, |Step(endpoint, _)| {
+                    assert!(
+                        endpoint.handler().transmitted.is_empty(),
+                        "{:?}",
+                        endpoint.handler().transmitted
+                    );
+                    if let Some(&handle) = endpoint.handler().established.first() {
+                        let (_, _, view) = endpoint.inspect(handle).expect("installed server");
+                        if view.output().lifecycle.state.is_ready() {
+                            return Some(handle);
                         }
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("server ready wait");
-                };
+                    None
+                })
+                .expect("server ready");
                 let reset = Id::new(0).expect("client bidirectional stream");
                 let announce = peer
                     .packet(&[frame::TYPE_STREAM_BASE | 3, 0, 0])
@@ -128,43 +123,36 @@ fn retains_local_reset() {
                         .expect("stream announcement"),
                     announce.len()
                 );
-                loop {
-                    let mut turn = app.turn(bound).expect("stream announcement turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        let eof = endpoint.connections(step.now()).run(server, |conn| {
-                            let (_, conn) = conn.expect("server access");
-                            let recv = conn
-                                .registry().resolve_recv(reset)
-                                .expect("announced receive direction");
-                            conn.registry().is_recv_eof(recv)
-                        });
-                        if eof {
-                            let _ = turn.finish().expect("finish announcement");
-                            break;
-                        }
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("announcement wait");
-                }
-                let live = loop {
-                    let mut turn = app.turn(bound).expect("local reset turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        let live = endpoint.connections(step.now()).run(server, |conn| {
-                            let (_, mut conn) = conn.expect("server access");
-                            let reset = conn.registry().resolve_send(reset).expect("reset send direction");
-                            let live = conn.sender().open_uni().expect("independent live stream");
-                            conn.sender().send(reset, b"discarded").expect("reset bytes");
-                            conn.sender().send(live, b"survives").expect("live bytes");
-                            conn.sender().finish(live).expect("live final size");
-                            conn.sender().reset(reset, Code::ZERO, &mut ()).expect("local reset");
-                            live.id()
-                        });
-                        let _ = turn.finish().expect("finish local reset");
-                        break live;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("local reset wait");
-                };
+                wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    assert_live(endpoint.connections(step.now()), server, |conn| {
+                        let recv = conn
+                            .registry()
+                            .resolve_recv(reset)
+                            .expect("announced receive direction");
+                        conn.registry().is_recv_eof(recv)
+                    })
+                })
+                .expect("stream announcement");
+                let live = once(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    let live = assert_live(endpoint.connections(step.now()), server, |mut conn| {
+                        let reset = conn
+                            .registry()
+                            .resolve_send(reset)
+                            .expect("reset send direction");
+                        let live = conn.sender().open_uni().expect("independent live stream");
+                        conn.sender()
+                            .send(reset, b"discarded")
+                            .expect("reset bytes");
+                        conn.sender().send(live, b"survives").expect("live bytes");
+                        conn.sender().finish(live).expect("live final size");
+                        conn.sender()
+                            .reset(reset, Code::ZERO, &mut ())
+                            .expect("local reset");
+                        live.id()
+                    });
+                    live
+                })
+                .expect("local reset");
                 let mut frames = vec![frame::TYPE_STOP_SENDING, 0];
                 frames.extend_from_slice(&[0xff; 8]);
                 let stop_buf = peer.packet(&frames).expect("STOP ciphertext");
@@ -172,88 +160,70 @@ fn retains_local_reset() {
                     socket.send_to(&stop_buf, remote).expect("STOP send"),
                     stop_buf.len()
                 );
-                loop {
-                    let mut turn = app.turn(bound).expect("STOP before RESET ACK turn");
-                    if let Some((endpoint, _)) = turn.step() {
-                        assert!(
-                            endpoint.handler().transmitted.is_empty(),
-                            "{:?}",
-                            endpoint.handler().transmitted
-                        );
-                        if endpoint.handler().streams.iter().any(|(owner, event)| {
-                            *owner == server
-                                && matches!(event, Event::Stopped { id, error_code }
-                            if *id == reset && *error_code == Code::MAX)
-                        }) {
-                            let _ = turn.finish().expect("finish STOP observation");
-                            break;
-                        }
+                wait_for(app, bound, WAIT, |Step(endpoint, _)| {
+                    assert!(
+                        endpoint.handler().transmitted.is_empty(),
+                        "{:?}",
+                        endpoint.handler().transmitted
+                    );
+                    if endpoint.handler().streams.iter().any(|(owner, event)| {
+                        *owner == server
+                            && matches!(event, Event::Stopped { id, error_code }
+                        if *id == reset && *error_code == Code::MAX)
+                    }) {
+                        return true;
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("STOP before ACK wait");
-                }
+                    false
+                })
+                .expect("STOP before RESET ACK");
                 let mut reset_at = None;
                 let mut received = [0; 8];
                 let mut final_at = None;
                 while reset_at.is_none() || final_at != Some(8) || received != *b"survives" {
-                    match socket.recv_from(&mut buffer) {
-                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                        result => {
-                            let (len, from) = result.expect("RESET and live ciphertext");
-                            assert_eq!(from, remote);
-                            if let Some(wire) = peer
-                                .receive(&mut buffer[..len], &socket, remote, None)
-                                .expect("server long input")
-                            {
-                                let packet =
-                                    peer.open(wire).expect("server application protection");
-                                let number = packet.number().get();
-                                let mut frames = Frames::new(packet.body());
-                                while let Some(item) =
-                                    frames.next_event(&mut peer).expect("application frame")
-                                {
-                                    match item {
-                                        Item::Reset { id, code, size } => {
-                                            assert_eq!((id, code), (reset.get(), 0));
-                                            if let Some(previous) = reset_at.replace((code, size)) {
-                                                assert_eq!(previous, (code, size));
-                                            }
-                                        }
-                                        Item::Stream {
-                                            id,
-                                            offset,
-                                            fin,
-                                            data,
-                                        } => {
-                                            assert_eq!(id, live.get());
-                                            let start = usize::try_from(offset)
-                                                .expect("small stream offset");
-                                            let end =
-                                                start.checked_add(data.len()).expect("stream end");
-                                            assert_eq!(b"survives".get(start..end), Some(data));
-                                            received
-                                                .get_mut(start..end)
-                                                .expect("live range")
-                                                .copy_from_slice(data);
-                                            if fin {
-                                                assert_eq!(end, 8);
-                                                final_at = Some(end);
-                                            }
-                                        }
-                                        other => assert!(
-                                            other.is_flow() || matches!(other, Item::Ack { .. }),
-                                            "unexpected stream frame {other:?}"
-                                        ),
+                    if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
+                        .expect("server application protection")
+                    {
+                        let number = packet.number().get();
+                        let mut frames = Frames::new(packet.body());
+                        while let Some(item) =
+                            frames.next_event(&mut peer).expect("application frame")
+                        {
+                            match item {
+                                Item::Reset { id, code, size } => {
+                                    assert_eq!((id, code), (reset.get(), 0));
+                                    if let Some(previous) = reset_at.replace((code, size)) {
+                                        assert_eq!(previous, (code, size));
                                     }
                                 }
-                                let ack = bytes::ack(number).expect("observed packet number");
-                                let ack = peer.packet(&ack).expect("explicit RESET/live ACK");
-                                assert_eq!(
-                                    socket.send_to(&ack, remote).expect("ACK send"),
-                                    ack.len()
-                                );
+                                Item::Stream {
+                                    id,
+                                    offset,
+                                    fin,
+                                    data,
+                                } => {
+                                    assert_eq!(id, live.get());
+                                    let start =
+                                        usize::try_from(offset).expect("small stream offset");
+                                    let end = start.checked_add(data.len()).expect("stream end");
+                                    assert_eq!(b"survives".get(start..end), Some(data));
+                                    received
+                                        .get_mut(start..end)
+                                        .expect("live range")
+                                        .copy_from_slice(data);
+                                    if fin {
+                                        assert_eq!(end, 8);
+                                        final_at = Some(end);
+                                    }
+                                }
+                                other => assert!(
+                                    other.is_flow() || matches!(other, Item::Ack { .. }),
+                                    "unexpected stream frame {other:?}"
+                                ),
                             }
                         }
+                        let ack = bytes::ack(number).expect("observed packet number");
+                        let ack = peer.packet(&ack).expect("explicit RESET/live ACK");
+                        assert_eq!(socket.send_to(&ack, remote).expect("ACK send"), ack.len());
                     }
                     let mut turn = app.turn(bound).expect("RESET/live turn");
                     if let Some((endpoint, _)) = turn.step() {
@@ -310,19 +280,18 @@ fn peer_reset<'d, const HELD: bool>(
     code: u8,
 ) {
     let wait = Duration::from_millis(10);
-    loop {
-        let mut turn = app.turn(bound).expect("peer RESET turn");
-        if let Some((mut peers, step)) = turn.step() {
-            peers.server.connections(step.now()).run(server, |conn| {
-                let (_, mut conn) = conn.expect("server access");
-                let send = conn.registry().resolve_send(stream).expect("reset send direction");
-                conn.sender().reset(send, Code::from_u8(code), &mut ()).expect("peer RESET");
-            });
-            turn.finish().expect("finish peer RESET");
-            break;
-        }
-        turn.wait(bound, wait).expect("peer RESET wait");
-    }
+    once(app, bound, wait, |mut turn| {
+        assert_live(turn.server(), server, |mut conn| {
+            let send = conn
+                .registry()
+                .resolve_send(stream)
+                .expect("reset send direction");
+            conn.sender()
+                .reset(send, Code::from_u8(code), &mut ())
+                .expect("peer RESET");
+        });
+    })
+    .expect("peer RESET");
     loop {
         let mut turn = app.turn(bound).expect("receive RESET turn");
         if let Some((mut peers, step)) = turn.step() {
@@ -342,8 +311,7 @@ fn peer_reset<'d, const HELD: bool>(
             };
             if ready {
                 if HELD {
-                    peers.server.connections(step.now()).run(server, |conn| {
-                        let (_, mut conn) = conn.expect("server access");
+                    assert_live(peers.server.connections(step.now()), server, |mut conn| {
                         assert!(matches!(conn.sender().open_uni(), Err(Error::PeerLimit)));
                     });
                 }
@@ -369,136 +337,112 @@ fn reset_retains_owners() {
             cli_opts,
             Duration::from_secs(5),
             |app, server, client, bound| {
-                let stream = loop {
-                    let mut turn = app.turn(bound).expect("receive owner send turn");
-                    if let Some((mut peers, step)) = turn.step() {
-                        let stream = peers.server.connections(step.now()).run(server, |conn| {
-                            let (_, mut conn) = conn.expect("server access");
-                            let stream = conn.sender().open_uni().expect("configured send stream");
-                            conn.sender().send(stream, if code == 0x92 { b"waste" } else { b"owned" })
-                                .expect("five receive bytes");
-                            stream.id()
-                        });
-                        let _ = turn.finish().expect("finish receive owner send");
-                        break stream;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("receive owner send wait");
-                };
-                loop {
-                    let mut turn = app.turn(bound).expect("five bytes admission turn");
-                    if let Some((peers, _)) = turn.step() {
-                        assert!(
-                            peers.server.handler().transmitted.is_empty(),
-                            "{:?}",
-                            peers.server.handler().transmitted
-                        );
-                        let (_, _, view) = peers.server.inspect(server).expect("server data");
-                        if view.send().charge().wire_bytes == 0 {
-                            let _ = turn.finish().expect("finish five byte admission");
-                            break;
-                        }
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("five bytes admission wait");
-                }
+                let stream = once(app, bound, WAIT, |mut turn| {
+                    let stream = assert_live(turn.server(), server, |mut conn| {
+                        let stream = conn.sender().open_uni().expect("configured send stream");
+                        conn.sender()
+                            .send(stream, if code == 0x92 { b"waste" } else { b"owned" })
+                            .expect("five receive bytes");
+                        stream.id()
+                    });
+                    stream
+                })
+                .expect("receive owner send");
+                wait_for(app, bound, WAIT, |Step(peers, _)| {
+                    assert!(
+                        peers.server.handler().transmitted.is_empty(),
+                        "{:?}",
+                        peers.server.handler().transmitted
+                    );
+                    let (_, _, view) = peers.server.inspect(server).expect("server data");
+                    view.send().charge().wire_bytes == 0
+                })
+                .expect("five bytes admission");
                 if code == 0x93 {
-                    let credit = loop {
-                        let mut turn = app.turn(bound).expect("connection credit return turn");
-                        if let Some((mut peers, step)) = turn.step() {
-                            let credit = peers.client.connections(step.now()).run(client, |conn| {
-                                let (_, mut conn) = conn.expect("client access");
-                                let recv = conn.registry().resolve_recv(stream).expect("receive direction");
-                                let (buffer, credit) =
-                                    conn.receiver().hold(recv).expect("owned batch").into_parts();
-                                assert_eq!(buffer, b"owned");
-                                drop(buffer);
-                                credit.release_conn(&mut conn).detach(&mut conn)
-                            });
-                            let _ = turn.finish().expect("finish connection credit return");
-                            break credit;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("connection credit return wait");
-                    };
+                    let credit = once(app, bound, WAIT, |mut turn| {
+                        assert_live(turn.client(), client, |mut conn| {
+                            let recv = conn
+                                .registry()
+                                .resolve_recv(stream)
+                                .expect("receive direction");
+                            let (buffer, credit) = conn
+                                .receiver()
+                                .hold(recv)
+                                .expect("owned batch")
+                                .into_parts();
+                            assert_eq!(buffer, b"owned");
+                            drop(buffer);
+                            credit.release_conn(&mut conn).detach(&mut conn)
+                        })
+                    })
+                    .expect("connection credit return");
                     peer_reset::<true>(app, bound, server, client, stream, code);
-                    loop {
-                        let mut turn = app.turn(bound).expect("local credit return turn");
-                        if let Some((mut peers, step)) = turn.step() {
-                            peers.client.connections(step.now()).run(client, |conn| {
-                                credit
-                                    .release(&mut conn.expect("same client access").1)
-                                    .map_err(|error| error.kind())
-                                    .expect("same credit origin");
-                            });
-                            let _ = turn.finish().expect("finish local credit return");
-                            break;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("local credit return wait");
-                    }
+                    once(app, bound, WAIT, |Step(mut peers, step)| {
+                        peers.client.connections(step.now()).run(client, |conn| {
+                            credit
+                                .release(&mut conn.expect("same client access").1)
+                                .map_err(|error| error.kind())
+                                .expect("same credit origin");
+                        });
+                    })
+                    .expect("local credit return");
                 } else if code == 0x91 {
-                    let held = loop {
-                        let mut turn = app.turn(bound).expect("held receive turn");
-                        if let Some((mut peers, step)) = turn.step() {
-                            let held = peers.client.connections(step.now()).run(client, |conn| {
-                                let (_, mut conn) = conn.expect("client access");
-                                let recv = conn.registry().resolve_recv(stream).expect("receive direction");
-                                conn.receiver().hold(recv).expect("owned batch").detach(&mut conn)
-                            });
-                            let _ = turn.finish().expect("finish held receive");
-                            break held;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("held receive wait");
-                    };
+                    let held = once(app, bound, WAIT, |mut turn| {
+                        assert_live(turn.client(), client, |mut conn| {
+                            let recv = conn
+                                .registry()
+                                .resolve_recv(stream)
+                                .expect("receive direction");
+                            conn.receiver()
+                                .hold(recv)
+                                .expect("owned batch")
+                                .detach(&mut conn)
+                        })
+                    })
+                    .expect("held receive");
                     peer_reset::<true>(app, bound, server, client, stream, code);
-                    loop {
-                        let mut turn = app.turn(bound).expect("late STOP and held return turn");
-                        if let Some((mut peers, step)) = turn.step() {
-                            peers.client.connections(step.now()).run(client, |conn| {
-                                let (_, mut conn) = conn.expect("same client access");
-                                let recv =
-                                    conn.registry().resolve_recv(stream).expect("reset receive direction");
-                                conn.sender().stop(recv, Code::MAX).expect("late stop after RESET");
-                                let bytes = held
-                                    .release(&mut conn)
-                                    .map_err(|error| error.kind())
-                                    .expect("same held origin");
-                                assert_eq!(bytes, b"owned");
-                            });
-                            let _ = turn.finish().expect("finish held return");
-                            break;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("held return wait");
-                    }
+                    once(app, bound, WAIT, |mut turn| {
+                        assert_live(turn.client(), client, |mut conn| {
+                            let recv = conn
+                                .registry()
+                                .resolve_recv(stream)
+                                .expect("reset receive direction");
+                            conn.sender()
+                                .stop(recv, Code::MAX)
+                                .expect("late stop after RESET");
+                            let bytes = held
+                                .release(&mut conn)
+                                .map_err(|error| error.kind())
+                                .expect("same held origin");
+                            assert_eq!(bytes, b"owned");
+                        });
+                    })
+                    .expect("late STOP and held return");
                 } else {
                     peer_reset::<false>(app, bound, server, client, stream, code);
                 }
-                let next = loop {
-                    let mut turn = app.turn(bound).expect("replacement stream turn");
-                    if let Some((mut peers, step)) = turn.step() {
-                        assert!(
-                            peers.server.handler().transmitted.is_empty(),
-                            "{:?}",
-                            peers.server.handler().transmitted
-                        );
-                        assert!(
-                            peers.client.handler().transmitted.is_empty(),
-                            "{:?}",
-                            peers.client.handler().transmitted
-                        );
-                        let next = peers.server.connections(step.now()).run(server, |conn| {
-                            let (_, mut conn) = conn.expect("server access");
+                let next = until(app, bound, WAIT, |Step(mut peers, step)| {
+                    assert!(
+                        peers.server.handler().transmitted.is_empty(),
+                        "{:?}",
+                        peers.server.handler().transmitted
+                    );
+                    assert!(
+                        peers.client.handler().transmitted.is_empty(),
+                        "{:?}",
+                        peers.client.handler().transmitted
+                    );
+                    let next =
+                        assert_live(peers.server.connections(step.now()), server, |mut conn| {
                             match conn.sender().open_uni() {
                                 Ok(next) => {
                                     if code != 0x93 {
-                                        conn.sender().send(
-                                            next,
-                                            if code == 0x91 { b"again" } else { b"fresh" },
-                                        )
-                                        .expect("replacement bytes");
+                                        conn.sender()
+                                            .send(
+                                                next,
+                                                if code == 0x91 { b"again" } else { b"fresh" },
+                                            )
+                                            .expect("replacement bytes");
                                         conn.sender().finish(next).expect("replacement FIN");
                                     }
                                     Some(next.id())
@@ -507,74 +451,52 @@ fn reset_retains_owners() {
                                 Err(error) => panic!("unexpected replacement error: {error:?}"),
                             }
                         });
-                        if let Some(next) = next {
-                            assert_ne!(next, stream);
-                            let _ = turn.finish().expect("finish replacement admission");
-                            break next;
-                        }
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("replacement stream wait");
-                };
+                    let next = next?;
+                    assert_ne!(next, stream);
+                    Some(next)
+                })
+                .expect("replacement stream");
                 if code != 0x93 {
-                    loop {
-                        let mut turn = app.turn(bound).expect("replacement delivery turn");
-                        if let Some((peers, _)) = turn.step() {
-                            let (_, _, view) =
-                                peers.server.inspect(server).expect("replacement sender");
-                            if view.send().charge().wire_bytes == 0 {
-                                let _ = turn.finish().expect("finish replacement acknowledgment");
-                                break;
-                            }
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("replacement delivery wait");
-                    }
-                    loop {
-                        let mut turn = app.turn(bound).expect("replacement receive turn");
-                        if let Some((mut peers, step)) = turn.step() {
-                            peers.client.connections(step.now()).run(client, |conn| {
-                                let (_, mut conn) = conn.expect("client access");
-                                let recv = conn
-                                    .registry().resolve_recv(next)
-                                    .expect("replacement receive direction");
-                                let bytes = conn
-                                    .receiver().hold(recv)
-                                    .expect("replacement batch")
-                                    .release(&mut conn);
-                                assert_eq!(
-                                    bytes.as_slice(),
-                                    if code == 0x91 { b"again" } else { b"fresh" }
-                                );
-                                assert!(conn.registry().is_recv_eof(recv));
-                            });
-                            let _ = turn.finish().expect("finish replacement receive");
-                            break;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("replacement receive wait");
-                    }
+                    wait_for(app, bound, WAIT, |Step(peers, _)| {
+                        let (_, _, view) =
+                            peers.server.inspect(server).expect("replacement sender");
+                        view.send().charge().wire_bytes == 0
+                    })
+                    .expect("replacement delivery");
+                    once(app, bound, WAIT, |mut turn| {
+                        assert_live(turn.client(), client, |mut conn| {
+                            let recv = conn
+                                .registry()
+                                .resolve_recv(next)
+                                .expect("replacement receive direction");
+                            let bytes = conn
+                                .receiver()
+                                .hold(recv)
+                                .expect("replacement batch")
+                                .release(&mut conn);
+                            assert_eq!(
+                                bytes.as_slice(),
+                                if code == 0x91 { b"again" } else { b"fresh" }
+                            );
+                            assert!(conn.registry().is_recv_eof(recv));
+                        });
+                    })
+                    .expect("replacement receive");
                 }
-                loop {
-                    let mut turn = app.turn(bound).expect("terminal reset observations");
-                    if let Some((peers, _)) = turn.step() {
-                        assert!(
-                            peers.server.handler().transmitted.is_empty(),
-                            "{:?}",
-                            peers.server.handler().transmitted
-                        );
-                        assert!(
-                            peers.client.handler().transmitted.is_empty(),
-                            "{:?}",
-                            peers.client.handler().transmitted
-                        );
-                        assert_eq!(resets(peers.client.handler(), client, stream, code), 1);
-                        let _ = turn.finish().expect("finish terminal observations");
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("terminal observation wait");
-                }
+                once(app, bound, WAIT, |Step(peers, _)| {
+                    assert!(
+                        peers.server.handler().transmitted.is_empty(),
+                        "{:?}",
+                        peers.server.handler().transmitted
+                    );
+                    assert!(
+                        peers.client.handler().transmitted.is_empty(),
+                        "{:?}",
+                        peers.client.handler().transmitted
+                    );
+                    assert_eq!(resets(peers.client.handler(), client, stream, code), 1);
+                })
+                .expect("terminal reset observations");
             },
         )
         .expect("native reset owner");

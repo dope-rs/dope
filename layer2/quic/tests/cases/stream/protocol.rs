@@ -1,4 +1,6 @@
+use crate::assert_live;
 use crate::common::suite::mux::dispatch::Protocol;
+use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer, recovery, retry,
     suite::peers::packet::{
@@ -10,7 +12,6 @@ use dope::{
     core::{
         driver::route::Id,
         executor::{
-            Build as _,
             drive::clock::{Bound, Span},
             session,
         },
@@ -33,6 +34,7 @@ use dope_quic::{
         stream,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{Error, udp::Socket},
     scenario::TIMEOUT,
@@ -132,29 +134,24 @@ fn classifies_packets() {
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-                settings,
-                (),
-                (),
-                &mut teardown,
-                |(), _, core| {
-                    let mut peer = peer;
-                    let socket = socket;
-                    let (server, timeout) = {
-                        let driver = core.driver();
-                        let timeout = driver
-                            .driver_ref()
-                            .clock()
-                            .now()
-                            .try_add(Duration::from_secs(2))
-                            .expect("case deadline");
-                        let server = plan
-                            .bind(Protocol::default(), driver)
-                            .expect("installed receiver");
-                        (server, timeout)
-                    };
-                    let remote = server.local_addr();
-                    session::Session::run_for(core, server, TIMEOUT, |app| {
+        Executor(source, settings).run(&mut teardown, |core| {
+            let mut peer = peer;
+            let socket = socket;
+            let (server, timeout) = {
+                let driver = core.driver();
+                let timeout = driver
+                    .driver_ref()
+                    .clock()
+                    .now()
+                    .try_add(Duration::from_secs(2))
+                    .expect("case deadline");
+                let server = plan
+                    .bind(Protocol::default(), driver)
+                    .expect("installed receiver");
+                (server, timeout)
+            };
+            let remote = server.local_addr();
+            session::Session::run_for(core, server, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let mut initial = Some(initial);
                         let mut finished = false;
@@ -227,11 +224,7 @@ fn classifies_packets() {
                                     received => {
                                         let (len, from) = received.expect("native protocol output");
                                         assert_eq!(from, remote);
-                                        if let Some(wire) = peer
-                                            .receive(&mut buffer[..len], &socket, remote, None)
-                                            .expect("native TLS flight")
-                                        {
-                                            let opened = peer.open(wire).expect("authenticated native packet");
+                                        if let Some(opened) = receive_open(&mut peer, &mut buffer[..len], &socket, remote).expect("authenticated native packet") {
                                             let body = opened.body();
                                             if matches!(body.first(), Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN))
                                                 && let Some(Item::Ack { largest, first, .. }) =
@@ -491,8 +484,7 @@ fn classifies_packets() {
                                     break 'step;
                                 }
                                 if let Some(id) = limit {
-                                    let consumed = server.connections(now).run(handle, |access| {
-                                        let (_, mut conn) = access.expect("live stream receiver");
+                                    let consumed = assert_live(server.connections(now), handle, |mut conn| {
                                         let Some(stream) = conn.registry().handle(id) else {
                                             return false;
                                         };
@@ -539,9 +531,7 @@ fn classifies_packets() {
                     })
                     .expect("native session retirement")
                     .expect("native application");
-                },
-                |native| native.expect("native driver retirement"),
-            );
+        }, |native| native.expect("native driver retirement"));
         teardown
             .verify()
             .expect("receiver completion and cancellation");

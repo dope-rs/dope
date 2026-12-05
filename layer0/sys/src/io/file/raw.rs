@@ -1,8 +1,8 @@
-use std::os::fd;
+use std::{mem::MaybeUninit, os::fd};
 
 use crate::{
     Errno,
-    io::file::{self, watch},
+    io::file::{self, metadata::Metadata, watch},
     kernel,
 };
 
@@ -48,4 +48,35 @@ pub unsafe trait Completion {
     /// A successful outcome transfers one live descriptor from a completed
     /// open operation. Its descriptor has not been decoded or reclaimed before.
     unsafe fn open(outcome: Self::Outcome) -> Result<Result<fd::OwnedFd, Errno>, Self::Invalid>;
+}
+
+pub(super) fn parent(dir: Option<fd::BorrowedFd<'_>>) -> fd::RawFd {
+    dir.as_ref().map_or(libc::AT_FDCWD, fd::AsRawFd::as_raw_fd)
+}
+
+pub(super) unsafe fn status<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
+    result: libc::c_int,
+) -> Result<(), E> {
+    // SAFETY: the native call returned zero or -1 and retained its failure errno.
+    unsafe { kernel::raw::Status::new(result).try_zero::<S, E>() }
+}
+
+pub(super) unsafe fn metadata<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
+    result: libc::c_int,
+    output: &MaybeUninit<libc::stat>,
+) -> Result<Metadata, E> {
+    // SAFETY: the caller pairs one stat call's unchanged status with its destination.
+    unsafe {
+        status::<S, E>(result)?;
+        Ok(Metadata::new(output.assume_init_ref()))
+    }
+}
+
+pub(super) fn unlink_at<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
+    dir: Option<fd::BorrowedFd<'_>>,
+    path: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> Result<(), E> {
+    // SAFETY: unlinkat borrows both inputs and returns zero or -1 with unchanged errno.
+    unsafe { status::<S, E>(libc::unlinkat(parent(dir), path.as_ptr(), flags)) }
 }

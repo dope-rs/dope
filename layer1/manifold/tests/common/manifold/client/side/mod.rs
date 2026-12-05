@@ -2,10 +2,7 @@ use dope_manifold::app::{Maintain, Park};
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use {
-    crate::common::{
-        contract::codec,
-        manifold::client::{self, Report},
-    },
+    crate::common::manifold::client::{self, Case},
     dope_core::driver::{
         self,
         route::{KeyTag, table::conn::Capacity},
@@ -14,13 +11,10 @@ use {
         storage,
     },
     dope_manifold::{
-        app::receive,
         client::{
             app::{self, connect::Full, failure::Observed, request, resume},
-            attempt,
             close::{self, Reason},
-            conn::{self, open::Exhaustion},
-            session::{self, response::work},
+            conn::{self},
             side::{self, registry},
         },
         network::wire,
@@ -31,15 +25,11 @@ use {
     },
     o3::{
         alloc,
-        base::cell::region,
-        buffer::{
-            resident,
-            storage::{AllocError, Shared, inline},
-        },
+        buffer::storage::{AllocError, Shared, inline},
         depot::map::direct,
         mem::slot,
     },
-    std::{convert::Infallible, rc::Rc, task},
+    std::task,
 };
 
 mod limited;
@@ -91,7 +81,6 @@ impl storage::Create for Storage {
 }
 
 pub struct Session<'test, 'life, 'd, const EAGER: bool> {
-    pub(crate) audit: Rc<Report>,
     pub(crate) registry: &'life registry::Registry<'d, Shared>,
     pub(crate) conn: LocalGateRef<'test>,
     pub(crate) pending: Option<conn::Id<'d, KeyTag<0>>>,
@@ -101,44 +90,44 @@ pub struct Session<'test, 'life, 'd, const EAGER: bool> {
     pub(crate) events: &'test Trace<Result<(), side::Error>, 4>,
 }
 
-impl<'d, const EAGER: bool> Maintain<'d> for &mut Session<'_, '_, 'd, EAGER> {
+impl<'d, const EAGER: bool> Maintain<'d> for &mut Case<Session<'_, '_, 'd, EAGER>> {
     fn park(self, _: Park<'_, '_, 'd>) {
-        let Some(target) = self.pending else {
+        let Some(target) = self.state.pending else {
             return;
         };
-        let Some(ready) = self.registry.ready_target() else {
+        let Some(ready) = self.state.registry.ready_target() else {
             self.audit
                 .faults
                 .record(client::Error::Side(Error::Inactive));
             return;
         };
         if EAGER {
-            if !self.armed {
-                self.armed = true;
+            if !self.state.armed {
+                self.state.armed = true;
                 ready.wake();
                 return;
             }
-            self.registry.abandon(target);
-            self.pending = None;
-            self.done.hit();
+            self.state.registry.abandon(target);
+            self.state.pending = None;
+            self.state.done.hit();
             return;
         }
-        match self.registry.poll(target, ready.into()) {
+        match self.state.registry.poll(target, ready.into()) {
             task::Poll::Pending => {}
             task::Poll::Ready(result) => {
-                self.pending = None;
-                self.events.record(result);
-                self.done.hit();
+                self.state.pending = None;
+                self.state.events.record(result);
+                self.state.done.hit();
             }
         }
     }
 }
 
 impl<'d, const EAGER: bool> app::Prepare<'d, (), inline::Bytes<16, u16>>
-    for &mut Session<'_, '_, 'd, EAGER>
+    for &mut Case<Session<'_, '_, 'd, EAGER>>
 {
     fn prepare(self, out: app::Output<'_, 'd, (), inline::Bytes<16, u16>>) {
-        let conn = self.conn.hits();
+        let conn = self.state.conn.hits();
         let empty = out.queue.is_empty();
         if conn != 1 || !empty {
             self.audit.faults.record(client::Error::Side(Error::Flush {
@@ -149,10 +138,10 @@ impl<'d, const EAGER: bool> app::Prepare<'d, (), inline::Bytes<16, u16>>
     }
 }
 
-impl<const EAGER: bool> app::Stop for &mut Session<'_, '_, '_, EAGER> {
+impl<const EAGER: bool> app::Stop for &mut Case<Session<'_, '_, '_, EAGER>> {
     fn stop(self) {
-        let pending = self.pending.is_some();
-        let done = self.done.hits();
+        let pending = self.state.pending.is_some();
+        let done = self.state.done.hits();
         if pending || done != 1 {
             self.audit
                 .faults
@@ -162,7 +151,7 @@ impl<const EAGER: bool> app::Stop for &mut Session<'_, '_, '_, EAGER> {
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd, W>
-    for Session<'_, '_, 'd, EAGER>
+    for Case<Session<'_, '_, 'd, EAGER>>
 {
     type ConnState = ();
     type Continuation = resume::Retained;
@@ -200,7 +189,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        self.closed.hit();
+        self.state.closed.hit();
     }
 
     fn maintenance(&mut self) -> Option<impl Maintain<'d>> {
@@ -213,7 +202,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd,
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W>
-    for Session<'_, '_, 'd, EAGER>
+    for Case<Session<'_, '_, 'd, EAGER>>
 {
     fn connect(
         &mut self,
@@ -225,7 +214,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W
     ) {
         let (_, _, lifetime, _) = opened.into_parts();
         let target = lifetime.connection();
-        let Some(ready) = self.registry.ready_target() else {
+        let Some(ready) = self.state.registry.ready_target() else {
             self.audit
                 .faults
                 .record(client::Error::Side(Error::Inactive));
@@ -242,7 +231,11 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W
                 }
             };
             let address = payload.as_ref().as_ptr();
-            match self.registry.try_reserve(target, payload, ready.into()) {
+            match self
+                .state
+                .registry
+                .try_reserve(target, payload, ready.into())
+            {
                 Ok(()) => assert!(!repeat, "duplicate reservation must fail"),
                 Err(rejected) => {
                     assert!(repeat, "initial reservation must succeed");
@@ -257,92 +250,21 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W
                 }
             }
         }
-        self.pending = Some(target);
+        self.state.pending = Some(target);
         ready.wake();
-        self.conn.hit();
+        self.state.conn.hit();
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Failed<'w, 'd, W>
-    for Session<'_, '_, 'd, EAGER>
-{
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Connect(cause));
-    }
-}
+impl<const EAGER: bool> client::Input for Session<'_, '_, '_, EAGER> {
+    type Observation = ();
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Exhausted<'w, 'd, W>
-    for Session<'_, '_, 'd, EAGER>
-{
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Exhaust(cause));
-    }
-}
-
-impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> session::Parser<'w, 'd, W>
-    for Session<'_, '_, 'd, EAGER>
-{
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
+    fn quarantine(&self, _: Reason, audit: &client::Report) {
         let conn = self.conn.hits();
         if conn != 1 {
-            self.audit
+            audit
                 .faults
                 .record(client::Error::Side(Error::Quarantine(conn)));
         }
-    }
-
-    type Observation = ();
-    type Codec = codec::Pending;
-    type Pending = Infallible;
-
-    fn codec(&self) -> &Self::Codec {
-        &codec::Pending
-    }
-
-    fn decode<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, inline::Bytes<16, u16>>,
-        _: &mut driver::Local<'d>,
-    ) -> Result<bool, receive::Failure> {
-        codec::Pending::try_decode(input, work)
-    }
-
-    fn decode_eof<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
-        close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, inline::Bytes<16, u16>>,
-        _: &mut driver::Local<'d>,
-    ) -> Result<bool, receive::Failure> {
-        Ok(codec::Pending.poll_eof(input, work, close).is_ready())
     }
 }

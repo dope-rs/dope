@@ -8,12 +8,11 @@ use o3::{
     base::cell::region::Identity,
     depot::{self, capacity, heap, queue::links},
 };
-use retry::Retry;
-use std::time;
+use std::{mem, time};
 
-mod due;
+mod attempt;
 mod endpoint;
-mod retry;
+mod raw;
 mod table;
 pub(super) mod topology;
 
@@ -23,8 +22,8 @@ type Capacity = capacity::Limit<{ mux::MAX_CONNECTIONS }>;
 
 pub(in crate::client) struct Lifecycle<'d, const DOMAIN: u8, B> {
     pub(in crate::client) endpoints: Table<'d, DOMAIN>,
-    control: links::raw::Chain<u32>,
-    data: links::raw::Chain<u32>,
+    control: links::raw::Chain,
+    data: links::raw::Chain,
     pub(in crate::client) active: u32,
     backoff: B,
     reconnect: bool,
@@ -38,7 +37,7 @@ impl<'d, const DOMAIN: u8, B: client::Backoff> Lifecycle<'d, DOMAIN, B> {
         now: time::Instant,
     ) -> Result<Self, build::Error> {
         Ok(Self {
-            endpoints: Table::try_new(capacity, now)?,
+            endpoints: raw::allocate(capacity, now)?,
             control: links::raw::Chain::new(),
             data: links::raw::Chain::new(),
             active: 0,
@@ -51,30 +50,16 @@ impl<'d, const DOMAIN: u8, B: client::Backoff> Lifecycle<'d, DOMAIN, B> {
     pub(in crate::client) fn defer_due(
         &mut self,
         scope: Identity<'_>,
-        due: due::Due,
+        due: attempt::Attempt,
         seen: time::Instant,
     ) {
         let Some(index) = endpoint::Endpoint::scheduled(self.endpoints.rows.values(), &due) else {
             return;
         };
-        let due::Due {
-            domain,
-            slot,
-            attempt,
-        } = due;
-        let result = Retry::try_new(
-            &self.backoff,
-            self.reconnect,
-            scope.reborrow(),
-            domain,
-            slot,
-            attempt,
-            false,
-            seen,
-        );
+        let result = due.retry(&self.backoff, scope, false, seen);
         let position = unsafe { self.endpoints.rows.position(index) } as usize;
         match result {
-            Ok(Retry::Scheduled { next, at }) => {
+            Ok((next, at)) => {
                 unsafe {
                     heap::raw::Source::replace::<true>(
                         &mut self.endpoints.rows,
@@ -84,26 +69,24 @@ impl<'d, const DOMAIN: u8, B: client::Backoff> Lifecycle<'d, DOMAIN, B> {
                 };
                 unsafe { self.endpoints.rows.resident_mut(index) }.attempt = next;
             }
-            result @ (Ok(Retry::Dormant) | Err(_)) => {
-                unsafe { self.endpoints.rows.resident_mut(index) }.reconnect = None;
+            Err(failure) => {
+                let endpoint = unsafe { self.endpoints.rows.resident_mut(index) };
+                endpoint.reconnect = None;
+                endpoint.phase = Phase::Dormant;
                 unsafe { heap::raw::Source::remove(&mut self.endpoints.rows, position) };
-                unsafe { self.endpoints.rows.resident_mut(index) }.phase = Phase::Dormant;
-                if let Err(failure) = result {
-                    self.fail(failure);
-                }
+                self.fail(failure);
             }
         }
     }
 
     pub(in crate::client) fn establish(&mut self, handle: id::Handle<id::Driver<'d>, DOMAIN>) {
-        let Some(bound) = self.endpoints.bound(handle) else {
+        let Some((bound, endpoint)) = self.endpoints.bound_mut(handle) else {
             return;
         };
         if matches!(bound.phase, Live::Handshaking) {
+            endpoint.phase = Phase::Live(Live::Data);
             // SAFETY: a handshaking row is detached and retains this native handle.
             unsafe { depot::raw::Hooks::chain_push(&self.endpoints, &self.data, bound.index) };
-            unsafe { self.endpoints.rows.resident_mut(bound.index) }.phase =
-                Phase::Live(Live::Data);
         }
     }
 
@@ -117,34 +100,31 @@ impl<'d, const DOMAIN: u8, B: client::Backoff> Lifecycle<'d, DOMAIN, B> {
             index,
             phase,
             attempt: previous,
-        }) = self.endpoints.bound(handle)
+        }) = self.endpoints.retire(handle)
         else {
             return;
         };
-        let slot = client::SlotId::from_index(index.get() as u32);
+        let slot = client::SlotId::from_index(index.raw());
         let restart = !matches!(phase, Live::Handshaking);
         let domain = handle.domain().identity();
-        let plan = Retry::try_new(
-            &self.backoff,
-            self.reconnect,
-            scope.reborrow(),
+        let due = attempt::Attempt {
             domain,
             slot,
-            previous,
-            restart,
-            seen,
-        );
-        self.endpoints.reverse[handle.index() as usize] = None;
+            attempt: previous,
+        };
         let attempt = previous.id(domain, slot);
-        let failure = match plan {
-            Ok(Retry::Scheduled { next, at }) => {
-                unsafe { self.endpoints.rows.resident_mut(index) }.attempt = next;
-                // SAFETY: Handshaking, Data and Active have no heap entry and retain one spare position.
-                unsafe { heap::raw::Source::append(&mut self.endpoints.rows, (index, at)) };
-                None
+        let failure = if self.reconnect {
+            match due.retry(&self.backoff, scope, restart, seen) {
+                Ok((next, at)) => {
+                    unsafe { self.endpoints.rows.resident_mut(index) }.attempt = next;
+                    // SAFETY: the retiring live row has no heap entry and retains one spare position.
+                    unsafe { heap::raw::Source::append(&mut self.endpoints.rows, (index, at)) };
+                    None
+                }
+                Err(failure) => Some(failure),
             }
-            Ok(Retry::Dormant) => None,
-            Err(failure) => Some(failure),
+        } else {
+            None
         };
         // SAFETY: only Data is linked to the data chain. Preserve that detached hook
         // for its direct transfer; Active and Handshaking are already detached.
@@ -172,19 +152,16 @@ impl<'d, const DOMAIN: u8, B: client::Backoff> Lifecycle<'d, DOMAIN, B> {
         &mut self,
         scope: Identity<'scope>,
     ) -> Option<client::SlotScope<'scope>> {
-        let index = self.control.first()?;
-        let endpoint = unsafe { self.endpoints.rows.resident(index) };
+        // SAFETY: close_at links only this table's terminal rows in control.
+        let (_, endpoint) = unsafe { raw::pop(&mut self.endpoints, &self.control) }?;
         // SAFETY: Only close_at links control rows; its exclusive transition installs this attempt.
         let attempt = unsafe { endpoint.payload.assume_init_ref().attempt };
-        let position = unsafe { self.endpoints.rows.position(index) };
-        let phase = if position != u32::MAX {
+        endpoint.phase = if self.reconnect {
             Phase::Scheduled
         } else {
-            unsafe { self.endpoints.rows.resident_mut(index) }.reconnect = None;
+            endpoint.reconnect = None;
             Phase::Dormant
         };
-        unsafe { depot::raw::Hooks::chain_pop(&self.endpoints, &self.control, index) };
-        unsafe { self.endpoints.rows.resident_mut(index) }.phase = phase;
         Some(client::SlotScope::new(scope, attempt))
     }
 
@@ -195,31 +172,26 @@ impl<'d, const DOMAIN: u8, B: client::Backoff> Lifecycle<'d, DOMAIN, B> {
         client::SlotScope<'scope>,
         id::Handle<id::Driver<'d>, DOMAIN>,
     )> {
-        let index = self.data.first()?;
-        let endpoint = unsafe { self.endpoints.rows.resident(index) };
+        // SAFETY: establish links only this table's established rows in data.
+        let (index, endpoint) = unsafe { raw::pop(&mut self.endpoints, &self.data) }?;
         // SAFETY: Only establish links data rows, retaining their bind_due handle until this pop.
         let handle = unsafe { endpoint.payload.assume_init_ref().handle };
-        let slot = client::SlotId::from_index(index.get() as u32);
+        let slot = client::SlotId::from_index(index.raw());
         let attempt = endpoint.attempt.id(handle.domain().identity(), slot);
-        unsafe { depot::raw::Hooks::chain_pop(&self.endpoints, &self.data, index) };
         self.active += 1;
-        unsafe { self.endpoints.rows.resident_mut(index) }.phase = Phase::Live(Live::Active);
+        endpoint.phase = Phase::Live(Live::Active);
         Some((client::SlotScope::new(scope, attempt), handle))
     }
 
     pub(in crate::client) fn seal(&mut self) {
         self.reconnect = false;
+        if mem::take(&mut self.endpoints.rows.state) == 0 {
+            return;
+        }
         for endpoint in self.endpoints.rows.values_mut() {
             if matches!(endpoint.phase, Phase::Scheduled) {
                 endpoint.reconnect = None;
                 endpoint.phase = Phase::Dormant;
-            }
-        }
-        while heap::raw::Source::len(&self.endpoints.rows) != 0 {
-            let last = heap::raw::Source::len(&self.endpoints.rows) - 1;
-            // SAFETY: removing the initialized last entry leaves the remaining heap ordered.
-            unsafe {
-                heap::raw::Source::remove(&mut self.endpoints.rows, last as usize);
             }
         }
     }

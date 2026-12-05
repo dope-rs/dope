@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     crate::common::{
         Sequence,
@@ -7,7 +8,7 @@ use {
     dope_core::{
         dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
         driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
-        executor::{Build as _, drive, session::Session},
+        executor::{drive, session::Session},
     },
     dope_manifold::network::datagram::plan::{self, Config},
     dope_test::{fibers, harness::signals::Gate, reclaim::Reports},
@@ -33,12 +34,9 @@ fn settles_queue_and_flight() {
         let config = scenario::Runtime::quic::<4096, 2048>().config();
         let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let config = Config::new(usize::from(PENDING), bytes, 1)
                     .expect("valid send bounds rejected");
                 let endpoint = {

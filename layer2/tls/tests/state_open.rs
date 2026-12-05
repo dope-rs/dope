@@ -3,7 +3,6 @@ use o3::mem::slot;
 use rustls::{ClientConnection, ServerConnection, pki_types::ServerName};
 use std::{mem::MaybeUninit, num::NonZero, sync::Arc};
 
-use dope::core::executor::Build as _;
 use dope::core::{
     driver::{
         receive::credit::{self, Take, Wake},
@@ -19,6 +18,7 @@ use dope::manifold::network::wire::receive::{
     reserve::{Kind as _, Outcome, Registration as _, Resources as _, Wait as _},
 };
 use dope::manifold::network::wire::send::{Availability, Consume as _, Store as _};
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use dope_tls::{
     config::keys::Identity,
@@ -221,12 +221,9 @@ fn pool_return() {
 #[test]
 fn cancelled_waiter() {
     let mut reports = Events::default();
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let slots =

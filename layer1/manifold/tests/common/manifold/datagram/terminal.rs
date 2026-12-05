@@ -68,7 +68,7 @@ pub struct Observed<'a, 'd> {
     pub(crate) endpoint: Handler<'a, 'd>,
     pub(crate) socket: handles::Datagram<'d>,
     pub(crate) flights: flight::raw::Slots<'d, KeyTag<0, kind::Send>>,
-    pub(crate) retained: flight::Backing<'d, KeyTag<0, kind::Send>, Backing<'a>>,
+    pub(crate) retained: flight::raw::Backing<'d, KeyTag<0, kind::Send>, Backing<'a>>,
     pub(crate) stage: Stage<'a, 'd>,
     pub(crate) settled: &'a Gate,
     pub(crate) held: Option<Owned<'d>>,

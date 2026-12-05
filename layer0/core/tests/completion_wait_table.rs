@@ -1,7 +1,6 @@
 use o3::base::num::Epoch;
 use std::time::Instant;
 
-use dope_core::executor::Build as _;
 pub mod common;
 
 #[global_allocator]
@@ -15,6 +14,7 @@ use dope_core::driver::{
     },
     settings::{self, Config},
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim};
 
 const CONFIG: Config = Config::new(
@@ -29,12 +29,9 @@ const CONFIG: Config = Config::new(
 #[test]
 fn rearm_is_affine() {
     let mut reports = reclaim::Events(Vec::new());
-    ().run(
-        CONFIG,
-        (),
-        (),
+    Executor((), CONFIG).run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             let (_, context, schedule) = scope.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -120,12 +117,9 @@ fn rearm_is_affine() {
 #[test]
 fn foreign_keeps_owner() {
     let mut reports = reclaim::Events(Vec::new());
-    ().run(
-        CONFIG,
-        (),
-        (),
+    Executor((), CONFIG).run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             let (_, context, schedule) = scope.split();
             let _turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();

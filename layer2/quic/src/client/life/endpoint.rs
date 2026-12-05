@@ -2,7 +2,7 @@ use std::mem::MaybeUninit;
 
 use o3::depot::{self, queue::links};
 
-use crate::client::{self, life::due::Due};
+use crate::client::{self, life::attempt::Attempt};
 use crate::conn::{id, life};
 
 #[derive(Clone, Copy)]
@@ -35,7 +35,7 @@ pub(super) struct Endpoint<'d, const DOMAIN: u8> {
 }
 
 impl<'d, const DOMAIN: u8> Endpoint<'d, DOMAIN> {
-    pub(super) fn scheduled(rows: &[Self], due: &Due) -> Option<links::Index> {
+    pub(super) fn scheduled(rows: &[Self], due: &Attempt) -> Option<links::Index> {
         let offset = due.slot.index() as usize;
         let endpoint = rows.get(offset)?;
         if !matches!(endpoint.phase, Phase::Scheduled) || endpoint.attempt != due.attempt {
@@ -54,6 +54,6 @@ impl<'d, const DOMAIN: u8> Endpoint<'d, DOMAIN> {
     }
 
     pub(super) fn handle(&self) -> Option<id::Handle<id::Driver<'d>, DOMAIN>> {
-        self.live().map(|(_, handle)| handle)
+        Some(self.live()?.1)
     }
 }

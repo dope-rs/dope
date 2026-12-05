@@ -37,8 +37,6 @@ use o3::{
 
 pub(in crate::network::listener) mod direct;
 pub(in crate::network::listener) mod geometry;
-pub(in crate::network::listener) mod release;
-pub(in crate::network::listener) use release::Claim;
 
 pub(in crate::network::listener) const WRITE_BUF_CAP: usize = 16 * 1024;
 
@@ -127,9 +125,9 @@ pub(in crate::network::listener) struct Arena<'d, ID: Identity, B: data::raw::Pa
 {
     pub(in crate::network::listener) direct: Supply<
         Flight<B, K, B::Position>,
-        release::Gate<'d, UnsafeCell<Flight<B, K, B::Position>>, ID>,
+        listener::raw::Gate<'d, UnsafeCell<Flight<B, K, B::Position>>, ID>,
     >,
-    pub(in crate::network::listener) headers: release::Gate<'d, Header, ID>,
+    pub(in crate::network::listener) headers: listener::raw::Gate<'d, Header, ID>,
 }
 
 impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
@@ -156,13 +154,13 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
         let headers = recycle::Store::try_from_fn(capacity::Count::new(count), |_| Header::new())?;
         let direct = match store {
             Supply::Fixed(cells) => Supply::Fixed(cells),
-            Supply::Shared(store) => Supply::Shared(release::Gate::try_new(
+            Supply::Shared(store) => Supply::Shared(listener::raw::Gate::try_new(
                 store,
                 driver,
                 direct.map(|_| lanes),
             )?),
         };
-        let headers = release::Gate::try_new(headers, driver, h_lanes)?;
+        let headers = listener::raw::Gate::try_new(headers, driver, h_lanes)?;
         Ok((Self { direct, headers }, setup))
     }
 }
@@ -198,11 +196,9 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
                 return Err(Deferred::Absent);
             };
             let _ = self.headers.cancel(physical, target);
-            match unsafe { gate.claim(member, target) } {
-                Claim::Acquired(lease) => DirectSlot {
-                    home: lease.entry.cast::<UnsafeCell<Flight<B, K, B::Position>>>(),
-                },
-                Claim::Waiting => return Err(Deferred::Capacity),
+            let lease = member.claim(target).ok_or(Deferred::Capacity)?;
+            DirectSlot {
+                home: lease.into_raw().cast(),
             }
         };
         credit::Lane::new(queue).cancel(token);
@@ -254,7 +250,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
                 let entry = slot
                     .home
                     .cast::<pool::raw::Entry<UnsafeCell<Flight<B, K, B::Position>>>>();
-                gate.wake(release::Lease { entry });
+                gate.wake(listener::raw::Lease { entry });
                 None
             }
         }
@@ -273,8 +269,8 @@ const _: () = {
     assert!(mem::size_of::<Option<NonZero>>() == mem::size_of::<Len>());
     assert!(mem::size_of::<Header>() == WRITE_BUF_CAP);
     assert!(mem::align_of::<Header>() == mem::align_of::<u8>());
-    assert!(mem::size_of::<release::Lease<Header>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Claim<release::Lease<Header>>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<listener::raw::Lease<Header>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<listener::raw::Lease<Header>>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<listener::raw::Owned>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Option<listener::raw::Owned>>() == 2 * mem::size_of::<usize>());
 };

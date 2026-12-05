@@ -1,5 +1,4 @@
 use dope_core::driver::settings;
-use dope_core::executor::Build as _;
 pub mod common;
 
 #[global_allocator]
@@ -10,18 +9,16 @@ use dope_core::driver::{
     schedule,
     schedule::ready::{Readiness, wake, wake::store},
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 use o3::base::num::Epoch;
 
 #[test]
 fn reuses_ready_pool() {
     let mut reports = Events(Vec::new());
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -53,12 +50,9 @@ fn reuses_ready_pool() {
 fn wakes_after_vacancy() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -85,12 +79,9 @@ fn wakes_after_vacancy() {
 fn ignores_retired_wake() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()

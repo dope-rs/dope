@@ -1,7 +1,7 @@
-use o3::base::num::Epoch;
 use dope::core::driver::schedule::clock::Sample;
-use dope::core::executor::Build as _;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
+use o3::base::num::Epoch;
 use o3::{base::cell::region, depot::capacity::Count};
 use std::task::Poll;
 use std::{cell::Cell, num, pin, rc::Rc, time::Instant};
@@ -41,12 +41,9 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn scope_keeps_foreign() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<profile::Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<profile::Tasks>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -162,12 +159,9 @@ fn scope_keeps_foreign() {
 fn phase_defers_self_wakes() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<profile::Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<profile::Tasks>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -243,12 +237,9 @@ fn ingress_uses_work() {
 
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<profile::Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<profile::Tasks>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();

@@ -1,4 +1,6 @@
-use dope::core::executor::Build as _;
+use crate::assert_live;
+use crate::common::peer::udp::recv;
+use crate::common::suite::drive::{Step, WAIT, until};
 use dope_quic::conn::life::options::{self, Options};
 
 use crate::common::retry;
@@ -35,10 +37,8 @@ use dope_quic::{
     },
     wire::stream::Direction,
 };
-use dope_test::harness::{
-    peer::{Error, udp::Socket},
-    scenario::TIMEOUT,
-};
+use dope_test::harness::Executor;
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use dope_tls::config::keys;
 use std::time::Duration;
 
@@ -81,12 +81,9 @@ fn empty_owners() {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -109,19 +106,18 @@ fn empty_owners() {
                 );
                 let finish = loop {
                     let mut buffer = [0; 2048];
-                    let finished = match socket.recv_from(&mut buffer) {
-                        Err(Error::Syscall(error)) if error.is_block() => None,
-                        result => {
-                            let (len, from) = result.expect("native handshake output");
-                            assert_eq!(from, remote);
-                            let _ = peer
-                                .receive(&mut buffer[..len], &socket, remote, None)
-                                .expect("peer handshake input");
-                            match peer.finish(None) {
-                                Err(packet::Error::NotDone) => None,
-                                result => Some(result.expect("peer Finished")),
-                            }
+                    let finished = if let Some(wire) =
+                        recv(&socket, remote, &mut buffer).expect("native handshake output")
+                    {
+                        let _ = peer
+                            .receive(wire, &socket, remote, None)
+                            .expect("peer handshake input");
+                        match peer.finish(None) {
+                            Err(packet::Error::NotDone) => None,
+                            result => Some(result.expect("peer Finished")),
                         }
+                    } else {
+                        None
                     };
                     let mut turn = app.turn(()).expect("native handshake turn");
                     if let Some((endpoint, step)) = turn.step() {
@@ -140,67 +136,62 @@ fn empty_owners() {
                     socket.send_to(&finish, remote).expect("Finished send"),
                     finish.len()
                 );
-                loop {
-                    let mut turn = app.turn(()).expect("native admission turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        let now = step.now();
-                        assert!(!timeout.is_due(now), "admission deadline");
-                        assert!(endpoint.handler().errors.is_empty());
-                        if let Some(handle) = endpoint.handler().ready {
-                            endpoint.connections(now).run(handle, |access| {
-                                let (_, mut conn) = access.expect("established native owner");
-                                let local =
-                                    conn.sender().open_handle(Direction::Bidi).expect("local stream");
-                                let stream = conn
-                                    .registry().resolve_send(local.local().id())
-                                    .expect("local send direction");
-                                assert!(matches!(
-                                    conn.sender().try_send(
-                                        stream,
-                                        send::Buffer::Owned(Vec::with_capacity(64))
-                                    ),
-                                    SendOutcome::Accepted,
-                                ));
-                                assert_eq!(conn.view().send().resident(), 0);
-                                let mut released = Vec::new();
-                                conn.sender().try_reset(local, Code::ZERO, &mut Capture(&mut released))
-                                    .expect("empty stream reset");
-                                let (source, charge, cause) =
-                                    released.first().expect("reset terminal evidence");
-                                assert!(source.id() == stream.id());
-                                assert!(matches!(cause, release::Cause::Reset));
-                                assert!(charge.is_empty());
+                until(app, (), WAIT, |Step(mut endpoint, step)| {
+                    let now = step.now();
+                    assert!(!timeout.is_due(now), "admission deadline");
+                    assert!(endpoint.handler().errors.is_empty());
+                    let handle = endpoint.handler().ready?;
+                    assert_live(endpoint.connections(now), handle, |mut conn| {
+                        let local = conn
+                            .sender()
+                            .open_handle(Direction::Bidi)
+                            .expect("local stream");
+                        let stream = conn
+                            .registry()
+                            .resolve_send(local.local().id())
+                            .expect("local send direction");
+                        assert!(matches!(
+                            conn.sender()
+                                .try_send(stream, send::Buffer::Owned(Vec::with_capacity(64))),
+                            SendOutcome::Accepted,
+                        ));
+                        assert_eq!(conn.view().send().resident(), 0);
+                        let mut released = Vec::new();
+                        conn.sender()
+                            .try_reset(local, Code::ZERO, &mut Capture(&mut released))
+                            .expect("empty stream reset");
+                        let (source, charge, cause) =
+                            released.first().expect("reset terminal evidence");
+                        assert!(source.id() == stream.id());
+                        assert!(matches!(cause, release::Cause::Reset));
+                        assert!(charge.is_empty());
 
-                                let next = conn.sender().open_bidi().expect("next local stream").send();
-                                let parts = (
-                                    send::Buffer::Owned(vec![1; 32]),
-                                    Some(send::Buffer::Owned(vec![2; 32])),
-                                    send::Boundary::More,
-                                );
-                                match conn.sender().try_admit(next, parts) {
-                                    admit::Outcome::Admitted(admitted) => drop(admitted),
-                                    _ => panic!("two-node unpublished admission"),
-                                }
-                                assert_eq!(conn.view().send().charge().wire_bytes, 0);
-                                assert_eq!(conn.view().send().charge().segments, 0);
-                                let parts = (
-                                    send::Buffer::Owned(vec![1; 32]),
-                                    Some(send::Buffer::Owned(vec![2; 32])),
-                                    send::Boundary::More,
-                                );
-                                assert!(matches!(
-                                    conn.sender().try_send(next, parts),
-                                    SendOutcome::Accepted,
-                                ));
-                                assert_eq!(conn.view().send().charge().resident_bytes, 64);
-                            });
-                            let _ = turn.finish().expect("finish native admission turn");
-                            break;
+                        let next = conn.sender().open_bidi().expect("next local stream").send();
+                        let parts = (
+                            send::Buffer::Owned(vec![1; 32]),
+                            Some(send::Buffer::Owned(vec![2; 32])),
+                            send::Boundary::More,
+                        );
+                        match conn.sender().try_admit(next, parts) {
+                            admit::Outcome::Admitted(admitted) => drop(admitted),
+                            _ => panic!("two-node unpublished admission"),
                         }
-                    }
-                    turn.wait((), Duration::from_millis(10))
-                        .expect("native admission wait");
-                }
+                        assert_eq!(conn.view().send().charge().wire_bytes, 0);
+                        assert_eq!(conn.view().send().charge().segments, 0);
+                        let parts = (
+                            send::Buffer::Owned(vec![1; 32]),
+                            Some(send::Buffer::Owned(vec![2; 32])),
+                            send::Boundary::More,
+                        );
+                        assert!(matches!(
+                            conn.sender().try_send(next, parts),
+                            SendOutcome::Accepted,
+                        ));
+                        assert_eq!(conn.view().send().charge().resident_bytes, 64);
+                    });
+                    Some(())
+                })
+                .expect("native admission");
                 stop.fire().expect("shutdown");
                 app.run(TIMEOUT).map(|_| ())
             })

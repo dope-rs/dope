@@ -20,7 +20,7 @@ use o3::{
     },
     mem::{self, lease},
 };
-use std::{array::from_fn, marker, mem::size_of, num::NonZero, ops::ControlFlow};
+use std::{marker, mem::size_of, num::NonZero, ops::ControlFlow};
 type End = Option<reply::raw::EntryKey>;
 
 pub(in crate::reply) struct Lane {
@@ -31,7 +31,7 @@ pub(in crate::reply) struct Lane {
 
 pub struct Queues {
     lanes: array::raw::Block<Lane, capacity::Count>,
-    heads: [links::Cycle; 2],
+    heads: [links::raw::Cycle; 2],
 }
 
 pub struct Slot<'a, 's, 'd, K> {
@@ -167,19 +167,17 @@ impl Queues {
     }
 }
 
-struct Hooks<'a, const N: usize>(&'a [Lane]);
-
 fn lane(index: links::Index) -> reply::raw::LaneIndex {
     // SAFETY: every member was initialized within this layout's lane domain.
     unsafe { depot::raw::Compact::from_raw(index.raw()) }
 }
 
 // SAFETY: each indexed lane retains two stable, disjoint hook families.
-unsafe impl<const N: usize> depot::raw::Hooks for Hooks<'_, N> {
+unsafe impl<const N: usize> depot::raw::Hooks<N> for Queues {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
         const { assert!(N < 2) };
         // SAFETY: the caller retains this exact initialized lane index.
-        &unsafe { self.0.get_unchecked(index.get()) }.hooks[N]
+        &unsafe { self.lanes.get_unchecked(index.get()) }.hooks[N]
     }
 }
 
@@ -193,12 +191,12 @@ impl Queues {
             Lane {
                 ends: ends::Cell::empty(),
                 depth: order::Depth::ZERO,
-                hooks: from_fn(|_| links::Hook::new(index)),
+                hooks: [index; 2].map(links::Hook::new),
             }
         });
         Ok(Self {
             lanes,
-            heads: from_fn(|_| links::Cycle::new()),
+            heads: [const { links::raw::Cycle::new() }; 2],
         })
     }
 
@@ -213,44 +211,40 @@ impl Queues {
     }
 
     pub(in crate::reply) fn deactivate(&mut self, lane: reply::raw::LaneIndex) {
-        let member = lane.into();
-        self.remove::<0>(member);
-        self.remove::<1>(member);
+        self.remove::<0>(lane);
+        self.remove::<1>(lane);
     }
 
-    pub(in crate::reply) fn contains(&self, lane: reply::raw::LaneIndex) -> bool {
-        self.link::<0>(lane.into()).is_linked(lane.get())
+    pub(in crate::reply) fn contains<const N: usize>(&self, lane: reply::raw::LaneIndex) -> bool {
+        let member = links::Index::from(lane);
+        // SAFETY: the caller's admitted reply lane belongs to this queue's stable store.
+        member.is_linked(unsafe { depot::raw::Hooks::<N>::hook_raw(self, member) })
     }
 
     pub(in crate::reply) fn next<const N: usize>(&mut self) -> Option<reply::raw::LaneIndex> {
         const { assert!(N < 2) };
         let head = self.heads[N].first()?;
         // SAFETY: only this exact hook family enters the reciprocal ring.
-        unsafe { depot::raw::Hooks::cycle_step(&Hooks::<N>(&self.lanes), &self.heads[N], head) };
+        unsafe { self.heads[N].advance::<N>(self, head) };
         Some(lane(head))
     }
 
-    fn link<const N: usize>(&self, member: links::Index) -> &links::Hook {
-        const { assert!(N < 2) };
-        // SAFETY: every member belongs to this immutable initialized lane domain.
-        &unsafe { self.lanes.get_unchecked(member.get()) }.hooks[N]
-    }
-
-    pub(in crate::reply) fn insert<const N: usize>(&self, member: links::Index) -> ControlFlow<()> {
-        if self.link::<N>(member).is_linked(member.get()) {
+    pub(in crate::reply) fn insert<const N: usize>(
+        &self,
+        lane: reply::raw::LaneIndex,
+    ) -> ControlFlow<()> {
+        if self.contains::<N>(lane) {
             return ControlFlow::Break(());
         }
         // SAFETY: this exact hook is vacant and its family's ring is reciprocal.
-        unsafe { depot::raw::Hooks::cycle_push(&Hooks::<N>(&self.lanes), &self.heads[N], member) };
+        unsafe { self.heads[N].push::<N>(self, lane.into()) };
         ControlFlow::Continue(())
     }
 
-    pub(in crate::reply) fn remove<const N: usize>(&self, member: links::Index) {
-        if self.link::<N>(member).is_linked(member.get()) {
+    pub(in crate::reply) fn remove<const N: usize>(&self, lane: reply::raw::LaneIndex) {
+        if self.contains::<N>(lane) {
             // SAFETY: membership belongs exclusively to this hook family's ring.
-            unsafe {
-                depot::raw::Hooks::cycle_unlink(&Hooks::<N>(&self.lanes), &self.heads[N], member)
-            };
+            unsafe { self.heads[N].unlink::<false, N>(self, lane.into()) };
         }
     }
 }

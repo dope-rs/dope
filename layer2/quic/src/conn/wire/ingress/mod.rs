@@ -7,7 +7,7 @@ pub(crate) use bodies::Policy;
 use crate::security::crypto::error;
 use std::time;
 
-use crate::conn::wire::path;
+use crate::conn::wire::{path, tls::ciphers::OpenError};
 use crate::conn::{self, machine};
 use crate::proto::recovery::pmtud;
 use crate::stream;
@@ -98,10 +98,10 @@ where
                 Err(error) => break 'receive Err(conn::Error::Long(error)),
             };
             if let Err(error) = policy.try_process(
+                bodies::Packet::long(initial, now),
                 input,
                 work,
                 route,
-                bodies::Packet::long(initial, now),
                 sink,
                 identity,
                 from,
@@ -111,7 +111,7 @@ where
             }
         }
         let mut packet = packet.into_inner();
-        let mut failure = None;
+        let mut prior = Ok(());
         while let Some(&first) = packet.as_ref().first() {
             if matches!(
                 input.egress.lifecycle.state,
@@ -157,10 +157,10 @@ where
                 }
                 token = None;
                 if let Err(error) = policy.try_process(
+                    bodies::Packet::one_rtt(opened, now, pto),
                     input,
                     work,
                     route,
-                    bodies::Packet::one_rtt(opened, now, pto),
                     sink,
                     identity,
                     from,
@@ -181,7 +181,9 @@ where
                 }
                 break 'receive match reset_tail(input, &mut token) {
                     machine::Reset::Accept => Ok(()),
-                    machine::Reset::Ignore => result.and_then(|()| failure.map_or(Ok(()), Err)),
+                    machine::Reset::Ignore => {
+                        result.and_then(|()| prior.map_err(conn::Error::Crypto))
+                    }
                 };
             }
             let long = match long::raw::Sequence::first(&mut packet) {
@@ -201,138 +203,108 @@ where
             {
                 continue;
             }
-            match long {
-                long::Parsed::Initial(long) if accept => {
-                    if let Some(key) = input.handshake.keys.initial() {
+            let spaces = &input.receive.packet_numbers.spaces;
+            let result = policy.try_process(
+                match long {
+                    long::Parsed::Initial(long) if accept => {
+                        let Some(key) = input.handshake.keys.initial() else {
+                            continue;
+                        };
                         let peer = (!closing
                             && matches!(input.peer.local, Initiator::Client)
                             && input.path.origin.peer_first_scid.is_none())
                         .then(|| long.scid());
-                        let next = conn::Epoch::Initial
-                            .bind(&input.receive.packet_numbers.spaces)
-                            .expected_pn();
+                        let next = conn::Epoch::Initial.bind(spaces).expected_pn();
                         let open = match key.decrypt(long, next) {
                             Ok(open) => open,
-                            Err(
-                                error @ conn::Error::Crypto(
-                                    error::Error::Decrypt(_)
-                                    | error::Error::Sample { .. }
-                                    | error::Error::Number { .. },
-                                ),
-                            ) => {
-                                failure.get_or_insert(error);
+                            Err(OpenError::Crypto(ref error)) if is_repeat(&prior, error) => {
                                 continue;
                             }
-                            Err(error) => {
-                                break 'receive fail_packet(input, &mut token, error);
+                            Err(OpenError::Crypto(error)) if error.is_skippable() => {
+                                prior = Err(error);
+                                continue;
+                            }
+                            Err(fatal) => {
+                                break 'receive fail_packet(input, &mut token, fatal.into());
                             }
                         };
-                        token = None;
                         if let Some(cid) = peer {
                             if let Err(error) = input.path.set_peer(cid) {
+                                token = None;
                                 break 'receive Err(error);
                             }
                             input.mark(conn::Effects::TRANSMIT);
                         }
-                        if let Err(error) = policy.try_process(
-                            input,
-                            work,
-                            route,
-                            bodies::Packet::long(open, now),
-                            sink,
-                            identity,
-                            from,
-                            wire_len,
-                        ) {
-                            break 'receive Err(error);
-                        }
+                        bodies::Packet::long(open, now)
                     }
-                }
-                long::Parsed::Initial(_) => {}
-                long::Parsed::ZeroRtt(long) => {
-                    if let Some(key) = input.handshake.keys.early() {
-                        let next = conn::Epoch::Application
-                            .bind(&input.receive.packet_numbers.spaces)
-                            .expected_pn();
-                        let open = match key.decrypt(long, next) {
-                            Ok(open) => open,
-                            Err(
-                                error @ conn::Error::Crypto(
-                                    error::Error::Decrypt(_)
-                                    | error::Error::Sample { .. }
-                                    | error::Error::Number { .. },
-                                ),
-                            ) => {
-                                failure.get_or_insert(error);
+                    long::Parsed::Initial(_) => continue,
+                    long::Parsed::ZeroRtt(long) => {
+                        let Some(key) = input.handshake.keys.early() else {
+                            continue;
+                        };
+                        let next = conn::Epoch::Application.bind(spaces).expected_pn();
+                        match key.decrypt(long, next) {
+                            Ok(open) => bodies::Packet::long(open, now),
+                            Err(OpenError::Crypto(ref error)) if is_repeat(&prior, error) => {
                                 continue;
                             }
-                            Err(error) => {
-                                break 'receive fail_packet(input, &mut token, error);
-                            }
-                        };
-                        token = None;
-                        if let Err(error) = policy.try_process(
-                            input,
-                            work,
-                            route,
-                            bodies::Packet::long(open, now),
-                            sink,
-                            identity,
-                            from,
-                            wire_len,
-                        ) {
-                            break 'receive Err(error);
-                        }
-                    }
-                }
-                long::Parsed::Handshake(long) => {
-                    if let Some(key) = input.handshake.keys.handshake() {
-                        let next = conn::Epoch::Handshake
-                            .bind(&input.receive.packet_numbers.spaces)
-                            .expected_pn();
-                        let open = match key.decrypt(long, next) {
-                            Ok(open) => open,
-                            Err(
-                                error @ conn::Error::Crypto(
-                                    error::Error::Decrypt(_)
-                                    | error::Error::Sample { .. }
-                                    | error::Error::Number { .. },
-                                ),
-                            ) => {
-                                failure.get_or_insert(error);
+                            Err(OpenError::Crypto(error)) if error.is_skippable() => {
+                                prior = Err(error);
                                 continue;
                             }
-                            Err(error) => {
-                                break 'receive fail_packet(input, &mut token, error);
+                            Err(fatal) => {
+                                break 'receive fail_packet(input, &mut token, fatal.into());
+                            }
+                        }
+                    }
+                    long::Parsed::Handshake(long) => {
+                        let Some(key) = input.handshake.keys.handshake() else {
+                            continue;
+                        };
+                        let next = conn::Epoch::Handshake.bind(spaces).expected_pn();
+                        let open = match key.decrypt(long, next) {
+                            Ok(open) => open,
+                            Err(OpenError::Crypto(ref error)) if is_repeat(&prior, error) => {
+                                continue;
+                            }
+                            Err(OpenError::Crypto(error)) if error.is_skippable() => {
+                                prior = Err(error);
+                                continue;
+                            }
+                            Err(fatal) => {
+                                break 'receive fail_packet(input, &mut token, fatal.into());
                             }
                         };
-                        token = None;
                         if !closing && !input.egress.activity.peer_address_validated {
                             input.egress.activity.peer_address_validated = true;
                             input.mark(conn::Effects::TRANSMIT);
                         }
-                        if let Err(error) = policy.try_process(
-                            input,
-                            work,
-                            route,
-                            bodies::Packet::long(open, now),
-                            sink,
-                            identity,
-                            from,
-                            wire_len,
-                        ) {
-                            break 'receive Err(error);
-                        }
+                        bodies::Packet::long(open, now)
                     }
-                }
+                },
+                input,
+                work,
+                route,
+                sink,
+                identity,
+                from,
+                wire_len,
+            );
+            token = None;
+            if let Err(error) = result {
+                break 'receive Err(error);
             }
         }
         match reset_tail(input, &mut token) {
             machine::Reset::Accept => Ok(()),
-            machine::Reset::Ignore => failure.map_or(Ok(()), Err),
+            machine::Reset::Ignore => prior.map_err(conn::Error::Crypto),
         }
     };
     (result, token)
+}
+
+fn is_repeat(prior: &Result<(), error::Error>, error: &error::Error) -> bool {
+    prior.is_err() && error.is_skippable()
 }
 
 fn reset_tail<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(

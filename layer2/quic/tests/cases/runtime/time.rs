@@ -1,3 +1,5 @@
+use crate::common::peer::udp::recv;
+use crate::common::suite::drive::{Step, wait_for};
 use crate::common::{
     peer::{self, Initial},
     recovery,
@@ -5,10 +7,7 @@ use crate::common::{
     runtime::relay,
 };
 use dope::{
-    core::{
-        driver::route::Id,
-        executor::{Build as _, session::Session},
-    },
+    core::{driver::route::Id, executor::session::Session},
     runtime::shutdown,
 };
 use dope_quic::{
@@ -16,10 +15,8 @@ use dope_quic::{
     runtime::{endpoint::server, receive},
     wire::packet::version,
 };
-use dope_test::harness::{
-    peer::{Error, udp::Socket},
-    scenario::TIMEOUT,
-};
+use dope_test::harness::Executor;
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
 #[test]
@@ -43,12 +40,9 @@ fn bad_domain_drops() {
         .expect("malformed token domain");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let mut events = relay::Events::default();
             let timeout = core
                 .driver_ref()
@@ -68,26 +62,19 @@ fn bad_domain_drops() {
                     );
                 }
                 let mut buffer = [0; 2048];
-                loop {
-                    let mut turn = app.turn(())?;
-                    if let Some((server, step)) = turn.step() {
-                        assert!(!timeout.is_due(step.now()), "token admission timed out");
-                        match socket.recv_from(&mut buffer) {
-                            Err(Error::Syscall(error)) if error.is_block() => {}
-                            result => {
-                                let (len, from) = result.expect("admission barrier");
-                                assert_eq!(from, remote);
-                                version::Negotiation::decode(&buffer[..len])
-                                    .expect("version negotiation follows dropped token");
-                                assert!(server.is_empty());
-                                assert!(server.handler().created.is_empty());
-                                let _ = turn.finish()?;
-                                break;
-                            }
-                        }
+                wait_for(app, (), Duration::from_millis(1), |Step(server, step)| {
+                    assert!(!timeout.is_due(step.now()), "token admission timed out");
+                    if let Some(wire) =
+                        recv(&socket, remote, &mut buffer).expect("admission barrier")
+                    {
+                        version::Negotiation::decode(&*wire)
+                            .expect("version negotiation follows dropped token");
+                        assert!(server.is_empty());
+                        assert!(server.handler().created.is_empty());
+                        return true;
                     }
-                    turn.wait((), Duration::from_millis(1))?;
-                }
+                    false
+                })?;
                 stop.fire().expect("shutdown signal");
                 app.run(TIMEOUT).map(|_| ())
             })

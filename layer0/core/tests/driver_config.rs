@@ -1,6 +1,6 @@
-use dope_core::executor::Build as _;
 use dope_core::io::datagram::payload::Wire as _;
 use dope_core::{driver::route::KeyTag, io::socket::install::Install};
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::buffer::storage::Zero;
 
@@ -230,12 +230,9 @@ fn stream_datagram() {
     use dope_core::io::socket::install;
 
     let mut reports = Events(Vec::new());
-    ().run(
-        settings::Config::for_profile::<StreamOnly>(),
-        (),
-        (),
+    Executor((), settings::Config::for_profile::<StreamOnly>()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let address = SocketAddr::from(([127, 0, 0, 1], 0));
             let first = (TcpListener::bind(address)).expect("first adoption input");

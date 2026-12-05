@@ -1,3 +1,4 @@
+use crate::common::scenario::case::attempt::{Settlement, settle};
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use {
@@ -158,6 +159,7 @@ pub struct Failure {
 
 #[derive(Debug)]
 pub enum Event {
+    Settlement(Settlement),
     Connected { applied: Option<close::Directive> },
     Failed(Cause, Option<Cause>),
     Closed(close::Reason),
@@ -297,10 +299,7 @@ impl<'source, 'w, 'd: 'w, W: wire::Spec + 'd>
         _: &mut driver::Local<'d>,
     ) {
         let (done, _, _, _) = active.into_parts();
-        match done.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) | Err((_, ())) => {}
-        }
+        settle(done, &self.events);
         let rule =
             close::Directive::permanent(close::Reason::Local(close::LocalOrigin::ApiRequest));
         close.request(rule);
@@ -322,10 +321,7 @@ impl<'source, 'w, 'd: 'w, W: wire::Spec + 'd>
         error: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        match done.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) | Err((_, ())) => {}
-        }
+        settle(done, &self.events);
         self.events.record(Event::ConnectFault(error));
     }
 }
@@ -339,10 +335,13 @@ impl<'source, 'w, 'd: 'w, W: wire::Spec + 'd>
         error: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        match done.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) | Err((_, ())) => {}
-        }
+        settle(done, &self.events);
         self.events.record(Event::Exhausted(error));
+    }
+}
+
+impl From<Settlement> for Event {
+    fn from(cause: Settlement) -> Self {
+        Self::Settlement(cause)
     }
 }

@@ -15,9 +15,10 @@ use dope::manifold::network::datagram::{
 };
 use o3::{
     buffer,
+    depot::queue::ring,
     mem::{quota, slot},
 };
-use std::{borrow::Borrow, marker, net, pin, ptr};
+use std::{marker, net, pin};
 
 use crate::{
     conn::{
@@ -35,7 +36,7 @@ use crate::{
         mux::{
             auth,
             handler::{self, Observe, SocketEvent, writable, writable::Interest as _},
-            output::{gate::Gate, quantum::Quantum},
+            output::{Flight, gate::Gate, quantum::Quantum},
             router,
         },
         receive::Storage,
@@ -47,6 +48,14 @@ mod app;
 pub(in crate::runtime::endpoint) mod buffers;
 pub(in crate::runtime::endpoint) mod idle;
 pub(in crate::runtime::endpoint) mod run;
+
+pub(super) struct Front<'a>(pub(super) ring::Front<'a, ring::Fifo<Flight>>);
+
+impl buffer::Residency for Front<'_> {
+    fn resident(&self) -> usize {
+        self.0.get().resident()
+    }
+}
 
 impl<'d, const ID: u8, H, B, A, M, Q, U: udp::Protocol>
     Endpoint<'d, ID, H, B, A, M, Native<'d, ID, H, B, Q, U>>
@@ -182,12 +191,12 @@ where
                 let Some(front) = pending.flights.front_entry() else {
                     return quota::Admission::Item(false);
                 };
-                let count = front.get().packet_count();
+                let flight = front.get();
+                let count = flight.packet_count();
                 let Some(reserved) = credit.try_reserve(count) else {
                     return quota::Admission::Item(true);
                 };
                 grant = reserved;
-                let (flight, vacant) = front.take();
                 addr = flight.addr();
                 bytes = flight.byte_len();
                 shape = match flight.segment_size() {
@@ -197,12 +206,15 @@ where
                         datagrams: count,
                     },
                 };
-                owner = match flight.send(socket.as_mut()) {
+                owner = match socket
+                    .as_mut()
+                    .sender_mut()
+                    .payload::<_, Payload<Q, U::Buffer, U::Receipt>>(Front(front), addr)
+                {
                     Ok(owner) => owner,
-                    Err((flight, error)) => {
-                        vacant.push_front(flight);
+                    Err(rejected) => {
                         host.transport.flush.block();
-                        break 'send error;
+                        break 'send rejected.cause();
                     }
                 };
                 pending.consume(count, bytes);
@@ -418,34 +430,14 @@ where
             ));
         }
         'reclaim: {
-            let value: &Payload<Q, U::Buffer, U::Receipt> = Borrow::borrow(&done.value);
-            let mut packet = match value {
-                Payload::Owned(bytes) => {
-                    // SAFETY: read the active owner while this loan is valid; the next
-                    // infallible transition disarms its old destructor before any observation.
-                    let bytes = unsafe { ptr::read(bytes) };
-                    let _ = done.into_uninit();
-                    bytes
-                }
-                Payload::Retry(suffix) => {
-                    // SAFETY: read the active owner before ending this loan; no observer
-                    // or fallible operation can run before its old destructor is disarmed.
-                    let suffix = unsafe { ptr::read(suffix) };
-                    let _ = done.into_uninit();
-                    suffix.into_storage()
-                }
+            let mut packet = match send::Payload::take(done).into_inner() {
+                Payload::Owned(bytes) => bytes,
+                Payload::Retry(suffix) => suffix.into_storage(),
                 Payload::Udp(packet) => {
-                    // SAFETY: native retirement released this owner. Disarm the slot before
-                    // delivering its receipt or dropping its buffer.
-                    let packet = unsafe { ptr::read(packet) };
-                    let _ = done.into_uninit();
                     packet.receipt.observe(outcome);
                     break 'reclaim;
                 }
-                Payload::Pooled(_) => {
-                    drop(done);
-                    break 'reclaim;
-                }
+                Payload::Pooled(_) => break 'reclaim,
             };
             let state = mux.as_mut().project().state;
             if gso_fail {

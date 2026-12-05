@@ -82,7 +82,7 @@ impl<'d> Queue<'d> {
         let (queue, index) = source.into_inner();
         // SAFETY: Queue retains this same FIFO and its unchanged lane extent.
         let lane =
-            resident::Lanes::<_>::lane(unsafe { depot::raw::Proof::new((&queue.inner, index)) });
+            resident::raw::View::lane(unsafe { depot::raw::Proof::new((&queue.inner, index)) });
         one(queue.driver, lane.take_one())
     }
 
@@ -175,7 +175,7 @@ impl<'target, 'd> Registration<'target, 'd> {
         let (queue, index) = source.into_inner();
         // SAFETY: Queue retains this same FIFO and its unchanged lane extent.
         let lane =
-            resident::Lanes::<_>::lane(unsafe { depot::raw::Proof::new((&queue.inner, index)) });
+            resident::raw::View::lane(unsafe { depot::raw::Proof::new((&queue.inner, index)) });
         lane.try_keep(&mut self.inner, *wake.key())
     }
 

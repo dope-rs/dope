@@ -191,7 +191,7 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
         self.requeue.set(Requeue::Requested);
     }
 
-    pub fn take_requeue(&self) -> Requeue {
+    pub fn into_requeue(self) -> Requeue {
         self.requeue.replace(Requeue::Idle)
     }
 }

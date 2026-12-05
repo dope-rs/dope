@@ -1,17 +1,15 @@
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
-use std::{cell::Cell, mem::MaybeUninit, pin::pin, rc::Rc};
+use std::{cell::Cell, mem::MaybeUninit, pin::Pin, rc::Rc};
 
 use dope::core::driver::{
     route::{KeyTag, indices::SlotIndex},
     schedule::ready::Readiness,
     settings::Config,
 };
-use dope::core::executor::{
-    Build as _,
-    task::{
-        Ready,
-        context::{Context, wake::RootWaker},
-    },
+use dope::core::executor::task::{
+    Ready,
+    context::{Context, wake::RootWaker},
 };
 use dope::manifold::timing::Throughput;
 use dope_test::{alloc, alloc::Tracker};
@@ -32,12 +30,9 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn self_wake_waits_for_turn() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -49,9 +44,14 @@ fn self_wake_waits_for_turn() {
             let root = (root).expect("ready slot");
             let target = root.target();
             let polls = Rc::new(Cell::new(0));
-            let group = Group::try_with(RootWaker::from(target), [SelfWake(Rc::clone(&polls))]);
-            let group = (group).expect("group domain");
-            let mut group = pin!(group);
+            let mut storage = MaybeUninit::uninit();
+            let group = Group::try_with(
+                Vacant::new(&mut storage),
+                RootWaker::from(target),
+                [SelfWake(Rc::clone(&polls))],
+            );
+            let mut group = group.expect("group domain");
+            let mut group = Pin::new(group.get_mut());
 
             {
                 let mut context = Context::new(target, turn.turn().app(), &mut *driver);
@@ -85,12 +85,9 @@ fn self_wake_waits_for_turn() {
 fn polls_ready_members() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -162,12 +159,9 @@ fn polls_ready_members() {
 fn stale_wake_misses_reuse() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -182,7 +176,9 @@ fn stale_wake_misses_reuse() {
             let stale = Rc::new(Cell::new(None));
             let drops = Rc::new(Cell::new(0));
             let polls1 = Rc::new(Cell::new(0));
+            let mut storage = MaybeUninit::uninit();
             let group = Group::try_with(
+                Vacant::new(&mut storage),
                 parent,
                 [CaptureReady {
                     wake: Rc::clone(&stale),
@@ -192,8 +188,8 @@ fn stale_wake_misses_reuse() {
                     output: 7,
                 }],
             );
-            let group = (group).expect("group allocation");
-            let mut group = pin!(group);
+            let mut group = group.expect("group allocation");
+            let mut group = Pin::new(group.get_mut());
             {
                 let mut context = Context::new(target, turn.turn().app(), &mut *driver);
                 let mut output = None;
@@ -278,12 +274,9 @@ fn stale_wake_misses_reuse() {
 fn hot_path_allocates_none() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -295,12 +288,17 @@ fn hot_path_allocates_none() {
             let root = (root).expect("ready slot");
             let target = root.target();
             let parent = RootWaker::from(target);
+            let mut storage = MaybeUninit::uninit();
             let measured = Tracker::begin();
-            let group = Group::<Ready<usize>, 16>::try_with(parent, from_fn(Ready::new));
+            let group = Group::<Ready<usize>, 16>::try_with(
+                Vacant::new(&mut storage),
+                parent,
+                from_fn(Ready::new),
+            );
             let usage = measured.finish();
             assert_eq!((usage.allocations, usage.allocated_bytes), (0, 0));
-            let group = (group).expect("inline group allocation");
-            let mut group = pin!(group);
+            let mut group = group.expect("inline group allocation");
+            let mut group = Pin::new(group.get_mut());
             assert!(group.len() == Len::MAX);
             assert!(group.is_ready());
             assert!(group.as_mut().vacant().is_none());

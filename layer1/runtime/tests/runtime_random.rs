@@ -1,4 +1,3 @@
-use dope_core::executor::Build as _;
 use std::{
     array,
     hash::{BuildHasher, Hasher as _},
@@ -6,6 +5,7 @@ use std::{
 };
 
 use dope_runtime::random::Entropy;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 pub mod common;
 
@@ -69,14 +69,15 @@ fn preserves_hash_namespace() {
 #[test]
 fn separates_roots() {
     let mut reports = Events::default();
-    ().run(
+    Executor(
+        (),
         Configured::quic::<2, 8>()
             .config()
             .with_domains(settings::Domain::ONE),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let local = core.driver();
             let domain = HASH_DOMAIN.instance(0);
             let hash = random::HashState::new(&local, domain);
@@ -101,7 +102,7 @@ fn separates_roots() {
             assert_ne!(hash, root.hash_seed::<0x7061_7469>().hash(&HASH_INPUT));
             assert_ne!(hash, driver.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
         },
-        |result| result.expect("random scope"),
+        |native| native.expect("random scope"),
     );
     assert!(
         reports.0.is_empty(),

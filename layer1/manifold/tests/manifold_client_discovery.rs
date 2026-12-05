@@ -1,7 +1,4 @@
-use dope_core::{
-    driver::schedule::clock::Deadline,
-    executor::{Build as _, session},
-};
+use dope_core::{driver::schedule::clock::Deadline, executor::session};
 use dope_manifold::service::sync::State as _;
 pub mod common;
 
@@ -31,6 +28,7 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_runtime::random::HashState;
+use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     harness::{
@@ -96,13 +94,11 @@ fn deferred_epochs() {
         .expect("one connection");
         let config = plan.configured().expect("deferred connector resources");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        ().run( config, (), (), &mut reports, |(), _, core| {
-            let state = State {
-                audit: Rc::clone(&audit),
-                codec: codec::Pending,
+        Executor((), config).run(&mut reports, |core| {
+            let state = audit.case(State {
                 ready: ready.handle(),
                 peers: &peers,
-            };
+            });
             let hash = HashState::new(core.driver(), Domain::DEFAULT);
             let prepared = plan
                 .bind(wire.clone(), hash)
@@ -121,25 +117,24 @@ fn deferred_epochs() {
             let watch = Watch(changes.clone());
             let (host, allocs) = Tracker::counts(|| prepared.discover(source, watch, now));
             assert_eq!(allocs, [0, 0], "attach admitted discovery storage");
-            let result = session::Session::run_at(core,
-                    host,
-                    now.into(),
-                    Duration::from_secs(2),
-                    |app| {
-                        app.drive_on((Deadline::from(now), Duration::from_secs(2)),
-                            Until(|| wire.opens() != 0),
-                        )
-                        .expect("selected epoch is deferred");
-                        let snapshot = match previous {
-                            Some(_) => Snapshot::from_one(
-                                Revision::new(2),
-                                Endpoint::new(10, address),
-                            ),
-                            None => Snapshot::empty(Revision::new(2)),
-                        };
-                        pending.set(Some(snapshot));
-                        let next = now.clamp_add(Duration::from_millis(1));
-                        app.drive_on((next, Duration::from_secs(2)),
+            let result = session::Session::run_at(
+                core,
+                host,
+                now.into(),
+                Duration::from_secs(2),
+                |app| {
+                    app.drive_on(
+                        (Deadline::from(now), Duration::from_secs(2)),
+                        Until(|| wire.opens() != 0),
+                    )
+                    .expect("selected epoch is deferred");
+                    let snapshot = match previous {
+                        Some(_) => Snapshot::from_one(Revision::new(2), Endpoint::new(10, address)),
+                        None => Snapshot::empty(Revision::new(2)),
+                    };
+                    pending.set(Some(snapshot));
+                    let next = now.clamp_add(Duration::from_millis(1));
+                    app.drive_on((next, Duration::from_secs(2)),
                             Until(|| {
                                 wire.opens() >= 2
                                     && changes.values().expect("discovery observations").iter().any(
@@ -148,15 +143,16 @@ fn deferred_epochs() {
                             }),
                         )
                         .expect("apply revised discovery");
-                        assert_eq!(ready.handle().hits(), 0);
-                        wire.state.blocked.set(false);
-                        let retry = now.clamp_add(Duration::from_millis(3));
-                        app.drive_on((retry, Duration::from_secs(2)),
-                            Until(|| ready.handle().hits() == 1),
-                        )
-                        .expect("revised epoch connects");
-                    },
-                );
+                    assert_eq!(ready.handle().hits(), 0);
+                    wire.state.blocked.set(false);
+                    let retry = now.clamp_add(Duration::from_millis(3));
+                    app.drive_on(
+                        (retry, Duration::from_secs(2)),
+                        Until(|| ready.handle().hits() == 1),
+                    )
+                    .expect("revised epoch connects");
+                },
+            );
             result.expect("deferred application teardown");
         }, |native| native.expect("native lifecycle"));
         assert!(matches!(audit.values(),
@@ -207,12 +203,9 @@ fn replacement_retires_all() {
         .expect("two connections");
         let config = plan.configured().expect("discovery resources");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |(), _, runtime| {
+            |runtime| {
                 let target = Session::<codec::Outbound> {
                     wait_reply: Some(Gate::new()),
                     ..Session::default()
@@ -350,12 +343,9 @@ fn withdrawal_releases_slot() {
         let plan = Plan::<KeyTag<0>, 1>::new(1, spec).expect("one connection");
         let config = plan.configured().expect("watched connector resources");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |(), _, runtime| {
+            |runtime| {
                 let mut target = Session::<_, scope::Error>::new(Decode);
                 let removed = Gate::new();
                 target.wait_reply = waiting.then(|| removed.clone());
@@ -486,12 +476,9 @@ fn renewal_keeps_epochs() {
     .expect("one connection");
     let config = plan.configured().expect("watched connector resources");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, runtime| {
+        |runtime| {
             let target = Session::<codec::Outbound>::default();
             let events = target.events.clone();
             let audit = target.audit.clone();
@@ -592,12 +579,9 @@ fn renewal_sees_withdrawal() {
         .expect("one connection");
         let config = plan.configured().expect("watched connector resources");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |(), _, runtime| {
+            |runtime| {
                 let target = Session::<codec::Outbound>::default();
                 let events = target.events.clone();
                 let audit = target.audit.clone();
@@ -686,12 +670,9 @@ fn renewal_resumes_dial() {
     .expect("two connections");
     let config = plan.configured().expect("watched connector resources");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, runtime| {
+        |runtime| {
             let target = Session::<codec::Outbound>::default();
             let events = target.events.clone();
             let audit = target.audit.clone();
@@ -795,12 +776,9 @@ fn retired_retries() {
     let config = plan.configured().expect("discovery resources");
     let mut reclaim2 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reclaim2,
-        |(), _, runtime| {
+        |runtime| {
             let target = Session::<codec::Outbound>::default();
             let events = target.events.clone();
             let errors = target.errors.clone();

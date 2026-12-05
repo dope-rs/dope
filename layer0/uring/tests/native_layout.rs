@@ -142,7 +142,7 @@ fn open_keeps_paths() {
     use request::Request as _;
 
     let dir = File::open(env!("CARGO_MANIFEST_DIR")).expect("package directory");
-    let options = Borrowed::options(file::Open::READ, file::Mode::new(0));
+    let options = Borrowed::options::<false>(file::Open::READ, file::Mode::new(0));
     let path = c"entry";
     let entry = Borrowed::open(fd::AsFd::as_fd(&dir), path, &options);
     let data = entry.encoded();

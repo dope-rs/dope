@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::session::Session;
 use {
     dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
     o3::base::num::Epoch,
@@ -17,13 +17,14 @@ use common::{
 use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts};
 use dope_core::executor::{drive, session};
 use dope_manifold::network::datagram::{group::Plan, plan::Config, send::Outcome};
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{
-        peer::udp,
+        peer::{self, udp},
         signals::{Gate, Progress as _},
     },
-    reclaim::{Matches as _, Reports},
+    reclaim::{Events, Matches as _, Reports},
 };
 use o3::buffer::pool;
 
@@ -45,15 +46,13 @@ fn routes_work_budget() {
         let dropped = Gate::new();
         let runtime = Runtime::quic::<64, 2048>();
         let mut reports = Reports::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        ().run(
-            runtime.config(),
-            (),
-            (),
-            &mut group::Report {
-                reports: &mut reports,
-                dropped: &dropped,
-            },
-            |(), _, scope| {
+        let mut sink = group::Report {
+            reports: &mut reports,
+            dropped: &dropped,
+        };
+        Executor((), runtime.config()).run(
+            &mut sink,
+            |scope| {
                 let config = Config::new(4, 16_384, 4).expect("send bounds");
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
@@ -160,12 +159,10 @@ fn admission_keeps_owner() {
         let sent = Gate::new();
         let dropped = Gate::new();
         let runtime = Runtime::quic::<64, 2048>();
-        ().run(
-            runtime.config(),
-            (),
-            (),
-            &mut (),
-            |(), _, scope| {
+        let mut sink = Events::default();
+        Executor((), runtime.config()).run(
+            &mut sink,
+            |scope| {
                 let config = Config::new(pending, 16, 1).expect("one resident pool slot");
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
@@ -231,17 +228,20 @@ fn reports_native_failure() {
     let dropped = Gate::new();
     let outcomes = Cell::new(Vec::new());
     let upstream = (net::Ipv6Addr::LOCALHOST, 9).into();
-    let expected = match client.send_to(&[1], upstream) {
-        Err(peer::Error::Syscall(error)) => error,
-        result => panic!("incompatible native destination: {result:?}"),
-    };
+    let error = client
+        .send_to(&[1], upstream)
+        .err()
+        .expect("incompatible destination");
+    let expected = match error {
+        peer::Error::Syscall(cause) => Ok(cause),
+        other => Err(other),
+    }
+    .expect("native send failure");
     let runtime = Runtime::quic::<64, 2048>();
-    ().run(
-        runtime.config(),
-        (),
-        (),
-        &mut (),
-        |(), _, scope| {
+    let mut sink = Events::default();
+    Executor((), runtime.config()).run(
+        &mut sink,
+        |scope| {
             let config = Config::new(2, 4096, 2).expect("packet and pooled send slots");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");
@@ -295,16 +295,14 @@ fn forced_finish_retains() {
     let dropped = Gate::new();
     let runtime = Runtime::quic::<64, 2048>();
     let mut reports = Reports::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        runtime.config(),
-        (),
-        (),
-        &mut group::PooledReport {
-            reports: &mut reports,
-            dropped: &dropped,
-            pool: &pool,
-        },
-        |(), _, scope| {
+    let mut sink = group::PooledReport {
+        reports: &mut reports,
+        dropped: &dropped,
+        pool: &pool,
+    };
+    Executor((), runtime.config()).run(
+        &mut sink,
+        |scope| {
             let config = Config::new(2, 4096, 1).expect("send bounds");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");

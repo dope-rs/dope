@@ -2,7 +2,11 @@ use crate::{
     conn::{self, wire::path::local},
     runtime::mux,
 };
-use o3::depot::{self, array::Index, queue::links};
+use o3::depot::{
+    self,
+    array::{self, Index},
+    queue::links,
+};
 use std::{mem::size_of, num};
 
 #[derive(Clone, Copy)]
@@ -55,7 +59,7 @@ impl Ordinal {
 // SAFETY: every constructor retains a local slot in 0..MAX_ACTIVE_CONNECTION_IDS.
 // Packed keys preserve that slot independently of their generation; reconstruction
 // accepts only a position in the same fixed domain.
-unsafe impl depot::raw::BitIndex<{ conn::MAX_ACTIVE_CONNECTION_IDS }> for Ordinal {
+unsafe impl array::raw::BitIndex<{ conn::MAX_ACTIVE_CONNECTION_IDS }> for Ordinal {
     fn index(self) -> usize {
         self.0 as usize
     }

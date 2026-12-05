@@ -1,9 +1,9 @@
-use dope_core::executor::Build as _;
 use dope_core::{
     driver,
     driver::route::{Identity, KeyTag},
     io::fd::outbound::{Error, Reserved},
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::depot::arena::slab::Vacancy;
 
@@ -44,12 +44,13 @@ fn assert_capacity<'d, ID: Identity>(
 #[test]
 fn rejects_empty_slots() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let access = core.driver();
             assert!(matches!(
                 Reserved::<KeyTag<ROUTE>>::try_new(&access, EMPTY),
@@ -64,13 +65,14 @@ fn rejects_empty_slots() {
 #[test]
 fn reports_capacity() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 1>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let access = core.driver();
             assert!(matches!(
                 Reserved::<KeyTag<ROUTE>>::try_new(&access, TWO),
@@ -88,12 +90,13 @@ fn reports_capacity() {
 #[test]
 fn issues_owned_slots() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let access = core.driver();
             let held =
                 (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE)).expect("outbound reservation");
@@ -115,13 +118,14 @@ fn issues_owned_slots() {
 #[test]
 fn reclaims_unused() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 1>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, driver, control) = core.split();
             let mut turn = control.begin();
             {
@@ -151,13 +155,14 @@ fn reclaims_unused() {
 #[test]
 fn waits_for_last_fd() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 3>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, driver, control) = core.split();
             let mut turn = control.begin();
             let access = driver.context();
@@ -205,13 +210,14 @@ fn waits_for_last_fd() {
 #[test]
 fn releases_unsubmitted() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 300>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let access = core.driver();
             let held = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE_HUNDRED))
                 .expect("outbound reservation");
@@ -246,13 +252,14 @@ fn releases_unsubmitted() {
 #[test]
 fn enforces_slot_authority() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 1>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let access = core.driver();
             let held =
                 (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE)).expect("outbound reservation");
@@ -279,13 +286,14 @@ fn enforces_slot_authority() {
 #[test]
 fn enforces_route_domain() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 2>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let access = core.driver();
             {
                 let first =
@@ -310,13 +318,14 @@ fn enforces_route_domain() {
 #[test]
 fn reuses_released_groups() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 8>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let access = core.driver();
             let (first, third) = {
                 let first = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE)).expect("first");
@@ -345,13 +354,14 @@ fn reuses_released_groups() {
 #[test]
 fn reuses_fragmented_groups() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 10>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let access = core.driver();
             let (upper, lowest, lower) = {
                 let highest = (Reserved::<KeyTag<ROUTE>>::try_new(&access, TWO)).expect("highest");
@@ -390,13 +400,14 @@ fn reuses_fragmented_groups() {
 #[test]
 fn collects_free_slots() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 8>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let access = core.driver();
             let (second, third) = {
                 let first = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE)).expect("first");
@@ -425,12 +436,13 @@ fn collects_free_slots() {
 #[test]
 fn rolls_back_route() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let mut access = core.driver();
             assert!(
                 Owner::<KeyTag<ROUTE>>::try_reserve(&mut access).is_ok(),

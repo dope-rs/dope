@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::{
     peer::udp,
     protocol,
@@ -11,10 +13,7 @@ use crate::common::{
     },
 };
 use dope::{
-    core::{
-        driver::route,
-        executor::{Build as _, session},
-    },
+    core::{driver::route, executor::session},
     runtime::shutdown,
 };
 use dope_quic::{
@@ -30,6 +29,7 @@ use dope_quic::{
     runtime::endpoint::{Endpoint, client, config::Config, owner},
     wire::{frame, packet::cid::Id, varint::VarInt},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
@@ -133,12 +133,9 @@ fn connect(case: Case) {
     let address = socket.local_addr().expect("server address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = Teardown::new([route::Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -150,29 +147,23 @@ fn connect(case: Case) {
                 .expect("client endpoint");
             let remote = endpoint.local_addr();
             session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                let handle = loop {
-                    let mut turn = app.turn(()).expect("connect turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        assert!(!deadline.is_due(step.now()));
-                        let handle = endpoint
-                            .connect(step.now(), address, &auth, options, id.as_slice().to_vec())
-                            .expect("client connection");
-                        if !prefer {
-                            endpoint.connections(step.now()).run(handle, |link| {
-                                let (_, mut conn) = link.expect("new client");
-                                assert_eq!(conn.view().payload_max(), None);
-                                assert_eq!(
-                                    conn.packets().try_datagram(b"x".to_vec()),
-                                    Err(errors::SendFailure::Unsupported(b"x".to_vec()))
-                                );
-                            });
-                        }
-                        let _ = turn.finish().expect("finish connect");
-                        break handle;
+                let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
+                    assert!(!deadline.is_due(step.now()));
+                    let handle = endpoint
+                        .connect(step.now(), address, &auth, options, id.as_slice().to_vec())
+                        .expect("client connection");
+                    if !prefer {
+                        assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                            assert_eq!(conn.view().payload_max(), None);
+                            assert_eq!(
+                                conn.packets().try_datagram(b"x".to_vec()),
+                                Err(errors::SendFailure::Unsupported(b"x".to_vec()))
+                            );
+                        });
                     }
-                    turn.wait((), Duration::from_millis(10))
-                        .expect("connect wait");
-                };
+                    handle
+                })
+                .expect("connect");
                 let mut peer = path::Link {
                     session: server,
                     handle,
@@ -277,7 +268,7 @@ fn connect(case: Case) {
             .expect("session retirement")
             .expect("client application");
         },
-        |result| result.expect("driver retirement"),
+        |native| native.expect("driver retirement"),
     );
     teardown.verify().expect("endpoint retirement");
 }
@@ -293,8 +284,7 @@ fn limits<'d>(
         if let Some((mut endpoint, step)) = turn.step() {
             assert!(!peer.deadline.is_due(step.now()));
             assert!(endpoint.handler().errors.is_empty());
-            endpoint.connections(step.now()).run(peer.handle, |link| {
-                let (_, mut conn) = link.expect("established client");
+            assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
                 let view = conn.view();
                 let out = view.output();
                 assert_eq!(out.recovery.packet_journals.count(Epoch::Initial), 0);
@@ -307,7 +297,9 @@ fn limits<'d>(
                     Case::Datagram(limit) => {
                         assert_eq!(limit, 100);
                         assert_eq!(view.payload_max(), Some(99));
-                        conn.packets().try_datagram(vec![0; 99]).expect("99-byte peer limit");
+                        conn.packets()
+                            .try_datagram(vec![0; 99])
+                            .expect("99-byte peer limit");
                         assert_eq!(
                             conn.packets().try_datagram(vec![0; 100]),
                             Err(errors::SendFailure::TooLarge(vec![0; 100]))
@@ -352,8 +344,7 @@ fn foreign_path<'d>(
                 assert!(matches!(error, errors::Receive::Packet(conn::Error::Path(
                     conn::wire::path::Error::Policy {active: past, source: received}))
                     if past.addr() == active && received.addr() == source));
-                endpoint.connections(step.now()).run(peer.handle, |link| {
-                    let (_, mut conn) = link.expect("same client");
+                assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
                     assert_eq!(
                         conn.view().path().ingress().peer().map(Peer::addr),
                         Some(active)
@@ -437,29 +428,24 @@ fn loss<'d>(
     size: usize,
     lose: bool,
 ) -> (u64, usize) {
-    let window = loop {
-        let mut turn = app.turn(()).expect("feedback admission");
-        if let Some((mut endpoint, step)) = turn.step() {
-            assert!(!peer.deadline.is_due(step.now()));
-            let window = endpoint.connections(step.now()).run(peer.handle, |link| {
-                let (_, mut conn) = link.expect("same client");
-                let view = conn.view();
-                let out = view.output();
-                assert_eq!(out.cc.metrics().current_mtu(), 1_200);
-                assert_eq!(out.recovery.packet_journals.flight(), size as u64);
-                let window = out.cc.metrics().window();
-                for value in [3, 0, 1, 2].into_iter().skip(usize::from(!lose)) {
-                    conn.packets().try_datagram(vec![value; 32])
-                        .expect("original DATAGRAM input");
-                }
-                window
-            });
-            let _ = turn.finish().expect("finish feedback admission");
-            break window;
-        }
-        turn.wait((), Duration::from_millis(10))
-            .expect("feedback wait");
-    };
+    let window = once(app, (), WAIT, |Step(mut endpoint, step)| {
+        assert!(!peer.deadline.is_due(step.now()));
+        let window = assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
+            let view = conn.view();
+            let out = view.output();
+            assert_eq!(out.cc.metrics().current_mtu(), 1_200);
+            assert_eq!(out.recovery.packet_journals.flight(), size as u64);
+            let window = out.cc.metrics().window();
+            for value in [3, 0, 1, 2].into_iter().skip(usize::from(!lose)) {
+                conn.packets()
+                    .try_datagram(vec![value; 32])
+                    .expect("original DATAGRAM input");
+            }
+            window
+        });
+        window
+    })
+    .expect("feedback admission");
 
     let mut passed = [None; 3];
     let mut lost = None;

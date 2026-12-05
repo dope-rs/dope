@@ -24,7 +24,7 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    pub(super) const fn new(raw: libc::stat) -> Self {
+    pub(super) const fn new(raw: &libc::stat) -> Self {
         Self {
             kind: Kind::from_mode(raw.st_mode as u32),
             size: raw.st_size,

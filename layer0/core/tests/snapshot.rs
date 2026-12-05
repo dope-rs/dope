@@ -1,4 +1,4 @@
-use dope_core::executor::Build as _;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 pub mod common;
 
@@ -20,13 +20,14 @@ use crate::common::rt::profile;
 #[test]
 fn layout() {
     let mut reports = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 64>>()
             .with_domains(settings::Domain::ONE),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let ctx = core.driver();
             let (budget, alloc) =
                 Tracker::usage(|| ctx.storage().budget(storage::Resident::bytes(64)));

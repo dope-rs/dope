@@ -1,4 +1,8 @@
+use crate::assert_live;
+use crate::common::peer::udp::recv;
 use crate::common::runtime;
+use crate::common::suite::drive::{Step, WAIT, once};
+use crate::common::suite::peers::packet::receive_open;
 use dope_quic::runtime::receive;
 use o3::buffer::write::Sink as _;
 
@@ -14,7 +18,6 @@ use dope_quic::{
     conn::Epoch,
     wire::{frame, varint::VarInt},
 };
-use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
@@ -30,10 +33,11 @@ fn loss_preserves_epochs() -> Result<(), runtime::Error> {
                     if let Some((mut endpoint, step)) = turn.step()
                         && prior.is_none_or(|(observed, _)| step.now() > observed)
                     {
-                        endpoint.connections(step.now()).run(handle, |conn| {
-                            let (_, mut conn) = conn.expect("server access");
+                        assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                             for _ in 0..count {
-                                conn.packets().try_datagram(vec![byte; 128]).expect("datagram");
+                                conn.packets()
+                                    .try_datagram(vec![byte; 128])
+                                    .expect("datagram");
                             }
                         });
                         let _ = turn.finish().expect("finish datagram admission");
@@ -46,17 +50,11 @@ fn loss_preserves_epochs() -> Result<(), runtime::Error> {
                 let mut packets = Vec::new();
                 let mut messages = Vec::new();
                 let mut observed = loop {
-                    loop {
-                        let (len, from) = match socket.recv_from(buffer) {
-                            Err(peer::Error::Syscall(error)) if error.is_block() => break,
-                            result => result.expect("flight ciphertext"),
-                        };
-                        assert_eq!(from, remote);
-                        if let Some(wire) = peer
-                            .receive(&mut buffer[..len], socket, remote, None)
-                            .expect("server long input")
+                    while let Some(wire) = recv(socket, remote, buffer).expect("flight ciphertext")
+                    {
+                        if let Some(packet) = receive_open(peer, wire, socket, remote)
+                            .expect("application protection")
                         {
-                            let packet = peer.open(wire).expect("application protection");
                             let number = packet.number().get();
                             if !packets.contains(&number) {
                                 packets.push(number);
@@ -166,17 +164,12 @@ fn loss_preserves_epochs() -> Result<(), runtime::Error> {
                     relay::send(socket, remote, None, &packet).expect("feedback send");
 
                     'receipt: loop {
-                        loop {
-                            let (len, from) = match socket.recv_from(buffer) {
-                                Err(peer::Error::Syscall(error)) if error.is_block() => break,
-                                result => result.expect("feedback receipt"),
-                            };
-                            assert_eq!(from, remote);
-                            if let Some(wire) = peer
-                                .receive(&mut buffer[..len], socket, remote, None)
-                                .expect("server long input")
+                        while let Some(wire) =
+                            recv(socket, remote, buffer).expect("feedback receipt")
+                        {
+                            if let Some(packet) = receive_open(peer, wire, socket, remote)
+                                .expect("application protection")
                             {
-                                let packet = peer.open(wire).expect("application protection");
                                 for item in Frames::new(packet.body()) {
                                     match item.expect("feedback frame") {
                                         Item::Padding => {}
@@ -205,37 +198,31 @@ fn loss_preserves_epochs() -> Result<(), runtime::Error> {
                             .expect("feedback wait");
                     }
 
-                    observed = loop {
-                        let mut turn = app.turn(bound).expect("recovery observation turn");
-                        if let Some((endpoint, step)) = turn.step() {
-                            assert!(
-                                endpoint.handler().received.is_empty(),
-                                "{:?}",
-                                endpoint.handler().received
-                            );
-                            assert!(
-                                endpoint.handler().socket_failures.is_none(),
-                                "{:?}",
-                                endpoint.handler().socket_failures
-                            );
-                            let (_, _, view) = endpoint.inspect(handle).expect("server");
-                            assert!(view.output().lifecycle.state.is_ready());
-                            let window = view.output().cc.metrics().window();
-                            if prior.is_none() && receipt == 1 {
-                                assert_eq!(window, observed.1);
-                            } else {
-                                assert!(window < observed.1);
-                            }
-                            if prior.is_none() {
-                                assert!(window > view.output().cc.metrics().current_mtu() * 2);
-                            }
-                            let result = (step.now(), window);
-                            let _ = turn.finish().expect("finish recovery observation");
-                            break result;
+                    observed = once(app, bound, WAIT, |Step(endpoint, step)| {
+                        assert!(
+                            endpoint.handler().received.is_empty(),
+                            "{:?}",
+                            endpoint.handler().received
+                        );
+                        assert!(
+                            endpoint.handler().socket_failures.is_none(),
+                            "{:?}",
+                            endpoint.handler().socket_failures
+                        );
+                        let (_, _, view) = endpoint.inspect(handle).expect("server");
+                        assert!(view.output().lifecycle.state.is_ready());
+                        let window = view.output().cc.metrics().window();
+                        if prior.is_none() && receipt == 1 {
+                            assert_eq!(window, observed.1);
+                        } else {
+                            assert!(window < observed.1);
                         }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("recovery observation wait");
-                    };
+                        if prior.is_none() {
+                            assert!(window > view.output().cc.metrics().current_mtu() * 2);
+                        }
+                        (step.now(), window)
+                    })
+                    .expect("recovery observation");
                 }
                 prior = Some(observed);
             }

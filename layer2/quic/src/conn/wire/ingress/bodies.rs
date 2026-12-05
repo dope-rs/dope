@@ -87,6 +87,10 @@ impl<P: buffer::raw::Source> Packet<P> {
         }
     }
 
+    pub(in crate::conn::wire::ingress) fn parts(&self) -> (&[u8], Cid, ops::Range<usize>) {
+        (self.packet.as_ref(), self.cid, self.body.clone())
+    }
+
     fn ingest<
         'source,
         const DOMAIN: u8,
@@ -106,19 +110,7 @@ impl<P: buffer::raw::Source> Packet<P> {
         from: F,
         wire_len: usize,
     ) -> Result<(), conn::Error> {
-        let packet = self.packet.as_ref();
-        let cid = match self.cid {
-            Cid::None => None,
-            Cid::Short(width, pto) => Some(frames::PacketCid {
-                routed: route,
-                // SAFETY: one_rtt retains the short header and its admitted width together.
-                bytes: unsafe { packet.get_unchecked(1..width.end()) },
-                pto,
-            }),
-        };
-        // SAFETY: the constructor transfers the authenticated range and its original
-        // storage together. Freeze preserves its exact backing, extent and contents.
-        let body = unsafe { packet.get_unchecked(self.body.clone()) };
+        let (cid, body) = sources::raw::project(self, route);
         commit::process(
             input, work, self.meta, cid, body, source, hooks, identity, from, wire_len,
         )
@@ -136,10 +128,10 @@ pub(crate) trait Policy<P: long::Buffer, B: stream::Recv>: Copy {
         E: events::Sink<J, F>,
     >(
         self,
+        packet: Packet<P>,
         input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
         work: &mut conn::Workspace,
         route: Option<local::Key>,
-        packet: Packet<P>,
         hooks: &mut E,
         identity: J,
         from: F,
@@ -157,10 +149,10 @@ impl<'a, B: stream::Recv> Policy<&'a mut [u8], B> for () {
         E: events::Sink<J, F>,
     >(
         self,
+        auth: Packet<&'a mut [u8]>,
         input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
         work: &mut conn::Workspace,
         route: Option<local::Key>,
-        auth: Packet<&'a mut [u8]>,
         hooks: &mut E,
         identity: J,
         from: F,
@@ -193,10 +185,10 @@ where
         E: events::Sink<J, F>,
     >(
         self,
+        auth: Packet<P>,
         input: &mut conn::Machine<'source, DOMAIN, stream::RecvBuffer<'d, ADAPTIVE>, TRACKED>,
         work: &mut conn::Workspace,
         route: Option<local::Key>,
-        auth: Packet<P>,
         hooks: &mut E,
         identity: J,
         from: F,

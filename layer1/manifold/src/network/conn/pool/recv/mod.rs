@@ -5,13 +5,10 @@ use dope_core::driver::{
     retained::flight,
     route::{Identity, KeyTag, indices::SlotIndex},
 };
-use o3::{
-    depot,
-    depot::queue::indexed::{exact, fifo},
-};
+use o3::{depot::queue::indexed::fifo, mem::slot};
 
 use crate::network::{
-    conn::{pool, slot::types},
+    conn::{event, pool, slot::types},
     wire,
 };
 
@@ -33,6 +30,21 @@ pub(crate) struct Borrow<'a, 'd: 'a, ID: Identity, P: storage::raw::Mode, R: 'a 
     pub(crate) storage: P::Bound<'a, 'd, R>,
 }
 
+impl<'s, 'd: 's, ID: Identity, P: storage::raw::Mode, R> Borrow<'s, 'd, ID, P, R> {
+    pub(crate) fn reject(
+        &mut self,
+        bytes: slot::Occupied<'_, crate::Received<'d>>,
+        receipt: R,
+        arm: bool,
+        cause: event::ControlRecv,
+    ) -> event::Disposition {
+        drop(bytes);
+        drop(receipt);
+        self.rearm.queue_if(arm);
+        event::Disposition::Control(cause)
+    }
+}
+
 /// A receive identity and its admitted slot in the original rearm allocation.
 pub struct Rearm<'a, 'd, ID: Identity> {
     queue: &'a mut Queue,
@@ -44,17 +56,18 @@ impl<'d, ID: Identity> Rearm<'_, 'd, ID> {
         self.key
     }
 
-    fn entry(&mut self) -> exact::Entry<'_, (), SlotIndex> {
-        // SAFETY: this key selects a resident in the table paired with this queue.
-        unsafe { depot::raw::Proof::new((&mut *self.queue, self.key.lane())) }.into()
+    pub(crate) fn queue(&mut self) {
+        storage::raw::entry(self).schedule::<true>(());
     }
 
-    pub(crate) fn queue(&mut self) {
-        self.entry().schedule::<true>(());
+    pub(crate) fn queue_if(&mut self, arm: bool) {
+        if arm {
+            self.queue();
+        }
     }
 
     pub(crate) fn remove(&mut self) {
-        self.entry().unlink(());
+        storage::raw::entry(self).unlink(());
     }
 
     pub(crate) fn submit<'w, W: wire::Spec + 'w, S>(
@@ -78,27 +91,6 @@ impl<'d, ID: Identity> Rearm<'_, 'd, ID> {
             self.queue();
         }
         Ok(())
-    }
-}
-
-// SAFETY: the input Live retains the original State and a resident of its paired table.
-unsafe impl<'a, 'd: 'a, ID: Identity, P: storage::raw::Mode, R: 'a>
-    depot::raw::Project<pool::Key<'d, ID>> for &'a mut State<'d, P, R>
-{
-    type Output = Borrow<'a, 'd, ID, P, R>;
-
-    unsafe fn project(self, key: pool::Key<'d, ID>) -> Self::Output {
-        use o3::depot::raw::Proof;
-        // SAFETY: construction uses the same admitted capacity for both tables.
-        let slot = unsafe { Proof::new((&mut self.storage, key.index().into_usize())) };
-        let storage = P::bind::<R>(slot);
-        Borrow {
-            rearm: Rearm {
-                queue: &mut self.rearm,
-                key,
-            },
-            storage,
-        }
     }
 }
 

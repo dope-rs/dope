@@ -140,8 +140,7 @@ impl<'a, 'd> Mixed<'a, 'd> {
                 }
                 MixedProjection::End => Poll::Ready(ControlFlow::Break(Done::Stream)),
             };
-            let requeue = context.take_requeue();
-            (result, requeue)
+            (result, context.into_requeue())
         };
         let state = state.into_parts().0;
         let target = match &result {

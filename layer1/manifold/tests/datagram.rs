@@ -1,5 +1,5 @@
+use dope_core::executor::session::Session;
 use o3::base::num::Epoch;
-use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{cell::Cell, net, num::NonZero, time::Duration};
@@ -16,6 +16,7 @@ use dope_manifold::{
     ConfigError,
     network::datagram::plan::{Config, Plan},
 };
+use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     harness::{
@@ -60,12 +61,9 @@ fn shares_one_credit() {
     let rejected = Gate::new();
     let runtime = Runtime::quic::<64, 2048>();
     let mut reports = Reports::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        runtime.config(),
-        (),
-        (),
+    Executor((), runtime.config()).run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             let config = Config::new(1, 3, 1).expect("single send slot");
             let mut driver = scope.driver();
             let endpoint = handler::Handler::bind(

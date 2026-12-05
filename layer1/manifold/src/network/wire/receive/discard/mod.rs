@@ -58,8 +58,8 @@ pub trait Policy: mode::Flag {
     /// Reports whether the connection still owns an incomplete raw prefix.
     fn is_pending(state: &Self::State) -> bool;
 
-    /// Returns the input remainder and whether this call completed an active prefix.
-    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> (transfer::Len, bool);
+    /// For fully consumed input, returns whether this call finished an active prefix.
+    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> Option<bool>;
 }
 
 /// Exact outcome of starting a raw-prefix discard.
@@ -89,9 +89,9 @@ impl Policy for mode::Disabled {
         false
     }
 
-    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> (transfer::Len, bool) {
+    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> Option<bool> {
         let () = *state;
-        (bytes.len(), false)
+        bytes.len().is_zero().then_some(false)
     }
 }
 
@@ -112,12 +112,14 @@ impl Policy for mode::Enabled {
         state.remaining.is_some()
     }
 
-    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> (transfer::Len, bool) {
-        let Some(prefix) = state.remaining else {
-            return (bytes.len(), false);
+    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> Option<bool> {
+        let finished = if let Some(prefix) = state.remaining {
+            state.remaining = prefix.consume(bytes);
+            state.remaining.is_none()
+        } else {
+            false
         };
-        state.remaining = prefix.consume(bytes);
-        (bytes.len(), state.remaining.is_none())
+        bytes.len().is_zero().then_some(finished)
     }
 }
 

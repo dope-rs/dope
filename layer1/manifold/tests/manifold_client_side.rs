@@ -121,8 +121,7 @@ fn startup_hides_target() {
                 }
                 assert!(alarms.pop().is_some());
                 assert!(alarms.pop().is_some());
-                let setup = Session::<false> {
-                    audit: Rc::clone(&audit),
+                let setup = audit.case(Session::<false> {
                     registry,
                     conn: joining.handle(),
                     pending: None,
@@ -130,7 +129,7 @@ fn startup_hides_target() {
                     done: sending.handle(),
                     closed: closing.handle(),
                     events: &events,
-                };
+                });
                 let mode = Enabled::new(registry);
                 let hash =
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
@@ -194,11 +193,10 @@ fn empty_keeps_quota() {
             let registry = storage.pinned().get_ref();
 
             let result = {
-                let setup = Lifetime {
-                    audit: Rc::clone(&audit),
+                let setup = audit.case(Lifetime {
                     ready: ready.handle(),
                     events: &events,
-                };
+                });
                 let mode = Enabled::new(registry);
                 let hash =
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
@@ -505,8 +503,7 @@ fn run<const EAGER: bool>(
             let registry = storage.pinned().get_ref();
 
             let result = {
-                let source = Session::<EAGER> {
-                    audit: Rc::clone(&audit),
+                let source = audit.case(Session::<EAGER> {
                     registry,
                     conn,
                     pending: None,
@@ -514,7 +511,7 @@ fn run<const EAGER: bool>(
                     done,
                     closed,
                     events,
-                };
+                });
                 let setup = source;
                 let mode = Enabled::new(registry);
                 let wire = wire::Identity;

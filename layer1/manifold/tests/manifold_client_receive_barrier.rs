@@ -30,6 +30,7 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_runtime::random;
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{
@@ -77,7 +78,7 @@ fn owner_survives_barrier() {
         let config = (plan.configured()).expect("configure executor");
         let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-        ().run( config, (), (), &mut reclaim1, |(), _, runtime| {
+        Executor((), config).run(&mut reclaim1, |runtime| {
             let mode = Rc::new(Cell::new(Some(false)));
             let target = Rc::new(Cell::new(None));
             let bytes = Bytes {
@@ -95,8 +96,7 @@ fn owner_survives_barrier() {
             let input = Rc::new(Cell::new([None, None]));
             let receipts = Rc::new(Trace::new());
             let audit = Rc::new(Report::default());
-            let app = Barrier {
-                audit: Rc::clone(&audit),
+            let app = audit.case(Barrier {
 
                 decode: Decode {
                     prefix: prefix.clone(),
@@ -118,7 +118,7 @@ fn owner_survives_barrier() {
                 },
                 behavior,
                 pending: false,
-            };
+            });
             let source = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
             let backoff = random::HashState::new(runtime.driver(), Domain::DEFAULT);
             let setup = app;
@@ -146,7 +146,9 @@ runtime.driver(),
                     stream.write_wait(Some(GUARD)).expect("write deadline");
                     if staged {
                         stream.write_all(b"Q").expect("write retained prefix");
-                        fibers::TEST.try_wait(&mut *running, &prefix, 1).expect("progress");
+                        fibers::TEST
+                            .try_wait(&mut *running, &prefix, 1)
+                            .expect("progress");
                         assert_eq!(input.get()[0], Some(session::Input::Partial));
                     }
                     stream
@@ -164,7 +166,9 @@ runtime.driver(),
                             .expect("native EOF after head");
                     }
                     if matches!(behavior, Mode::Blocked) {
-                        fibers::TEST.try_wait(&mut *running, &held, 1).expect("progress");
+                        fibers::TEST
+                            .try_wait(&mut *running, &held, 1)
+                            .expect("progress");
                         assert_eq!(head.hits(), 0);
                         assert_eq!(settled.get(), 0);
                         assert_eq!(
@@ -174,7 +178,9 @@ runtime.driver(),
                         );
                         target.get().expect("generation readiness target").wake();
                     }
-                    fibers::TEST.try_wait(&mut *running, &head, 1).expect("progress");
+                    fibers::TEST
+                        .try_wait(&mut *running, &head, 1)
+                        .expect("progress");
                     assert_eq!(
                         Rc::strong_count(&settled),
                         2,
@@ -201,12 +207,22 @@ runtime.driver(),
                                 &duplex
                             };
                             let progress = fibers::TEST.try_wait(&mut *running, gate, 1);
-                            assert!(progress.is_ok(), "{behavior:?} {:?} staged={staged}: {progress:?}; audit={:?}", bytes.expected, audit.values());
+                            assert!(
+                                progress.is_ok(),
+                                "{behavior:?} {:?} staged={staged}: {progress:?}; audit={:?}",
+                                bytes.expected,
+                                audit.values()
+                            );
                             assert_eq!(bytes.snapshot().as_slice(), bytes.expected);
                         }
                         Mode::Yield | Mode::Blocked => {
                             let progress = fibers::TEST.try_wait(&mut *running, &retired, 1);
-                            assert!(progress.is_ok(), "{behavior:?} {:?} staged={staged}: {progress:?}; audit={:?}", bytes.expected, audit.values());
+                            assert!(
+                                progress.is_ok(),
+                                "{behavior:?} {:?} staged={staged}: {progress:?}; audit={:?}",
+                                bytes.expected,
+                                audit.values()
+                            );
                             assert_eq!(duplex.hits(), 0);
                         }
                     }
@@ -374,9 +390,7 @@ fn run<W>(
             let growth = signals::Gate::new();
             let input = Rc::new(Cell::new(None));
             let audit = Rc::new(Report::default());
-            let app = Retry {
-                audit: Rc::clone(&audit),
-
+            let app = audit.case(Retry {
                 decode: Decode {
                     attempts,
                     prefix: partial.clone(),
@@ -395,7 +409,7 @@ fn run<W>(
                     retired: retired.clone(),
                     terminal: terminal.clone(),
                 },
-            };
+            });
             let source = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
             let backoff = random::HashState::new(runtime.driver(), Domain::DEFAULT);
             let setup = app;

@@ -1,8 +1,11 @@
+use crate::common::suite::drive::run;
+use crate::common::suite::drive::{Step, once};
 use crate::common::{
     peer::Initial,
     retry::{BIND, ENDPOINT, Events},
 };
 use dope_quic::{runtime::endpoint::config::Config, wire::frame::decode::Cursor};
+use std::ops::ControlFlow;
 
 use crate::common::{
     recovery,
@@ -13,7 +16,6 @@ use dope::{
     core::{
         driver::route::Id,
         executor::{
-            Build as _,
             drive::clock::{Bound, Span},
             session::Session,
         },
@@ -34,6 +36,7 @@ use dope_quic::{
     stream,
     wire::packet::version,
 };
+use dope_test::harness::Executor;
 use dope_test::harness::peer::{self, udp::Socket};
 use dope_test::harness::scenario::TIMEOUT;
 use std::{num::NonZero, time::Duration};
@@ -104,12 +107,9 @@ fn binds_token_routes() {
 
         let mut teardown =
             recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>(), Id::fixed::<2>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |_, _, core| {
+            |core| {
                 let mut events = relay::Events::default();
                 let mut first = Client::default();
                 let mut renewed = Client::default();
@@ -145,32 +145,30 @@ fn binds_token_routes() {
                     },
                     TIMEOUT,
                     |app| {
-                        let handle = loop {
-                            let mut turn = app.turn(bound)?;
-                            if let Some((mut ports, step)) = turn.step() {
-                                assert!(!timeout.is_due(step.now()), "token connect timed out");
-                                let handle = ports
-                                    .client
-                                    .connect(
-                                        step.now(),
-                                        physical,
-                                        &auth,
-                                        param::Set::default(),
-                                        vec![0x61; 8],
-                                    )
-                                    .expect("client connection");
-                                drop(auth);
-                                let _ = turn.finish()?;
-                                break handle;
-                            }
-                            turn.wait(bound, Duration::ZERO)?;
-                        };
+                        let handle = once(app, bound, Duration::ZERO, |Step(mut ports, step)| {
+                            assert!(!timeout.is_due(step.now()), "token connect timed out");
+                            let handle = ports
+                                .client
+                                .connect(
+                                    step.now(),
+                                    physical,
+                                    &auth,
+                                    param::Set::default(),
+                                    vec![0x61; 8],
+                                )
+                                .expect("client connection");
+                            drop(auth);
+                            handle
+                        })?;
                         let mut phase = 0;
                         let mut accepted = Vec::new();
                         let mut buffer = [0; 2048];
-                        loop {
-                            let mut turn = app.turn(bound)?;
-                            if let Some((mut ports, step)) = turn.step() {
+                        run(
+                            app,
+                            bound,
+                            Duration::ZERO,
+                            stop,
+                            |stop, Step(mut ports, step)| {
                                 let now = step.now();
                                 assert!(
                                     !timeout.is_due(now),
@@ -340,12 +338,12 @@ fn binds_token_routes() {
                                     assert_eq!(ports.server.handler().certificates, 0);
                                     assert_eq!(ports.client.handler().certificates, 0);
                                     stop.fire().expect("shutdown");
-                                    let _ = turn.finish()?;
-                                    break;
+                                    return ControlFlow::Break(());
                                 }
-                            }
-                            turn.wait(bound, Duration::ZERO)?;
-                        }
+
+                                ControlFlow::Continue(stop)
+                            },
+                        )?;
 
                         app.run(TIMEOUT).map(|_| ())
                     },
@@ -361,7 +359,7 @@ fn binds_token_routes() {
                 assert!(first.received.is_none(), "{:?}", first.received);
                 assert!(renewed.received.is_none(), "{:?}", renewed.received);
             },
-            |result| result.expect("driver retirement"),
+            |native| native.expect("driver retirement"),
         );
         teardown.verify().expect("native retirement");
     }

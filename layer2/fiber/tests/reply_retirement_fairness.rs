@@ -1,8 +1,8 @@
 use dope::core::driver::schedule;
 use dope::core::driver::settings::Config;
-use dope::core::executor::Build as _;
 use dope_fiber::reply;
 use dope_fiber::reply::{Work, layout, recv};
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::mem::slot;
 use std::mem::MaybeUninit;
@@ -23,12 +23,9 @@ fn retire_lanes_fairly() {
     let mut reports = Events::default();
     let drops = Drops::new();
     let failures = Drops::new();
-    ().run(
-        Config::for_profile::<profile::Tasks>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Tasks>()).run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             let (_, context, control) = scope.split();
             let driver = context.context();
             let layout = layout::Layout::new(capacity(2, 2, 10, 10, 10), limit(8, 8, 8))
@@ -115,12 +112,9 @@ fn retire_lanes_fairly() {
 fn retained_order_release() {
     let mut reports = Events::default();
     let drops = Drops::new();
-    ().run(
-        Config::for_profile::<profile::Tasks>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Tasks>()).run(
         &mut reports,
-        |(), _, scope| {
+        |scope| {
             {
                 let (_, context, control) = scope.split();
                 let driver = context.context();

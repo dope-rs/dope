@@ -1,4 +1,3 @@
-use dope::core::executor::Build as _;
 use dope_quic::runtime::mux::router::Set;
 use std::{cell::Cell, net::UdpSocket, time::Duration};
 
@@ -23,6 +22,7 @@ use dope_quic::{
     errors,
     runtime::{endpoint::client::Plan, mux::handler::writable},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
@@ -40,12 +40,9 @@ fn retains_retry_failure() {
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let settings = Events::settings(8, plan.as_ref()).expect("driver claims");
         let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let (client, timeout, bound) = {
                     let timeout = core
                         .driver_ref()

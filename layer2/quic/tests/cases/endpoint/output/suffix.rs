@@ -8,13 +8,14 @@ use dope::core::driver::{
     route::{Id, KeyTag},
     settings,
 };
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::session::Session;
 use dope::manifold::network::datagram::plan::{Config, Plan};
 use dope::manifold::network::datagram::send;
 use dope_quic::{
     runtime::endpoint::{self, Payload},
     wire::packet::long::retry::Suffix,
 };
+use dope_test::harness::Executor;
 use dope_test::{fibers, harness::signals::Gate};
 use o3::buffer::write::Sink as _;
 
@@ -51,12 +52,9 @@ fn returns_allocation() {
     let settled = Gate::new();
     let observed = Rc::new(Observed::default());
     let mut native = recovery::Teardown::new([Id::fixed::<0>()]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut native,
-        |(), _, core| {
+        |core| {
             let app = {
                 let mut driver = core.driver();
                 let prepared = plan.prepare(&mut driver).expect("prepare");

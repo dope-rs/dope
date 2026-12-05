@@ -1,10 +1,6 @@
-use std::{mem, num::NonZero, pin};
+use std::{num::NonZero, pin};
 
-use o3::{
-    alloc::Error,
-    depot::queue::{links, round::Join},
-    depot::{self, capacity},
-};
+use o3::{alloc::Error, depot::{capacity, queue::links}};
 
 use crate::{
     driver::schedule::ready::{
@@ -17,36 +13,33 @@ use crate::{
     executor::task::storage::fixed::schedule::{
         self, queue,
         queue::{OwnerError, RetireError},
-        ready::Global,
     },
 };
 
-mod extent;
 pub(in crate::executor::task::storage) mod raw;
-mod store;
-use store::{Hooks, Owner, OwnerHooks, Store};
 
 #[pin_project::pin_project(!Unpin)]
 pub struct Queue<'d, Source> {
-    store: Store<Source>,
+    store: raw::Store<Source>,
     #[pin]
-    pub(in crate::executor::task::storage::fixed::schedule) slot: Slot<'d, Global>,
-}
-
-pub(in crate::executor::task::storage) struct Entry<'a, 'd, Source> {
-    pub(in crate::executor::task::storage::fixed::schedule) queue: pin::Pin<&'a Queue<'d, Source>>,
-    pub(in crate::executor::task::storage::fixed::schedule) index: Global,
-    pub(in crate::executor::task::storage::fixed::schedule) lane: owner::Lane,
+    pub(in crate::executor::task::storage::fixed::schedule) slot: Slot<'d, links::Index>,
 }
 
 pub(in crate::executor::task::storage::fixed::schedule) enum Front<'a, 'd, Source> {
-    Ready(Entry<'a, 'd, Source>),
+    Ready(raw::Entry<'a, 'd, Source>),
     Pending,
 }
 
-enum Resident<'a, 'd, Source> {
-    Linked(Entry<'a, 'd, Source>),
-    Idle(Dequeued<'a, 'd, Source>),
+impl<'d, Source> Front<'_, 'd, Source> {
+    pub(in crate::executor::task::storage::fixed::schedule) fn target(
+        self,
+        pending: &Slot<'d, links::Index>,
+    ) -> Option<(links::Index, queue::Wake)> {
+        match self {
+            Self::Ready(entry) => Some((entry.index, queue::Wake::Ready)),
+            Self::Pending => pending.peek().map(|index| (index, queue::Wake::Pending)),
+        }
+    }
 }
 
 pub struct Prepared<'a, 'd, Source> {
@@ -55,38 +48,41 @@ pub struct Prepared<'a, 'd, Source> {
 }
 
 #[must_use = "enqueue, idle, or detach the resident"]
-pub struct Dequeued<'a, 'd, Source>(
-    pub(in crate::executor::task::storage::fixed::schedule) Entry<'a, 'd, Source>,
-);
+pub struct Dequeued<'a, 'd, S>(raw::Entry<'a, 'd, S>);
 
-impl<'a, 'd, Source> Prepared<'a, 'd, Source> {
-    /// Transfers this exact reservation to the parked resident, which
-    /// `Node::detach` returns once the resident leaves its lane.
-    pub(in crate::executor::task::storage) fn attach(
-        self,
-        index: Global,
-    ) -> Dequeued<'a, 'd, Source> {
-        let prepared = mem::ManuallyDrop::new(self);
-        let entry = Entry {
-            queue: prepared.queue,
-            index,
-            lane: prepared.lane,
-        };
-        let raw = entry.index.0.raw();
-        let cell = entry.queue.store.cell(entry.index);
-        // SAFETY: the exclusive task vacancy excludes prior node and hook loans.
-        cell.set(mem::MaybeUninit::new(store::Node {
-            hook: links::Hook::vacant(raw, raw),
-            lane: entry.lane,
-        }));
-        Dequeued(entry)
+impl<S> Dequeued<'_, '_, S> {
+    pub(in crate::executor::task::storage) fn index(&self) -> links::Index {
+        self.0.index
+    }
+}
+
+impl<'a, 'd, S: 'a> schedule::raw::Placement<'a, 'd> for Dequeued<'a, 'd, S> {
+    type Source = S;
+
+    fn queue(&self) -> pin::Pin<&'a Queue<'d, S>> {
+        self.0.queue
     }
 
+    fn detach(self) {
+        let entry = raw::Entry::idle(self);
+        entry.queue.store.owner(entry.lane).release();
+    }
+
+    fn park(self) -> schedule::raw::Attached<'a, 'd, S> {
+        let entry = raw::Entry::idle(self);
+        schedule::raw::Attached {
+            queue: entry.queue,
+            index: entry.index,
+        }
+    }
+}
+
+impl<'a, 'd, Source> Prepared<'a, 'd, Source> {
     pub(in crate::executor::task::storage) fn try_prepare(
         self,
-        index: Global,
+        index: links::Index,
         parent: task::Parent<'d>,
-    ) -> Result<(Edge<'a, 'd, Global>, Self), task::Error> {
+    ) -> Result<(Edge<'a, 'd, links::Index>, Self), task::Error> {
         let edge = self.queue.get_ref().slot.try_attach(parent, index)?;
         Ok((edge, self))
     }
@@ -94,49 +90,7 @@ impl<'a, 'd, Source> Prepared<'a, 'd, Source> {
 
 impl<Source> Drop for Prepared<'_, '_, Source> {
     fn drop(&mut self) {
-        let state = self.queue.store.owner(self.lane);
-        state.bound.set(state.bound.get() - 1);
-    }
-}
-
-impl<Source> Dequeued<'_, '_, Source> {
-    pub(in crate::executor::task::storage) fn index(&self) -> Global {
-        self.0.index
-    }
-
-    pub(in crate::executor::task::storage) fn enqueue(self) {
-        let entry = self.0;
-        let store = &entry.queue.store;
-        store
-            .owner(entry.lane)
-            .enqueue(store, entry.lane, entry.index);
-    }
-
-    pub(in crate::executor::task::storage) fn idle(self) {
-        let node = self.0.queue.store.node(self.0.index);
-        // SAFETY: Dequeued owns this exact parked resident outside the topology.
-        links::Detached::from_source(unsafe {
-            depot::raw::Proof::new((&node.hook, self.0.index.0))
-        })
-        .idle();
-    }
-}
-
-impl<'a, 'd, Source> Entry<'a, 'd, Source> {
-    pub(in crate::executor::task::storage::fixed::schedule) fn dequeue(
-        self,
-    ) -> Dequeued<'a, 'd, Source> {
-        let store = &self.queue.store;
-        let state = store.owner(self.lane);
-        let hooks = Hooks(store);
-        let owners = OwnerHooks(store);
-        // SAFETY: Front retains this FIFO's head through callback-free admission
-        // and append-only ingress synchronization before this consuming transition.
-        Join::head::<true>(unsafe {
-            depot::raw::Proof::new((state.join(&hooks, &owners, self.lane), self.index.0))
-        })
-        .park();
-        Dequeued(self)
+        self.queue.store.owner(self.lane).release();
     }
 }
 
@@ -146,33 +100,23 @@ impl<'d, Source> Queue<'d, Source> {
         owners: owner::Capacity,
     ) -> Result<Self, Error> {
         Ok(Self {
-            store: Store::try_new(tasks, owners)?,
+            store: raw::Store::try_new(tasks, owners)?,
             slot: Slot::new(),
         })
     }
 
     /// The topology front retains admission; exclusive selection excludes a parked claim.
-    pub(in crate::executor::task::storage) fn sync(
-        self: pin::Pin<&Self>,
-    ) -> Option<Entry<'_, 'd, Source>> {
+    pub(in crate::executor::task::storage) fn sync(self: pin::Pin<&Self>) -> Option<links::Index> {
         let index = self.slot.pop()?;
-        let entry = match self.resident(index) {
-            Resident::Linked(entry) => entry,
-            Resident::Idle(dequeued) => {
-                let entry = dequeued.0;
-                self.store
-                    .owner(entry.lane)
-                    .enqueue(&self.store, entry.lane, index);
-                entry
-            }
-        };
-        Some(entry)
-    }
-
-    /// The occupied entry's exclusive route loan retains its admission to this queue.
-    pub(in crate::executor::task::storage) fn detach(self: pin::Pin<&Self>, index: Global) {
-        // SAFETY: the occupied entry's exclusive route retains attachment to this queue.
-        unsafe { raw::detach(self, index) };
+        let node = self.store.node(index);
+        if !index.is_linked(&node.hook) {
+            raw::Entry::enqueue(Dequeued(raw::Entry {
+                queue: self,
+                index,
+                lane: node.lane,
+            }));
+        }
+        Some(index)
     }
 
     /// Registers `owner`'s lane for its generation, classifying the exact reasons an
@@ -189,7 +133,10 @@ impl<'d, Source> Queue<'d, Source> {
         Self::bind_state(state, owner)
     }
 
-    fn bind_state(state: &Owner, owner: owner::Owner<Source>) -> Result<(), OwnerError<Source>> {
+    fn bind_state(
+        state: &raw::Owner,
+        owner: owner::Owner<Source>,
+    ) -> Result<(), OwnerError<Source>> {
         let epoch = owner.generation();
         match state.generation.get() {
             None => {
@@ -207,7 +154,7 @@ impl<'d, Source> Queue<'d, Source> {
     fn reserve<'a>(
         self: pin::Pin<&'a Self>,
         lane: owner::Lane,
-        state: &Owner,
+        state: &raw::Owner,
     ) -> Prepared<'a, 'd, Source> {
         state.bound.set(state.bound.get() + 1);
         Prepared { queue: self, lane }
@@ -228,25 +175,9 @@ impl<'d, Source> Queue<'d, Source> {
         })
     }
 
-    /// Called only with a live topology front or an exclusively borrowed occupied
-    /// pool entry. Both retain attachment to this queue and exclude a parked claim.
-    fn resident(self: pin::Pin<&Self>, index: Global) -> Resident<'_, 'd, Source> {
-        let node = self.store.node(index);
-        let entry = Entry {
-            queue: self,
-            index,
-            lane: node.lane,
-        };
-        if index.0.is_linked(&node.hook) {
-            Resident::Linked(entry)
-        } else {
-            Resident::Idle(Dequeued(entry))
-        }
-    }
-
     /// The exact registered state of `owner`'s lane, or the classified reason the
     /// infallible owner paths cannot be taken: a foreign lane or a stale generation.
-    fn current(&self, owner: owner::Owner<Source>) -> Result<&Owner, OwnerError<Source>> {
+    fn current(&self, owner: owner::Owner<Source>) -> Result<&raw::Owner, OwnerError<Source>> {
         let state = self
             .store
             .get(owner.lane())
@@ -271,11 +202,8 @@ impl<'d, Source> Queue<'d, Source> {
     pub(in crate::executor::task::storage) fn front(
         self: pin::Pin<&Self>,
         scope: owner::Scope<Source>,
-    ) -> Option<(Global, queue::Wake)> {
-        match self.front_entry(scope)? {
-            Front::Ready(entry) => Some((entry.index, queue::Wake::Ready)),
-            Front::Pending => self.slot.peek().map(|index| (index, queue::Wake::Pending)),
-        }
+    ) -> Option<(links::Index, queue::Wake)> {
+        self.front_entry(scope)?.target(&self.slot)
     }
 
     pub(in crate::executor::task::storage) fn dequeue(
@@ -303,24 +231,13 @@ impl<'d, Source> Queue<'d, Source> {
                 }
                 state.chain.first().map(|index| (lane, index))
             }
-            owner::Scope::Any => self.store.first.first().map(|first| {
-                let lane = owner::Lane::from(first.position());
-                let hooks = Hooks(&self.store);
-                let owners = OwnerHooks(&self.store);
-                // SAFETY: ring membership and FIFO nonemptiness are one Join
-                // invariant, maintained by every insertion and removal.
-                let head = Join::front(unsafe {
-                    depot::raw::Proof::new(self.store.owner(lane).join(&hooks, &owners, lane))
-                });
-                let (_, index) = head.into_inner();
-                (lane, index)
-            }),
+            owner::Scope::Any => self.store.front(),
         };
         if let Some((lane, index)) = selected {
-            return Some(Front::Ready(Entry {
+            return Some(Front::Ready(raw::Entry {
                 queue: self,
                 lane,
-                index: Global(index),
+                index,
             }));
         }
         (!self.slot.is_empty()).then_some(Front::Pending)
@@ -328,35 +245,13 @@ impl<'d, Source> Queue<'d, Source> {
 
     pub(in crate::executor::task::storage) fn try_prepare<'a>(
         self: pin::Pin<&'a Self>,
-        index: Global,
+        index: links::Index,
         owner: owner::Owner<Source>,
         parent: task::Parent<'d>,
-    ) -> Result<(Edge<'a, 'd, Global>, Prepared<'a, 'd, Source>), queue::Error<Source>> {
+    ) -> Result<(Edge<'a, 'd, links::Index>, Prepared<'a, 'd, Source>), queue::Error<Source>> {
         let state = self.current(owner).map_err(queue::Error::Owner)?;
         self.reserve(owner.lane(), state)
             .try_prepare(index, parent)
             .map_err(queue::Error::Task)
-    }
-}
-
-impl<'a, 'd, Source: 'a> schedule::raw::Placement<'a, 'd> for Dequeued<'a, 'd, Source> {
-    type Source = Source;
-    fn queue(&self) -> pin::Pin<&'a Queue<'d, Source>> {
-        self.0.queue
-    }
-    fn detach(self) {
-        let entry = self.0;
-        let store = &entry.queue.store;
-        store
-            .node(entry.index)
-            .detach(store.owner(entry.lane), entry.index);
-    }
-    fn park(self) -> schedule::raw::Attached<'a, 'd, Source> {
-        let at = schedule::raw::Attached {
-            queue: self.0.queue,
-            index: self.0.index,
-        };
-        self.idle();
-        at
     }
 }

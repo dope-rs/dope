@@ -1,3 +1,6 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once, wait_for};
+use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     peer::Config,
     runtime::{gso, relay},
@@ -8,7 +11,6 @@ use dope_quic::{
     conn::stream::Event,
     wire::{stream::Id, varint::VarInt},
 };
-use dope_test::harness::peer;
 use o3::buffer::write::Sink as _;
 use std::time::Duration;
 
@@ -27,54 +29,42 @@ fn reuses_readable() {
                     if recurs { &[0x41; 512][..] } else { &[0x51; 512][..] },
                     if recurs { &[0x42; 128][..] } else { &[0x52; 128][..] },
                 ].into_iter().enumerate() {
-                    let id = loop {
-                        let mut turn = app.turn(bound).expect("send turn");
-                        if let Some((mut peers, step)) = turn.step() {
-                            peers.server.view().get_mut().streams.clear();
-                            let id = peers.client.connections(step.now()).run(client, |conn| {
-                                let (_, mut conn) = conn.expect("client access");
-                                let send = if let Some(id) = stream.filter(|_| recurs) {
-                                    conn.registry().resolve_send(id).expect("recurring direction")
-                                } else if recurs {
-                                    conn.sender().open_bidi().expect("recurring slot").send()
-                                } else {
-                                    conn.sender().open_uni().expect("receive reuse slot")
-                                };
-                                conn.sender().send(send, payload).expect("stream payload");
-                                if !recurs { conn.sender().finish(send).expect("stream FIN"); }
-                                send.id()
-                            });
-                            let _ = turn.finish().expect("finish send");
-                            break id;
-                        }
-                        turn.wait(bound, Duration::from_millis(10)).expect("send wait");
-                    };
+                    let id = once(app, bound, WAIT, |Step(mut peers, step)| {
+                        peers.server.view().get_mut().streams.clear();
+                        assert_live(peers.client.connections(step.now()), client, |mut conn| {
+                            let send = if let Some(id) = stream.filter(|_| recurs) {
+                                conn.registry().resolve_send(id).expect("recurring direction")
+                            } else if recurs {
+                                conn.sender().open_bidi().expect("recurring slot").send()
+                            } else {
+                                conn.sender().open_uni().expect("receive reuse slot")
+                            };
+                            conn.sender().send(send, payload).expect("stream payload");
+                            if !recurs { conn.sender().finish(send).expect("stream FIN"); }
+                            send.id()
+                        })
+}).expect("send");
                     stream = Some(id);
                     if round != 0 { received.clear(); }
                     let initial = received.len();
-                    loop {
-                        let mut turn = app.turn(bound).expect("receive turn");
-                        if let Some((mut peers, step)) = turn.step() {
-                            let readable = peers.server.handler().streams.iter().any(
-                                |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == id)
-                            );
-                            if readable {
-                                let eof = peers.server.connections(step.now()).run(server, |conn| {
-                                    let (_, mut conn) = conn.expect("server access");
-                                    let recv = conn.registry().resolve_recv(id).expect("receive direction");
-                                    conn.receiver().recv(recv, &mut received).expect("receive bytes");
-                                    conn.registry().is_recv_eof(recv)
-                                });
-                                assert!(received.len() <= initial + payload.len());
-                                assert_eq!(&received[initial..], &payload[..received.len() - initial]);
-                                if received.len() == initial + payload.len() && (recurs || eof) {
-                                    let _ = turn.finish().expect("finish receive");
-                                    break;
-                                }
+                    wait_for(app, bound, WAIT, |Step(mut peers, step)| {
+let readable = peers.server.handler().streams.iter().any(
+                            |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == id)
+                        );
+                        if readable {
+                            let eof = assert_live(peers.server.connections(step.now()), server, |mut conn| {
+                                let recv = conn.registry().resolve_recv(id).expect("receive direction");
+                                conn.receiver().recv(recv, &mut received).expect("receive bytes");
+                                conn.registry().is_recv_eof(recv)
+                            });
+                            assert!(received.len() <= initial + payload.len());
+                            assert_eq!(&received[initial..], &payload[..received.len() - initial]);
+                            if received.len() == initial + payload.len() && (recurs || eof) {
+                                return true;
                             }
                         }
-                        turn.wait(bound, Duration::from_millis(10)).expect("receive wait");
-                    }
+false
+}).expect("receive");
                 }
             },
         ).expect("native receive reuse");
@@ -136,65 +126,53 @@ fn repeated_ack_and_gaps() {
                 let mut acked = None;
                 let mut received = Vec::new();
                 loop {
-                    match socket.recv_from(buffer) {
-                        Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                        result => {
-                            let (len, from) = result.expect("native ACK packet");
-                            assert_eq!(from, remote);
-                            if let Some(wire) = peer
-                                .receive(&mut buffer[..len], socket, remote, None)
-                                .expect("packet epoch")
-                            {
-                                let packet = peer.open(wire).expect("Application packet");
-                                let mut frames = Frames::new(packet.body());
-                                while let Some(frame) =
-                                    frames.next_event(peer).expect("Application frames")
-                                {
-                                    match frame {
-                                        Item::Ack {
-                                            largest,
-                                            count,
-                                            first: leading,
-                                            ..
-                                        } => {
-                                            if gap {
-                                                if missing.is_some()
-                                                    && largest == last
-                                                    && leading == last - first - 2
-                                                    && count == 1
-                                                {
-                                                    let (_, packet) =
-                                                        missing.take().expect("held gap packet");
-                                                    relay::send(socket, remote, None, &packet)
-                                                        .expect("missing stream range");
-                                                } else if missing.is_none()
-                                                    && largest == last
-                                                    && leading >= last - first
-                                                {
-                                                    acked = Some((largest, count, leading));
-                                                }
-                                            } else if followup.is_some()
-                                                && largest == first
-                                                && leading == 0
-                                            {
-                                                let (_, packet) =
-                                                    followup.take().expect("follow-up payload");
-                                                relay::send(socket, remote, None, &packet)
-                                                    .expect("follow-up stream range");
-                                            } else if followup.is_none()
-                                                && largest == last
-                                                && leading == 0
-                                                && count == 1
-                                            {
-                                                acked = Some((largest, count, leading));
-                                            }
+                    if let Some(packet) =
+                        recv_open(peer, socket, remote, buffer).expect("Application packet")
+                    {
+                        let mut frames = Frames::new(packet.body());
+                        while let Some(frame) = frames.next_event(peer).expect("Application frames")
+                        {
+                            match frame {
+                                Item::Ack {
+                                    largest,
+                                    count,
+                                    first: leading,
+                                    ..
+                                } => {
+                                    if gap {
+                                        if missing.is_some()
+                                            && largest == last
+                                            && leading == last - first - 2
+                                            && count == 1
+                                        {
+                                            let (_, packet) =
+                                                missing.take().expect("held gap packet");
+                                            relay::send(socket, remote, None, &packet)
+                                                .expect("missing stream range");
+                                        } else if missing.is_none()
+                                            && largest == last
+                                            && leading >= last - first
+                                        {
+                                            acked = Some((largest, count, leading));
                                         }
-                                        other => assert!(
-                                            other.is_flow(),
-                                            "unexpected ACK-generation frame: {other:?}"
-                                        ),
+                                    } else if followup.is_some() && largest == first && leading == 0
+                                    {
+                                        let (_, packet) =
+                                            followup.take().expect("follow-up payload");
+                                        relay::send(socket, remote, None, &packet)
+                                            .expect("follow-up stream range");
+                                    } else if followup.is_none()
+                                        && largest == last
+                                        && leading == 0
+                                        && count == 1
+                                    {
+                                        acked = Some((largest, count, leading));
                                     }
                                 }
+                                other => assert!(
+                                    other.is_flow(),
+                                    "unexpected ACK-generation frame: {other:?}"
+                                ),
                             }
                         }
                     }
@@ -225,16 +203,21 @@ fn repeated_ack_and_gaps() {
                                 let _ = turn.finish().expect("finish repeated ACK");
                                 break;
                             }
-                            let eof = endpoint.connections(step.now()).run(handle, |conn| {
-                                let (_, mut conn) = conn.expect("server access");
-                                let recv =
-                                    conn.registry().resolve_recv(stream).expect("gap receive direction");
-                                while let Some(held) = conn.receiver().hold(recv) {
-                                    let bytes = held.release(&mut conn);
-                                    received.extend_from_slice(bytes.as_ref());
-                                }
-                                conn.registry().is_recv_eof(recv)
-                            });
+                            let eof = assert_live(
+                                endpoint.connections(step.now()),
+                                handle,
+                                |mut conn| {
+                                    let recv = conn
+                                        .registry()
+                                        .resolve_recv(stream)
+                                        .expect("gap receive direction");
+                                    while let Some(held) = conn.receiver().hold(recv) {
+                                        let bytes = held.release(&mut conn);
+                                        received.extend_from_slice(bytes.as_ref());
+                                    }
+                                    conn.registry().is_recv_eof(recv)
+                                },
+                            );
                             assert!(received.len() <= 8192);
                             assert!(received.iter().all(|&value| value == 0x6b));
                             if received.len() == 8192 && eof {

@@ -1,3 +1,4 @@
+use crate::common::scenario::case::attempt::settle;
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, net::SocketAddr, rc::Rc};
@@ -216,7 +217,7 @@ impl<'source, 'w, 'd: 'w>
         _: &mut driver::Local<'d>,
     ) {
         let (done, peer, lifetime, _) = opened.into_parts();
-        let _ = done.try_settle(());
+        settle(done, &self.audit.faults);
         let conn = lifetime.connection();
         let addr = match peer.into_std() {
             Ok(value) => value,
@@ -240,7 +241,7 @@ impl<'source, 'w, 'd: 'w>
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
-        let _ = done.try_settle(());
+        settle(done, &self.audit.faults);
         self.audit.faults.record(client::Error::Connect(cause));
     }
 }
@@ -255,7 +256,7 @@ impl<'source, 'w, 'd: 'w>
         cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        let _ = done.try_settle(());
+        settle(done, &self.audit.faults);
         self.audit.faults.record(client::Error::Open(cause));
     }
 }

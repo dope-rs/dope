@@ -6,7 +6,6 @@ use crate::common::{
         peers::tls,
     },
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::{
@@ -29,6 +28,7 @@ use dope_quic::{
         receive,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{observe::VecCellExt as _, scenario::TIMEOUT};
 use std::time::Duration;
 
@@ -82,12 +82,9 @@ fn pin_keeps_address() {
         .expect("native resources");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let (server, client) = {
                 let driver = core.driver();
                 (

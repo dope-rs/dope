@@ -1,168 +1,28 @@
-use core::{array::from_fn, num::NonZero, pin};
-
-use o3::{depot, depot::array};
-
 use crate::{
-    driver::schedule::ready::{task, task::topology},
-    executor::task::{batch, storage::caps},
+    driver::schedule::ready::task,
+    executor::task::{
+        Fiber,
+        context::{self, wake},
+    },
 };
+use core::{pin::Pin, task::Poll};
 
 pub(crate) mod raw;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(transparent)]
-pub(crate) struct Index<const N: usize>(NonZero<u16>);
-
-#[pin_project::pin_project(!Unpin)]
-pub(crate) struct Bindings<'d, const N: usize> {
-    #[pin]
-    items: [task::raw::Node<'d, Index<N>>; N],
-    capacity: caps::Slots<N>,
-}
-
-#[pin_project::pin_project(!Unpin)]
-pub(crate) struct Table<'d, F, O, const N: usize> {
-    #[pin]
-    bindings: Bindings<'d, N>,
-    #[pin]
-    slots: [raw::Entry<F, O>; N],
-}
-
-impl<const N: usize> Index<N> {
-    pub(crate) fn from_vacant(vacant: &array::Vacancy<N>) -> Self {
-        // SAFETY: Vacancy<N> identifies one index below the validated N.
-        unsafe { Self::from_valid(vacant.index() as u16) }
-    }
-
-    pub(crate) fn until(end: array::Len<N>) -> impl Iterator<Item = Self> {
-        (0..end.get() as u16).map(|raw| {
-            // SAFETY: the range proves raw < end <= N <= u16::MAX.
-            unsafe { Self::from_valid(raw) }
+pub(in crate::executor::task) fn poll<'d, F: Fiber<'d>>(
+    fiber: Pin<&mut F>,
+    context: &mut context::Context<'_, 'd>,
+    binding: impl task::raw::Binding<'d>,
+) -> Poll<(F::Output, task::Reclaim)> {
+    let poll = {
+        let mut child = context.child(wake::Waker::from_parent(binding.waker()));
+        F::poll(context::PollCall {
+            fiber,
+            context: &mut child,
         })
-    }
-
-    pub(crate) const fn get(self) -> usize {
-        (self.0.get() - 1) as usize
-    }
-
-    pub(in crate::executor::task) fn project<T>(
-        self,
-        items: pin::Pin<&mut [T; N]>,
-    ) -> pin::Pin<&mut T> {
-        // SAFETY: this index is below N, and a pinned array pins each element.
-        unsafe { items.map_unchecked_mut(|items| items.get_unchecked_mut(self.get())) }
-    }
-
-    /// Mints the niche encoding for an index already proven to be below `N`.
-    /// # Safety
-    /// `raw` must be below the element count `N`, which is at most `u16::MAX`.
-    unsafe fn from_valid(raw: u16) -> Self {
-        // SAFETY: every caller proves `raw < N <= u16::MAX`, hence `raw + 1`
-        // lies in `1..=u16::MAX`.
-        Self(unsafe { NonZero::<u16>::new_unchecked(raw + 1) })
-    }
-}
-
-unsafe impl<const N: usize> depot::raw::BitIndex<N> for Index<N> {
-    fn index(self) -> usize {
-        (self.0.get() - 1) as usize
-    }
-
-    unsafe fn from_index(index: usize) -> Self {
-        // SAFETY: Set admits positions below N <= 16; this encoding retains
-        // the same native slot domain and its nonzero representation.
-        unsafe { Self::from_valid(index as u16) }
-    }
-}
-
-unsafe impl<const N: usize> topology::raw::Index for Index<N> {
-    fn raw(self) -> u32 {
-        u32::from(self.0.get() - 1)
-    }
-
-    unsafe fn from_raw(raw: u32) -> Self {
-        // SAFETY: topology reconstructs only an index previously emitted by
-        // this same Index<N> implementation.
-        unsafe { Self::from_valid(raw as u16) }
-    }
-}
-
-impl<'d, const N: usize> Bindings<'d, N> {
-    pub(in crate::executor::task) fn new() -> Self {
-        Self {
-            items: [const { task::raw::Node::new() }; N],
-            capacity: caps::Slots::<N>::new(),
-        }
-    }
-
-    pub(in crate::executor::task) fn at(
-        self: pin::Pin<&Self>,
-        index: Index<N>,
-    ) -> pin::Pin<&task::raw::Node<'d, Index<N>>> {
-        let items = self.project_ref().items;
-        // SAFETY: Index<N> proves the selected element is in bounds, and a
-        // pinned array pins each element for this projection's lifetime.
-        unsafe { items.map_unchecked(|items| items.get_unchecked(index.get())) }
-    }
-}
-
-const _: () = {
-    use core::mem;
-
-    let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<raw::Done<'static, (), ()>>() == word);
-    assert!(mem::size_of::<Option<raw::Done<'static, (), ()>>>() == word);
-    assert!(mem::size_of::<Index<1>>() == mem::size_of::<u16>());
-    assert!(mem::size_of::<topology::Endpoint<'static, Index<1>>>() == 2 * word);
-    assert!(mem::size_of::<topology::Slot<'static, Index<1>>>() == 2 * word);
-    assert!(mem::size_of::<topology::Edge<'static, 'static, Index<1>>>() == 2 * word);
-    assert!(mem::size_of::<task::raw::Node<'static, Index<1>>>() == 3 * word);
-    assert!(mem::size_of::<Bindings<'static, 1>>() == 3 * word);
-};
-
-impl<'d, F, O, const N: usize> Table<'d, F, O, N> {
-    pub(crate) fn vacant() -> Self {
-        Self {
-            bindings: Bindings::new(),
-            slots: from_fn(|_| raw::Entry::vacant()),
-        }
-    }
-
-    pub(crate) fn from_map<P>(input: [P; N], mut make: impl FnMut(P) -> F) -> Self {
-        Self {
-            bindings: Bindings::new(),
-            slots: input.map(|value| raw::Entry::new(make(value))),
-        }
-    }
-
-    pub(crate) fn from_fn(mut make: impl FnMut(batch::Index<N>) -> F) -> Self {
-        Self {
-            bindings: Bindings::new(),
-            slots: batch::Index::map(|index| raw::Entry::new(make(index))),
-        }
-    }
-
-    pub(crate) fn parts(
-        self: pin::Pin<&mut Self>,
-        index: Index<N>,
-    ) -> (pin::Pin<&mut raw::Entry<F, O>>, pin::Pin<&Bindings<'d, N>>) {
-        let this = self.project();
-        let bindings = this.bindings.into_ref();
-        (index.project(this.slots), bindings)
-    }
-
-    pub(in crate::executor::task) fn drain_exact(
-        self: pin::Pin<&mut Self>,
-        complete: batch::Completed<N>,
-    ) -> array::IntoIter<O, N> {
-        let mut slots = self.project().slots;
-        array::Vec::from_fn(complete.len(), |slot| {
-            let index = Index::from_vacant(&slot);
-            let entry = index.project(slots.as_mut());
-            // SAFETY: this owner retains Completed until its last admitted output
-            // is taken; no table mutation can intervene or revisit an ordinal.
-            unsafe { raw::Done::exact(entry) }.take()
-        })
-        .into_iter()
-    }
+    };
+    let Poll::Ready(output) = poll else {
+        return Poll::Pending;
+    };
+    Poll::Ready((output, binding.reclaim()))
 }

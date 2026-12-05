@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, until, wait_for};
 use crate::common::{
     peer,
     receive::client::{DatagramApp, Pull, Server, is_datagram_idle},
@@ -5,7 +7,6 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events, traces::Immediate},
     suite::peers::tls,
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::route::Id,
@@ -27,6 +28,7 @@ use dope_quic::{
         receive,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use std::time::Duration;
 
@@ -59,12 +61,9 @@ fn retains_datagram_sources() {
     let retry = Immediate::default();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
     let mut received = Vec::<(client::AttemptId, Vec<u8>)>::new();
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let mut srv_obs = Server::default();
             let mut protocol = Pull::<usize>::default();
 
@@ -96,62 +95,49 @@ fn retains_datagram_sources() {
             };
             let outcome =
                 session::Session::run_for(core, DatagramApp { server, client }, TIMEOUT, |app| {
-                    let handles = loop {
-                        let mut turn = app.turn(bound)?;
-                        let handles = if let Some((mut ends, step)) = turn.step() {
-                            if ends.client.protocol().connected == 0b111
-                                && ends.server.handler().connected.len() == 3
-                            {
-                                assert!(
-                                    ends.client
-                                        .datagram(step.now())
-                                        .expect("empty pull")
-                                        .is_none()
-                                );
-                                let handles = ends.server.handler().connected.clone();
-                                for (source, handle) in handles.iter().copied().enumerate() {
-                                    ends.server.connections(step.now()).run(handle, |conn| {
-                                        let (_, mut conn) = conn.expect("server connection");
+                    let handles = until(app, bound, WAIT, |Step(mut ends, step)| {
+                        if ends.client.protocol().connected == 0b111
+                            && ends.server.handler().connected.len() == 3
+                        {
+                            assert!(
+                                ends.client
+                                    .datagram(step.now())
+                                    .expect("empty pull")
+                                    .is_none()
+                            );
+                            let handles = ends.server.handler().connected.clone();
+                            for (source, handle) in handles.iter().copied().enumerate() {
+                                assert_live(
+                                    ends.server.connections(step.now()),
+                                    handle,
+                                    |mut conn| {
                                         for sequence in 0..2 {
-                                            conn.packets().try_datagram(vec![source as u8, sequence])
+                                            conn.packets()
+                                                .try_datagram(vec![source as u8, sequence])
                                                 .expect("datagram admission");
                                         }
-                                        let stream = conn.sender().open_bidi().expect("stream admission");
-                                        conn.sender().send(stream.send(), b"stream").expect("stream send");
-                                    });
-                                }
-                                Some(handles)
-                            } else {
-                                None
+                                        let stream =
+                                            conn.sender().open_bidi().expect("stream admission");
+                                        conn.sender()
+                                            .send(stream.send(), b"stream")
+                                            .expect("stream send");
+                                    },
+                                );
                             }
+                            Some(handles)
                         } else {
                             None
-                        };
-                        if let Some(handles) = handles {
-                            let _ = turn.finish()?;
-                            break handles;
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
-                    };
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        let recv = if let Some((mut ends, step)) = turn.step() {
-                            ends.client.protocol().streams == 3
-                                && handles.iter().all(|handle| {
-                                    ends.server.connections(step.now()).run(*handle, |conn| {
-                                        let (_, conn) = conn.expect("retained server connection");
-                                        is_datagram_idle(conn.view().output())
-                                    })
+                    })?;
+                    wait_for(app, bound, WAIT, |Step(mut ends, step)| {
+                        ends.client.protocol().streams == 3
+                            && handles.iter().all(|handle| {
+                                ends.server.connections(step.now()).run(*handle, |conn| {
+                                    let (_, conn) = conn.expect("retained server connection");
+                                    is_datagram_idle(conn.view().output())
                                 })
-                        } else {
-                            false
-                        };
-                        if recv {
-                            let _ = turn.finish()?;
-                            break;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))?;
-                    }
+                            })
+                    })?;
                     let mut closed = None;
                     loop {
                         let mut turn = app.turn(bound)?;

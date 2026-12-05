@@ -1,13 +1,30 @@
+use dope_quic::{
+    conn::{id, scope::Access},
+    runtime::mux::{auth, router::Set},
+    stream::Recv,
+};
+
 mod cases;
 pub mod common;
 
 use common::runtime::Error;
 use dope::core::{driver::life::creation::Cause, executor::session};
 use dope_test::alloc::Tracker;
+use dope_test::harness::Executor;
 use std::{convert::Infallible, fmt::Debug};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
+
+#[track_caller]
+fn assert_live<'d, A: auth::Mode<'d, ID>, C, const ID: u8, B: Recv, T>(
+    set: Set<'_, 'd, A, C, ID, B>,
+    handle: id::Handle<A::Identity, ID>,
+    action: impl FnOnce(Access<'_, 'd, ID, B>) -> T,
+) -> T {
+    set.run(handle, |found| found.map(|(_, conn)| action(conn)))
+        .expect("live QUIC connection")
+}
 
 fn assert_session<'a, T: Debug>(
     native: Result<Result<Result<T, session::Error<T>>, Error>, Cause<'a, &'a Infallible>>,
@@ -29,10 +46,7 @@ fn probes_while_streaming() {
         core::{
             Errno,
             driver::route,
-            executor::{
-                Build as _,
-                drive::clock::{Bound, Span},
-            },
+            executor::drive::clock::{Bound, Span},
         },
         manifold::network::datagram::{RejectCause, send::Outcome},
     };
@@ -84,12 +98,9 @@ fn probes_while_streaming() {
         route::Id::fixed::<1>(),
         route::Id::fixed::<2>(),
     ]);
-    ().run(
-        settings,
-        (),
-        (),
+    Executor((), settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let driver = core.driver();
             let deadline = driver
                 .driver_ref()
@@ -150,15 +161,13 @@ fn probes_while_streaming() {
                                 && client.handler().ready.is_some()
                             {
                                 let id = *stream.get_or_insert_with(|| {
-                                    client.connections(now).run(h, |access| {
-                                        let (_, mut conn) = access.expect("first connection");
+                                    assert_live(client.connections(now), h, |mut conn| {
                                         let stream = conn.sender().open_uni().expect("open stream");
                                         conn.sender().send(stream, b"a").expect("first byte");
                                         stream.id()
                                     })
                                 });
-                                first.connections(now).run(remote, |access| {
-                                    let (_, mut conn) = access.expect("first server connection");
+                                assert_live(first.connections(now), remote, |mut conn| {
                                     assert_eq!(
                                         conn.view().path().ingress().peer().map(Peer::addr),
                                         Some(local)
@@ -267,9 +276,7 @@ fn probes_while_streaming() {
                                     next = Some(b"c");
                                 }
                                 if let Some(bytes) = next {
-                                    client.connections(now).run(h, |access| {
-                                        let (_, mut conn) =
-                                            access.expect("original stream connection");
+                                    assert_live(client.connections(now), h, |mut conn| {
                                         let stream = conn
                                             .registry()
                                             .resolve_send(id)
@@ -299,7 +306,7 @@ fn probes_while_streaming() {
             )
             .expect("native endpoint retirement");
         },
-        |result| result.expect("driver retirement"),
+        |native| native.expect("driver retirement"),
     );
     teardown.verify().expect("all three native routes retired");
 }

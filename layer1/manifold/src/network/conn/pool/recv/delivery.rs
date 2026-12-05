@@ -57,56 +57,31 @@ where
     } = control;
     let ready = engine.establish.ready_handle();
     let result = 'convert: {
-        let admit = if engine.lifecycle.close.is_discarded() {
-            terminal::Admission::Closed
-        } else {
-            terminal.both(&mut engine.recv, ready, &mut arm)
+        let terminal::Admission::Open(end) =
+            terminal.both(engine.is_discarded(), &mut engine.recv, ready, &mut arm)
+        else {
+            let cause = event::ControlRecv::Discarded { finished: false };
+            return Err(recv.reject(bytes, receipt, arm, cause));
         };
-        let end = match admit {
-            terminal::Admission::Open(end) => end,
-            terminal::Admission::Closed => {
-                drop(bytes);
-                drop(receipt);
-                if arm {
-                    recv.rearm.queue();
-                }
-                return Err(event::Disposition::Control(event::ControlRecv::Discarded {
-                    finished: false,
-                }));
-            }
-        };
-        let send = if engine.active.get().is_some() {
-            None
-        } else {
-            Some(send)
-        };
+        let send = engine.active.get().is_none().then_some(send);
         let txn = match <<W as wire::Spec>::Receive as Policy<W>>::Reserve::reserve::<ID, M::Storage>(
             wire, send, runtime,
         ) {
             reserve::Outcome::Ready(txn) => txn,
             reserve::Outcome::Blocked(block) => {
                 drop(end);
-                let parked = block.park(
-                    &mut recv.storage,
-                    &mut recv.rearm,
-                    engine,
-                    event::Data::new(bytes.into_inner(), receipt),
-                );
+                let parked =
+                    block.park(&mut recv.storage, &mut recv.rearm, engine, (bytes, receipt));
                 return Err(event::Disposition::Parked(parked));
             }
             reserve::Outcome::Failed(cause) => {
                 end.terminal(terminal::Terminal::Failed(cause.into()));
-                drop(bytes);
-                drop(receipt);
-                if arm {
-                    recv.rearm.queue();
-                }
-                return Err(event::Disposition::Control(event::ControlRecv::NoChunk));
+                return Err(recv.reject(bytes, receipt, arm, event::ControlRecv::NoChunk));
             }
         };
-        let (rest, finished) =
-            <W::Receive as Policy<W>>::Discard::consume(&mut engine.discard, bytes.get_mut());
-        if rest.is_zero() {
+        if let Some(finished) =
+            <W::Receive as Policy<W>>::Discard::consume(&mut engine.discard, bytes.get_mut())
+        {
             drop(bytes);
             drop(txn);
             drop(end);
@@ -124,9 +99,7 @@ where
         let item = W::Receive::read_lease::<ID>(txn, bytes.into_inner(), end);
         C::finish::<ID>(credit, item, &mut engine.recv, &mut arm)
     };
-    if arm {
-        recv.rearm.queue();
-    }
+    recv.rearm.queue_if(arm);
     match result {
         Ok(chunk) => Ok((chunk, receipt)),
         Err(error) => Err(event::Disposition::Control(error)),

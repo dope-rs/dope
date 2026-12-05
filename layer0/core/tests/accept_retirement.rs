@@ -13,7 +13,7 @@ use dope_core::{
         settings,
     },
     executor::{
-        Build as _, drive,
+        drive,
         session::{Cause, Session},
     },
     io::{
@@ -23,6 +23,7 @@ use dope_core::{
 };
 use dope_sys::{io::socket::accept::Error, table::registry};
 
+use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
 
 pub mod common;
@@ -66,12 +67,9 @@ fn pending_accept_identity() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.split().1;
             let target = driver
                 .driver_ref()
@@ -225,12 +223,9 @@ fn terminal_accept_identity() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let target = driver
                 .driver_ref()
@@ -397,12 +392,9 @@ fn installed_owner_retires() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let [first, second] = [0_u16, 1].map(|index| {
                 driver

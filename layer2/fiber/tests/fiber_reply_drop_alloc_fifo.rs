@@ -1,13 +1,11 @@
-use dope::{
-    core::{driver::settings::Config, executor::Build as _},
-    manifold::timing::Throughput,
-};
+use dope::{core::driver::settings::Config, manifold::timing::Throughput};
 use dope_fiber::reply::retain::Reservation;
 use dope_fiber::reply::{
     self, recv,
     usage::{Bytes, Usage},
 };
 use dope_test::alloc::{self, Tracker};
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::{base::num::Epoch, mem::slot};
 use std::{mem, task::Poll};
@@ -38,12 +36,9 @@ fn same_reply_wakes() {
 
     let drops = Drops::new();
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<profile::Tasks>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Tasks>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let route = core
@@ -92,11 +87,8 @@ fn same_reply_wakes() {
                     (),
                 )
                 .expect("current reply");
-                let reserve = Reservation::try_new(
-                    lane,
-                    usage::Usage::new(usage::Bytes::ZERO, 3),
-                )
-                .expect("reserve remaining credit");
+                let reserve = Reservation::try_new(lane, usage::Usage::new(usage::Bytes::ZERO, 3))
+                    .expect("reserve remaining credit");
                 let value =
                     match reply::raw::Push::new(lane, driver.region_token()).try_push(Scalar {
                         bytes: SCALAR,
@@ -117,14 +109,7 @@ fn same_reply_wakes() {
                     .try_fail(Counted::data(&drops))
                 {
                     Err((value, usage::Acquire::Backpressure(cause))) => {
-                        assert_eq!(
-                            cause.into_parts(),
-                            (
-                                usage::Resource::Values,
-                                1,
-                                0,
-                            )
-                        );
+                        assert_eq!(cause.into_parts(), (usage::Resource::Values, 1, 0,));
                         value
                     }
                     _ => panic!("local pressure"),
@@ -194,12 +179,9 @@ fn wakes_each_waiter() {
 
     let drops = Drops::new();
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<profile::Tasks>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Tasks>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [0, 1, 2].map(|index| {
@@ -217,11 +199,7 @@ fn wakes_each_waiter() {
                     usage::Bytes::new(600),
                     6,
                 ),
-                layout::Limit::new(
-                    layout::Data::new(1),
-                    usage::Bytes::new(400),
-                    1,
-                ),
+                layout::Limit::new(layout::Data::new(1), usage::Bytes::new(400), 1),
             )
             .expect("reply layout");
             {
@@ -373,12 +351,9 @@ fn cancels_round_frontier() {
 
     let drops = Drops::new();
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<profile::Tasks>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Tasks>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [2, 3].map(|index| {
@@ -489,12 +464,9 @@ fn keeps_release_order() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
@@ -508,13 +480,9 @@ fn keeps_release_order() {
                 let [left_rx, right_rx] = [left, right].map(|lane| {
                     let driver = session.driver();
                     let region = driver.region_token();
-                    let reply = reply::raw::Receiver::try_new(
-                        lane,
-                        region,
-                        [recv::Accepted::Payload],
-                        (),
-                    )
-                    .expect("reply registration");
+                    let reply =
+                        reply::raw::Receiver::try_new(lane, region, [recv::Accepted::Payload], ())
+                            .expect("reply registration");
                     assert!(
                         reply::raw::Push::new(lane, region)
                             .try_push(Counted::data(&drops))

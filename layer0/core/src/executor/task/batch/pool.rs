@@ -1,17 +1,14 @@
 use std::task::Poll;
 
 use crate::{
-    driver::schedule::ready::task::{pool, topology},
+    driver::schedule::ready::task::{self, pool, topology},
     executor::task::Fiber,
+    executor::task::batch,
     executor::task::context::{PollCall, wake},
-    executor::task::{batch, storage::slots::Index},
 };
 
 /// Reusable driver-scoped task credits and stable-ready storage.
-pub struct Pool<'d, const N: usize> {
-    pub(super) tasks: pool::Pool<'d, batch::Tag, N>,
-    pub(super) ready: topology::Endpoint<'d, Index<N>>,
-}
+pub struct Pool<'d, const N: usize>(pub(super) task::raw::Scheduler<'d, N>);
 
 impl<'d, const N: usize> Pool<'d, N> {
     /// Reserves a batch pool under an existing driver-owned root.
@@ -19,7 +16,7 @@ impl<'d, const N: usize> Pool<'d, N> {
         let parent: wake::Waker<'d> = parent.into();
         let ready = topology::Endpoint::try_new(parent.0).map_err(batch::Error::Task)?;
         let tasks = pool::Pool::try_new(parent.0).map_err(batch::Error::Task)?;
-        Ok(Self { tasks, ready })
+        Ok(Self(task::raw::Scheduler::new(tasks, ready)))
     }
 
     /// Reserves one reusable fixed-capacity batch pool in the current driver.

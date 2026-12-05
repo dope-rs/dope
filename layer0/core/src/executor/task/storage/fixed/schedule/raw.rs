@@ -5,8 +5,8 @@ use std::{
 };
 
 use o3::{
-    base::num::Epoch,
-    depot::{self, arena::slab::external, index::Initialized},
+    base::{cell::region, num::Epoch},
+    depot::{self, arena::slab::external, index::Initialized, queue::links},
     mem::{Lease, Return, lease, slot},
 };
 
@@ -19,29 +19,35 @@ use crate::{
         },
     },
     executor::task::context::{self, wake},
-    executor::task::storage::fixed::schedule::{
-        queue,
-        ready::{Global, owned},
-    },
+    executor::task::storage::fixed::Id,
+    executor::task::storage::fixed::schedule::{queue, ready::owned},
 };
 
 #[pin_project::pin_project]
 pub(in crate::executor::task::storage) struct Node<'d, F, T: Copy> {
     #[pin]
-    pub(super) fiber: F,
+    fiber: F,
     pub(super) binding: task::raw::Root<'d>,
-    pub(super) target: T,
+    target: T,
 }
 
 impl<'d, F, T: Copy> Node<'d, F, T> {
     // SAFETY: node addresses this exclusive original allocation, initialized or vacant.
-    pub(super) unsafe fn field<P: Variant<F>>(node: *mut Self) -> *mut P::Value {
+    unsafe fn field<P: Variant<F>>(node: *mut Self) -> *mut P::Value {
         const {
             assert!(size_of::<P::Value>() <= size_of::<F>());
             assert!(align_of::<F>() >= align_of::<P::Value>());
         }
         // SAFETY: the allocation retains the complete original F extent.
         unsafe { ptr::addr_of_mut!((*node).fiber).cast() }
+    }
+
+    // SAFETY: the task has been detached and its selected fiber has ended.
+    unsafe fn retire(mut slot: external::raw::Anchored<'_, Self, Epoch>) {
+        unsafe {
+            ptr::addr_of_mut!((*slot.as_mut_ptr()).binding).drop_in_place();
+            slot.release();
+        }
     }
 }
 
@@ -64,6 +70,94 @@ pub struct Future<Tag, F, Id> {
     pub id: Id,
 }
 
+impl<Tag, F, Id> Future<Tag, F, Id> {
+    pub fn fiber(self: pin::Pin<&mut Self>) -> pin::Pin<&mut F> {
+        self.project().future
+    }
+}
+
+#[must_use = "an admission reserves one task until insertion or drop"]
+pub struct Admission<'a, 's, 'd, F, D, T: Copy, Source> {
+    pub(in crate::executor::task::storage) slot: external::raw::Anchor<'a, Node<'d, F, T>, Epoch>,
+    pub(in crate::executor::task::storage) binding: task::raw::Root<'d>,
+    pub(in crate::executor::task::storage) prepared: owned::Prepared<'a, 'd, Source>,
+    pub(in crate::executor::task::storage) proof: region::Identity<'s>,
+    pub(in crate::executor::task::storage) domain: PhantomData<fn(D) -> D>,
+}
+
+impl<'a, 's, 'd, F, D, T: Copy, Source: 'a> Admission<'a, 's, 'd, F, D, T, Source> {
+    pub fn insert(self, value: (F, T)) -> Id<'s, 'd, D, external::Key<Epoch>> {
+        let (id, state) = self.install::<()>(value.0, value.1);
+        Return::return_item(state, ());
+        id
+    }
+
+    pub fn install<P: Variant<F>>(
+        mut self,
+        value: P::Value,
+        target: T,
+    ) -> (
+        Id<'s, 'd, D, external::Key<Epoch>>,
+        State<'a, 'd, F, T, Source, P>,
+    ) {
+        // SAFETY: this writes the complete selected value to this reservation.
+        unsafe {
+            Node::field::<P>(self.slot.uninit().as_mut_ptr()).write(value);
+            self.finish::<P>(target)
+        }
+    }
+
+    pub fn start<P, V, I, A, M>(
+        mut self,
+        tag: P,
+        maker: M,
+        input: A,
+        id: I,
+        target: T,
+    ) -> (
+        Id<'s, 'd, D, external::Key<Epoch>>,
+        State<'a, 'd, F, T, Source, P>,
+    )
+    where
+        P: Variant<F, Value = Future<P, V, I>>,
+        M: FnOnce(A) -> V,
+    {
+        // SAFETY: this reservation retains the original uninitialized Node allocation.
+        let value = unsafe { Node::field::<P>(self.slot.uninit().as_mut_ptr()) };
+        // SAFETY: these are every field of P::Value in this unpublished slot.
+        // The original maker runs once; publishing establishes the first pin.
+        unsafe {
+            ptr::addr_of_mut!((*value).future).write(maker(input));
+            ptr::addr_of_mut!((*value).id).write(id);
+            ptr::addr_of_mut!((*value).tag).write(tag);
+            self.finish::<P>(target)
+        }
+    }
+
+    // SAFETY: P::Value is fully initialized in this reservation's fiber field.
+    unsafe fn finish<P: Variant<F>>(
+        mut self,
+        target: T,
+    ) -> (
+        Id<'s, 'd, D, external::Key<Epoch>>,
+        State<'a, 'd, F, T, Source, P>,
+    ) {
+        let entry = self.slot.uninit().as_mut_ptr();
+        // SAFETY: binding and target complete this same unpublished Node.
+        unsafe {
+            ptr::addr_of_mut!((*entry).binding).write(self.binding);
+            ptr::addr_of_mut!((*entry).target).write(target);
+        }
+        // SAFETY: all fields of the original task are initialized.
+        let (key, occupied) = unsafe { self.slot.publish() };
+        // SAFETY: this reservation supplied both the published physical slot and its owner lane.
+        unsafe {
+            let dequeued = owned::raw::Entry::attach(self.prepared, occupied.index());
+            (Id::new(key, self.proof), Record::new(occupied, dequeued))
+        }
+    }
+}
+
 pub trait Placement<'a, 'd> {
     type Source: 'a;
     fn queue(&self) -> pin::Pin<&'a owned::Queue<'d, Self::Source>>;
@@ -74,7 +168,7 @@ pub trait Placement<'a, 'd> {
 /// Existing entry metadata: a resident borrow does not dequeue runnable work.
 pub struct Attached<'a, 'd, Source> {
     pub(in crate::executor::task::storage) queue: pin::Pin<&'a owned::Queue<'d, Source>>,
-    pub(in crate::executor::task::storage) index: Global,
+    pub(in crate::executor::task::storage) index: links::Index,
 }
 impl<'a, 'd, Source: 'a> Placement<'a, 'd> for Attached<'a, 'd, Source> {
     type Source = Source;
@@ -82,7 +176,7 @@ impl<'a, 'd, Source: 'a> Placement<'a, 'd> for Attached<'a, 'd, Source> {
         self.queue
     }
     fn detach(self) {
-        self.queue.detach(self.index);
+        owned::raw::Entry::detach(self);
     }
     fn park(self) -> Self {
         self
@@ -99,8 +193,7 @@ type State<'a, 'd, F, T, Source, P = ()> = Record<'a, 'd, F, T, owned::Dequeued<
 type Entry<'a, 'd, F, T, Source, P = ()> = Record<'a, 'd, F, T, Attached<'a, 'd, Source>, P>;
 
 pub struct Vacant<'a, 'd, F, T: Copy, Q: Placement<'a, 'd>> {
-    occupied: ManuallyDrop<external::raw::Anchored<'a, Node<'d, F, T>, Epoch>>,
-    place: ManuallyDrop<Q>,
+    parts: ManuallyDrop<(external::raw::Anchored<'a, Node<'d, F, T>, Epoch>, Q)>,
 }
 
 #[must_use = "dropping a selected task returns it to the ready set"]
@@ -161,17 +254,13 @@ impl<'plane, 'turn, 'd, F, T: Copy, Source: 'plane, P: Variant<F>>
             work,
             permit,
         } = self;
-        let (parent, waker) = {
-            let task = state.parts_mut().0.occupied.as_mut_ptr();
-            // SAFETY: binding is disjoint from the selected pinned field.
-            let binding = unsafe { &mut *ptr::addr_of_mut!((*task).binding) };
-            let (parent, waker) = binding.poll();
-            (
-                wake::RootWaker::from(parent),
-                wake::Waker::from_parent(waker),
-            )
-        };
-        let context = context::Context::from_waker(waker, parent, work, &mut *driver);
+        let (parent, waker) = state.parts_mut().0.occupied.value().binding.poll();
+        let context = context::Context::from_waker(
+            wake::Waker::from_parent(waker),
+            parent.into(),
+            work,
+            driver,
+        );
         (state, context, permit)
     }
 }
@@ -207,9 +296,7 @@ impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>, P: Variant<F>>
     }
 
     pub fn target(&mut self) -> &mut T {
-        let task = self.occupied.as_mut_ptr();
-        // SAFETY: target is initialized and disjoint from the selected field.
-        unsafe { &mut *ptr::addr_of_mut!((*task).target) }
+        self.occupied.value().project().target
     }
 
     /// # Safety
@@ -232,35 +319,27 @@ impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>, P: Variant<F>>
     where
         P::Value: Unpin,
     {
-        // SAFETY: this original task retains the complete initialized variant.
-        let pointer = unsafe { Node::field::<P>(self.occupied.as_mut_ptr()) };
-        let Self {
-            occupied, place, ..
-        } = self;
-        let vacant = Vacant {
-            occupied: ManuallyDrop::new(occupied),
-            place: ManuallyDrop::new(place),
-        };
         // SAFETY: this exact selected product is initialized, unpinned, and moved once.
-        (unsafe { pointer.read() }, vacant)
+        let value = unsafe { Node::field::<P>(self.occupied.as_mut_ptr()).read() };
+        (value, unsafe { self.into_vacant() })
     }
 
     /// # Safety
     /// Keep the original storage inaccessible until this vacant task is restored or
     /// retired. No selected field loan may survive this consuming transition.
     pub unsafe fn clear(mut self) -> Vacant<'plane, 'd, F, T, Q> {
-        // SAFETY: this original task retains the complete initialized variant.
-        let value = unsafe { Node::field::<P>(self.occupied.as_mut_ptr()) };
-        let Self {
-            occupied, place, ..
-        } = self;
-        let vacant = Vacant {
-            occupied: ManuallyDrop::new(occupied),
-            place: ManuallyDrop::new(place),
-        };
         // SAFETY: the selected value owns every F destructor at its pinned address.
-        unsafe { value.drop_in_place() };
-        vacant
+        unsafe {
+            Node::field::<P>(self.occupied.as_mut_ptr()).drop_in_place();
+            self.into_vacant()
+        }
+    }
+
+    // SAFETY: the fiber has been moved or destroyed, and the binding is still live.
+    unsafe fn into_vacant(self) -> Vacant<'plane, 'd, F, T, Q> {
+        Vacant {
+            parts: ManuallyDrop::new((self.occupied, self.place)),
+        }
     }
 
     pub fn discard(mut self) -> T {
@@ -273,8 +352,7 @@ impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>, P: Variant<F>>
         // SAFETY: the caller's payload proof belongs to this same detached task.
         unsafe {
             value.drop_in_place();
-            ptr::addr_of_mut!((*task).binding).drop_in_place();
-            self.occupied.release();
+            Node::retire(self.occupied);
         }
         target
     }
@@ -286,24 +364,23 @@ impl<'a, 'd, F, T: Copy, Source: 'a, P: Variant<F>> State<'a, 'd, F, T, Source, 
             queue: self.place.queue(),
             index: self.place.index(),
         };
-        self.place.enqueue();
+        owned::raw::Entry::enqueue(self.place);
         // SAFETY: queue publication did not change this initialized task.
         unsafe { Record::new(self.occupied, at) }
     }
 }
 
 impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>> Vacant<'plane, 'd, F, T, Q> {
-    pub fn idle(self) -> Vacant<'plane, 'd, F, T, Attached<'plane, 'd, Q::Source>> {
+    fn into_parts(self) -> (external::raw::Anchored<'plane, Node<'d, F, T>, Epoch>, Q) {
         let mut this = ManuallyDrop::new(self);
-        let (occupied, place) = unsafe {
-            (
-                ManuallyDrop::take(&mut this.occupied),
-                ManuallyDrop::take(&mut this.place),
-            )
-        };
+        // SAFETY: consuming the vacancy transfers both owners and disarms its Drop.
+        unsafe { ManuallyDrop::take(&mut this.parts) }
+    }
+
+    pub fn idle(self) -> Vacant<'plane, 'd, F, T, Attached<'plane, 'd, Q::Source>> {
+        let (occupied, place) = self.into_parts();
         Vacant {
-            occupied: ManuallyDrop::new(occupied),
-            place: ManuallyDrop::new(place.park()),
+            parts: ManuallyDrop::new((occupied, place.park())),
         }
     }
 
@@ -312,32 +389,18 @@ impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>> Vacant<'plane, 'd, F, T, 
     pub fn borrow<P: Variant<F>>(&mut self) -> slot::raw::Vacant<'_, P::Value> {
         // SAFETY: this vacancy retains the complete original F allocation.
         let pointer =
-            unsafe { Node::field::<P>(self.occupied.as_mut_ptr()) }.cast::<MaybeUninit<P::Value>>();
+            unsafe { Node::field::<P>(self.parts.0.as_mut_ptr()) }.cast::<MaybeUninit<P::Value>>();
         // SAFETY: this owner retains the full F extent after the old variant ended.
         // The returned exclusive field loan is bounded by this exact owner borrow.
         slot::raw::Vacant::new(unsafe { &mut *pointer })
-    }
-
-    pub fn write<P: Variant<F>>(mut self, value: P::Value) -> Record<'plane, 'd, F, T, Q, P> {
-        // SAFETY: every previous selected field was consumed before this vacancy.
-        unsafe { Node::field::<P>(self.occupied.as_mut_ptr()).write(value) };
-        // SAFETY: the complete new variant is installed, with no remaining field loan.
-        unsafe { self.assume_init::<P>() }
     }
 
     /// # Safety
     /// P's complete value is initialized at this original F base. No field loan or
     /// other value owner survives; no part of the old variant remains to destroy.
     pub unsafe fn assume_init<P: Variant<F>>(self) -> Record<'plane, 'd, F, T, Q, P> {
-        let mut this = ManuallyDrop::new(self);
-        // SAFETY: both original owners move once and this vacancy can no longer drop.
-        unsafe {
-            Record {
-                occupied: ManuallyDrop::take(&mut this.occupied),
-                place: ManuallyDrop::take(&mut this.place),
-                projection: PhantomData,
-            }
-        }
+        let (occupied, place) = self.into_parts();
+        unsafe { Record::new(occupied, place) }
     }
 }
 
@@ -346,11 +409,9 @@ impl<'a, 'd, F, T: Copy, Q: Placement<'a, 'd>> Drop for Vacant<'a, 'd, F, T, Q> 
         // SAFETY: F has ended; the original binding and target remain initialized.
         // Detach precedes binding destruction and physical reuse, including self-wake.
         unsafe {
-            ManuallyDrop::take(&mut self.place).detach();
-            let mut occupied = ManuallyDrop::take(&mut self.occupied);
-            let task = occupied.as_mut_ptr();
-            ptr::addr_of_mut!((*task).binding).drop_in_place();
-            occupied.release();
+            let (occupied, place) = ManuallyDrop::take(&mut self.parts);
+            place.detach();
+            Node::retire(occupied);
         }
     }
 }
@@ -358,15 +419,24 @@ impl<'a, 'd, F, T: Copy, Q: Placement<'a, 'd>> Drop for Vacant<'a, 'd, F, T, Q> 
 impl<'a, 'd, F, T: Copy, Source: 'a, P: Variant<F>> Return for State<'a, 'd, F, T, Source, P> {
     type Item = ();
 
-    fn return_item(mut self, (): ()) {
-        let task = self.occupied.as_mut_ptr();
-        // SAFETY: the selected value and original binding remain initialized.
-        let parent = wake::RootWaker::from(unsafe { &*ptr::addr_of!((*task).binding) }.parent());
-        self.place.enqueue();
-        parent.wake();
+    fn return_item(self, (): ()) {
+        owned::raw::Entry::enqueue(self.place);
+        self.occupied.into_value().binding.parent().wake();
     }
 }
 impl<'a, 'd, F, T: Copy, Source: 'a, P: Variant<F>> Entry<'a, 'd, F, T, Source, P> {
+    // SAFETY: the queue and the occupied slot belong to the same fixed pool.
+    pub(in crate::executor::task::storage) unsafe fn attach(
+        occupied: external::raw::Anchored<'a, Node<'d, F, T>, Epoch>,
+        queue: pin::Pin<&'a owned::Queue<'d, Source>>,
+    ) -> Self {
+        let place = Attached {
+            queue,
+            index: occupied.index(),
+        };
+        unsafe { Record::new(occupied, place) }
+    }
+
     pub fn try_wake(self, scope: owner::Scope<Source>) -> queue::Wake {
         let Some((index, wake)) = self.place.queue.front(scope) else {
             return queue::Wake::Idle;
@@ -374,9 +444,9 @@ impl<'a, 'd, F, T: Copy, Source: 'a, P: Variant<F>> Entry<'a, 'd, F, T, Source, 
         // SAFETY: this original queue front retains a fully initialized task
         // in the same storage; no mutable value borrow remains.
         let entry = external::raw::Anchored::project(unsafe {
-            depot::raw::Proof::<_, Initialized<()>>::new((&self.occupied, index.0))
+            depot::raw::Proof::<_, Initialized<()>>::new((&self.occupied, index))
         });
-        wake::RootWaker::from(entry.binding.parent()).wake();
+        entry.binding.parent().wake();
         wake
     }
 

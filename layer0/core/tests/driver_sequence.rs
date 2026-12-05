@@ -1,8 +1,8 @@
 use dope_core::driver::settings;
-use dope_core::executor::Build as _;
 use std::{collections::HashSet, num::NonZero};
 
 use dope_core::driver::{Binding, schedule::ready::task::owner};
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 
 pub mod common;
@@ -11,12 +11,13 @@ use common::rt::profile;
 #[test]
 fn interleaves_issuance() {
     let mut events = Events(Vec::new());
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    )
+    .run(
         &mut events,
-        |_, _, core| {
+        |core| {
             let driver = core.driver().driver_ref();
             let binding = Binding::new(driver.timer(), owner::Capacity::new(NonZero::<u32>::MIN));
             let mut issued = HashSet::new();

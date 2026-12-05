@@ -1,3 +1,5 @@
+pub(super) mod raw;
+
 use crate::conn::wire::tls::ciphers;
 use crate::wire::packet::kind;
 

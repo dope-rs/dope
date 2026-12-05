@@ -1,4 +1,4 @@
-use dope_core::driver::retained::flight::Backing;
+use dope_core::driver::retained::flight;
 use std::{
     borrow::Borrow as _, marker::PhantomData, mem::MaybeUninit, net::SocketAddr, num::NonZero,
     ops::ControlFlow, ptr,
@@ -37,8 +37,11 @@ pub struct Sender<'d, ID: Identity, B = pool::Cursor, M: send::Mode = send::Plai
     pub(in crate::network::datagram) live: u32,
     capacity: table::Capacity,
     receive_slot: NonZero<usize>,
-    pub(in crate::network::datagram) flights:
-        Backing<'d, <ID as route::Materialize<Send>>::With, flights::Backing<'d, B, M>>,
+    pub(in crate::network::datagram) flights: flight::raw::Backing<
+        'd,
+        <ID as route::Materialize<Send>>::With,
+        flights::Backing<'d, B, M>,
+    >,
     pub(in crate::network::datagram) space:
         route::Space<'d, <ID as route::Materialize<Send>>::With>,
     pub(in crate::network::datagram) phase: send::Phase,
@@ -59,7 +62,11 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Sender<'d, ID, B, 
         capacity: table::Capacity,
         bytes: NonZero<usize>,
         space: route::Space<'d, <ID as route::Materialize<Send>>::With>,
-        flights: Backing<'d, <ID as route::Materialize<Send>>::With, flights::Backing<'d, B, M>>,
+        flights: flight::raw::Backing<
+            'd,
+            <ID as route::Materialize<Send>>::With,
+            flights::Backing<'d, B, M>,
+        >,
         floor: Option<Epoch>,
     ) -> Self {
         pending.advance_to(floor);
@@ -294,7 +301,11 @@ fn submit<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode>(
     next: &mut Option<Epoch>,
     live: &mut u32,
     capacity: table::Capacity,
-    ops: &mut Backing<'d, <ID as route::Materialize<Send>>::With, flights::Backing<'d, B, M>>,
+    ops: &mut flight::raw::Backing<
+        'd,
+        <ID as route::Materialize<Send>>::With,
+        flights::Backing<'d, B, M>,
+    >,
     space: route::Space<'d, <ID as route::Materialize<Send>>::With>,
     phase: &mut send::Phase,
     fd: &handles::Datagram<'d>,

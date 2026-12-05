@@ -1,8 +1,8 @@
-use dope::core::executor::Build as _;
 use dope::manifold::timing::Throughput;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::base::num::Epoch;
-use std::{cell::Cell, mem::MaybeUninit, pin::pin, time::Instant};
+use std::{cell::Cell, mem::MaybeUninit, pin::Pin, time::Instant};
 
 use dope::core::driver::{
     route::{KeyTag, indices::SlotIndex},
@@ -23,12 +23,9 @@ fn transfers_one_credit() {
     {
         let config = Config::for_profile::<Throughput>();
         let mut reports = Events::default();
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -41,13 +38,14 @@ fn transfers_one_credit() {
                             .dispatch(),
                     )
                     .expect("root");
-                let mut group = pin!(
-                    Group::try_with(
-                        RootWaker::from(root.target()),
-                        [Ready::new(()), Ready::new(())],
-                    )
-                    .expect("group")
-                );
+                let mut storage = MaybeUninit::uninit();
+                let mut group = Group::try_with(
+                    slot::raw::Vacant::new(&mut storage),
+                    RootWaker::from(root.target()),
+                    [Ready::new(()), Ready::new(())],
+                )
+                .expect("group");
+                let mut group = Pin::new(group.get_mut());
                 let mut done = 0;
                 for expected in 1..=2 {
                     let work = turn.turn().app();
@@ -73,9 +71,7 @@ fn transfers_one_credit() {
                 }
                 assert!(!group.is_ready());
             },
-            |result| {
-                result.expect("driver lifecycle");
-            },
+            |native| native.expect("driver lifecycle"),
         );
         reports.assert_empty();
     }
@@ -90,12 +86,9 @@ fn seed_failure_drops() {
     {
         let config = Config::for_profile::<Tight>();
         let mut reports = Events::default();
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let driver = core.driver();
                 let core = driver.driver_ref();
                 let targets = core.targets::<KeyTag<0>>();
@@ -106,6 +99,7 @@ fn seed_failure_drops() {
                 let parent = RootWaker::from(root.target());
                 let polls = Cell::new(0);
                 let drops = Cell::new(0);
+                let mut two = MaybeUninit::uninit();
                 for blocked in [false, true] {
                     let _held = blocked.then(|| {
                         from_fn::<_, 2, _>(|index| {
@@ -119,6 +113,7 @@ fn seed_failure_drops() {
                         })
                     });
                     let failed = Group::<_, 2>::try_with(
+                        slot::raw::Vacant::new(&mut two),
                         parent,
                         from_fn(|_| OwnedOnce {
                             polls: &polls,
@@ -135,7 +130,9 @@ fn seed_failure_drops() {
                     ));
                     assert_eq!((polls.get(), drops.get()), (0, if blocked { 4 } else { 2 }));
                 }
+                let mut one = MaybeUninit::uninit();
                 let group = Group::try_with(
+                    slot::raw::Vacant::new(&mut one),
                     parent,
                     [OwnedOnce {
                         polls: &polls,
@@ -149,9 +146,7 @@ fn seed_failure_drops() {
                 drop(group);
                 assert_eq!((polls.get(), drops.get()), (0, 5));
             },
-            |result| {
-                result.expect("driver lifecycle");
-            },
+            |native| native.expect("driver lifecycle"),
         );
         reports.assert_empty();
     }
@@ -166,12 +161,9 @@ fn seed_partial_drop() {
     {
         let config = Config::for_profile::<Throughput>();
         let mut reports = Events::default();
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -188,19 +180,20 @@ fn seed_partial_drop() {
                 let drops = Rc::new(Cell::new(0));
                 let wake = Rc::new(Cell::new(None));
                 let stale = {
-                    let mut group = pin!(
-                        Group::<_, 2>::try_with(
-                            RootWaker::from(root.target()),
-                            from_fn(|index| CaptureReady {
-                                wake: Rc::clone(&wake),
-                                drops: Rc::clone(&drops),
-                                polls: Rc::clone(&polls),
-                                ready: Rc::new(Cell::new(index == 0)),
-                                output: index as u8,
-                            }),
-                        )
-                        .expect("group")
-                    );
+                    let mut storage = MaybeUninit::uninit();
+                    let mut group = Group::<_, 2>::try_with(
+                        slot::raw::Vacant::new(&mut storage),
+                        RootWaker::from(root.target()),
+                        from_fn(|index| CaptureReady {
+                            wake: Rc::clone(&wake),
+                            drops: Rc::clone(&drops),
+                            polls: Rc::clone(&polls),
+                            ready: Rc::new(Cell::new(index == 0)),
+                            output: index as u8,
+                        }),
+                    )
+                    .expect("group");
+                    let mut group = Pin::new(group.get_mut());
                     let retired = {
                         let mut context =
                             Context::new(root.target(), turn.turn().app(), &mut *driver);
@@ -255,9 +248,7 @@ fn seed_partial_drop() {
                 stale.wake();
                 assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
             },
-            |result| {
-                result.expect("driver lifecycle");
-            },
+            |native| native.expect("driver lifecycle"),
         );
         reports.assert_empty();
     }

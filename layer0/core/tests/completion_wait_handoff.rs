@@ -1,5 +1,4 @@
 use dope_core::driver::settings;
-use dope_core::executor::Build as _;
 use o3::base::num::Epoch;
 use o3::depot::queue::resident::{
     self, Reject,
@@ -18,18 +17,16 @@ use dope_core::driver::{
         wake::{Drain, handoff},
     },
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 
 #[test]
 fn fifo_cancel_and_alloc() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -90,12 +87,9 @@ fn fifo_cancel_and_alloc() {
 fn foreign_keeps_owner() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -155,12 +149,9 @@ fn foreign_keeps_owner() {
 fn drain_keeps_grants() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
+    Executor((), settings::Config::default()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();

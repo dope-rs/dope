@@ -1,59 +1,46 @@
+use crate::common::manifold::client::Case;
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
-use std::{convert::Infallible, rc::Rc};
 
 use dope_core::driver::{self, route::KeyTag, schedule::ready};
 use dope_manifold::{
-    app::receive,
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
-        attempt,
         close::{self, LocalOrigin, Reason},
-        conn::{self, open::Exhaustion},
-        session::{self, response::work},
+        conn::{self},
     },
     network::wire,
 };
 use dope_test::harness::signals::{Gate, Progress as _};
-use o3::{
-    base::cell::region,
-    buffer::{resident, storage::Shared},
-    mem::slot,
-};
+use o3::{buffer::storage::Shared, mem::slot};
 
-use crate::common::{
-    contract::codec,
-    manifold::client::{
-        self,
-        Error::Finish,
-        Report,
-        finish::{Error, shutdown::CONNECTIONS},
-    },
+use crate::common::manifold::client::{
+    self,
+    Error::Finish,
+    finish::{Error, shutdown::CONNECTIONS},
 };
 
 pub struct Epoch<const SHUTDOWN: bool = false> {
-    pub(crate) audit: Rc<Report>,
-
     pub(crate) conn: Gate,
     pub(crate) closed: Gate,
 }
 
-impl<'d, const SHUTDOWN: bool> app::Prepare<'d, (), Shared> for &mut Epoch<SHUTDOWN> {
+impl<'d, const SHUTDOWN: bool> app::Prepare<'d, (), Shared> for &mut Case<Epoch<SHUTDOWN>> {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
         if !out.queue.is_empty() {
             self.audit.faults.record(Finish(Error::Flush {
-                connected: self.conn.hits(),
-                closed: self.closed.hits(),
+                connected: self.state.conn.hits(),
+                closed: self.state.closed.hits(),
                 empty: false,
             }));
         }
     }
 }
 
-impl<const SHUTDOWN: bool> app::Stop for &mut Epoch<SHUTDOWN> {
+impl<const SHUTDOWN: bool> app::Stop for &mut Case<Epoch<SHUTDOWN>> {
     fn stop(self) {
-        let conn = self.conn.hits();
-        let closed = self.closed.hits();
+        let conn = self.state.conn.hits();
+        let closed = self.state.closed.hits();
         if conn != CONNECTIONS as u32 || closed != 0 {
             self.audit.faults.record(Finish(Error::Shutdown {
                 connected: conn,
@@ -64,7 +51,7 @@ impl<const SHUTDOWN: bool> app::Stop for &mut Epoch<SHUTDOWN> {
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Application<'w, 'd, W>
-    for Epoch<SHUTDOWN>
+    for Case<Epoch<SHUTDOWN>>
 {
     type ConnState = ();
     type Continuation = resume::Retained;
@@ -102,9 +89,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Application<'w, 
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        self.closed.hit();
-        let conn = self.conn.hits();
-        let closed = self.closed.hits();
+        self.state.closed.hit();
+        let conn = self.state.conn.hits();
+        let closed = self.state.closed.hits();
         if closed > conn {
             self.audit.faults.record(Finish(Error::Epoch {
                 connected: conn,
@@ -119,7 +106,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Application<'w, 
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Connected<'w, 'd, W>
-    for Epoch<SHUTDOWN>
+    for Case<Epoch<SHUTDOWN>>
 {
     fn connect(
         &mut self,
@@ -129,53 +116,18 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Connected<'w, 'd
         _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        self.conn.hit();
+        self.state.conn.hit();
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Failed<'w, 'd, W>
-    for Epoch<SHUTDOWN>
-{
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Connect(cause));
-    }
-}
+impl<const SHUTDOWN: bool> client::Input for Epoch<SHUTDOWN> {
+    type Observation = ();
 
-impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Exhausted<'w, 'd, W>
-    for Epoch<SHUTDOWN>
-{
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Exhaust(cause));
-    }
-}
-
-impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> session::Parser<'w, 'd, W>
-    for Epoch<SHUTDOWN>
-{
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        reason: Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
+    fn quarantine(&self, reason: Reason, audit: &client::Report) {
         let conn = self.conn.hits();
         if SHUTDOWN {
             if reason != Reason::Local(LocalOrigin::RuntimeShutdown) || conn != CONNECTIONS as u32 {
-                self.audit.faults.record(Finish(Error::ShutdownRetired {
+                audit.faults.record(Finish(Error::ShutdownRetired {
                     reason,
                     connected: conn,
                 }));
@@ -184,46 +136,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> session::Parser<'w, '
         }
         let closed = self.closed.hits();
         if conn <= closed {
-            self.audit.faults.record(Finish(Error::Epoch {
+            audit.faults.record(Finish(Error::Epoch {
                 connected: conn,
                 closed,
             }));
         }
-    }
-
-    type Observation = ();
-    type Codec = codec::Pending;
-    type Pending = Infallible;
-
-    fn codec(&self) -> &Self::Codec {
-        &codec::Pending
-    }
-
-    fn decode<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
-        _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-    ) -> Result<bool, receive::Failure> {
-        codec::Pending::try_decode(input, work)
-    }
-
-    fn decode_eof<A: work::Admission>(
-        &mut self,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
-        close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-    ) -> Result<bool, receive::Failure> {
-        Ok(codec::Pending.poll_eof(input, work, close).is_ready())
     }
 }

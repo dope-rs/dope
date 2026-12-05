@@ -12,12 +12,13 @@ use dope_core::{
         retained::flight,
         route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind::Any},
     },
-    executor::{Build as _, session::Session},
+    executor::session::Session,
     io::{
         fd::handles::Descriptor,
         socket::{Inet, install::Install, option, pending},
     },
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
 use o3::mem::slot;
 use std::{cell::Cell, mem::MaybeUninit, net::UdpSocket, time::Duration};
@@ -32,12 +33,9 @@ fn completed_connect_cancel() {
     let options = option::Set::new(Some(buffer), Some(buffer), None, None, None, None, None);
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -126,12 +124,9 @@ fn matches_native_flight() {
     let options = option::Set::default();
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()

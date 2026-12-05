@@ -122,7 +122,7 @@ fn reuses_sender_vacancy() {
                         }
                         assert_eq!(client.failure(), None);
                         if client.protocol().connected == 0b11 {
-                            let _ = turn.finish()?;
+                            turn.finish()?;
                             break;
                         }
                     }
@@ -159,7 +159,7 @@ fn reuses_sender_vacancy() {
                         assert_eq!(sender.protocol().connected, 0b11);
                         match sender.try_send(second, returned) {
                             Ok(()) => {
-                                let _ = turn.finish()?;
+                                turn.finish()?;
                                 break;
                             }
                             Err(rejected) => {

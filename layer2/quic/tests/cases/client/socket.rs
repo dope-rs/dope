@@ -1,4 +1,4 @@
-use dope::core::executor::Build as _;
+use crate::common::suite::drive::WAIT;
 use std::{net, time::Duration};
 
 use crate::common::{
@@ -22,6 +22,7 @@ use dope_quic::{
     conn::life::options::Options,
     runtime::{endpoint::client::Plan, mux::handler::writable},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
@@ -39,12 +40,9 @@ fn reports_send_failure() {
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(8, plan.as_ref()).expect("driver claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let mut events = failure::Events::new(
                 writable::On,
                 [failure::Send {
@@ -87,11 +85,11 @@ fn reports_send_failure() {
                                 None,
                                 "native failure leaves the endpoint usable"
                             );
-                            let _ = turn.finish()?;
+                            turn.finish()?;
                             break;
                         }
                     }
-                    turn.wait(bound, Duration::from_millis(10))?;
+                    turn.wait(bound, WAIT)?;
                 }
                 stop.fire().expect("shutdown signal");
                 app.run(TIMEOUT).map(|_| ())

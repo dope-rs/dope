@@ -1,3 +1,4 @@
+use crate::assert_live;
 use crate::common::{runtime::relay, suite::peers::packet::bytes};
 use dope_quic::{
     conn::{
@@ -33,15 +34,18 @@ fn uses_consumed_extent() {
                         if maximum == 4 {
                             assert!(endpoint.handler().received.is_empty());
                             assert!(endpoint.handler().diagnostics.is_none());
-                            let read = endpoint.connections(step.now()).run(handle, |conn| {
-                                let (_, mut conn) = conn.expect("admitted connection");
-                                let Some(bytes) = conn.packets().pop_datagram() else {
-                                    return false;
-                                };
-                                assert_eq!(bytes, bytes::DATAGRAM_PAYLOAD);
-                                assert!(conn.packets().pop_datagram().is_none());
-                                true
-                            });
+                            let read = assert_live(
+                                endpoint.connections(step.now()),
+                                handle,
+                                |mut conn| {
+                                    let Some(bytes) = conn.packets().pop_datagram() else {
+                                        return false;
+                                    };
+                                    assert_eq!(bytes, bytes::DATAGRAM_PAYLOAD);
+                                    assert!(conn.packets().pop_datagram().is_none());
+                                    true
+                                },
+                            );
                             if read {
                                 let _ = turn.finish().expect("finish admitted extent");
                                 break;
@@ -52,9 +56,9 @@ fn uses_consumed_extent() {
                                 errors::Receive::Packet(Error::ProtocolViolation)
                             ));
                             assert!(endpoint.handler().received.is_empty());
-                            let received = endpoint
-                                .connections(step.now())
-                                .run(handle, |conn| conn.map(|(_, mut conn)| conn.packets().pop_datagram()));
+                            let received = endpoint.connections(step.now()).run(handle, |conn| {
+                                conn.map(|(_, mut conn)| conn.packets().pop_datagram())
+                            });
                             assert!(matches!(
                                 received,
                                 Err(errors::Access::Closed | errors::Access::InvalidHandle)

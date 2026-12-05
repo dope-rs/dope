@@ -1,11 +1,9 @@
 use std::marker;
 
 use o3::{
-    base::{cell::region, marker::ThreadBound, num::Epoch},
-    depot::arena::slab::{external, key},
+    base::{cell::region, marker::ThreadBound},
+    depot::arena::slab::key,
 };
-
-use crate::executor::task::storage::fixed::schedule::ready;
 
 #[must_use = "dropping a task identity does not remove its fiber"]
 pub struct Id<'s, 'd, D, K = key::Parts> {
@@ -21,12 +19,6 @@ impl<'s, 'd, D, K> Id<'s, 'd, D, K> {
             _proof: proof,
             domain: marker::PhantomData,
         }
-    }
-}
-
-impl<'s, 'd, D> Id<'s, 'd, D, external::Key<Epoch>> {
-    pub fn position(&self) -> ready::Global {
-        ready::Global::from_slot(self.key.index())
     }
 }
 

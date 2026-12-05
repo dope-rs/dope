@@ -1,5 +1,4 @@
 use dope_core::driver::life;
-use dope_core::executor::Build as _;
 use std::{cell::Cell, mem::MaybeUninit, net, time::Duration};
 use {
     dope_core::{
@@ -25,13 +24,13 @@ use dope_core::{
         },
     },
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::{Events, Reports};
 use o3::{depot::arena::slab::Vacancy, mem::slot};
 use socket::Prepared as _;
 
 use crate::common::{
     driver::{Rebind, Socket},
-    file::Flushed,
     rt::profile,
     wake::Seen,
 };
@@ -97,12 +96,9 @@ fn rejects_capacity_early() {
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let config = socket::Config::default();
             let address = ([127, 0, 0, 1], 0).into();
@@ -138,12 +134,9 @@ fn failed_bind_reuses_slots() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             for _ in 0..2 {
                 assert!(matches!(
@@ -174,12 +167,9 @@ fn rejects_foreign_creator() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -243,12 +233,9 @@ fn drop_waits_for_result() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -276,7 +263,7 @@ fn drop_waits_for_result() {
                     "released creation authority must retire its completion"
                 );
             }
-            core.drive(Flushed).expect("operation completion");
+            core.quiesce();
         },
         |native| native.expect("native retirement"),
     );
@@ -293,12 +280,9 @@ fn late_owner_joins_close() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -338,12 +322,9 @@ fn stale_creator_pins_slot() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -364,14 +345,14 @@ fn stale_creator_pins_slot() {
             };
             assert!(created.is_ok(), "socket creation must succeed");
             if let Ok(created) = created {
-                core.drive(Flushed).expect("submit close");
+                core.quiesce();
                 assert!(
                     matches!(slots.bind(owner), Err(Vacancy::Full)),
                     "a stale creation proof must pin its exact slot"
                 );
                 drop(created);
             }
-            core.drive(Flushed).expect("release stale creation proof");
+            core.quiesce();
             let rebound = slots.bind(owner);
             assert!(
                 rebound.is_ok(),
@@ -394,12 +375,9 @@ fn retiring_waits_close() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()

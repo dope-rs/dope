@@ -1,4 +1,4 @@
-mod domain;
+use core::num::NonZero;
 mod error;
 pub mod owner;
 mod parent;
@@ -9,7 +9,6 @@ pub mod raw;
 /// Stable ready-topology ownership proofs.
 pub mod topology;
 
-pub use domain::Domain;
 pub use error::Error;
 pub use parent::Parent;
 /// Maximum task-to-parent edges followed by one wake.
@@ -29,4 +28,17 @@ pub enum Activation {
 pub enum Reclaim {
     Reusable,
     Retired,
+}
+
+/// A fixed-batch position proven to be below its `N` capacity.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(transparent)]
+pub struct Index<const N: usize>(NonZero<u16>);
+
+impl<const N: usize> Index<N> {
+    pub const fn get(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+
+    pub(crate) const VALID: () = assert!(N > 0 && N <= u16::MAX as usize);
 }

@@ -1,18 +1,17 @@
+use dope_core::dope_sys::io::reactor::event::kind;
 use dope_core::driver::settings::Config;
 pub mod common;
 
 use common::{
-    driver::{support::Targets as _, tuning::Tuned},
+    driver::{support::Targets as _, tuning},
     rt::profile,
-    wake::Seen,
 };
 use dope_core::{
     driver::{
         retained::flight,
-        route::{FrameworkTag, KeyTag, Tag, kind},
+        route::{FrameworkTag, KeyTag, Tag, kind::Any},
         settings,
     },
-    executor::{Build as _, session::Session},
     io::{
         fd::handles::Descriptor,
         socket::{
@@ -21,9 +20,10 @@ use dope_core::{
         },
     },
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
 use o3::mem::slot;
-use std::{array, cell::Cell, mem::MaybeUninit, time::Duration};
+use std::{array, mem::MaybeUninit};
 
 #[test]
 fn tracks_fixed_slots() {
@@ -31,13 +31,10 @@ fn tracks_fixed_slots() {
     let options = option::Set::new(Some(setting), None, None, None, None, None, None);
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<0, 2>());
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -61,11 +58,13 @@ fn tracks_fixed_slots() {
                     .expect("tuning submission");
                 (index, target, tuning)
             });
-            let targets = issued.each_ref().map(|(_, target, _)| *target);
+            let targets = issued
+                .each_ref()
+                .map(|(_, target, tuning)| matches!(tuning, Tuning::Pending(_)).then_some(*target));
             let indices = issued.each_ref().map(|(index, _, _)| *index);
             let mut places = [MaybeUninit::uninit(), MaybeUninit::uninit()];
             let mut issued = issued.into_iter();
-            let mut pending = places.each_mut().map(|place| {
+            let pending = places.each_mut().map(|place| {
                 let (index, _, tuning) = issued.next().expect("two fixed submissions");
                 match tuning {
                     Tuning::Applied(socket) => {
@@ -76,45 +75,12 @@ fn tracks_fixed_slots() {
                     Tuning::Pending(pending) => Some(slot::raw::Vacant::new(place).insert(pending)),
                 }
             });
-            let expected = pending.iter().filter(|pending| pending.is_some()).count();
-            let mut done = Ok([None, None]);
-            let count = Cell::new(0);
-            Session::run(
-                core,
-                Tuned {
-                    pending: &mut pending,
-                    targets,
-                    done: &mut done,
-                    count: &count,
-                },
-                |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected,
-                            first: None,
-                        },
-                    )
-                    .expect("fixed tuning completions");
-                },
-            )
-            .expect("fixed tuning owner retirement");
-            let done = done
-                .as_mut()
-                .map_err(|event| {
-                    let token = event.token();
-                    (token.route(), token.slot(), token.epoch(), event.outcome())
-                })
-                .expect("matching tuning completion");
-            assert_eq!(count.get(), expected);
+            let done = tuning::try_wait(core, targets).expect("fixed tuning completions");
             for ((pending, done), index) in pending.into_iter().zip(done).zip(indices) {
                 if let Some(pending) = pending {
                     assert_eq!(pending.fd().index(), index);
-                    let done = done.take().expect("typed tuning completion");
-                    let (socket, outcome) = option::Tuning::complete(pending, &done)
-                        .ok()
-                        .expect("matching batch authority");
+                    let (socket, outcome) =
+                        tuning::try_complete(pending, done).expect("matching batch authority");
                     assert_eq!(outcome, Ok(()));
                     assert_eq!(socket.index(), index);
                     core.split().1.release(socket);

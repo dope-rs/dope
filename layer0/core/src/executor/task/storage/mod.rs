@@ -15,8 +15,8 @@ use crate::{
         storage::fixed::{
             Id, Slab, direct, local,
             schedule::{
-                self, Admission, Pool, queue,
-                ready::{Global, owned},
+                self, Pool, queue,
+                ready::owned,
                 result::Selection,
             },
         },
@@ -104,7 +104,7 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D
         &mut self,
         input: owner::Owner<Source>,
         parent: wake::RootWaker<'d>,
-    ) -> Result<Admission<'_, 's, 'd, F, D, T, Source>, queue::Error<Source>> {
+    ) -> Result<schedule::raw::Admission<'_, 's, 'd, F, D, T, Source>, queue::Error<Source>> {
         Scope {
             source: self.source.as_mut(),
             proof: self.proof,
@@ -116,7 +116,7 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D
         self,
         input: owner::Owner<Source>,
         parent: wake::RootWaker<'d>,
-    ) -> Result<Admission<'a, 's, 'd, F, D, T, Source>, queue::Error<Source>> {
+    ) -> Result<schedule::raw::Admission<'a, 's, 'd, F, D, T, Source>, queue::Error<Source>> {
         let storage = self.source.project();
         let slot = storage.slots.try_grant().map_err(|_| {
             queue::Error::Task(task::Error::Capacity {
@@ -124,7 +124,7 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D
                 available: 0,
             })
         })?;
-        let index = Global::from_slot(slot.index());
+        let index = slot.index();
         let parent: wake::Waker<'d> = parent.into();
         let admit = parent.0.try_admit().map_err(queue::Error::Task)?;
         let (edge, prepared) = storage
@@ -133,7 +133,7 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D
             .try_prepare(index, input, parent.0)?;
         // SAFETY: admission and edge retain the same original parent.
         let binding = unsafe { task::raw::Root::bind(admit, edge) };
-        Ok(Admission {
+        Ok(schedule::raw::Admission {
             slot,
             binding,
             prepared,
@@ -149,15 +149,7 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D
         let storage = self.source.as_mut().project();
         let occupied = storage.slots.try_occupied(id.key).ok()?;
         // SAFETY: the checked identity retains this allocation and queue index.
-        Some(unsafe {
-            schedule::raw::Record::new(
-                occupied,
-                schedule::raw::Attached {
-                    queue: storage.queue.into_ref(),
-                    index: Global::from_slot(id.key.index()),
-                },
-            )
-        })
+        Some(unsafe { schedule::raw::Record::attach(occupied, storage.queue.into_ref()) })
     }
 
     pub fn remove(&mut self, id: Id<'s, 'd, D, external::Key<Epoch>>) -> local::Removal {

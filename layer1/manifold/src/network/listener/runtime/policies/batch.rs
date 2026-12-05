@@ -48,73 +48,45 @@ where
     A: handler::Application<'w, 'd, ID, Wire = W, Input = I>,
 {
     let cause = 'receive: {
-        let control = &mut resident.get_mut().control;
-        let ready = control.engine.establish.ready_handle();
-        let admit = if control.engine.lifecycle.close.is_discarded() {
-            terminal::Admission::Closed
-        } else {
-            control
-                .terminal
-                .both(&mut control.engine.recv, ready, &mut arm)
+        let types::Control {
+            engine,
+            terminal,
+            wire,
+            send,
+            ..
+        } = &mut resident.get_mut().control;
+        let ready = engine.establish.ready_handle();
+        let terminal::Admission::Open(end) =
+            terminal.both(engine.is_discarded(), &mut engine.recv, ready, &mut arm)
+        else {
+            let cause = event::ControlRecv::Discarded { finished: false };
+            break 'receive recv.reject(bytes, (), arm, cause);
         };
-        let end = match admit {
-            terminal::Admission::Open(end) => end,
-            terminal::Admission::Closed => {
-                drop(bytes);
-                if arm {
-                    recv.rearm.queue();
-                }
-                break 'receive event::Disposition::Control(event::ControlRecv::Discarded {
-                    finished: false,
-                });
-            }
-        };
-        let loan = 'ready: {
-            let cause = 'failed: {
-                let block = 'blocked: {
-                    let send = if control.engine.active.get().is_some() {
-                        None
-                    } else {
-                        Some(&mut control.send)
-                    };
-                    let reserved = <<W as wire::Spec>::Receive as Policy<W>>::Reserve::reserve::<
-                        ID,
-                        I::Storage,
-                    >(&mut control.wire, send, runtime);
-                    match reserved {
-                        reserve::Outcome::Ready(loan) => break 'ready loan,
-                        reserve::Outcome::Blocked(block) => break 'blocked block,
-                        reserve::Outcome::Failed(cause) => break 'failed cause,
-                    }
-                };
+        let send = engine.active.get().is_none().then_some(send);
+        let loan = match <W::Receive as Policy<W>>::Reserve::reserve::<ID, I::Storage>(
+            wire, send, runtime,
+        ) {
+            reserve::Outcome::Ready(loan) => loan,
+            reserve::Outcome::Blocked(block) => {
                 drop(end);
-                let parked = block.park(
-                    &mut recv.storage,
-                    &mut recv.rearm,
-                    &mut control.engine,
-                    event::Data::new(bytes.into_inner(), ()),
-                );
+                let parked = block.park(&mut recv.storage, &mut recv.rearm, engine, (bytes, ()));
                 break 'receive event::Disposition::Parked(parked);
-            };
-            end.terminal(terminal::Terminal::Failed(cause.into()));
-            drop(bytes);
-            if arm {
-                recv.rearm.queue();
             }
-            break 'receive event::Disposition::Control(event::ControlRecv::NoChunk);
+            reserve::Outcome::Failed(cause) => {
+                end.terminal(terminal::Terminal::Failed(cause.into()));
+                break 'receive recv.reject(bytes, (), arm, event::ControlRecv::NoChunk);
+            }
         };
         let native = bytes.get_mut();
-        let (rest, finished) =
+        if let Some(finished) =
             <<W::Receive as receive::Policy<W>>::Discard as discard::Policy>::consume(
-                &mut control.engine.discard,
+                &mut engine.discard,
                 native,
-            );
-        if rest.is_zero() {
+            )
+        {
             drop(loan);
             drop(end);
-            if arm {
-                recv.rearm.queue();
-            }
+            recv.rearm.queue_if(arm);
             break 'receive event::Disposition::Control(event::ControlRecv::Discarded { finished });
         }
         let mut input =
@@ -122,14 +94,10 @@ where
         let count = ExactSizeIterator::len(&input);
         if count == 0 {
             drop(input);
-            if arm {
-                recv.rearm.queue();
-            }
+            recv.rearm.queue_if(arm);
             break 'receive event::Disposition::Control(event::ControlRecv::NoChunk);
         }
-        if arm {
-            recv.rearm.queue();
-        }
+        recv.rearm.queue_if(arm);
         let key = recv.rearm.key();
         let (output, queue) = egress.lanes.bind_mut(key);
         let (step, ended) = {

@@ -1,4 +1,7 @@
-use crate::common::{peer, runtime::relay};
+use crate::common::{
+    peer::{self, udp},
+    runtime::{self, relay},
+};
 use dope_test::harness::peer::udp::Socket;
 pub mod bytes;
 pub(crate) mod flight;
@@ -583,6 +586,18 @@ pub(crate) fn accept<'wire>(
     let mut peer = Session::try_server(Arc::clone(config), local, original, encoded)?;
     let tail = peer.read_initial(packet, socket, remote, None)?;
     Ok((peer, tail))
+}
+
+pub(crate) fn recv_open<'wire>(
+    peer: &mut Session,
+    socket: &Socket<'_>,
+    remote: SocketAddr,
+    buffer: &'wire mut [u8],
+) -> Result<Option<crypto::Opened<&'wire mut [u8]>>, runtime::Error> {
+    let Some(wire) = udp::recv(socket, remote, buffer).map_err(runtime::Error::Socket)? else {
+        return Ok(None);
+    };
+    receive_open(peer, wire, socket, remote).map_err(runtime::Error::Peer)
 }
 
 pub(crate) fn receive_open<'wire>(

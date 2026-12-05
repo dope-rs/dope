@@ -57,3 +57,12 @@ pub enum Error {
         mask: u8,
     },
 }
+
+impl Error {
+    pub(crate) fn is_skippable(&self) -> bool {
+        matches!(
+            self,
+            Self::Decrypt(_) | Self::Sample { .. } | Self::Number { .. }
+        )
+    }
+}

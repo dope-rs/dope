@@ -6,7 +6,7 @@ use crate::network::{
             deadline::Kind,
             write::{self, End, HEADER_CAPACITY},
         },
-        writer::memory::{self, release},
+        writer::memory,
     },
     wire,
 };
@@ -33,7 +33,7 @@ pub(super) enum Claim<
     G: bound::Bound,
 > where
     (
-        release::Lease<memory::Header>,
+        listener::raw::Lease<memory::Header>,
         Q::Slots<'d>,
         Queue<'a, 'd, B, K, M>,
         egress::Pending,
@@ -47,7 +47,7 @@ pub(super) enum Claim<
         G::Stored<
             'a,
             (
-                release::Lease<memory::Header>,
+                listener::raw::Lease<memory::Header>,
                 Q::Slots<'d>,
                 Queue<'a, 'd, B, K, M>,
                 egress::Pending,
@@ -133,7 +133,7 @@ impl<
         token: &mut region::Token<region::Identity<'d>>,
         queue: Queue<'a, 'd, B, K, M>,
         first: Index<'d>,
-        header: release::Lease<memory::Header>,
+        header: listener::raw::Lease<memory::Header>,
         len: memory::NonZero,
     ) {
         let cell = token.borrow_mut(&queue.pool.store.node(first).cell);

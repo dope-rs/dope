@@ -1,15 +1,12 @@
-use std::{mem, task::Poll};
+use std::mem;
 
 use dope_core::driver::route::KeyTag;
 use dope_manifold::{
     app::receive::Failure,
-    client::{
-        close,
-        session::{
-            Connection, Parser,
-            codec::{Codec, staging::Buffered, storage::Edit},
-            response::work::Admission,
-        },
+    client::session::{
+        Connection, Parser,
+        codec::{Codec, staging::Buffered, storage::Edit},
+        response::work::Admission,
     },
     network::wire,
 };
@@ -37,22 +34,6 @@ impl<const N: usize> Pending<N> {
         let next = input.wait(None);
         input.direct();
         next
-    }
-
-    pub fn poll_eof<'w, 'd: 'w, W: wire::Spec + 'd>(
-        &self,
-        input: &mut Connection<'w, 'd, KeyTag<0>, impl Parser<'w, 'd, W, Codec = Self>, W>,
-        work: &mut impl Admission,
-        close: &impl close::Request,
-    ) -> Poll<()> {
-        let grant = input.admit(work);
-        if grant.is_ready() {
-            if !input.parts().0.as_ref().is_empty() {
-                close.request(close::Directive::reconnect(close::Reason::Protocol));
-            }
-            input.clear(self);
-        }
-        grant
     }
 }
 

@@ -1,34 +1,30 @@
-use dope_manifold::client::app::SendEvents;
-use dope_manifold::network::conn::egress::metadata::Queue;
-use dope_manifold::network::conn::pool::recv::storage;
 use std::{cell::Cell, convert::Infallible, option, rc::Rc};
 
 use dope_core::driver::{
-    self,
     receive::credit,
     route::{Identity, table::conn::Capacity},
-    schedule::{app::Work, ready},
 };
-use dope_manifold::client::conn::open::Exhaustion;
-use dope_manifold::network::conn::egress;
-use dope_manifold::network::conn::pool::change;
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::domain::Limits;
-use dope_manifold::network::wire::receive::{Chunk, Policy, eof, mode, publish, reserve};
-use dope_manifold::network::wire::{failure, open, send::reclaim, terminal};
-use dope_manifold::{
-    app::receive::{self, limits::Retention},
-    client::{
-        app::{self, Application, connect, failure::Observed, request, resume},
-        attempt::{self, queue::mailbox},
-        close, conn,
+use dope_manifold::network::{
+    conn::pool::{change, recv::storage},
+    wire::{
+        self,
+        domain::Limits,
+        failure, open,
+        receive::{Chunk, Policy, eof, mode, publish, reserve},
+        send::reclaim,
+        terminal,
     },
 };
-use dope_net::tcp::Tcp;
-use dope_test::harness::signals::{Gate, Progress as _};
-use o3::{base::cell::region, buffer::storage::Shared, depot::queue::tagged::entry, mem::slot};
+use dope_test::harness::signals::Progress as _;
+use o3::depot::queue::tagged::entry;
 
-use crate::common::manifold::client::{self, Report, connect::Error};
+use crate::common::manifold::client::{
+    Report,
+    connect::{
+        Error,
+        open::{Probe, State},
+    },
+};
 
 pub struct Wire {
     pub(crate) audit: Rc<Report>,
@@ -214,151 +210,43 @@ impl<'w, 'd: 'w, ID: Identity + 'w> change::Prepare<'w, 'd, ID, Wire> for Wire {
     }
 }
 
+#[derive(Default)]
 pub struct Parked {
-    pub(crate) audit: Rc<Report>,
-    pub(crate) closed: Gate,
-    pub(crate) live: Cell<bool>,
+    live: Cell<bool>,
 }
 
-impl<'d, ID: Identity + 'd> app::Prepare<'d, (), Shared, ID> for &mut Parked {
-    fn prepare(self, _: app::Output<'_, 'd, (), Shared, ID>) {
-        let live = self.live.get();
-        if !live {
-            self.audit.faults.record(Error::Preparation(live).into());
+impl State for Parked {
+    type Wire = Wire;
+
+    fn connected(app: &Probe<'_, Self>) {
+        let live = app.state.live.replace(true);
+        if live {
+            app.audit.faults.record(Error::Connected(live).into());
         }
     }
-}
 
-impl<'w, 'd: 'w, ID: Identity + 'd> Application<'w, 'd, Wire, ID> for Parked {
-    type ConnState = ();
-    type Continuation = resume::Complete;
-    type Connect = connect::Full;
-    type Failure = Observed;
-    type Send = Shared;
-    type Requests = request::Disabled;
-
-    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send, ID>> {
-        Some(self)
-    }
-
-    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send, ID>> {
-        Some(self.audit.send_counts::<false>())
-    }
-
-    fn io_fail(
-        &mut self,
-        cause: dope_core::Errno,
-        _: conn::Id<'d, ID>,
-        _: &mut (),
-        _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Receive(cause));
-    }
-
-    fn clear_recv(
-        &self,
-        _: conn::Id<'d, ID>,
-        _: close::Reason,
-        _: Work<'_, 'd>,
-        _: &mut driver::Local<'d>,
-    ) -> egress::Cleared {
-        let live = self.live.replace(false);
+    fn prepared(app: &Probe<'_, Self>) {
+        let live = app.state.live.get();
         if !live {
-            self.audit.faults.record(Error::Closing(live).into());
+            app.audit.faults.record(Error::Preparation(live).into());
         }
-        self.closed.hit();
-        egress::Cleared::Done
     }
 
-    fn disconnect(
-        &mut self,
-        _: conn::Retired<'d, ID, Self>,
-        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
-        _: &close::Reason,
-        _: &mut Option<conn::Transmit>,
-        _: &mut driver::Local<'d>,
-    ) {
-        let live = self.live.get();
-        let closed = self.closed.hits();
+    fn cleared(app: &Probe<'_, Self>) {
+        let live = app.state.live.replace(false);
+        if !live {
+            app.audit.faults.record(Error::Closing(live).into());
+        }
+        app.gate.hit();
+    }
+
+    fn retired(app: &Probe<'_, Self>) {
+        let live = app.state.live.get();
+        let closed = app.gate.hits();
         if live || closed != 1 {
-            self.audit
+            app.audit
                 .faults
                 .record(Error::Retired { live, closed }.into());
         }
-    }
-}
-
-impl<'w, 'd: 'w, ID: Identity + 'd> app::Owned<'w, 'd, Wire, ID> for Parked {
-    const RETENTION: Retention = Retention::NONE;
-
-    fn chunk(
-        &mut self,
-        _: conn::Id<'d, ID>,
-        chunk: Chunk<'w, 'd, Wire>,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), receive::Failure> {
-        self.audit.faults.record(Error::Received.into());
-        drop(chunk);
-        Ok(())
-    }
-}
-
-impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
-    app::Connected<'w, 'd, Wire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>> for Parked
-{
-    fn connect(
-        &mut self,
-        opened: conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
-        _: &mut (),
-        _: &conn::Closing,
-        _: Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-    ) {
-        let (key, _, _, _) = opened.into_parts();
-        match key.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) | Err((_, ())) => {}
-        }
-        let live = self.live.replace(true);
-        if live {
-            self.audit.faults.record(Error::Connected(live).into());
-        }
-    }
-}
-
-impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
-    app::Exhausted<'w, 'd, Wire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>> for Parked
-{
-    fn exhaust(
-        &mut self,
-        key: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
-        cause: Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        match key.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) | Err((_, ())) => {}
-        }
-        self.audit.faults.record(client::Error::Open(cause));
-    }
-}
-
-impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
-    app::Failed<'w, 'd, Wire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>> for Parked
-{
-    fn failed(
-        &mut self,
-        key: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
-        cause: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        match key.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) | Err((_, ())) => {}
-        }
-        self.audit.faults.record(client::Error::Connect(cause));
     }
 }

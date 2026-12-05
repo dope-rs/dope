@@ -7,7 +7,6 @@ use capture::Events;
 use capture::Observed;
 use dope::core::driver::route::Id;
 use dope::core::driver::settings;
-use dope::core::executor::Build as _;
 use dope::core::executor::session;
 use dope::core::{driver::settings::claim::Needs, io::datagram::payload::Len};
 use dope::manifold::network::datagram;
@@ -18,6 +17,7 @@ use dope_quic::runtime::endpoint::config::Config;
 use dope_quic::runtime::endpoint::server;
 use dope_quic::runtime::endpoint::{self, client};
 use dope_quic::runtime::receive;
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use dope_test::quic::{Lane, Oracle};
 use load::Load;
@@ -94,135 +94,135 @@ fn saturated_progress() {
                     Id::fixed::<SERVER_ROUTE>(),
                     Id::fixed::<CLIENT_ROUTE>(),
                 ]);
-                let output = source.run(
-                    config,
-                    (),
-                    (),
-                    &mut teardown,
-                    |_, _, core| {
-                        let srv_log = Rc::new(Events::default());
-                        let cli_log = Rc::new(Events::default());
-                        let elapsed = Rc::new(Cell::new(false));
-                        let fair = Rc::new(Fairness::saturated().expect("saturated scenario"));
-                        let (server, client, timeout) = {
-                            let driver = core.driver();
-                            let timeout = driver
-                                .driver_ref().clock()
-                                .now()
-                                .try_add(Duration::from_secs(2))
-                                .expect("fixture deadline range");
-                            let socket = srv_plan.prepare(driver).expect("server plan must bind its capture and load driver");
-                            let server = endpoint::Endpoint::new(
-                                socket,
+                let output = Executor(source, config).run(&mut teardown, |core| {
+                    let srv_log = Rc::new(Events::default());
+                    let cli_log = Rc::new(Events::default());
+                    let elapsed = Rc::new(Cell::new(false));
+                    let fair = Rc::new(Fairness::saturated().expect("saturated scenario"));
+                    let (server, client, timeout) = {
+                        let driver = core.driver();
+                        let timeout = driver
+                            .driver_ref()
+                            .clock()
+                            .now()
+                            .try_add(Duration::from_secs(2))
+                            .expect("fixture deadline range");
+                        let socket = srv_plan
+                            .prepare(driver)
+                            .expect("server plan must bind its capture and load driver");
+                        let server = endpoint::Endpoint::new(
+                            socket,
+                            Capture {
+                                events: Rc::clone(&srv_log),
+                                stop: Rc::clone(&stop),
+                                connect: None,
+                                timed_out: Rc::clone(&elapsed),
+                                fairness: Rc::clone(&fair),
+                                gso_active: Rc::clone(&gso),
+                                network: srv_net.clone(),
+                            },
+                            endpoint::Run::new(Load {
+                                fairness: Rc::clone(&fair),
+                                credit: true,
+                                pending: None,
+                            }),
+                        );
+                        let srv_addr = server.local_addr();
+                        let client = cli_plan
+                            .bind(
                                 Capture {
-                                    events: Rc::clone(&srv_log),
+                                    events: Rc::clone(&cli_log),
                                     stop: Rc::clone(&stop),
-                                    connect: None,
+                                    connect: Some(Connect {
+                                        peer: srv_addr,
+                                        authority: tls::client(key).expect("client TLS authority"),
+                                        params,
+                                    }),
                                     timed_out: Rc::clone(&elapsed),
                                     fairness: Rc::clone(&fair),
                                     gso_active: Rc::clone(&gso),
-                                    network: srv_net.clone(),
+                                    network: cli_net.clone(),
                                 },
-                                endpoint::Run::new(Load {
-                                    fairness: Rc::clone(&fair),
-                                    credit: true,
-                                    pending: None,
-                                }),
-                            );
-                            let srv_addr = server.local_addr();
-                            let client = cli_plan
-                                .bind(
-                                    Capture {
-                                        events: Rc::clone(&cli_log),
-                                        stop: Rc::clone(&stop),
-                                        connect: Some(Connect {
-                                            peer: srv_addr,
-                                            authority: tls::client(key).expect("client TLS authority"),
-                                            params,
-                                        }),
-                                        timed_out: Rc::clone(&elapsed),
-                                        fairness: Rc::clone(&fair),
-                                        gso_active: Rc::clone(&gso),
-                                        network: cli_net.clone(),
-                                    },
-                                    driver,
-                                )
-                                .expect("client plan must bind its capture");
-                            (server, client, timeout)
-                        };
-
-                        session::Session::run_for(core,
-                                App {
-                                    server,
-                                    client,
-                                    timeout,
-                                },
-                                TIMEOUT,
-                                |app| app.run(TIMEOUT).map(|_| ()),
+                                driver,
                             )
-                            .expect("session completion")
-                            .expect("application completion");
+                            .expect("client plan must bind its capture");
+                        (server, client, timeout)
+                    };
 
-                        let srv_done = srv_net
-                            .finish()
-                            .expect("every server output owner must be settled");
-                        let cli_done = cli_net
-                            .finish()
-                            .expect("every client output owner must be settled");
-                        let srv_up = srv_log.established.take();
-                        let cli_up = cli_log.established.take();
-                        assert!(
-                            !elapsed.get(),
-                            "loopback deadline elapsed after {} handshakes, {} admissions, {} deliveries; \
+                    session::Session::run_for(
+                        core,
+                        App {
+                            server,
+                            client,
+                            timeout,
+                        },
+                        TIMEOUT,
+                        |app| app.run(TIMEOUT).map(|_| ()),
+                    )
+                    .expect("session completion")
+                    .expect("application completion");
+
+                    let srv_done = srv_net
+                        .finish()
+                        .expect("every server output owner must be settled");
+                    let cli_done = cli_net
+                        .finish()
+                        .expect("every client output owner must be settled");
+                    let srv_up = srv_log.established.take();
+                    let cli_up = cli_log.established.take();
+                    assert!(
+                        !elapsed.get(),
+                        "loopback deadline elapsed after {} handshakes, {} admissions, {} deliveries; \
                              server sent {}/{}/{} operations/datagrams/bytes \
                              and client sent {}/{}/{}",
-                            srv_up.len() + cli_up.len(),
-                            fair.admitted.get(),
-                            fair.received.get(),
-                            srv_done.operations(),
-                            srv_done.datagrams(),
-                            srv_done.bytes(),
-                            cli_done.operations(),
-                            cli_done.datagrams(),
-                            cli_done.bytes(),
-                        );
-                        assert_eq!(srv_up.len() + cli_up.len(), 2);
-                        assert_eq!(srv_up.len(), 1);
-                        assert_eq!(cli_up.len(), 1);
-                        assert!(!srv_log.certificates.get());
-                        assert!(!cli_log.certificates.get());
-                        assert!(srv_log.packet.take().is_none());
-                        assert!(cli_log.packet.take().is_none());
-                        assert_eq!(fair.admitted.get(), SATURATED_DATAGRAMS);
-                        assert_eq!(fair.received.get(), SATURATED_DATAGRAMS);
-                        assert!(!fair.stale.get(), "stale handle must not select a connection");
-                        let failures = fair.failures.take();
-                        assert!(
-                            failures.is_empty(),
-                            "bounded saturated sends must not fail terminally: {failures:?}",
-                        );
-                        let first = fair
-                            .first_received_at
-                            .get()
-                            .expect("client must observe saturated endpoint output");
-                        assert!(
-                            first < SATURATED_DATAGRAMS,
-                            "application drained before transport and output progressed"
-                        );
-                        let oracle = mem::replace(
-                            &mut *fair.packets.oracle.borrow_mut(),
-                            Oracle::new(Packets::scenario().expect("saturated scenario")),
-                        );
-                        assert!(oracle.is_complete(), "all saturated payloads must arrive");
-                        let done = oracle
-                            .finish()
-                            .expect("every saturated payload must be delivered");
-                        assert_eq!(done.delivered(), SATURATED_DATAGRAMS);
-                        assert_eq!(done.bytes(), SATURATED_DATAGRAMS * APPLICATION_PAYLOAD);
-                        (srv_done, cli_done)
-                    },
-                    |native| native.expect("domain completion"),
-                );
+                        srv_up.len() + cli_up.len(),
+                        fair.admitted.get(),
+                        fair.received.get(),
+                        srv_done.operations(),
+                        srv_done.datagrams(),
+                        srv_done.bytes(),
+                        cli_done.operations(),
+                        cli_done.datagrams(),
+                        cli_done.bytes(),
+                    );
+                    assert_eq!(srv_up.len() + cli_up.len(), 2);
+                    assert_eq!(srv_up.len(), 1);
+                    assert_eq!(cli_up.len(), 1);
+                    assert!(!srv_log.certificates.get());
+                    assert!(!cli_log.certificates.get());
+                    assert!(srv_log.packet.take().is_none());
+                    assert!(cli_log.packet.take().is_none());
+                    assert_eq!(fair.admitted.get(), SATURATED_DATAGRAMS);
+                    assert_eq!(fair.received.get(), SATURATED_DATAGRAMS);
+                    assert!(
+                        !fair.stale.get(),
+                        "stale handle must not select a connection"
+                    );
+                    let failures = fair.failures.take();
+                    assert!(
+                        failures.is_empty(),
+                        "bounded saturated sends must not fail terminally: {failures:?}",
+                    );
+                    let first = fair
+                        .first_received_at
+                        .get()
+                        .expect("client must observe saturated endpoint output");
+                    assert!(
+                        first < SATURATED_DATAGRAMS,
+                        "application drained before transport and output progressed"
+                    );
+                    let oracle = mem::replace(
+                        &mut *fair.packets.oracle.borrow_mut(),
+                        Oracle::new(Packets::scenario().expect("saturated scenario")),
+                    );
+                    assert!(oracle.is_complete(), "all saturated payloads must arrive");
+                    let done = oracle
+                        .finish()
+                        .expect("every saturated payload must be delivered");
+                    assert_eq!(done.delivered(), SATURATED_DATAGRAMS);
+                    assert_eq!(done.bytes(), SATURATED_DATAGRAMS * APPLICATION_PAYLOAD);
+                    (srv_done, cli_done)
+                }, |native| native.expect("domain completion"));
                 teardown
                     .verify()
                     .expect("both endpoint receive operations must retire exactly once");

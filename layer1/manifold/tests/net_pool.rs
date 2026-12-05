@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     crate::common::{manifold::root::Until, oneshot::Failure},
     dope_core::{
@@ -6,7 +7,7 @@ use {
             route::{KeyTag, Tag, table::conn},
             settings,
         },
-        executor::{Build as _, session::Session},
+        executor::session::Session,
         io::{fd::outbound::Reserved, socket::option},
     },
     dope_test::reclaim::{Events, Reports},
@@ -44,12 +45,9 @@ fn retries_creation_cancel() {
     let base = Edge::from(conn::Capacity::fixed::<1>());
     let mut reports = Reports::new(config, [Route::ROUTE]);
     let mut count = 0;
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let (_, driver, _) = core.split();
             let cap = conn::Capacity::fixed::<128>().into();
             let held = Reserved::<Route>::try_new(
@@ -170,12 +168,9 @@ fn oneshot_option_failure() {
         .with_files(settings::FileSlots::fixed::<0, 2>());
     let mut reports = Reports::new(config, [Route::ROUTE]);
     let observed = Cell::new(None);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let (_held, mut pool) = {
                 let driver = core.driver();
                 let cap = settings::FileSlots::fixed::<0, 1>().outbound();
@@ -248,12 +243,9 @@ fn oneshot_rejects_outside() {
 
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            settings::Config::for_profile::<Profile>(),
-            (),
-            (),
+        Executor((), settings::Config::for_profile::<Profile>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let (_, driver, _) = core.split();
                 let cap = settings::FileSlots::fixed::<0, 1>().outbound();
                 let held = Reserved::<Route>::try_new(driver.context(), cap)

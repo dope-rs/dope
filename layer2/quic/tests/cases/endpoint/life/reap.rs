@@ -1,10 +1,11 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{BIND, ENDPOINT, Events},
     runtime::reap::{self, Pair},
     suite::peers::tls,
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::route::Id,
@@ -25,6 +26,7 @@ use dope_quic::{
     },
     stream::{release::Cause, send},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use o3::buffer::resident;
 use o3::buffer::storage;
@@ -61,12 +63,9 @@ fn reap_precedes_reuse() {
         let settings =
             Events::settings(16, (serve.as_ref(), dial.as_ref())).expect("native claims");
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        let failures = source.run(
-            settings,
-            (),
-            (),
+        let failures = Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let mut srv_log = reap::Events::default();
                 let mut cli_log = reap::Events::default();
                 let (server, client, bound) = {
@@ -78,50 +77,48 @@ fn reap_precedes_reuse() {
                 };
                 let remote = server.local_addr();
                 Session::run_for(core, Pair { server, client }, TIMEOUT, |app| {
-                    let handle = loop {
-                        let mut turn = app.turn(bound).expect("connect turn");
-                        if let Some((mut peers, step)) = turn.step() {
-                            let handle = peers
-                                .client
-                                .connect(step.now(), remote, &auth, params.clone(), vec![0x42; 8])
-                                .expect("native connection");
-                            let _ = turn.finish().expect("finish connect");
-                            break handle;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("connect wait");
-                    };
-                    let (peer_id, mut idle_at) = loop {
-                        let mut turn = app.turn(bound).expect("handshake turn");
-                        let ready = if let Some((mut peers, step)) = turn.step() {
+                    let handle = once(app, bound, WAIT, |Step(mut peers, step)| {
+                        peers
+                            .client
+                            .connect(step.now(), remote, &auth, params.clone(), vec![0x42; 8])
+                            .expect("native connection")
+                    })
+                    .expect("connect");
+                    let (peer_id, mut idle_at) = until(
+                        app,
+                        bound,
+                        Duration::from_millis(1),
+                        |Step(mut peers, step)| {
                             if peers.client.handler().established.as_slice() == [handle]
                                 && peers.server.handler().established.len() == 1
                             {
                                 let peer_id = peers.server.handler().established[0];
                                 let settled =
-                                    peers.client.connections(step.now()).run(handle, |access| {
-                                        let (_, conn) = access.expect("client connection");
-                                        conn.view().output().lifecycle.state.is_ready()
-                                            && [
-                                                Epoch::Initial,
-                                                Epoch::Handshake,
-                                                Epoch::Application,
-                                            ]
-                                            .into_iter()
-                                            .all(
-                                                |epoch| {
+                                    assert_live(
+                                        peers.client.connections(step.now()),
+                                        handle,
+                                        |conn| {
+                                            conn.view().output().lifecycle.state.is_ready()
+                                                && [
+                                                    Epoch::Initial,
+                                                    Epoch::Handshake,
+                                                    Epoch::Application,
+                                                ]
+                                                .into_iter()
+                                                .all(|epoch| {
                                                     conn.view()
                                                         .output()
                                                         .recovery
                                                         .packet_journals
                                                         .count(epoch)
                                                         == 0
-                                                },
-                                            )
-                                    });
-                                let deadline =
-                                    peers.server.connections(step.now()).run(peer_id, |access| {
-                                        let (_, conn) = access.expect("server connection");
+                                                })
+                                        },
+                                    );
+                                let deadline = assert_live(
+                                    peers.server.connections(step.now()),
+                                    peer_id,
+                                    |conn| {
                                         if [Epoch::Initial, Epoch::Handshake, Epoch::Application]
                                             .into_iter()
                                             .all(|epoch| {
@@ -137,41 +134,35 @@ fn reap_precedes_reuse() {
                                         } else {
                                             None
                                         }
-                                    });
+                                    },
+                                );
                                 deadline
                                     .filter(|at| settled && *at > step.now().into_raw())
                                     .map(|at| (peer_id, at))
                             } else {
                                 None
                             }
-                        } else {
-                            None
-                        };
-                        if let Some(ready) = ready {
-                            let _ = turn.finish().expect("finish handshake");
-                            break ready;
-                        }
-                        turn.wait(bound, Duration::from_millis(1))
-                            .expect("handshake wait");
-                    };
+                        },
+                    )
+                    .expect("handshake turn");
                     if idle_ms == 100 {
-                        loop {
-                            let mut turn = app.turn(bound).expect("keepalive input turn");
-                            if let Some((mut peers, step)) = turn.step() {
+                        once(
+                            app,
+                            bound,
+                            Duration::from_millis(1),
+                            |Step(mut peers, step)| {
                                 assert!(step.now().into_raw() < idle_at);
                                 peers.client.connections(step.now()).run(handle, |access| {
                                     access
                                         .expect("active client")
                                         .1
-                                        .packets().try_datagram(b"keepalive".to_vec())
+                                        .packets()
+                                        .try_datagram(b"keepalive".to_vec())
                                         .expect("keepalive admission");
                                 });
-                                let _ = turn.finish().expect("finish keepalive input");
-                                break;
-                            }
-                            turn.wait(bound, Duration::from_millis(1))
-                                .expect("keepalive input wait");
-                        }
+                            },
+                        )
+                        .expect("keepalive input");
                         loop {
                             let mut turn = app.turn(bound).expect("authenticated keepalive turn");
                             let extended = if let Some((mut peers, step)) = turn.step() {
@@ -179,10 +170,11 @@ fn reap_precedes_reuse() {
                                     assert_eq!(peers.server.handler().datagrams[0].0, peer_id);
                                     assert_eq!(peers.server.handler().datagrams[0].1, b"keepalive");
                                     assert!(peers.server.handler().closed.is_empty());
-                                    peers.server.connections(step.now()).run(peer_id, |access| {
-                                        let (_, conn) = access.expect("active server");
-                                        conn.view().next_timer().filter(|at| *at > idle_at)
-                                    })
+                                    assert_live(
+                                        peers.server.connections(step.now()),
+                                        peer_id,
+                                        |conn| conn.view().next_timer().filter(|at| *at > idle_at),
+                                    )
                                 } else {
                                     None
                                 }
@@ -199,13 +191,17 @@ fn reap_precedes_reuse() {
                         }
                     }
                     let retained = if idle_ms == 30_000 {
-                        loop {
-                            let mut turn = app.turn(bound).expect("retained close input turn");
-                            if let Some((mut peers, step)) = turn.step() {
-                                let stream =
-                                    peers.client.connections(step.now()).run(handle, |access| {
-                                        let (_, mut conn) = access.expect("retained sender");
-                                        let stream = conn.sender().open_bidi().expect("stream admission");
+                        once(
+                            app,
+                            bound,
+                            Duration::from_millis(1),
+                            |Step(mut peers, step)| {
+                                let stream = assert_live(
+                                    peers.client.connections(step.now()),
+                                    handle,
+                                    |mut conn| {
+                                        let stream =
+                                            conn.sender().open_bidi().expect("stream admission");
                                         let bytes = storage::Shared::try_copy(b"retained")
                                             .expect("retained owner");
                                         assert!(matches!(
@@ -230,19 +226,20 @@ fn reap_precedes_reuse() {
                                             Err(errors::SendFailure::Closed(b"stale".to_vec()))
                                         );
                                         stream.id()
-                                    });
-                                let _ = turn.finish().expect("finish retained close");
-                                break Some(stream);
-                            }
-                            turn.wait(bound, Duration::from_millis(1))
-                                .expect("retained close wait");
-                        }
+                                    },
+                                );
+                                Some(stream)
+                            },
+                        )
+                        .expect("retained close input")
                     } else {
                         None
                     };
-                    let schedule = loop {
-                        let mut turn = app.turn(bound).expect("close observation turn");
-                        let schedule = if let Some((mut peers, step)) = turn.step() {
+                    let schedule = until(
+                        app,
+                        bound,
+                        Duration::from_millis(1),
+                        |Step(mut peers, step)| {
                             let client = peers.client.handler();
                             let server = peers.server.handler();
                             if client.closed.as_slice() == [handle]
@@ -295,57 +292,42 @@ fn reap_precedes_reuse() {
                             } else {
                                 None
                             }
-                        } else {
-                            None
-                        };
-                        if let Some(schedule) = schedule {
-                            let _ = turn.finish().expect("finish close observations");
-                            break schedule;
-                        }
-                        turn.wait(bound, Duration::from_millis(1))
-                            .expect("close wait");
-                    };
-                    loop {
-                        let mut turn = app.turn(bound).expect("retirement turn");
-                        let retired = if let Some((peers, step)) = turn.step() {
-                            let now = step.now();
-                            assert_eq!(peers.client.handler().closed.as_slice(), [handle]);
-                            assert_eq!(peers.server.handler().closed.as_slice(), [peer_id]);
-                            assert_eq!(
-                                peers.client.handler().released.len(),
-                                usize::from(retained.is_some())
-                            );
-                            assert!(peers.server.handler().released.is_empty());
-                            if retained.is_some() {
-                                if now.into_raw() < schedule.0 {
-                                    assert_eq!(
-                                        peers.client.len(),
-                                        1,
-                                        "closing generation retains its row"
-                                    );
-                                }
-                                if now.into_raw() < schedule.1 {
-                                    assert_eq!(
-                                        peers.server.len(),
-                                        1,
-                                        "draining generation retains its row"
-                                    );
-                                }
+                        },
+                    )
+                    .expect("close observation turn");
+                    wait_for(app, bound, Duration::from_millis(1), |Step(peers, step)| {
+                        let now = step.now();
+                        assert_eq!(peers.client.handler().closed.as_slice(), [handle]);
+                        assert_eq!(peers.server.handler().closed.as_slice(), [peer_id]);
+                        assert_eq!(
+                            peers.client.handler().released.len(),
+                            usize::from(retained.is_some())
+                        );
+                        assert!(peers.server.handler().released.is_empty());
+                        if retained.is_some() {
+                            if now.into_raw() < schedule.0 {
+                                assert_eq!(
+                                    peers.client.len(),
+                                    1,
+                                    "closing generation retains its row"
+                                );
                             }
-                            peers.client.len() == 0 && peers.server.len() == 0
-                        } else {
-                            false
-                        };
-                        if retired {
-                            let _ = turn.finish().expect("finish native retirement");
-                            break;
+                            if now.into_raw() < schedule.1 {
+                                assert_eq!(
+                                    peers.server.len(),
+                                    1,
+                                    "draining generation retains its row"
+                                );
+                            }
                         }
-                        turn.wait(bound, Duration::from_millis(1))
-                            .expect("retirement wait");
-                    }
-                    loop {
-                        let mut turn = app.turn(bound).expect("generation reuse turn");
-                        if let Some((mut peers, step)) = turn.step() {
+                        peers.client.len() == 0 && peers.server.len() == 0
+                    })
+                    .expect("retirement turn");
+                    once(
+                        app,
+                        bound,
+                        Duration::from_millis(1),
+                        |Step(mut peers, step)| {
                             assert!(matches!(
                                 peers
                                     .client
@@ -369,20 +351,15 @@ fn reap_precedes_reuse() {
                                 .expect("recycled connection row");
                             assert_ne!(fresh, handle);
                             assert_eq!(peers.client.len(), 1);
-                            peers.client.connections(step.now()).run(fresh, |access| {
-                                let (_, _) = access.expect("current generation");
-                            });
+                            assert_live(peers.client.connections(step.now()), fresh, |_| {});
                             assert_eq!(peers.client.handler().closed.as_slice(), [handle]);
                             assert_eq!(
                                 peers.client.handler().released.len(),
                                 usize::from(retained.is_some())
                             );
-                            let _ = turn.finish().expect("finish generation reuse");
-                            break;
-                        }
-                        turn.wait(bound, Duration::from_millis(1))
-                            .expect("generation reuse wait");
-                    }
+                        },
+                    )
+                    .expect("generation reuse");
                     stop.fire().expect("shutdown");
                     app.run(TIMEOUT).map(|_| ())
                 })

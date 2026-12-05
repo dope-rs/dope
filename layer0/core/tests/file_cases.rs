@@ -21,13 +21,14 @@ use dope_core::{
         route::{KeyTag, Target, indices::SlotIndex},
         settings::QueueLayout,
     },
-    executor::{Build as _, session::Session},
+    executor::session::Session,
     io::fs::{
         self, Submission,
         open::{Access, Creation, Options},
         path,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::{harness::support::file, reclaim::Events};
 use o3::buffer::bytes::bounded;
 
@@ -112,12 +113,9 @@ fn sync_completes() {
     use common::{file::Synced, wake::Seen};
     use std::cell::Cell;
 
-    ().run(
-        Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let target = target(driver.driver_ref(), 2);
             // SAFETY: the file is borrowed by the concrete installed owner until
@@ -186,12 +184,9 @@ fn read_at_completes() {
     use common::{file::Read, wake::Seen};
     use std::cell::Cell;
 
-    ().run(
-        Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             for (fd, offset, expected) in [
                 (file.as_fd(), fs::Offset::fixed::<7>(), Ok(3)),
                 (file.as_fd(), fs::Offset::fixed::<10>(), Ok(0)),
@@ -276,12 +271,9 @@ fn finish_drains_reads() {
     let mut output = [MaybeUninit::uninit(); 8];
     let mut reports = Events(Vec::new());
 
-    ().run(
-        Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             {
                 let driver = core.driver();
                 let target = target(driver.driver_ref(), 4);
@@ -344,12 +336,9 @@ fn creates_component() {
     use common::{file::Opened, wake::Seen};
     use std::cell::Cell;
 
-    ().run(
-        Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             for (attempt, request) in [&request, &request, &existing].into_iter().enumerate() {
                 let driver = core.driver();
                 let target = target(driver.driver_ref(), attempt as u16 + 1);
@@ -427,13 +416,14 @@ fn finish_drains_opens() {
         ));
     }
 
-    ().run(
+    Executor(
+        (),
         Config::for_profile::<profile::Datagram<2, 8>>()
             .with_queues(QueueLayout::fixed::<256, 256>()),
-        (),
-        (),
+    )
+    .run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             {
                 let (_, driver, schedule) = core.split();
                 let mut turn = schedule.begin();
@@ -516,12 +506,9 @@ fn reaps_unobserved_open() {
     );
     let mut reports = Events(Vec::new());
 
-    ().run(
-        Config::for_profile::<profile::Datagram<2, 8>>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, driver, schedule) = core.split();
             let mut turn = schedule.begin();
             let owner = target(driver.driver_ref(), 0);

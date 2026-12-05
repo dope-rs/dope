@@ -1,9 +1,8 @@
 use {
-    crate::common::scenario::case::Failure,
+    crate::common::scenario::case::{Failure, Run},
     dope_core::{
         driver::{
             self,
-            life::creation::Cause,
             route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
             settings::{self, claim::Needs, errors},
         },
@@ -28,7 +27,7 @@ use {
     dope_net::{link::egress, tcp},
     dope_runtime::random,
     dope_test::reclaim::Reports,
-    std::{convert::Infallible, marker, net, time::Duration},
+    std::{marker, net, time::Duration},
 };
 
 const DEFAULT_DIRECT_FLIGHTS: usize = 256;
@@ -136,7 +135,7 @@ impl<I> Listener<I> {
             .build(app, watch, driver)
     }
 
-    pub fn try_run<E, A, W>(
+    pub fn run<E, A, W, R>(
         self,
         app: A,
         wire: W,
@@ -148,9 +147,8 @@ impl<I> Listener<I> {
                 listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>,
                 Reports<1>,
             >,
-        ),
-        finish: impl for<'e> FnOnce(Result<Result<(), Failure<()>>, Cause<'e, &'e Infallible>>),
-    ) -> Result<Reports<1>, errors::Claim>
+        ) -> R,
+    ) -> Run<R>
     where
         E: env::Spec<Transport = tcp::Tcp>,
         for<'d> A: handler::Application<'d, 'd, KeyTag<0>, Input = I, Wire = E::Wire>,
@@ -158,13 +156,18 @@ impl<I> Listener<I> {
         for<'d> domain::Local<W, E::Wire>: change::Prepare<'d, 'd, KeyTag<0>, E::Wire>,
         for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>: executor::raw::App<'d>,
     {
-        let config = self.settings::<KeyTag<0>, E>()?;
+        let config = match self.settings::<KeyTag<0>, E>() {
+            Ok(config) => config,
+            Err(error) => return Run::Layout(error),
+        };
+        let native = match ().try_build(config) {
+            Ok(native) => native,
+            Err(error) => return Run::Create(error),
+        };
         let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        ().run(
-            config,
+        let result = native.run(
             (),
             (),
-            &mut reports,
             |(), _, session| {
                 let watch = listener::Watch::new();
                 let native = self
@@ -173,8 +176,13 @@ impl<I> Listener<I> {
                 Session::run_for(session, native, Duration::from_secs(2), run)
                     .map_err(Failure::Application)
             },
-            finish,
+            &mut reports,
         );
-        Ok(reports)
+        match result {
+            Err(error) => Run::Retire(error),
+            Ok(Err(error)) => Run::Application(error),
+            Ok(Ok(output)) if matches!(reports.events(), Ok([])) => Run::Complete(output),
+            Ok(Ok(_)) => Run::Reclaim(reports),
+        }
     }
 }

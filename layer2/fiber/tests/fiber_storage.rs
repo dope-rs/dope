@@ -1,7 +1,6 @@
-use o3::base::num::Epoch;
-use dope::core::executor::Build as _;
 use dope::core::executor::task::storage::{Scope, fixed::local::Removal};
 use o3::base::cell::region;
+use o3::base::num::Epoch;
 
 use crate::common::runtime::profile;
 pub mod common;
@@ -14,9 +13,10 @@ use dope::core::driver::{
     settings::Config,
 };
 use dope::core::executor::task::{
-    context::{Context, Continue, raw},
+    context::{Context, Continue},
     storage::fixed,
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 
 use crate::common::storage::stores::*;
@@ -55,12 +55,9 @@ fn deferred_completion() {
         let config = Config::for_profile::<profile::Tasks>();
         {
             let mut reports = Events(Vec::new());
-            ().run(
-                config,
-                (),
-                (),
+            Executor((), config).run(
                 &mut reports,
-                |(), _, core| {
+                |core| {
                     let (_, context, schedule) = core.split();
                     let turn = schedule.begin_at(Sample::new(Instant::now()));
                     let driver = context.context();
@@ -109,7 +106,7 @@ fn deferred_completion() {
                                                     let admit = context.admitted(permit);
                                                     // SAFETY: this anchored Deferred retains its child;
                                                     // completion replaces and drops that child before yielding.
-                                                    unsafe { raw::poll_next(member.value(), admit) }
+                                                    unsafe { admit.advance(member.value()) }
                                                 }
                                             }
                                         };

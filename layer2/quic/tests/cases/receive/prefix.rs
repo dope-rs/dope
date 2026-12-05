@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     runtime::relay,
     suite::peers::packet::frames::{Frames, Item},
@@ -8,7 +10,6 @@ use dope_quic::{
     runtime::receive,
     wire::{stream::Id, varint::VarInt},
 };
-use dope_test::harness::peer;
 use o3::buffer::write::Sink as _;
 use std::time::Duration;
 
@@ -51,27 +52,18 @@ fn prefix_reuses_full_gaps() {
             let last = peer.numbers[2] - 1;
             let mut received = false;
             loop {
-                match socket.recv_from(buffer) {
-                    Err(peer::Error::Syscall(error)) if error.is_block() => {}
-                    result => {
-                        let (len, from) = result.expect("gap acknowledgement");
-                        assert_eq!(from, remote);
-                        if let Some(wire) = peer
-                            .receive(&mut buffer[..len], socket, remote, None)
-                            .expect("ACK epoch")
+                if let Some(packet) =
+                    recv_open(peer, socket, remote, buffer).expect("ACK protection")
+                {
+                    for item in Frames::new(packet.body()) {
+                        let frame = item.expect("native frame");
+                        if let Item::Ack {
+                            largest,
+                            first: count,
+                            ..
+                        } = frame
                         {
-                            let packet = peer.open(wire).expect("ACK protection");
-                            for item in Frames::new(packet.body()) {
-                                let frame = item.expect("native frame");
-                                if let Item::Ack {
-                                    largest,
-                                    first: count,
-                                    ..
-                                } = frame
-                                {
-                                    received |= largest == last && count >= last - first;
-                                }
-                            }
+                            received |= largest == last && count >= last - first;
                         }
                     }
                 }
@@ -108,9 +100,11 @@ fn prefix_reuses_full_gaps() {
                         assert!(endpoint.handler().received.is_empty());
                         let dropped = endpoint.view().get_mut().diagnostics.take().is_some();
                         if len == 513 && dropped {
-                            endpoint.connections(step.now()).run(handle, |conn| {
-                                let (_, mut conn) = conn.expect("same receive connection");
-                                let stream = conn.registry().resolve_recv(id).expect("same receive stream");
+                            assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                                let stream = conn
+                                    .registry()
+                                    .resolve_recv(id)
+                                    .expect("same receive stream");
                                 assert!(conn.receiver().recv(stream, ()).is_none());
                             });
                             let _ = turn.finish().expect("finish rejected prefix");
@@ -118,15 +112,21 @@ fn prefix_reuses_full_gaps() {
                         }
                         if len == 512 {
                             assert!(!dropped);
-                            let read = endpoint.connections(step.now()).run(handle, |conn| {
-                                let (_, mut conn) = conn.expect("same receive connection");
-                                let stream = conn.registry().resolve_recv(id).expect("same receive stream");
-                                let Some(bytes) = conn.receiver().recv(stream, ()) else {
-                                    return false;
-                                };
-                                assert_eq!(bytes, payload[..512]);
-                                true
-                            });
+                            let read = assert_live(
+                                endpoint.connections(step.now()),
+                                handle,
+                                |mut conn| {
+                                    let stream = conn
+                                        .registry()
+                                        .resolve_recv(id)
+                                        .expect("same receive stream");
+                                    let Some(bytes) = conn.receiver().recv(stream, ()) else {
+                                        return false;
+                                    };
+                                    assert_eq!(bytes, payload[..512]);
+                                    true
+                                },
+                            );
                             if read {
                                 let _ = turn.finish().expect("finish admitted prefix");
                                 break;

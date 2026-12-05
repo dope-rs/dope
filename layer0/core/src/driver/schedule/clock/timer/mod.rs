@@ -83,7 +83,7 @@ impl<'d> Timer<'d> {
             let mut minimum = first;
             loop {
                 take.commit();
-                minimum.fire().resident().wake_once(self.driver);
+                minimum.fire().wake_once(self.driver);
                 let Some(permit) = budget.take() else {
                     break;
                 };

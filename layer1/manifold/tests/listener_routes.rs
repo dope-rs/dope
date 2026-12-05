@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     common::{
         manifold::listener::trace::{self, App, Connect as _, One},
@@ -7,16 +8,13 @@ use {
         Backend,
         dope_sys::io::{
             reactor::{complete::flags::Flow, event::Reclaimed},
-            socket::{Socket as _, option::Source as _},
+            socket::option::Source as _,
         },
         driver::{
             route::{self, FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
             settings::{Resource as _, claim::Needs},
         },
-        executor::{
-            Build as _,
-            session::{self, Session},
-        },
+        executor::session::{self, Session},
         io::{event::net::accept, socket::Backlog},
     },
     dope_manifold::{
@@ -39,7 +37,7 @@ use {
             peer::{Error, Peer},
             signals::{Gate, Progress as _},
         },
-        reclaim::Reports,
+        reclaim::{Events, Reports},
     },
     std::{env::consts, rc::Rc, time::Duration},
 };
@@ -66,12 +64,9 @@ fn local_slots_reuse() {
             .expect("listener resources");
         let runtime = settings;
         let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        ().run(
-            runtime,
-            (),
-            (),
+        Executor((), runtime).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let mut config = One::config();
                 config.per_ip = Some(per_ip);
                 if burst {
@@ -88,10 +83,9 @@ fn local_slots_reuse() {
                     .expect("first listener");
                 let left = prepared
                     .build(
-                        App {
+                        App::<true> {
                             trace: first.clone(),
                             gate: accepted[0].clone(),
-                            observe: trace::Event::check,
                         },
                         &watch_a,
                         session.driver(),
@@ -102,10 +96,9 @@ fn local_slots_reuse() {
                     random::HashState::new(session.driver(), listener::Domain::for_listener(1));
                 let mut config = One::config();
                 config.per_ip = Some(per_ip);
-                let app = App {
+                let app = App::<true> {
                     trace: second.clone(),
                     gate: accepted[1].clone(),
-                    observe: trace::Event::check,
                 };
                 let watch_b = listener::Watch::new();
                 let prepared =
@@ -238,21 +231,18 @@ fn control_keeps_failure() {
             transport: Default::default(),
             egress: Default::default(),
         };
-        let app = App {
+        let app = App::<true> {
             trace: Rc::new(trace::Trace::default()),
             gate: Gate::new(),
-            observe: trace::Event::check,
         };
         let runtime = Needs::from_tree(&Layout::<KeyTag<0>, Borrowed>::new(config.connections()))
             .expect("listener resources")
             .resolve::<Throughput>()
             .expect("listener resources");
-        let result = ().run(
-            runtime,
-            (),
-            (),
-            &mut (),
-            |(), _, session| {
+        let mut reports = Events::default();
+        let result = Executor((), runtime).run(
+            &mut reports,
+            |session| {
                 let install =
                     listener::Install::<KeyTag<0>, Bundle<Native, Identity, Throughput>, _>::new(
                         config, Identity,
@@ -341,10 +331,9 @@ fn burst_recovers() {
     let gate = Gate::new();
     let setup = Listener::<Borrowed>::new::<1>(Default::default()).per_ip(PerIp::UNLIMITED);
     let (logic, wiring) = (
-        App {
+        App::<true> {
             trace: trace.clone(),
             gate: gate.clone(),
-            observe: trace::Event::check,
         },
         Identity,
     );
@@ -353,12 +342,9 @@ fn burst_recovers() {
         .expect("listener layout");
     let (result, reports) = {
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let outcome = ().run(
-            settings,
-            (),
-            (),
+        let outcome = Executor((), settings).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let install =
                     setup.into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(wiring);
                 let hash = random::HashState::new(

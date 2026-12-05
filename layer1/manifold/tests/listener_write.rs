@@ -45,21 +45,19 @@ fn queued_writes_survive() {
     let gate = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let setup = Listener::new::<64>(Default::default()).direct(0);
-    let (logic, wiring) = (
-        admit::Admit {
-            gate: gate.clone(),
-            events: Rc::clone(&events),
-        },
-        Identity,
-    );
-    {
-        let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-            logic,
-            wiring,
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+            admit::Admit {
+                gate: gate.clone(),
+                events: Rc::clone(&events),
+            },
+            Identity,
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"GO\n".to_vec(), |peer| {
-                        fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
+                        fibers::TEST
+                            .try_wait(case, &gate, 1)
+                            .expect("drive progress");
                         let got = peer
                             .finish()
                             .expect("finish client peer")
@@ -69,14 +67,9 @@ fn queued_writes_survive() {
                     })
                     .expect("spawn admission peer");
             },
-            |native| native.expect("native lifecycle").expect("application lifecycle"),
         )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+        .result()
+        .expect("listener lifecycle");
     assert!(matches!(events.take().as_slice(), [
         admit::Event::Chunk(len),
         admit::Event::Write(Ok(()), Pending::Present),
@@ -88,24 +81,22 @@ fn queued_writes_survive() {
 fn direct_recycles_bodies() {
     let gate = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
-    let setup = Listener::new::<8>(Default::default()).direct(1).egress(
-        egress::Config::shared(egress::Credit::fixed::<0, 0>()),
-    );
-    let (logic, wiring) = (
-        body::Body {
-            gate: gate.clone(),
-            events: Rc::clone(&events),
-        },
-        Identity,
-    );
-    {
-        let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-            logic,
-            wiring,
+    let setup = Listener::new::<8>(Default::default())
+        .direct(1)
+        .egress(egress::Config::shared(egress::Credit::fixed::<0, 0>()));
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+            body::Body {
+                gate: gate.clone(),
+                events: Rc::clone(&events),
+            },
+            Identity,
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"GO\n".to_vec(), |peer| {
-                        fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
+                        fibers::TEST
+                            .try_wait(case, &gate, 1)
+                            .expect("drive progress");
                         let got = peer
                             .finish()
                             .expect("finish client peer")
@@ -123,14 +114,9 @@ fn direct_recycles_bodies() {
                     })
                     .expect("peer spawn failed");
             },
-            |native| native.expect("native lifecycle").expect("application lifecycle"),
         )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+        .result()
+        .expect("listener lifecycle");
     use body::{Event, State};
     let events = events.take();
     assert!(events.iter().all(|event| !matches!(event, Event::Chunk(0))));
@@ -169,31 +155,29 @@ fn changed_body_commits() {
     let defers = Rc::new(Cell::new(0));
     let wakes = Rc::new(Cell::new(0));
     let events = Rc::new(Cell::new(Vec::new()));
-    let setup = Listener::new::<1>(Default::default()).direct(1).egress(
-        egress::Config::shared(egress::Credit::fixed::<
+    let setup = Listener::new::<1>(Default::default())
+        .direct(1)
+        .egress(egress::Config::shared(egress::Credit::fixed::<
             1,
             { 16 * 1024 },
-        >()),
-    );
-    let (logic, wiring) = (
-        Wake {
-            gate: gate.clone(),
-            commits: commits.clone(),
-            defers: defers.clone(),
-            wakes: wakes.clone(),
-            changed: Cell::new(false),
-            events: Rc::clone(&events),
-        },
-        Identity,
-    );
-    {
-        let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-            logic,
-            wiring,
+        >()));
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+            Wake {
+                gate: gate.clone(),
+                commits: commits.clone(),
+                defers: defers.clone(),
+                wakes: wakes.clone(),
+                changed: Cell::new(false),
+                events: Rc::clone(&events),
+            },
+            Identity,
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"GO\n".to_vec(), |peer| {
-                        fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
+                        fibers::TEST
+                            .try_wait(case, &gate, 1)
+                            .expect("drive progress");
                         assert_eq!(
                             peer.finish()
                                 .expect("finish client peer")
@@ -206,14 +190,9 @@ fn changed_body_commits() {
                     })
                     .expect("peer spawn failed");
             },
-            |native| native.expect("native lifecycle").expect("application lifecycle"),
         )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+        .result()
+        .expect("listener lifecycle");
     let events = events.take();
     assert!(
         !events.is_empty()
@@ -235,21 +214,19 @@ fn bounded_zero_rolls_back() {
         let gate = Gate::new();
         let attempts = Rc::new(Cell::new(Vec::new()));
         let setup = Listener::new::<1>(Default::default()).direct(direct);
-        let (logic, wiring) = (
-            Zero {
-                gate: gate.clone(),
-                attempts: Rc::clone(&attempts),
-            },
-            Identity,
-        );
-        {
-            let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-                logic,
-                wiring,
+        setup
+            .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+                Zero {
+                    gate: gate.clone(),
+                    attempts: Rc::clone(&attempts),
+                },
+                Identity,
                 |case| {
                     Peer::at(case.inspect().local_addr())
                         .exchange(b"GO\n".to_vec(), |peer| {
-                            fibers::TEST.try_wait(case, &gate, 1).expect("drive progress");
+                            fibers::TEST
+                                .try_wait(case, &gate, 1)
+                                .expect("drive progress");
                             assert_eq!(
                                 peer.finish()
                                     .expect("finish client peer")
@@ -259,14 +236,9 @@ fn bounded_zero_rolls_back() {
                         })
                         .expect("peer spawn failed");
                 },
-                |native| native.expect("native lifecycle").expect("application lifecycle"),
             )
-                .expect("listener layout");
-            assert!(
-                reports.events().expect("reclaimed events").is_empty(),
-                "{reports:?}"
-            );
-        }
+            .result()
+            .expect("listener lifecycle");
         let attempts = attempts.take();
         assert!(
             !attempts.is_empty()
@@ -293,42 +265,43 @@ fn waiters_preserve_grants() {
     let setup = Listener::new::<3>(Default::default())
         .direct(0)
         .stream(tcp::StreamConfig {
-            send_buffer_size: Some(
-                option::Buffer::try_from(1024_usize).expect("socket buffer"),
-            ),
+            send_buffer_size: Some(option::Buffer::try_from(1024_usize).expect("socket buffer")),
             ..Default::default()
         })
-        .egress(egress::Config::shared(
-            egress::Credit::fixed::<2, { 2 * write::HEADER_CAPACITY as u32 }>(),
-        ));
-    let (logic, wiring) = (
-        Prefix {
-            seen: seen.clone(),
-            gate: gate.clone(),
-            received: received.clone(),
-        },
-        Identity,
-    );
-    {
-        let reports = setup.try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-            logic,
-            wiring,
+        .egress(egress::Config::shared(egress::Credit::fixed::<
+            2,
+            { 2 * write::HEADER_CAPACITY as u32 },
+        >()));
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+            Prefix {
+                seen: seen.clone(),
+                gate: gate.clone(),
+                received: received.clone(),
+            },
+            Identity,
             |case| {
                 let first = Peer::at(case.inspect().local_addr())
                     .try_connect()
                     .expect("first peer");
                 first.write_all(b"GO\n").expect("first request");
-                fibers::TEST.try_wait(case, &received, 1).expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &received, 1)
+                    .expect("drive progress");
                 let second = Peer::at(case.inspect().local_addr())
                     .try_connect()
                     .expect("second peer");
                 second.write_all(b"GO\n").expect("second request");
-                fibers::TEST.try_wait(case, &received, 2).expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &received, 2)
+                    .expect("drive progress");
                 let third = Peer::at(case.inspect().local_addr())
                     .try_connect()
                     .expect("third peer");
                 third.write_all(b"GO\n").expect("third request");
-                fibers::TEST.try_wait(case, &received, 3).expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &received, 3)
+                    .expect("drive progress");
                 assert_eq!(gate.hits(), 0);
                 first.nonblock(true);
                 let started = Instant::now();
@@ -343,14 +316,16 @@ fn waiters_preserve_grants() {
                         Err(error) => {
                             assert!(
                                 matches!(error, peer::Error::Syscall(cause)
-                if cause.is_block() || cause.is_intr()),
+            if cause.is_block() || cause.is_intr()),
                                 "body read: {error:?}"
                             );
                             case.drive(fibers::Yield::new()).expect("drive body");
                         }
                     }
                 }
-                fibers::TEST.try_wait(case, &gate, 3).expect("drive progress");
+                fibers::TEST
+                    .try_wait(case, &gate, 3)
+                    .expect("drive progress");
                 first.nonblock(false);
                 assert_eq!(Peer::try_read_all(&first).expect("first pair"), b"BC");
                 assert!(
@@ -360,14 +335,9 @@ fn waiters_preserve_grants() {
                 );
                 assert_eq!(Peer::try_read_all(&third).expect("refunded pair"), b"BC");
             },
-            |native| native.expect("native lifecycle").expect("application lifecycle"),
         )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+        .result()
+        .expect("listener lifecycle");
     let seen = seen.take();
     assert!(seen.chunks.iter().all(|len| *len != 0));
     assert!(matches!(

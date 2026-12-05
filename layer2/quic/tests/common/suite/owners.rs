@@ -1,3 +1,4 @@
+use crate::common::suite::drive::WAIT;
 use crate::common::{recovery, runtime::Error};
 use dope::core::{
     driver::schedule::clock,
@@ -29,7 +30,7 @@ use dope_quic::{
     stream::{self, release, send::admit},
 };
 use o3::buffer::hold::{Charge, evidence};
-use std::{net::SocketAddr, ops::ControlFlow, pin::Pin, time::Duration};
+use std::{net::SocketAddr, ops::ControlFlow, pin::Pin};
 
 pub struct Capture<'a>(pub &'a mut Vec<(admit::Source, Charge, release::Cause)>);
 
@@ -101,13 +102,12 @@ impl<'case: 'd, 'd> Pair<'case, 'd> {
                         })
                     }?;
                     if let ControlFlow::Break(output) = result {
-                        let _ = turn.finish().map_err(Error::Drive)?;
-                        return Ok(output);
+                        turn.finish().map_err(Error::Drive)?;
+                        break Ok(output);
                     }
                 }
             }
-            turn.wait(bound, Duration::from_millis(10))
-                .map_err(Error::Drive)?;
+            turn.wait(bound, WAIT).map_err(Error::Drive)?;
         }
     }
 }

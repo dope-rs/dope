@@ -1,7 +1,4 @@
-use dope_core::{
-    driver::schedule::clock::Deadline,
-    executor::{Build as _, session},
-};
+use dope_core::{driver::schedule::clock::Deadline, executor::session};
 pub mod common;
 
 use std::{
@@ -30,6 +27,7 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_runtime::random;
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{
@@ -79,12 +77,9 @@ fn due_backoff_progresses() {
         .resolve::<Balanced>()
         .expect("client layout");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    let result = ().run(
-        runtime,
-        (),
-        (),
+    let result = Executor((), runtime).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let mut target = Session::<_, errors::Truncated>::new(codec::Pending::<1>);
             target.audit = audit.clone();
             let events = target.events.clone();
@@ -133,7 +128,11 @@ fn due_backoff_progresses() {
                 let initial = chosen.values().expect("initial attempts").len();
                 app.drive_on((due, GUARD), Root(&polls))
                     .expect("fixed point after due backoff");
-                assert_eq!(injected.get(), Injection::Done, "both ready targets consumed");
+                assert_eq!(
+                    injected.get(),
+                    Injection::Done,
+                    "both ready targets consumed"
+                );
                 assert_eq!(initial, 2);
                 assert_eq!(chosen.values().expect("prepared attempts").len(), 3);
                 retained
@@ -160,24 +159,19 @@ fn stale_epoch_is_ignored() {
     let audit = Rc::new(Report::default());
 
     let setup = Connector::<2>::new(addr, BACKOFF, BACKOFF);
-    let handler = Epoch::<false> {
-        audit: audit.clone(),
-
+    let handler = audit.case(Epoch::<false> {
         conn: conn.clone(),
         closed: closed.clone(),
-    };
+    });
     let (config, layout, catalog) = setup
         .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
         .expect("prepare actual client layout");
 
     let (_probe, _next) = {
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        let output = ().run(
-            config,
-            (),
-            (),
+        let output = Executor((), config).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                     layout,
                     catalog,
@@ -254,12 +248,9 @@ fn next_endpoint_connects() {
     let config = (plan.configured()).expect("configure executor");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reclaim1,
-        |(), _, runtime| {
+        |runtime| {
             let target = Session::new(codec::Outbound);
             let events = target.events.clone();
             let errors = target.errors.clone();
@@ -341,12 +332,9 @@ fn recovery_keeps_turn() {
     let config = plan.configured().expect("round robin resources");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reclaim1,
-        |(), _, runtime| {
+        |runtime| {
             use dope_manifold::client::session::ingress::Plan;
 
             let target = Session::new(codec::Outbound);

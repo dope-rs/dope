@@ -19,6 +19,7 @@ use dope_manifold::network::wire::Identity;
 use dope_manifold::network::wire::domain::Local;
 use dope_manifold::{app::env::Bundle, timing::Throughput};
 use dope_net::tcp::{StreamConfig, Tcp};
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{
@@ -33,7 +34,7 @@ use o3::depot::arena::slab::Vacancy;
 
 use crate::common::{
     manifold::client::{
-        Report,
+        Case, Report,
         kind::{
             Yielding,
             redial::{BACKOFF, Mode, Redial},
@@ -66,12 +67,9 @@ fn retained_input_progress() {
         closed: Gate::new(),
     };
     let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-    let stream = ().run(
-        config,
-        (),
-        (),
+    let stream = Executor((), config).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                 plan,
                 catalog,
@@ -187,8 +185,7 @@ fn exhaustion_keeps_timeout() {
                     ));
                 }
             };
-            let app = Probe {
-                audit: audit.clone(),
+            let app = audit.case(Probe {
                 timeout: Some(Positive::from_millis::<20>()),
                 peer: |peer: socket::View<'_>, target| {
                     assert_eq!(peer.into_std().expect("TCP peer"), addr);
@@ -199,7 +196,7 @@ fn exhaustion_keeps_timeout() {
                 redial: &redial,
                 rejected: &refill,
                 expired: Some(&expired),
-            };
+            });
             let ingress = staging::Storage::try_new(
                 &codec::Pending,
                 ingress::Plan::none(),
@@ -293,26 +290,25 @@ fn exhaustion_waits() {
         let events = Trace::<(open::Exhaustion, u32, u32), 2>::new();
         let audit = Rc::new(Report::default());
         let setup = Connector::<2>::new(addr, BACKOFF, BACKOFF);
-        let handler = Redial {
+        let handler = Case {
+            state: Redial {
+                kind: Mode::Exhausted(cause),
+                conn,
+                begun: begin_g.handle(),
+                steps: step_g.handle(),
+                closed,
+                pending: Cell::new(false),
+            },
             audit: Rc::clone(&audit),
-            kind: Mode::Exhausted(cause),
-            conn,
-            begun: begin_g.handle(),
-            steps: step_g.handle(),
-            closed,
-            exhausted: Some((notice, &events)),
-            pending: Cell::new(false),
+            exhaustion: (notice, &events),
         };
         let (config, layout, catalog) = setup
             .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare two live connections");
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                     layout,
                     catalog,
@@ -378,28 +374,22 @@ fn close_controls_redial() {
         let audit = Rc::new(Report::default());
 
         let setup = Connector::<1>::new(addr, BACKOFF, BACKOFF);
-        let handler = Redial {
-            audit: Rc::clone(&audit),
-
+        let handler = audit.case(Redial {
             kind,
             conn,
             begun,
             steps,
             closed,
-            exhausted: None,
             pending: Cell::new(false),
-        };
+        });
         let (config, layout, catalog) = setup
             .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare actual client layout");
 
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                     layout,
                     catalog,

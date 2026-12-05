@@ -64,7 +64,12 @@ impl<'a> request::Request<'a> for Request<'a> {
     type Options = Options;
     type Metadata = crate::raw::Metadata;
 
-    fn options(flags: Open, mode: Mode) -> Self::Options {
+    fn options<const NO_SYMLINKS: bool>(flags: Open, mode: Mode) -> Self::Options {
+        let flags = if NO_SYMLINKS {
+            flags | Open::from_raw(libc::O_NOFOLLOW_ANY)
+        } else {
+            flags
+        };
         Options { flags, mode }
     }
 

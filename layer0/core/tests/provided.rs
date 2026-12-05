@@ -5,9 +5,10 @@ use std::{cell, net, time};
 
 use dope_core::{
     driver::{retained::flight, route, route::indices::SlotIndex},
-    executor::{Build as _, session::Session},
+    executor::session::Session,
     io::{fd::handles::Descriptor, socket::install::Install},
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
 use o3::base::num::Epoch;
 
@@ -19,12 +20,9 @@ fn forgotten_account() {
 
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::new::<route::Route>(config, []);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let context = core.driver();
             let (socket, address) =
                 Install::bind_udp(context, ([127, 0, 0, 1], 0).into(), common::DATAGRAM)

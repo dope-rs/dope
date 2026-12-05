@@ -1,3 +1,4 @@
+use crate::common::peer::udp::recv;
 use crate::common::{
     peer::{self, sealer},
     recovery,
@@ -19,7 +20,7 @@ use dope::{
             route::Id,
             settings::{self, claim::Needs},
         },
-        executor::{Build as _, session},
+        executor::session,
         io::datagram::payload::Len,
     },
     runtime::shutdown,
@@ -40,10 +41,8 @@ use dope_quic::{
         varint::VarInt,
     },
 };
-use dope_test::harness::{
-    peer::{Error, udp::Socket},
-    scenario::TIMEOUT,
-};
+use dope_test::harness::Executor;
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use rustls::{pki_types::ServerName, quic};
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
@@ -72,12 +71,9 @@ fn crypto_range_bound() {
         sealer::Raw::initial(&INITIAL_DCID, rustls::Side::Client, 0).expect("client Initial keys");
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -110,31 +106,29 @@ fn crypto_range_bound() {
                     loop {
                         let acked = if number < 256 {
                             let mut buffer = [0; 2048];
-                            match socket.recv_from(&mut buffer) {
-                                Err(Error::Syscall(error)) if error.is_block() => None,
-                                result => {
-                                    let (len, from) = result.expect("native Initial ACK");
-                                    assert_eq!(from, remote);
-                                    let long::Parsed::Initial(packet) =
-                                        long::Parsed::parse(&mut buffer[..len])
-                                            .expect("complete native Initial ACK")
-                                    else {
-                                        panic!("Initial packet");
-                                    };
-                                    let packet = packet
-                                        .decrypt(&read, next)
-                                        .expect("authenticated Initial ACK");
-                                    next = next.max(packet.number() + 1);
-                                    let mut acked = None;
-                                    for item in Frames::new(packet.body()) {
-                                        match item.expect("Initial frame") {
-                                            Item::Padding => {}
-                                            Item::Ack { largest, .. } => acked = Some(largest),
-                                            item => panic!("unexpected Initial frame {item:?}"),
-                                        }
+                            if let Some(wire) =
+                                recv(&socket, remote, &mut buffer).expect("native Initial ACK")
+                            {
+                                let long::Parsed::Initial(packet) =
+                                    long::Parsed::parse(wire).expect("complete native Initial ACK")
+                                else {
+                                    panic!("Initial packet");
+                                };
+                                let packet = packet
+                                    .decrypt(&read, next)
+                                    .expect("authenticated Initial ACK");
+                                next = next.max(packet.number() + 1);
+                                let mut acked = None;
+                                for item in Frames::new(packet.body()) {
+                                    match item.expect("Initial frame") {
+                                        Item::Padding => {}
+                                        Item::Ack { largest, .. } => acked = Some(largest),
+                                        item => panic!("unexpected Initial frame {item:?}"),
                                     }
-                                    acked
                                 }
+                                acked
+                            } else {
+                                None
                             }
                         } else {
                             None
@@ -177,7 +171,7 @@ fn crypto_range_bound() {
             .expect("native session retirement")
             .expect("native CRYPTO application");
         },
-        |result| result.expect("native driver retirement"),
+        |native| native.expect("native driver retirement"),
     );
     teardown
         .verify()
@@ -258,16 +252,20 @@ fn crypto_reassembly() {
             .expect("actual native receive capacity");
         let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
-            &mut teardown,
-            |(), _, core| {
+        Executor(source, settings).run(&mut teardown, |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
-                let timeout = driver.driver_ref().clock().now().try_add(TIMEOUT).expect("native deadline");
-                (plan.bind(ReplyEvents::default(), driver).expect("native endpoint"), timeout)
+                let timeout = driver
+                    .driver_ref()
+                    .clock()
+                    .now()
+                    .try_add(TIMEOUT)
+                    .expect("native deadline");
+                (
+                    plan.bind(ReplyEvents::default(), driver)
+                        .expect("native endpoint"),
+                    timeout,
+                )
             };
             let remote = endpoint.local_addr();
             session::Session::run_for(core, endpoint, TIMEOUT, |app| {
@@ -276,12 +274,8 @@ fn crypto_reassembly() {
                     assert_eq!(socket.send_to(&packet, remote).expect("Initial send"), packet.len());
                     loop {
                         let mut buffer = [0; 2048];
-                        let acked = match socket.recv_from(&mut buffer) {
-                            Err(Error::Syscall(error)) if error.is_block() => None,
-                            result => {
-                                let (len, from) = result.expect("native CRYPTO output");
-                                assert_eq!(from, remote);
-                                let mut wire = &mut buffer[..len];
+                        let acked = if let Some(wire) = recv(&socket, remote, &mut buffer).expect("native CRYPTO output") {
+                                let mut wire = wire;
                                 let mut acked = None;
                                 while !wire.is_empty() {
                                     let packet = match raw::Sequence::first(&mut wire).expect("native Long extent") {
@@ -318,8 +312,7 @@ fn crypto_reassembly() {
                                     }
                                 }
                                 acked
-                            }
-                        };
+} else { None };
                         let mut turn = app.turn(()).expect("native CRYPTO turn");
                         let rejected = if let Some((endpoint, step)) = turn.step() {
                             assert!(!timeout.is_due(step.now()), "CRYPTO reassembly deadline");
@@ -357,9 +350,7 @@ fn crypto_reassembly() {
                 stop.fire().expect("shutdown");
                 app.run(TIMEOUT).map(|_| ())
             }).expect("native session retirement").expect("native CRYPTO application");
-        },
-        |result| result.expect("native driver retirement"),
-    );
+        }, |native| native.expect("native driver retirement"));
         teardown
             .verify()
             .expect("native completion and cancellation");

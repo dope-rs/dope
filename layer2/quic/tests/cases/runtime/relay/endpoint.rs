@@ -1,6 +1,6 @@
+use crate::common::suite::drive::{Step, WAIT, until};
 use dope::core::dope_sys::io::reactor::event::{Reclaimed, Report as _};
-use dope::core::executor::Build as _;
-use std::{num::NonZero, time::Duration};
+use std::num::NonZero;
 
 use dope::{
     core::{
@@ -25,6 +25,7 @@ use dope_quic::{
     },
     security::relay::{Key, Ticket},
 };
+use dope_test::harness::Executor;
 use dope_test::{
     harness::{peer::udp::Socket, scenario::TIMEOUT},
     reclaim::Reports,
@@ -70,12 +71,9 @@ fn bind_precedes_app() {
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<0>()]);
         let mut calls = 0;
-        let result = source.run(
-            settings,
-            (),
-            (),
+        let result = Executor(source, settings).run(
             &mut report,
-            |(), _, core| {
+            |core| {
                 let result = match plan.bind(Capture, core.driver()) {
                     Err(error) => Err(error),
                     Ok(endpoint) => {
@@ -210,12 +208,9 @@ fn bind_rejects_framing() {
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut report = Reports::new(settings, [Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut report,
-        |(), _, core| {
+        |core| {
             let driver = core.driver();
             assert!(matches!(
                 pool::Binding::new(&pool).bind_single(bind, Capture, direct, driver),
@@ -276,12 +271,9 @@ fn routed_rejects_framing() {
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut report = Reports::new(settings, [Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut report,
-        |(), _, core| {
+        |core| {
             let driver = core.driver();
             assert!(matches!(
                 pool::Binding::new(&pool).bind_routed(
@@ -350,12 +342,9 @@ fn owned_routes_start_app() {
             .expect("driver configuration");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<0>(), Id::fixed::<1>()]);
-        let received = source.run(
-            settings,
-            (),
-            (),
+        let received = Executor(source, settings).run(
             &mut report,
-            |(), _, core| {
+            |core| {
                 let (first, second) = {
                     let driver = core.driver();
                     let first = first
@@ -387,19 +376,13 @@ fn owned_routes_start_app() {
                 );
                 let received = session::Session::run_for(core, first, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
-                    loop {
-                        let mut turn = app.turn(bound).expect("native receive progress");
-                        if let Some((endpoint, _)) = turn.step() {
-                            if let Some(handle) = endpoint.sole() {
-                                let (_, _, view) = endpoint.inspect(handle).expect("live opening");
-                                let opening = view.output().lifecycle.state.is_opening();
-                                let _ = turn.finish().expect("finish opening observation");
-                                break opening;
-                            }
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("native receive wait");
-                    }
+                    until(app, bound, WAIT, |Step(endpoint, _)| {
+                        let handle = endpoint.sole()?;
+                        let (_, _, view) = endpoint.inspect(handle).expect("live opening");
+                        let opening = view.output().lifecycle.state.is_opening();
+                        Some(opening)
+                    })
+                    .expect("native receive progress")
                 })
                 .expect("owned endpoint retirement");
                 drop(second);

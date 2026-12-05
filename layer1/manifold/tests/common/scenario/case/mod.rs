@@ -1,15 +1,18 @@
-use std::{net, time};
+use std::{convert::Infallible, net, time};
+
+use dope_test::reclaim::Reports;
 
 use dope_core::{
     driver::{
         self,
+        life::{creation::Cause, domain},
         route::Identity,
         settings::{self, claim::Needs, errors},
     },
-    executor::session::Error,
+    executor::{self, session::Error},
 };
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::domain;
+use dope_manifold::network::wire::domain::Local;
 use dope_manifold::{
     app::{creation, env},
     client::{
@@ -35,6 +38,36 @@ pub use listener::Listener;
 pub enum Failure<R> {
     Install(creation::Error),
     Application(Error<R>),
+}
+
+pub enum Run<R> {
+    Complete(R),
+    Layout(errors::Claim),
+    Create(executor::Error),
+    Retire(domain::Error<Infallible, Result<R, Failure<R>>>),
+    Application(Failure<R>),
+    Reclaim(Reports<1>),
+}
+
+#[derive(Debug)]
+pub enum RunError<'a, R> {
+    Layout(&'a errors::Claim),
+    Native(Cause<'a, &'a Infallible>),
+    Application(&'a Failure<R>),
+    Reclaim(&'a Reports<1>),
+}
+
+impl<R> Run<R> {
+    pub fn result(&self) -> Result<&R, RunError<'_, R>> {
+        Err(match self {
+            Self::Complete(output) => return Ok(output),
+            Self::Layout(error) => RunError::Layout(error),
+            Self::Create(error) => RunError::Native(Cause::Create(error.kind())),
+            Self::Retire(error) => RunError::Native(Cause::Domain(error.cause())),
+            Self::Application(error) => RunError::Application(error),
+            Self::Reclaim(reports) => RunError::Reclaim(reports),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -140,7 +173,7 @@ impl<const MAX: usize> Connector<MAX> {
     {
         let wire: <E::Wire as wire::Spec>::Runtime<'d, 'd, ID> = Default::default();
         let hash = random::HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
-        plan.bind(domain::Local::new(wire), hash)
+        plan.bind(Local::new(wire), hash)
             .prepare::<_, _, _, sync::Preserve, _, E, 1>(
                 ingress::Plan::none(),
                 failures::Root,

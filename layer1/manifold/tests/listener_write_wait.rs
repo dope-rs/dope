@@ -1,4 +1,3 @@
-use dope_core::executor::Build as _;
 pub mod common;
 
 #[global_allocator]
@@ -33,6 +32,7 @@ use dope_net::{
     tcp::{StreamConfig, Tcp},
 };
 use dope_runtime::random;
+use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     fibers,
@@ -67,12 +67,9 @@ fn reports_early_frames() {
         .expect("listener settings");
     let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        runtime,
-        (),
-        (),
+    Executor((), runtime).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let config = config::Prepared {
                 connections: Capacity::fixed::<16>(),
                 direct_flights: 1.into(),
@@ -119,7 +116,9 @@ fn reports_early_frames() {
                             Peer::try_read_all(stream)
                         },
                         |peer| {
-                            fibers::TEST.try_wait(app, &gate, 1).expect("drive progress");
+                            fibers::TEST
+                                .try_wait(app, &gate, 1)
+                                .expect("drive progress");
                             let got = peer
                                 .finish()
                                 .expect("finish client peer")
@@ -135,9 +134,7 @@ fn reports_early_frames() {
             })
             .expect("application lifecycle");
         },
-        |result| {
-            result.expect("native lifecycle");
-        },
+        |native| native.expect("native lifecycle"),
     );
     assert!(matches!(reports.events(), Ok([])), "{reports:?}");
 }
@@ -155,12 +152,9 @@ fn recycle_resumes_waiter() {
         .expect("listener settings");
     let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        runtime,
-        (),
-        (),
+    Executor((), runtime).run(
         &mut reports,
-        |(), _, core| {
+        |core| {
             let config = config::Prepared {
                 connections: Capacity::fixed::<4>(),
                 direct_flights: 2.into(),
@@ -208,14 +202,18 @@ fn recycle_resumes_waiter() {
                     peer.nonblock(true);
                     peer
                 });
-                fibers::TEST.try_wait(app, &done, 2).expect("drive progress");
+                fibers::TEST
+                    .try_wait(app, &done, 2)
+                    .expect("drive progress");
                 let third = Peer::at(addr).try_connect().expect("third peer");
                 third.set_nodelay(true).expect("peer nodelay");
                 third.write_wait(Some(GUARD)).expect("peer write timeout");
                 third.write_all(b"open").expect("open wire");
                 third.shutdown(Shutdown::Write).expect("peer half-close");
                 third.nonblock(true);
-                fibers::TEST.try_wait(app, &deferred, 1).expect("drive progress");
+                fibers::TEST
+                    .try_wait(app, &deferred, 1)
+                    .expect("drive progress");
                 assert_eq!(done.hits(), 2);
                 for peer in peers {
                     let started = time::Instant::now();
@@ -238,15 +236,21 @@ fn recycle_resumes_waiter() {
                     }
                     assert_eq!(received, BODY_LEN + 1);
                 }
-                fibers::TEST.try_wait(app, &done, 3).expect("drive progress");
-                fibers::TEST.try_wait(app, &closed, 2).expect("drive progress");
+                fibers::TEST
+                    .try_wait(app, &done, 3)
+                    .expect("drive progress");
+                fibers::TEST
+                    .try_wait(app, &closed, 2)
+                    .expect("drive progress");
                 let fourth = Peer::at(addr).try_connect().expect("fourth peer");
                 fourth.set_nodelay(true).expect("peer nodelay");
                 fourth.write_wait(Some(GUARD)).expect("peer write timeout");
                 fourth.write_all(b"open").expect("open wire");
                 fourth.shutdown(Shutdown::Write).expect("peer half-close");
                 fourth.nonblock(true);
-                fibers::TEST.try_wait(app, &done, 4).expect("drive progress");
+                fibers::TEST
+                    .try_wait(app, &done, 4)
+                    .expect("drive progress");
                 assert_eq!(deferred.hits(), 1);
                 for peer in [third, fourth] {
                     let started = time::Instant::now();
@@ -269,13 +273,13 @@ fn recycle_resumes_waiter() {
                     }
                     assert_eq!(received, BODY_LEN + 1);
                 }
-                fibers::TEST.try_wait(app, &closed, 4).expect("drive progress");
+                fibers::TEST
+                    .try_wait(app, &closed, 4)
+                    .expect("drive progress");
             })
             .expect("application lifecycle");
         },
-        |result| {
-            result.expect("native lifecycle");
-        },
+        |native| native.expect("native lifecycle"),
     );
     assert!(matches!(reports.events(), Ok([])), "{reports:?}");
 }

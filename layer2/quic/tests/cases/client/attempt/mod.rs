@@ -6,7 +6,6 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events, domains, failure, traces::Immediate},
     suite::peers::tls,
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::route::Id,
@@ -23,6 +22,7 @@ use dope_quic::{
     errors,
     runtime::endpoint::client::Plan,
 };
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use std::{cell::Cell, net::UdpSocket, time::Duration};
 
@@ -37,12 +37,9 @@ fn rejects_foreign_attempt() {
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(16, (first.as_ref(), second.as_ref())).expect("driver claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>(), Id::fixed::<2>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let mut first_rx = failure::Events::new(writable::Off, []);
             let mut next_rx = failure::Events::new(writable::Off, []);
             let (first, second, timeout, bound) = {

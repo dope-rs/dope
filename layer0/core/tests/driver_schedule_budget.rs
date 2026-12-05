@@ -1,5 +1,5 @@
-use dope_core::executor::Build as _;
 use dope_core::io::{fd::handles::Descriptor, socket::install::Install};
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::base::num::Epoch;
 
@@ -40,12 +40,9 @@ fn resume_refunds_delivery() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_queues(settings::QueueLayout::fixed::<256, 256>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind shutdown peer");
             let address = peer.local_addr().expect("shutdown peer address");
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind shutdown socket");
@@ -118,12 +115,9 @@ fn reserve_is_atomic() {
         .with_domains(settings::Domain::ONE);
 
     let mut reports = Events(Vec::new());
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             {
                 let (_, _, turn) = core.split();
                 {
@@ -223,12 +217,9 @@ fn maint_share_is_nested() {
         .with_domains(settings::Domain::ONE);
 
     let mut reports = Events(Vec::new());
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, _, turn) = core.split();
             let active = turn.begin();
             let work = active.turn().maint();
@@ -275,12 +266,9 @@ fn app_share_returns_unused() {
         .with_domains(settings::Domain::ONE);
 
     let mut reports = Events(Vec::new());
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, _, turn) = core.split();
             let active = turn.begin();
             let work = active.turn().app();

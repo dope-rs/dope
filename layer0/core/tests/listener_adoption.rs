@@ -1,4 +1,3 @@
-use dope_core::executor::Build as _;
 use std::{
     io::Read as _,
     net::{TcpListener, TcpStream, UdpSocket},
@@ -12,6 +11,7 @@ use dope_core::{
     driver::{route, settings},
     io::socket::{self, Listener, install, install::Install},
 };
+use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
 
 use crate::common::rt::profile;
@@ -24,12 +24,9 @@ fn adopts_known_listener() {
     let local = listener.local_addr();
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::new::<route::Route>(config, []);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.split().1;
             let (listener, address) =
                 Install::adopt_bound(driver.context(), listener).expect("install listener");
@@ -59,12 +56,9 @@ fn connected_admission() {
         let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<0, 1>());
         let mut reports = Reports::new::<route::Route>(config, []);
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |_, _, core| {
+            |core| {
                 let driver = core.driver();
                 let datagram = UdpSocket::bind(common::LOCALHOST).expect("wrong kind");
                 assert!(matches!(

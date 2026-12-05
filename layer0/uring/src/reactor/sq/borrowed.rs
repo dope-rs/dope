@@ -53,11 +53,16 @@ impl<'a> request::Request<'a> for Borrowed<'a> {
     type Options = types::OpenHow;
     type Metadata = crate::raw::Metadata;
 
-    fn options(flags: Open, mode: Mode) -> Self::Options {
+    fn options<const NO_SYMLINKS: bool>(flags: Open, mode: Mode) -> Self::Options {
+        let links = if NO_SYMLINKS {
+            libc::RESOLVE_NO_SYMLINKS
+        } else {
+            libc::RESOLVE_NO_MAGICLINKS
+        };
         types::OpenHow::new(
             flags.raw() as u32 as u64,
             mode.raw() as u64,
-            libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS,
+            libc::RESOLVE_BENEATH | links,
         )
     }
 

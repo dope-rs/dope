@@ -1,4 +1,3 @@
-use dope::core::executor::Build as _;
 use std::{
     cell::Cell,
     env, fs,
@@ -6,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use dope_test::harness::Executor;
 use dope_test::harness::support::file;
 
 use crate::common::{
@@ -67,12 +67,9 @@ fn verified_handshake() {
         .expect("original receive extent");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let mut events = Events::default();
             let endpoint = plan
                 .bind(&mut events, core.driver())

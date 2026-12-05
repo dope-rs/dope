@@ -1,10 +1,11 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::session::Session;
 pub mod common;
 
 use std::{cell::Cell, thread, time::Duration};
 
 use dope_core::dope_sys::thread::timer;
 use dope_manifold::{ConfigError, app::creation, timing::watchdog};
+use dope_test::harness::Executor;
 use dope_test::{fibers, reclaim::Events};
 use o3::base::time::Positive;
 
@@ -17,12 +18,9 @@ use crate::common::{
 fn admission_and_lifecycle() {
     let mut reports = Events(Vec::new());
 
-    ().run(
-        Runtime::throughput().config(),
-        (),
-        (),
+    Executor((), Runtime::throughput().config()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let config = Host::config::<20, 200>().expect("watchdog config");
             match watchdog::Watchdog::new(config, &mut session.driver()) {
                 Err(creation::Error::Watchdog(timer::Error::Unsupported { deadline })) => {

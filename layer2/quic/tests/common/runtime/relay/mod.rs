@@ -1,3 +1,4 @@
+use crate::common::suite::drive::WAIT;
 use crate::common::{recovery, runtime::Error, suite::peers::packet};
 use dope::core::executor::session::Session;
 use dope::core::{
@@ -373,13 +374,12 @@ impl Events<'_> {
                                 let (_, _, view) =
                                     endpoint.inspect(handle).ok_or(Error::Connection)?;
                                 if view.output().lifecycle.state.is_ready() {
-                                    let _ = turn.finish().map_err(Error::Drive)?;
+                                    turn.finish().map_err(Error::Drive)?;
                                     break handle;
                                 }
                             }
                         }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .map_err(Error::Drive)?;
+                        turn.wait(bound, WAIT).map_err(Error::Drive)?;
                     };
                     body(app, &mut peer, &socket, remote, handle, &mut buffer, bound);
                     Ok(())

@@ -1,5 +1,5 @@
+use dope_core::executor::session::Session;
 use o3::base::num::Epoch;
-use dope_core::executor::{Build as _, session::Session};
 pub mod common;
 
 use std::{cell::Cell, net, num::NonZero, time::Duration};
@@ -8,14 +8,13 @@ use common::{
     manifold::datagram::{Receive, budget, handler},
     scenario::Runtime,
 };
-use dope_core::driver::route::{
-    FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts,
-};
+use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts};
 use dope_manifold::{
     ConfigError,
     app::creation,
     network::datagram::{packet, plan, plan::Config},
 };
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::signals::{Gate, LocalGate, Progress as _},
@@ -33,12 +32,9 @@ fn backlog_recycles() {
     let runtime = Runtime::quic::<2, 2048>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        runtime.config(),
-        (),
-        (),
+    Executor((), runtime.config()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let endpoint = {
                 let mut driver = session.driver();
                 handler::Handler::bind(
@@ -93,12 +89,9 @@ fn retained_is_bounded() {
         let mut reports =
             Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        ().run(
-            runtime.config(),
-            (),
-            (),
+        Executor((), runtime.config()).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let config = Config::new(2, 4096, 2).expect("valid send bounds rejected");
                 let config = if slots {
                     config.retain_slots(NonZero::<usize>::MIN)
@@ -155,12 +148,9 @@ fn retained_is_bounded() {
 fn slots_overflow() {
     let runtime = Runtime::quic::<2, 2048>();
     let mut events = Events(Vec::new());
-    ().run(
-        runtime.config(),
-        (),
-        (),
+    Executor((), runtime.config()).run(
         &mut events,
-        |(), _, session| {
+        |session| {
             let config = Config::new(1, 0, 1)
                 .expect("datagram configuration")
                 .retain_slots(NonZero::<usize>::MAX);

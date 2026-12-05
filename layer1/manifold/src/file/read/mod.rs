@@ -386,6 +386,10 @@ impl<R: Return> Request<R> for fs::raw::OpenRequest {
     type Output = (Self, Result<fs::File, Error>);
 }
 
+impl<R: Return> Request<R> for fs::raw::OpenRequest<()> {
+    type Output = Result<fs::File, Error>;
+}
+
 impl<R: Return> Request<R> for fs::raw::OpenRequest<fs::Dir> {
     type Output = (path::Confined, Result<fs::Dir, Error>);
 }

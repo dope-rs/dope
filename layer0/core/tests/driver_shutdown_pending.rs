@@ -4,7 +4,8 @@ use crate::common::{
     wake::Seen,
 };
 use dope_core::driver::settings::Config;
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::session::Session;
+use dope_test::harness::Executor;
 use std::{
     cell::Cell,
     io::{Read as _, Write as _},
@@ -20,16 +21,17 @@ fn reports_pending() {
         let (source, mut notify) = UnixStream::pair().expect("shutdown pair");
         let observed = Cell::new(0);
         let seen = Shutdown(Cell::new(0), Cell::new(None));
-        Notified {
-            source,
-            observed: &observed,
-        }
-        .run(
+        let mut reports = &seen;
+        Executor(
+            Notified {
+                source,
+                observed: &observed,
+            },
             Config::for_profile::<profile::Datagram<2, 8>>(),
-            (),
-            (),
-            &mut &seen,
-            |_, _, core| {
+        )
+        .run(
+            &mut reports,
+            |core| {
                 if signal {
                     notify.write_all(&[1]).expect("shutdown signal");
                     {

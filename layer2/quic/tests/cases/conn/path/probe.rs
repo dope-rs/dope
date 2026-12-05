@@ -1,3 +1,4 @@
+use crate::assert_live;
 use crate::common::{
     peer::{Config, udp},
     runtime::relay,
@@ -44,22 +45,25 @@ fn manual_token_lifetime() {
                             "probe timed out"
                         );
                         if !queued {
-                            endpoint.connections(now).run(handle, |entry| {
-                                let (_, mut conn) = entry.expect("probe owner");
+                            assert_live(endpoint.connections(now), handle, |mut conn| {
                                 if token == CANCELED {
                                     for _ in 0..2 {
-                                        conn.packets().try_probe(PENDING)
+                                        conn.packets()
+                                            .try_probe(PENDING)
                                             .expect("unpublished token reusable");
                                         conn.packets().cancel_probe(PENDING);
                                     }
                                 }
-                                conn.packets().try_probe(token).expect("manual token admission");
+                                conn.packets()
+                                    .try_probe(token)
+                                    .expect("manual token admission");
                             });
                             queued = true;
                         } else if answered {
-                            let released = endpoint.connections(now).run(handle, |entry| {
-                                let (_, mut conn) = entry.expect("response token owner");
-                                match conn.packets().try_probe(token) {
+                            let released = assert_live(
+                                endpoint.connections(now),
+                                handle,
+                                |mut conn| match conn.packets().try_probe(token) {
                                     Ok(()) => {
                                         conn.packets().cancel_probe(token);
                                         true
@@ -68,8 +72,8 @@ fn manual_token_lifetime() {
                                         assert_eq!(error, probe::Error::Duplicate { data: token });
                                         false
                                     }
-                                }
-                            });
+                                },
+                            );
                             if released {
                                 let _ = turn.finish().expect("finish reclaimed token");
                                 break;
@@ -77,7 +81,9 @@ fn manual_token_lifetime() {
                         } else {
                             let mut observed = None;
                             for _ in 0..32 {
-                                let Some(wire) = udp::recv(socket, remote, buffer).expect("receive datagram") else {
+                                let Some(wire) =
+                                    udp::recv(socket, remote, buffer).expect("receive datagram")
+                                else {
                                     break;
                                 };
                                 let Some(wire) = peer
@@ -127,20 +133,24 @@ fn manual_token_lifetime() {
                                     udp::send(
                                         socket,
                                         remote,
-                                        &peer.packet(&bytes::ack(number).expect("ACK number")).expect("setup ACK"),
-                                    ).expect("send datagram");
+                                        &peer
+                                            .packet(&bytes::ack(number).expect("ACK number"))
+                                            .expect("setup ACK"),
+                                    )
+                                    .expect("send datagram");
                                 }
                             }
                             if let Some(number) = observed {
-                                endpoint.connections(now).run(handle, |entry| {
-                                    let (_, mut conn) = entry.expect("published token owner");
+                                assert_live(endpoint.connections(now), handle, |mut conn| {
                                     assert_eq!(
                                         conn.packets().try_probe(token),
                                         Err(probe::Error::Duplicate { data: token })
                                     );
                                     if token == CANCELED {
                                         conn.packets().cancel_probe(token);
-                                        conn.packets().try_probe(token).expect("published token reclaimed");
+                                        conn.packets()
+                                            .try_probe(token)
+                                            .expect("published token reclaimed");
                                         conn.packets().cancel_probe(token);
                                     }
                                 });
@@ -154,7 +164,8 @@ fn manual_token_lifetime() {
                                     socket,
                                     remote,
                                     &peer.packet(&reply).expect("probe reply"),
-                                ).expect("send datagram");
+                                )
+                                .expect("send datagram");
                                 if token == CANCELED {
                                     let _ = turn.finish().expect("finish cancellation");
                                     break;

@@ -1,6 +1,6 @@
 use o3::{
     alloc, depot,
-    depot::{arena::slab::external::Occupied, capacity, index::Initialized},
+    depot::{arena::slab::external, capacity, index::Initialized},
 };
 use table::{borrows, entries::occupied};
 
@@ -61,9 +61,10 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
     pub fn value(live: depot::raw::Proof<(&Self, indices::SlotIndex), Initialized<()>>) -> &T {
         let (owner, index) = live.into_inner();
         // SAFETY: the proof retains this original table's initialized physical slot.
-        table::Storage::value(unsafe {
+        unsafe {
             depot::raw::Proof::<_, Initialized<()>>::new((&owner.inner, index.index().into()))
-        })
+        }
+        .into()
     }
 
     pub fn occupied(
@@ -71,7 +72,7 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
     ) -> occupied::Entry<'_, T, Tag> {
         let (owner, index) = live.into_inner();
         // SAFETY: this original exclusive table retains the initialized slot.
-        let entry = Occupied::from_live(unsafe {
+        let entry = external::Occupied::from_live(unsafe {
             depot::raw::Proof::<_, Initialized<()>>::new((&mut owner.inner, index.index().into()))
         });
         occupied::Entry(entry)
@@ -86,8 +87,10 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
     ) -> Option<table::Key<Tag>> {
         let (slab, slot) = physical.into_inner();
         // SAFETY: the index and the original fixed slab are unchanged.
-        table::Storage::current(unsafe { depot::raw::Proof::new((&slab.inner, slot.raw())) })
-            .map(table::Key::new)
+        Option::from(unsafe {
+            depot::raw::Proof::<_, capacity::Physical>::new((&slab.inner, slot.raw()))
+        })
+        .map(table::Key::new)
     }
 
     pub fn access(&mut self) -> borrows::Access<'_, T, Tag> {

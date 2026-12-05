@@ -4,7 +4,6 @@ use crate::common::{
     retry::BIND,
     suite::mux::Reject,
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::{
@@ -28,6 +27,7 @@ use dope_quic::{
         receive,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     harness::{peer::udp::Socket, scenario::TIMEOUT},
@@ -72,12 +72,9 @@ fn reject_reuses_slot() {
             .expect("Initial");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let endpoint = plan
                     .bind(
                         Reject {

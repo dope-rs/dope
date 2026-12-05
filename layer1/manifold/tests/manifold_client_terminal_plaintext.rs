@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::session::Session;
 pub mod common;
 
 use std::{net::Shutdown, rc::Rc, time::Duration};
@@ -7,6 +7,7 @@ use dope_core::driver::route::{KeyTag, Tag};
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{app::env::Bundle, client::close, timing::Balanced};
 use dope_net::tcp::Tcp;
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{GUARD, observe::Trace, peer, signals::Gate},
@@ -52,12 +53,9 @@ fn plaintext_before_failure() {
             .expect("prepare terminal client");
         let stream = {
             let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-            let output = ().run(
-                config,
-                (),
-                (),
+            let output = Executor((), config).run(
                 &mut reports,
-                |(), _, session| {
+                |session| {
                     let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>>(
                         plan,
                         catalog,
@@ -167,12 +165,9 @@ fn parse_partial_and_retry() {
         .expect("prepare plain client");
     let stream = {
         let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-        let output = ().run(
-            config,
-            (),
-            (),
+        let output = Executor((), config).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                     plan,
                     catalog,

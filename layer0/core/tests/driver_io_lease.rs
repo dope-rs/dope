@@ -1,4 +1,3 @@
-use dope_core::executor::Build as _;
 use {
     dope_core::{
         dope_sys::io::reactor::{
@@ -40,6 +39,7 @@ use dope_core::{
     },
     io::event::net::accept,
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Reports};
 use o3::buffer::raw::Policy as _;
 use o3::buffer::storage::alloc::Error;
@@ -90,12 +90,9 @@ fn receive_binds_lease() {
 
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -158,12 +155,9 @@ fn account_recycles_owner() {
 
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let sockets: [_; 3] = array::from_fn(|index| {
                 let (socket, address) =
@@ -299,12 +293,9 @@ fn accept_with_held_receive() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 2>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -409,12 +400,9 @@ fn dispatch_retains_blocker() {
 
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let driver = core.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)

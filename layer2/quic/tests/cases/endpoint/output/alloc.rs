@@ -2,7 +2,6 @@ use crate::common::{
     retry::{self, BIND, ENDPOINT},
     runtime::gso::Events,
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{dope_sys::io::reactor::event::Reclaimed, driver::route::Id},
     runtime::shutdown,
@@ -11,6 +10,7 @@ use dope_quic::runtime::{
     endpoint::{self, client, config::Config},
     mux::builder,
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Reports};
 
 #[test]
@@ -31,12 +31,9 @@ fn retains_output_failure() {
         let settings = retry::Events::settings(16, plan.as_ref()).expect("native claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<1>()]);
-        let result = source.run(
-            settings,
-            (),
-            (),
+        let result = Executor(source, settings).run(
             &mut report,
-            |(), _, core| {
+            |core| {
                 let mut events = Events::default();
                 let result: Result<
                     endpoint::Endpoint<'_, 1, &mut Events<'_, 1>>,

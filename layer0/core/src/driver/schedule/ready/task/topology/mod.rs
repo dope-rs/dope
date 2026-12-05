@@ -9,6 +9,24 @@ use crate::driver::schedule::{
 
 pub mod raw;
 
+/// One queued activation with the emitting task generation.
+pub struct Wake<'d, I> {
+    local: I,
+    key: ready::Key<'d>,
+}
+
+impl<'d, I: raw::Index> Wake<'d, I> {
+    pub const fn local(&self) -> I {
+        self.local
+    }
+
+    pub(super) fn identify(self, task: &ready::TaskKey<'d>) -> Option<ready::Key<'d>> {
+        use dope_sys::table::permit;
+        let id = permit::raw::Key::identity(self.key.raw());
+        (id == permit::raw::Key::identity(task.key().raw())).then_some(self.key)
+    }
+}
+
 /// Borrowed edge to one driver-owned ready topology.
 #[must_use = "an edge must be installed or explicitly dropped"]
 pub struct Edge<'queue, 'd, I: raw::Index> {
@@ -75,7 +93,7 @@ impl<'d, I: raw::Index> Endpoint<'d, I> {
     }
 
     pub fn pop(&self) -> Option<I> {
-        self.drain()?.pop()
+        self.drain()?.pop().map(|wake| wake.local)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -86,7 +104,7 @@ impl<'d, I: raw::Index> Endpoint<'d, I> {
         self.owner.sink()
     }
 
-    pub(in crate::driver::schedule::ready) fn topology(&self) -> ready::Root<'_> {
+    fn topology(&self) -> ready::Root<'_> {
         let arena = self.owner.item().ready().arena();
         ready::Root::get(&arena.entries.slots, self.owner.sink())
     }
@@ -198,14 +216,9 @@ impl<'a> Root<'a> {
             topology.remove(task, queued);
         }
         let root = topology.lanes.0;
-        let state = root.payload().word(2);
-        // SAFETY: the sole caller owns this attached key and immediately consumes
-        // it after this synchronous transition; no callback can detach it again.
-        let count = unsafe { num::NonZero::<u32>::new_unchecked(state as u32) };
-        let next = count.get() - 1;
-        root.payload()
-            .set_word(2, (state & !u64::from(u32::MAX)) | u64::from(next));
-        if next == 0 && state & CLOSED_MASK != 0 {
+        let next = root.payload().word(2).wrapping_sub(1);
+        root.payload().set_word(2, next);
+        if next as u32 == 0 && next & CLOSED_MASK != 0 {
             let index = ready::FreeIndex::from_code(root.index);
             let key = ready::TopologyKey::new(index, root.generation());
             Some(root.unroot(key))
@@ -265,16 +278,11 @@ impl<'a> Root<'a> {
     }
 
     pub(in crate::driver::schedule::ready) fn peek_side(self, side: state::Lane) -> Option<u32> {
-        let index = self.lanes.head(side)?;
-        Some(self.slots.resident(index).bound().record().local())
+        Some(self.head(side)?.bound().record().local())
     }
 
-    pub(in crate::driver::schedule::ready) fn pop(self, side: state::Lane) -> Option<u32> {
-        let index = self.lanes.head(side)?;
-        let task = self.slots.resident(index);
-        let local = task.bound().record().local();
-        self.remove(task, task.state().bind(side));
-        Some(local)
+    fn head(self, side: state::Lane) -> Option<Resident<'a, state::Task>> {
+        Some(self.slots.resident(self.lanes.head(side)?))
     }
 
     pub(in crate::driver::schedule::ready) fn is_empty(self) -> bool {
@@ -351,10 +359,7 @@ impl Lanes<'_> {
     /// The root and Staged own distinct slots, bounding the prior count below u32::MAX - 1.
     fn attach<'d>(self, staged: Staged<'d>) -> ready::TaskKey<'d> {
         let state = self.0.payload().word(2);
-        let next = (state as u32) + 1;
-        self.0
-            .payload()
-            .set_word(2, (state & !u64::from(u32::MAX)) | u64::from(next));
+        self.0.payload().set_word(2, state + 1);
         staged.attach()
     }
 
@@ -395,7 +400,7 @@ pub struct Drain<'queue, 'd, I: raw::Index> {
     side: state::Lane,
 }
 
-impl<I: raw::Index> Drain<'_, '_, I> {
+impl<'d, I: raw::Index> Drain<'_, 'd, I> {
     pub fn peek(&self) -> Option<I> {
         self.endpoint
             .topology()
@@ -403,8 +408,18 @@ impl<I: raw::Index> Drain<'_, '_, I> {
             .map(raw::restore)
     }
 
-    pub fn pop(&mut self) -> Option<I> {
-        self.endpoint.topology().pop(self.side).map(raw::restore)
+    pub fn pop(&mut self) -> Option<Wake<'d, I>> {
+        let root = self.endpoint.topology();
+        Some(self.take(root, root.head(self.side)?))
+    }
+
+    fn take(&self, root: Root<'_>, task: Resident<'_, state::Task>) -> Wake<'d, I> {
+        let wake = Wake {
+            local: raw::restore(task.bound().record().local()),
+            key: ready::Key::from_index(task.index, task.generation()),
+        };
+        root.remove(task, task.state().bind(self.side));
+        wake
     }
 }
 
@@ -415,17 +430,17 @@ impl<I: raw::Index> Drop for Drain<'_, '_, I> {
 }
 
 impl<'d, I: raw::Index> Drain<'_, 'd, I> {
-    pub fn next<'turn>(&mut self, work: app::Work<'turn, 'd>) -> app::Next<'turn, 'd, I> {
+    pub fn next<'turn>(
+        &mut self,
+        work: app::Work<'turn, 'd>,
+    ) -> app::Next<'turn, 'd, Wake<'d, I>, I> {
         let topology = self.endpoint.topology();
-        let Some(index) = topology.lanes.head(self.side) else {
+        let Some(task) = topology.head(self.side) else {
             return app::Next::Empty;
         };
-        let task = topology.slots.resident(index);
-        let local = task.bound().record().local();
         let Some(permit) = work.permit() else {
-            return app::Next::Exhausted(raw::restore(local));
+            return app::Next::Exhausted(raw::restore(task.bound().record().local()));
         };
-        topology.remove(task, task.state().bind(self.side));
-        app::Next::Item(raw::restore(local), permit)
+        app::Next::Item(self.take(topology, task), permit)
     }
 }

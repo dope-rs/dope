@@ -1,16 +1,11 @@
 use crate::wire::packet::long::retry;
-use dope::core::{driver::route, io::datagram};
-use dope::manifold::network::datagram::{
-    RejectCause,
-    send::{self, owners},
-    socket,
-};
+use dope::core::io::datagram;
 use o3::{
     base::marker::ThreadBound,
     buffer::{self, bytes::bounded::Value, storage},
     mem,
 };
-use std::{net::SocketAddr, num, pin, slice};
+use std::{net::SocketAddr, num, slice};
 
 pub struct Flight {
     address: SocketAddr,
@@ -53,35 +48,14 @@ impl Flight {
         }
     }
 
-    pub(in crate::runtime) fn send<'d, const ID: u8, B>(
-        self,
-        mut socket: pin::Pin<&mut socket::raw::State<'d, route::KeyTag<ID>, B, send::Plain>>,
-    ) -> Result<owners::Queued<'d, route::KeyTag<ID>>, (Self, RejectCause)>
+    pub(in crate::runtime) fn into_payload<B>(self) -> datagram::raw::Payload<B>
     where
-        B: buffer::raw::Source,
         retry::Suffix: mem::raw::Convert<B>,
         Vec<u8>: mem::raw::Convert<B>,
     {
-        let Self {
-            address, payload, ..
-        } = self;
-        match payload {
-            Kind::Suffix(value) => socket
-                .as_mut()
-                .sender_mut()
-                .payload(datagram::raw::Payload::from(value), address)
-                .map_err(|rejected| {
-                    let (value, cause) = rejected.into_parts();
-                    (Self::suffix(address, value.into_payload()), cause)
-                }),
-            Kind::Admitted(value) => socket
-                .as_mut()
-                .sender_mut()
-                .payload(value, address)
-                .map_err(|rejected| {
-                    let (value, cause) = rejected.into_parts();
-                    (Self::admitted(address, value), cause)
-                }),
+        match self.payload {
+            Kind::Suffix(value) => datagram::raw::Payload::from(value.into_storage()),
+            Kind::Admitted(value) => value.into_storage(),
         }
     }
 

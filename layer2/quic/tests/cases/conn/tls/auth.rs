@@ -1,3 +1,4 @@
+use crate::assert_live;
 use crate::common::retry;
 use crate::common::{
     recovery,
@@ -6,7 +7,6 @@ use crate::common::{
         tls::{Auth, Forged},
     },
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         control,
@@ -28,11 +28,10 @@ use dope_quic::{
         receive,
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use dope_tls::config::keys::Identity;
-use rustls::{
-    AlertDescription, CertificateError, Error, PeerIncompatible, Side,
-};
+use rustls::{AlertDescription, CertificateError, Error, PeerIncompatible, Side};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -94,8 +93,7 @@ impl<'d> Mutual<'d> {
         if let Some(traffic) = this.traffic.take() {
             *this.traffic = match traffic {
                 Datagrams::Request => {
-                    this.client.connections(now).run(client, |conn| {
-                        let (_, mut conn) = conn.expect("ready client");
+                    assert_live(this.client.connections(now), client, |mut conn| {
                         assert!(conn.view().tls().certs().is_some());
                         let view = conn.view();
                         let params = view
@@ -105,11 +103,11 @@ impl<'d> Mutual<'d> {
                             .expect("negotiated server parameters");
                         assert_eq!(params.timing().idle_ms(), 30_000);
                         assert_eq!(params.flow().datagram(), Some(65_535));
-                        conn.packets().try_datagram(b"hello server".to_vec())
+                        conn.packets()
+                            .try_datagram(b"hello server".to_vec())
                             .expect("client datagram");
                     });
-                    this.server.connections(now).run(server, |conn| {
-                        let (_, conn) = conn.expect("ready server");
+                    assert_live(this.server.connections(now), server, |conn| {
                         assert!(conn.view().tls().certs().is_none());
                         assert_eq!(
                             conn.view()
@@ -124,26 +122,29 @@ impl<'d> Mutual<'d> {
                     });
                     Some(Datagrams::Response)
                 }
-                Datagrams::Response => this.server.connections(now).run(server, |conn| {
-                    let (_, mut conn) = conn.expect("server datagram receiver");
-                    let Some(bytes) = conn.packets().pop_datagram() else {
-                        return Some(Datagrams::Response);
-                    };
-                    assert_eq!(bytes.as_slice(), b"hello server");
-                    assert!(conn.packets().pop_datagram().is_none());
-                    conn.packets().try_datagram(b"hello client".to_vec())
-                        .expect("server datagram");
-                    Some(Datagrams::Returned)
-                }),
-                Datagrams::Returned => this.client.connections(now).run(client, |conn| {
-                    let (_, mut conn) = conn.expect("client datagram receiver");
-                    let Some(bytes) = conn.packets().pop_datagram() else {
-                        return Some(Datagrams::Returned);
-                    };
-                    assert_eq!(bytes.as_slice(), b"hello client");
-                    assert!(conn.packets().pop_datagram().is_none());
-                    None
-                }),
+                Datagrams::Response => {
+                    assert_live(this.server.connections(now), server, |mut conn| {
+                        let Some(bytes) = conn.packets().pop_datagram() else {
+                            return Some(Datagrams::Response);
+                        };
+                        assert_eq!(bytes.as_slice(), b"hello server");
+                        assert!(conn.packets().pop_datagram().is_none());
+                        conn.packets()
+                            .try_datagram(b"hello client".to_vec())
+                            .expect("server datagram");
+                        Some(Datagrams::Returned)
+                    })
+                }
+                Datagrams::Returned => {
+                    assert_live(this.client.connections(now), client, |mut conn| {
+                        let Some(bytes) = conn.packets().pop_datagram() else {
+                            return Some(Datagrams::Returned);
+                        };
+                        assert_eq!(bytes.as_slice(), b"hello client");
+                        assert!(conn.packets().pop_datagram().is_none());
+                        None
+                    })
+                }
             };
             if this.traffic.is_some() {
                 return control::Flow::More;
@@ -248,28 +249,25 @@ fn authenticates_peer_keys() {
             .expect("both endpoint claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        source.run(
-            settings,
-            (),
-            (),
-            &mut teardown,
-            |(), _, core| {
-                let (server, client, timeout) = {
-                    let timeout = core
-                        .driver_ref()
-                        .clock()
-                        .now()
-                        .try_add(Duration::from_secs(2))
-                        .expect("authentication deadline");
-                    let driver = core.driver();
-                    let server = server.bind(Auth::default(), driver)
-                        .expect("installed server");
-                    let client = client.bind(Auth::default(), driver)
-                        .expect("installed client");
-                    (server, client, timeout)
-                };
-                let remote = server.local_addr();
-                Session::run_for(core,
+        Executor(source, settings).run(&mut teardown, |core| {
+            let (server, client, timeout) = {
+                let timeout = core
+                    .driver_ref()
+                    .clock()
+                    .now()
+                    .try_add(Duration::from_secs(2))
+                    .expect("authentication deadline");
+                let driver = core.driver();
+                let server = server
+                    .bind(Auth::default(), driver)
+                    .expect("installed server");
+                let client = client
+                    .bind(Auth::default(), driver)
+                    .expect("installed client");
+                (server, client, timeout)
+            };
+            let remote = server.local_addr();
+            Session::run_for(core,
                     Mutual {
                         server, client, timeout,
                         connect: Some((remote, auth, cli_opts, dcid)),
@@ -329,9 +327,7 @@ fn authenticates_peer_keys() {
                         result.map(|_| ())
                     },
                 ).expect("native session retirement").expect("authentication application");
-            },
-            |native| native.expect("native driver retirement"),
-        );
+        }, |native| native.expect("native driver retirement"));
         teardown
             .verify()
             .expect("both endpoint receives retire once");

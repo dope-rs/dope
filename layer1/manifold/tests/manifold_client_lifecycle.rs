@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     crate::common::{
         manifold::client::{
@@ -16,7 +17,7 @@ use {
             route::{self, Id, KeyTag},
             schedule::ready,
         },
-        executor::{Build as _, session},
+        executor::session,
         io::socket,
     },
     dope_manifold::{
@@ -63,24 +64,19 @@ fn age_timeout_is_typed() {
         Duration::from_millis(200),
     )
     .lifetime(LIMIT);
-    let handler = Lifetime {
-        audit: audit.clone(),
-
+    let handler = audit.case(Lifetime {
         ready,
         events: &events,
-    };
+    });
     let (config, layout, catalog) = setup
         .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Profile>>()
         .expect("prepare actual client layout");
 
     {
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        let output = ().run(
-            config,
-            (),
-            (),
+        let output = Executor((), config).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile>>(
                     layout,
                     catalog,
@@ -130,24 +126,19 @@ fn drains_over_turn_limit() {
 
     let setup =
         Connector::<CONNECTIONS>::new(address, Duration::from_millis(1), Duration::from_millis(1));
-    let handler = Epoch::<true> {
-        audit: audit.clone(),
-
+    let handler = audit.case(Epoch::<true> {
         conn: ready.clone(),
         closed: closed.clone(),
-    };
+    });
     let (config, layout, catalog) = setup
         .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
         .expect("prepare actual client layout");
 
     {
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        let output = ().run(
-            config,
-            (),
-            (),
+        let output = Executor((), config).run(
             &mut reports,
-            |(), _, session| {
+            |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                     layout,
                     catalog,
@@ -213,12 +204,9 @@ fn shutdown_skips_discovery() {
     let config = plan.configured().expect("client resources");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     let pending = Rc::new(Cell::new(None));
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, runtime| {
+        |runtime| {
             let setup = Session::new(codec::Outbound);
             let hash = random::HashState::new(runtime.driver(), Domain::DEFAULT);
             let plan = plan.bind(Identity, hash);
@@ -266,9 +254,7 @@ fn idle_timeout_redials() {
         let audit = Rc::new(Report::default());
 
         let setup = Connector::<{ probe::MAX }>::new(addr, REDIAL_BACKOFF, REDIAL_BACKOFF);
-        let handler = Probe {
-            audit: audit.clone(),
-
+        let handler = audit.case(Probe {
             timeout,
             peer: move |peer: socket::View<'_>, _: ready::Target<'_>| {
                 assert_eq!(peer.into_std().expect("TCP peer address"), addr)
@@ -278,19 +264,16 @@ fn idle_timeout_redials() {
             redial: &redial,
             rejected: (),
             expired: None,
-        };
+        });
         let (config, layout, catalog) = setup
             .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare actual client layout");
 
         let waited = {
             let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-            let output = ().run(
-                config,
-                (),
-                (),
+            let output = Executor((), config).run(
                 &mut reports,
-                |(), _, session| {
+                |session| {
                     let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                         layout,
                         catalog,

@@ -1,3 +1,5 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once};
 use dope::core::executor::Build as _;
 
 use crate::common::retry;
@@ -122,19 +124,13 @@ fn frames_pooled_segments() {
             };
             let (remote, local) = (server.local_addr(), client.local_addr());
             session::Session::run_for(core, App { server, client }, TIMEOUT, |app| {
-                loop {
-                    let mut turn = app.turn(bound).expect("relay connect turn");
-                    if let Some((mut ends, step)) = turn.step() {
-                        ends.client
-                            .connect(step.now(), physical, &auth, params, vec![0x64; 8])
-                            .expect("client connection");
-                        drop(auth);
-                        let _ = turn.finish().expect("finish relay connect");
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("relay connect wait");
-                }
+                once(app, bound, WAIT, |Step(mut ends, step)| {
+                    ends.client
+                        .connect(step.now(), physical, &auth, params, vec![0x64; 8])
+                        .expect("client connection");
+                    drop(auth);
+                })
+                .expect("relay connect");
                 let mut stream = None;
                 let mut body = Vec::new();
                 let mut streamed = false;
@@ -185,33 +181,47 @@ fn frames_pooled_segments() {
                         };
                         if stream.is_none() {
                             ends.server.enable_gso().expect("native segmentation");
-                            stream = Some(ends.server.connections(now).run(handle, |access| {
-                                let (_, mut conn) = access.expect("server connection");
-                                assert!(conn.view().output().activity.peer_address_validated);
-                                assert!(
-                                    8192 > 3 * conn.view().output().activity.amplification_received
-                                );
-                                let stream = conn.sender().open_uni().expect("stream credit");
-                                conn.sender().send(stream, &STREAM_PAYLOAD).expect("stream payload");
-                                conn.sender().finish(stream).expect("stream FIN");
-                                stream.id()
-                            }));
+                            stream = Some(assert_live(
+                                ends.server.connections(now),
+                                handle,
+                                |mut conn| {
+                                    assert!(conn.view().output().activity.peer_address_validated);
+                                    assert!(
+                                        8192 > 3 * conn
+                                            .view()
+                                            .output()
+                                            .activity
+                                            .amplification_received
+                                    );
+                                    let stream = conn.sender().open_uni().expect("stream credit");
+                                    conn.sender()
+                                        .send(stream, &STREAM_PAYLOAD)
+                                        .expect("stream payload");
+                                    conn.sender().finish(stream).expect("stream FIN");
+                                    stream.id()
+                                },
+                            ));
                         }
                         if !streamed {
                             let stream = stream.expect("opened stream");
-                            streamed = ends.client.connections(now).run(cli, |access| {
-                                let (_, mut conn) = access.expect("client connection");
-                                let receive = conn.registry().resolve_recv(stream).expect("receive direction");
-                                conn.receiver().recv(receive, &mut body).expect("stream receive");
-                                while let Some(event) = conn.receiver().poll_event() {
-                                    assert!(matches!(
-                                        event,
-                                        dope_quic::conn::stream::event::Item::Readable { .. }
-                                            | dope_quic::conn::stream::event::Item::Writable
-                                    ));
-                                }
-                                conn.registry().is_recv_eof(receive)
-                            });
+                            streamed =
+                                assert_live(ends.client.connections(now), cli, |mut conn| {
+                                    let receive = conn
+                                        .registry()
+                                        .resolve_recv(stream)
+                                        .expect("receive direction");
+                                    conn.receiver()
+                                        .recv(receive, &mut body)
+                                        .expect("stream receive");
+                                    while let Some(event) = conn.receiver().poll_event() {
+                                        assert!(matches!(
+                                            event,
+                                            dope_quic::conn::stream::event::Item::Readable { .. }
+                                                | dope_quic::conn::stream::event::Item::Writable
+                                        ));
+                                    }
+                                    conn.registry().is_recv_eof(receive)
+                                });
                             if !streamed {
                                 break 'pending;
                             }
@@ -266,7 +276,11 @@ fn frames_pooled_segments() {
                             }
                         }
                         if let Some(data) = ends.client.connections(now).run(cli, |access| {
-                            access.expect("client connection").1.packets().pop_datagram()
+                            access
+                                .expect("client connection")
+                                .1
+                                .packets()
+                                .pop_datagram()
                         }) {
                             assert_eq!(data.as_slice(), &[0xa5; PAYLOAD][..length]);
                             received = true;

@@ -1,5 +1,4 @@
-use dope::core::executor::Build as _;
-
+use crate::assert_live;
 use crate::common::{
     peer,
     receive::{Events, State, take_pair},
@@ -43,6 +42,7 @@ use dope_quic::{
     stream::RecvBuffer,
     wire::stream,
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT};
 use o3::buffer::Residency;
 use std::{net::SocketAddr, num::NonZero, ops::ControlFlow, time::Duration};
@@ -116,14 +116,14 @@ impl<'d> Receiver<'d> {
             let (state, mut conn) = conn.expect("original receive connection");
             match step {
                 Pending::Queue => {
-                    sender.connections(now).run(client, |access| {
-                        let (_, mut conn) = access.expect("original datagram sender");
+                    assert_live(sender.connections(now), client, |mut conn| {
                         let payload = vec![0x51; 32];
                         let pointer = payload.as_ptr();
                         let capacity = payload.capacity();
-                        let failed = Tracker::fail_after(0, || conn.packets().try_datagram(payload))
-                            .err()
-                            .expect("first pending allocation");
+                        let failed =
+                            Tracker::fail_after(0, || conn.packets().try_datagram(payload))
+                                .err()
+                                .expect("first pending allocation");
                         let payload = match failed {
                             SendFailure::Admission(payload, Admission::Datagrams(_)) => payload,
                             error => panic!("pending allocation failure: {error:?}"),
@@ -131,7 +131,8 @@ impl<'d> Receiver<'d> {
                         assert_eq!(payload.as_ptr(), pointer);
                         assert_eq!(payload.capacity(), capacity);
                         assert_eq!(payload, [0x51; 32]);
-                        conn.packets().try_datagram(payload)
+                        conn.packets()
+                            .try_datagram(payload)
                             .expect("same packet owner retries");
                     });
                     *pending = Some(Pending::Queued);
@@ -142,15 +143,19 @@ impl<'d> Receiver<'d> {
                         return control::Flow::Idle;
                     };
                     assert_eq!(bytes.as_ref(), &[0x51; 32]);
-                    assert!(conn.packets().pop_datagram().is_none(), "one admitted DATAGRAM");
+                    assert!(
+                        conn.packets().pop_datagram().is_none(),
+                        "one admitted DATAGRAM"
+                    );
                     *pending = Some(Pending::Compact);
                 }
                 Pending::Compact => {
-                    sender.connections(now).run(client, |access| {
-                        let (_, mut conn) = access.expect("compact sender");
-                        conn.packets().try_datagram(b"compact".to_vec())
+                    assert_live(sender.connections(now), client, |mut conn| {
+                        conn.packets()
+                            .try_datagram(b"compact".to_vec())
                             .expect("compact payload");
-                        conn.packets().try_datagram(b"owner lifetime barrier".to_vec())
+                        conn.packets()
+                            .try_datagram(b"owner lifetime barrier".to_vec())
                             .expect("next input");
                     });
                     *pending = Some(Pending::CompactRead);
@@ -169,10 +174,12 @@ impl<'d> Receiver<'d> {
                     *pending = Some(Pending::Large);
                 }
                 Pending::Large => {
-                    sender.connections(now).run(client, |access| {
-                        let (_, mut conn) = access.expect("large sender");
-                        conn.packets().try_datagram(vec![0xa5; 1000]).expect("large payload");
-                        conn.packets().try_datagram(b"owner lifetime barrier".to_vec())
+                    assert_live(sender.connections(now), client, |mut conn| {
+                        conn.packets()
+                            .try_datagram(vec![0xa5; 1000])
+                            .expect("large payload");
+                        conn.packets()
+                            .try_datagram(b"owner lifetime barrier".to_vec())
                             .expect("next input");
                     });
                     *pending = Some(Pending::LargeRead);
@@ -191,13 +198,15 @@ impl<'d> Receiver<'d> {
                     *pending = Some(Pending::Stream);
                 }
                 Pending::Stream => {
-                    let (data, gate) = sender.connections(now).run(client, |access| {
-                        let (_, mut conn) = access.expect("stream sender");
+                    let (data, gate) = assert_live(sender.connections(now), client, |mut conn| {
                         let data = conn.sender().open_uni().expect("data stream");
                         let gate = conn.sender().open_uni().expect("next stream");
-                        conn.sender().send(data, &[0xd8; 1000]).expect("stream payload");
+                        conn.sender()
+                            .send(data, &[0xd8; 1000])
+                            .expect("stream payload");
                         conn.sender().finish(data).expect("stream FIN");
-                        conn.sender().send(gate, b"retained stream lifetime barrier")
+                        conn.sender()
+                            .send(gate, b"retained stream lifetime barrier")
                             .expect("next input");
                         conn.sender().finish(gate).expect("barrier FIN");
                         (data.id(), gate.id())
@@ -282,12 +291,9 @@ fn retains_receive_owners() {
         .expect("native resources");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let (server, client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -395,10 +401,12 @@ impl<'d, 'tls> Pooled<'d, 'tls> {
             return control::Flow::Idle;
         };
         if let Some(payload) = this.payload.take() {
-            this.client.connections(now).run(client, |access| {
-                let (_, mut conn) = access.expect("pooled sender");
-                conn.packets().try_datagram(payload).expect("pooled payload");
-                conn.packets().try_datagram(b"pooled owner lifetime barrier".to_vec())
+            assert_live(this.client.connections(now), client, |mut conn| {
+                conn.packets()
+                    .try_datagram(payload)
+                    .expect("pooled payload");
+                conn.packets()
+                    .try_datagram(b"pooled owner lifetime barrier".to_vec())
                     .expect("next input");
             });
             return control::Flow::More;
@@ -448,12 +456,9 @@ fn reuses_pooled_tls() {
             .expect("native resources");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let (server, client, timeout) = {
                     let driver = core.driver();
                     let timeout = driver

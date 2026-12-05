@@ -25,10 +25,10 @@ fn retains_terminal() {
     let returned = Gate::new();
     let retired = Gate::new();
     let cause = Rc::new(Cell::new(None));
-    let reports = Listener::new::<1>(Default::default())
+    Listener::new::<1>(Default::default())
         .direct(0)
         .egress(egress::Config::shared(egress::Credit::fixed::<2, 0>()))
-        .try_run::<Bundle<Tcp, Output<'_, 1, false, true>, Throughput>, _, _>(
+        .run::<Bundle<Tcp, Output<'_, 1, false, true>, Throughput>, _, _, _>(
             Output {
                 inputs: inputs.into_iter().enumerate(),
                 expected,
@@ -50,14 +50,9 @@ fn retains_terminal() {
                     })
                     .expect("peer spawn");
             },
-            |native| {
-                native
-                    .expect("native lifecycle")
-                    .expect("application lifecycle")
-            },
         )
-        .expect("listener layout");
-    assert!(reports.events().expect("native reclamation").is_empty());
+        .result()
+        .expect("listener lifecycle");
     assert_eq!(
         (returned.hits(), retired.hits(), cause.get()),
         (1, 1, Some(7))

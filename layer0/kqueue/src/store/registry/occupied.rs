@@ -46,7 +46,7 @@ impl<C: read::Context> registry::Occupied for Occupied<'_, C> {
     fn remove(self) -> Slot<C> {
         self.fd.remove();
         let slot = self.slot.remove();
-        if let Some(fifo::Entry::Occupied(entry)) = self.resume.entry(slot.index())
+        if let Some(map::Entry::Occupied(entry)) = self.resume.entry(slot.index())
             && slot.id() == *entry.get()
         {
             entry.clear();

@@ -104,21 +104,19 @@ impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::P
             return Err(Admission::Deferred(cause));
         };
         let _ = self.writes.cancel_body(physical, target);
-        let header = match unsafe { self.writes.headers.claim(header, target) } {
-            memory::Claim::Acquired(header) => header,
-            memory::Claim::Waiting => {
-                credit::Lane::new(queue).cancel(self.driver.region_token());
-                self.schedule
-                    .ensure_send(self.source.key(), self.driver.driver_ref().clock().now());
-                return Err(Admission::Deferred(Deferred::Capacity));
-            }
+        let Some(header) = header.claim(target) else {
+            credit::Lane::new(queue).cancel(self.driver.region_token());
+            self.schedule
+                .ensure_send(self.source.key(), self.driver.driver_ref().clock().now());
+            return Err(Admission::Deferred(Deferred::Capacity));
         };
         if Q::CHECK_LANE
             && !credit::Lane::new(queue)
                 .account()
                 .fits(credit::Queued::new(Q::ENTRIES, bounds.resident()).amount())
         {
-            self.writes.headers.wake(header);
+            // SAFETY: this unpublished header still borrows its issuing gate.
+            unsafe { self.writes.headers.recycle(header) };
             credit::Lane::new(queue).cancel(self.driver.region_token());
             self.cancel_idle(queued);
             return Err(Admission::Rejected(Reject::Geometry(Full::Lane(
@@ -129,21 +127,28 @@ impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::P
         let reserved = match queue.poll_reserve(self.driver.region_token(), bounds, target) {
             task::Poll::Ready(Ok(slots)) => slots,
             task::Poll::Ready(Err(cause)) => {
-                self.writes.headers.wake(header);
+                unsafe { self.writes.headers.recycle(header) };
                 self.cancel_idle(queued);
                 return Err(Admission::Rejected(Reject::Geometry(Full::Admission(
                     cause,
                 ))));
             }
             task::Poll::Pending => {
-                self.writes.headers.wake(header);
+                unsafe { self.writes.headers.recycle(header) };
                 self.schedule.ensure_send(self.source.key(), now);
                 return Err(Admission::Deferred(Deferred::Capacity));
             }
         };
         Ok(write::raw::Claim::Queued(G::store(
             proof,
-            (header, reserved, queue, queued),
+            (
+                listener::raw::Lease {
+                    entry: header.into_raw(),
+                },
+                reserved,
+                queue,
+                queued,
+            ),
         )))
     }
 

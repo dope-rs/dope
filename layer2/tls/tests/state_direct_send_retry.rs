@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::session::Session;
 use rustls::ServerConnection;
 pub mod common;
 
@@ -27,6 +27,7 @@ use dope::manifold::timing;
 use dope::net::link::egress;
 use dope::net::tcp::Tcp;
 use dope::runtime::random;
+use dope_test::harness::Executor;
 use dope_test::{
     fibers,
     harness::{
@@ -94,14 +95,15 @@ fn released_direct() {
             .and_then(|needs| needs.resolve::<timing::Throughput>())
             .expect("driver configuration");
         let mut reports = Reports::<1>::new(drive, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let (driven, replies) = ().run(
+        let (driven, replies) = Executor(
+            (),
             drive
                 .with_queues(QUEUES)
                 .with_domains(settings::Domain::ONE),
-            (),
-            (),
+        )
+        .run(
             &mut reports,
-            |(), _, sess| {
+            |sess| {
                 let owner =
                     Owner::<Wire, KeyTag<0>>::try_new(net.connections()).expect("TLS storage");
                 let targets = Cell::new([None; 2]);

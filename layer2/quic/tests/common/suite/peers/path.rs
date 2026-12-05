@@ -1,3 +1,4 @@
+use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::udp,
     recovery::Teardown,
@@ -5,10 +6,7 @@ use crate::common::{
     runtime::Error,
     suite::{
         mux::dispatch::ReplyEvents,
-        peers::{
-            cid,
-            packet::{self, Session},
-        },
+        peers::{cid, packet::Session},
     },
 };
 use dope::{
@@ -49,8 +47,8 @@ impl<'d> Link<'d> {
         let Some(data) = udp::recv(socket, self.remote, buffer).map_err(Error::Socket)? else {
             return Ok(None);
         };
-        let Some(opened) = packet::receive_open(&mut self.session, data, socket, self.remote)
-            .map_err(Error::Peer)?
+        let Some(opened) =
+            receive_open(&mut self.session, data, socket, self.remote).map_err(Error::Peer)?
         else {
             return Ok(None);
         };

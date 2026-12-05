@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use std::{cell::Cell, pin::pin, rc::Rc, task::Poll};
 
@@ -9,12 +10,9 @@ use dope::core::driver::{
     },
     settings::Config,
 };
-use dope::core::executor::{
-    Build as _,
-    task::{
-        Ready, Task,
-        context::{Context, PollResult, wake::RootWaker},
-    },
+use dope::core::executor::task::{
+    Ready, Task,
+    context::{Context, PollResult, wake::RootWaker},
 };
 use dope::manifold::timing::Throughput;
 use dope_test::{alloc, alloc::Tracker};
@@ -36,12 +34,9 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn indexed_construction() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -106,12 +101,9 @@ fn indexed_construction() {
 fn construction_has_ceiling() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let driver = session.driver();
             let core = driver.driver_ref();
             let root = core.ready().make_slot(
@@ -162,12 +154,9 @@ fn construction_has_ceiling() {
 fn batches_share_ceiling() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -227,12 +216,9 @@ fn batches_share_ceiling() {
 fn idle_retargets_root() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -295,12 +281,9 @@ fn idle_retargets_root() {
 #[test]
 fn nested_wake_reaches_root() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -317,15 +300,17 @@ fn nested_wake_reaches_root() {
             let polls = Rc::new(Cell::new(0));
             let drops = Rc::new(Cell::new(0));
             let ready = Rc::new(Cell::new(false));
-            let child = Join::from_array(
-                &mut inner,
-                [CaptureReady {
-                    wake: Rc::clone(&wake),
-                    polls: Rc::clone(&polls),
-                    drops: Rc::clone(&drops),
-                    ready: Rc::clone(&ready),
-                    output: 7,
-                }],
+            let mut child = Join::new(&mut inner);
+            assert!(
+                child
+                    .try_push(CaptureReady {
+                        wake: Rc::clone(&wake),
+                        polls: Rc::clone(&polls),
+                        drops: Rc::clone(&drops),
+                        ready: Rc::clone(&ready),
+                        output: 7,
+                    })
+                    .is_ok()
             );
             let mut batch = pin!(Task::new(Join::from_array(&mut outer, [child],)));
             {
@@ -336,6 +321,13 @@ fn nested_wake_reaches_root() {
                         .is_pending()
                 );
                 assert_eq!(polls.get(), 1);
+                wake.take().expect("first leaf wake").wake();
+                assert!(matches!(root.take(), Readiness::Ready));
+                assert!(
+                    Polled::polled(context.try_poll(batch.as_mut()))
+                        .expect("poll budget")
+                        .is_pending()
+                );
                 ready.set(true);
                 wake.take().expect("leaf wake").wake();
                 assert!(matches!(root.take(), Readiness::Ready));
@@ -352,7 +344,69 @@ fn nested_wake_reaches_root() {
                         .eq([7])
                 );
             };
-            assert_eq!((polls.get(), drops.get()), (2, 1));
+            assert_eq!((polls.get(), drops.get()), (3, 1));
+        },
+        |native| native.expect("native lifecycle"),
+    );
+    reports.assert_empty();
+}
+
+#[test]
+fn rejects_foreign_wake() {
+    use dope::core::executor::task::PollFn;
+    use std::{mem, pin::Pin};
+
+    let mut reports = Events::default();
+    Executor((), Config::for_profile::<Throughput>()).run(
+        &mut reports,
+        |session| {
+            let (_, context, control) = session.split();
+            let turn = control.begin();
+            let driver = context.context();
+            let core = driver.driver_ref();
+            let dispatch = core
+                .targets::<KeyTag<0>>()
+                .bind(SlotIndex::ZERO, Epoch::INITIAL)
+                .dispatch();
+            let root = core.ready().make_slot(dispatch).expect("root slot");
+            let target = root.target();
+            let mut pool = Pool::<2>::try_new(target.into()).expect("two task credits");
+            let mut cx = Context::new(target, turn.turn().app(), driver);
+            let old = Cell::new(None);
+            let mut first = Join::new(&mut pool);
+            assert!(
+                first
+                    .try_push(PollFn::new(|cx| {
+                        old.set(Some(cx.completion()));
+                        Poll::<()>::Pending
+                    }))
+                    .is_ok()
+            );
+            let mut first = Task::new(first);
+            assert!(cx.poll(Pin::new(&mut first)).is_pending());
+            mem::forget(first);
+
+            let wake = Cell::new(None);
+            let mut next = Join::new(&mut pool);
+            assert!(
+                next.try_push(PollFn::new(|cx| {
+                    if wake.replace(Some(cx.completion())).is_some() {
+                        Poll::Ready(7)
+                    } else {
+                        Poll::Pending
+                    }
+                }))
+                .is_ok()
+            );
+            let mut next = pin!(Task::new(next));
+            assert!(cx.poll(next.as_mut()).is_pending());
+            old.take().expect("first wake").wake();
+            assert!(cx.poll(next.as_mut()).is_pending());
+            wake.get().expect("current wake").wake();
+            let Poll::Ready(Ok(outputs)) = cx.poll(next.as_mut()) else {
+                panic!("current member");
+            };
+            assert!(outputs.eq([7]));
         },
         |native| native.expect("native lifecycle"),
     );
@@ -364,12 +418,9 @@ fn changed_root_reclaims() {
     use dope::core::executor::task::batch::{Error, RootError};
 
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
+    Executor((), Config::for_profile::<Throughput>()).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();

@@ -31,15 +31,13 @@ pub(super) enum Completion {
 
 pub(super) enum Status<const N: usize> {
     Live,
-    Done(Completed<N>),
+    Done(array::Len<N>),
 }
 
 pub(super) enum PendingState<'a, const N: usize> {
     Live(Pending<'a, N>),
-    Done(Completed<N>),
+    Done(array::Len<N>),
 }
-
-pub(in crate::executor::task) struct Completed<const N: usize>(array::Len<N>);
 
 impl<const N: usize> State<N> {
     pub(super) fn new(len: array::Len<N>) -> Self {
@@ -54,11 +52,11 @@ impl<const N: usize> State<N> {
         self.next
     }
 
-    pub(super) const fn completed(&self) -> Option<Completed<N>> {
+    pub(super) const fn completed(&self) -> Option<array::Len<N>> {
         if self.left.is_some() {
             return None;
         }
-        Some(Completed(self.len))
+        Some(self.len)
     }
 
     pub(super) fn vacancy(&mut self) -> Option<Push<'_, N>> {
@@ -84,7 +82,7 @@ impl<const N: usize> State<N> {
 
     pub(super) fn pending(&mut self) -> PendingState<'_, N> {
         let Some(left) = self.left else {
-            return PendingState::Done(Completed(self.len));
+            return PendingState::Done(self.len);
         };
         PendingState::Live(Pending { state: self, left })
     }
@@ -97,11 +95,8 @@ impl<const N: usize> Push<'_, N> {
 
     pub(super) fn commit(self) {
         let len = self.slot.commit();
-        // SAFETY: consuming a vacancy produces an admitted length in 1..=N,
-        // and Len<N> has a u32 representation.
-        let left = unsafe { NonZero::<u32>::new_unchecked(len.get() as u32) };
         self.state.len = len;
-        self.state.left = Some(left);
+        self.state.left = NonZero::new(len.get() as u32);
     }
 }
 
@@ -122,19 +117,13 @@ impl<const N: usize> Fresh<'_, N> {
 
 impl<const N: usize> Pending<'_, N> {
     pub(super) fn commit(self, done: Completion) -> Status<N> {
-        self.state.left = match done {
-            Completion::Pending => Some(self.left),
-            Completion::Ready => NonZero::<u32>::new(self.left.get() - 1),
-        };
+        if let Completion::Pending = done {
+            return Status::Live;
+        }
+        self.state.left = NonZero::<u32>::new(self.left.get() - 1);
         match self.state.left {
             Some(_) => Status::Live,
-            None => Status::Done(Completed(self.state.len)),
+            None => Status::Done(self.state.len),
         }
-    }
-}
-
-impl<const N: usize> Completed<N> {
-    pub(in crate::executor::task) const fn len(&self) -> array::Len<N> {
-        self.0
     }
 }

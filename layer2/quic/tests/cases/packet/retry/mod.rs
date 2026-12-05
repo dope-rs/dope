@@ -1,6 +1,5 @@
+use crate::common::suite::drive::{Step, WAIT, wait_for};
 mod token;
-
-use dope::core::executor::Build as _;
 
 use crate::common::retry::{BIND, ENDPOINT};
 
@@ -27,6 +26,7 @@ use dope_quic::{
     },
     wire::{frame, packet::long::retry},
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{Error, udp::Socket},
     scenario::TIMEOUT,
@@ -71,12 +71,9 @@ fn reuses_completed_backing() {
         };
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
+        Executor(source, settings).run(
             &mut teardown,
-            |(), _, core| {
+            |core| {
                 let mut events = relay::Events::default();
                 let bound: Bound<Span> = Duration::from_secs(2).into();
                 let endpoint = plan
@@ -111,35 +108,31 @@ fn reuses_completed_backing() {
                                 retry::Ref::decode(&buffer[..len]).expect("Retry response");
                             assert_eq!(response.dcid().into_slice(), &[0x22; 8]);
                         }
-                        loop {
-                            let mut turn = app.turn(bound).expect("completion turn");
-                            if let Some((endpoint, _)) = turn.step() {
-                                let events = endpoint.handler();
-                                assert!(events.created.is_empty());
-                                assert!(events.established.is_empty());
-                                assert!(events.received.is_empty());
-                                assert!(events.diagnostics.is_none());
-                                assert_eq!(events.certificates, 0);
-                                assert!(
-                                    events.socket_failures.is_none(),
-                                    "{:?}",
-                                    events.socket_failures
-                                );
-                                assert!(events.settled.len() <= round + 1);
-                                if events.settled.len() == round + 1 {
-                                    assert_eq!(events.accepted.len(), round + 1);
-                                    assert_eq!(events.accepted[round].0, len);
-                                    assert_eq!(events.settled[round].1, len);
-                                    if round == 1 {
-                                        assert_eq!(events.settled[0].0, events.settled[1].0);
-                                    }
-                                    let _ = turn.finish().expect("finish completion turn");
-                                    break;
+                        wait_for(app, bound, WAIT, |Step(endpoint, _)| {
+                            let events = endpoint.handler();
+                            assert!(events.created.is_empty());
+                            assert!(events.established.is_empty());
+                            assert!(events.received.is_empty());
+                            assert!(events.diagnostics.is_none());
+                            assert_eq!(events.certificates, 0);
+                            assert!(
+                                events.socket_failures.is_none(),
+                                "{:?}",
+                                events.socket_failures
+                            );
+                            assert!(events.settled.len() <= round + 1);
+                            if events.settled.len() == round + 1 {
+                                assert_eq!(events.accepted.len(), round + 1);
+                                assert_eq!(events.accepted[round].0, len);
+                                assert_eq!(events.settled[round].1, len);
+                                if round == 1 {
+                                    assert_eq!(events.settled[0].0, events.settled[1].0);
                                 }
+                                return true;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("completion wait");
-                        }
+                            false
+                        })
+                        .expect("completion");
                     }
                     stop.fire().expect("shutdown");
                     app.run(TIMEOUT).map(|_| ())

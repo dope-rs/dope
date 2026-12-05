@@ -1,5 +1,4 @@
 use dope::core::driver::schedule::clock::Sample;
-use dope::core::executor::Build as _;
 use o3::{
     base::{cell::region, num::Epoch},
     depot::capacity::Count,
@@ -25,6 +24,7 @@ use dope::core::executor::task::{
         },
     },
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 
 pub mod common;
@@ -43,12 +43,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn resumes_held_items() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<profile::Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<profile::Tasks>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -267,12 +264,9 @@ fn resumes_held_items() {
 fn retains_stream_owner() {
     {
         let mut reports = Events(Vec::new());
-        ().run(
-            Config::for_profile::<profile::Tasks>(),
-            (),
-            (),
+        Executor((), Config::for_profile::<profile::Tasks>()).run(
             &mut reports,
-            |(), _, core| {
+            |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();

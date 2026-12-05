@@ -210,11 +210,12 @@ impl<E> State<E> {
 
     pub(crate) fn both<'a, 'd>(
         &'a mut self,
+        discard: bool,
         recv: &'a mut recv::Receive<'d>,
         ready: ready::Handle<'d>,
         arm: &'a mut bool,
     ) -> Admission<Both<'a, 'd, E>> {
-        if self.is_open() {
+        if !discard && self.is_open() {
             Admission::Open(Both {
                 state: self,
                 recv,

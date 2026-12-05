@@ -45,7 +45,7 @@ impl Permit<'_> {
 
     fn take(
         &mut self,
-    ) -> Option<slab::Vacant<'_, Popped, Domain, { u32::MAX }, links::Hook, 0, Plan>> {
+    ) -> Option<slab::raw::Vacant<'_, Popped, Domain, { u32::MAX }, links::Hook, 0, Plan>> {
         let left = self.remaining.checked_sub(1)?;
         let slot = self.events.pending.vacant()?;
         self.remaining = left;

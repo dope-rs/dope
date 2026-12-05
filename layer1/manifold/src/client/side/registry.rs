@@ -116,16 +116,9 @@ const ABANDONED: array::Index<3> = array::Index::at::<1>();
 const DEFERRED: array::Index<3> = array::Index::at::<2>();
 
 enum State<'d, B> {
-    Queued {
-        value: B,
-        waiter: Option<wake::Waker<'d>>,
-    },
-    InFlight {
-        waiter: Option<wake::Waker<'d>>,
-    },
-    Settled {
-        result: Result<(), side::Error>,
-    },
+    Queued { value: B, waiter: wake::Waker<'d> },
+    InFlight(wake::Waker<'d>),
+    Settled(Result<(), side::Error>),
     Abandoned,
 }
 
@@ -136,34 +129,30 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
         payload: B,
         waiter: wake::Waker<'d>,
     ) -> Result<(), Rejected<'d, B, ID>> {
-        if self.ready.get().is_none() {
-            return Err(Rejected {
-                target,
-                payload,
-                waiter,
-                cause: Cause::Stale,
-            });
-        }
-        // SAFETY: no user value is destroyed during this thread-local table loan.
-        let table = unsafe { &mut *self.slots.get() };
-        let vacant = match table.try_vacant(target.key()) {
-            Ok(vacant) => vacant,
-            Err(cause) => {
-                return Err(Rejected {
-                    target,
-                    payload,
-                    waiter,
-                    cause: Cause::Slot(cause),
-                });
+        let cause = if self.ready.get().is_some() {
+            // SAFETY: admission neither calls user code nor destroys a payload.
+            let table = unsafe { &mut *self.slots.get() };
+            match table.try_vacant(target.key()) {
+                Ok(vacant) => {
+                    vacant
+                        .insert(State::Queued {
+                            value: payload,
+                            waiter,
+                        })
+                        .move_to_back(QUEUED);
+                    return Ok(());
+                }
+                Err(cause) => Cause::Slot(cause),
             }
+        } else {
+            Cause::Stale
         };
-        vacant
-            .insert(State::Queued {
-                value: payload,
-                waiter: Some(waiter),
-            })
-            .move_to_back(QUEUED);
-        Ok(())
+        Err(Rejected {
+            target,
+            payload,
+            waiter,
+            cause,
+        })
     }
 
     pub fn poll(
@@ -177,11 +166,11 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
             return task::Poll::Ready(Err(side::Error::Stale));
         };
         let result = match entry.get_mut() {
-            State::Queued { waiter: slot, .. } | State::InFlight { waiter: slot } => {
-                *slot = Some(waiter);
+            State::Queued { waiter: slot, .. } | State::InFlight(slot) => {
+                *slot = waiter;
                 return task::Poll::Pending;
             }
-            State::Settled { result } => *result,
+            State::Settled(result) => *result,
             State::Abandoned => return task::Poll::Ready(Err(side::Error::Stale)),
         };
         entry.remove();
@@ -194,12 +183,12 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
         let Some(mut entry) = table.entry(target.key()) else {
             return;
         };
-        match mem::replace(entry.get_mut(), State::Abandoned) {
-            State::Queued {
-                value: _payload, ..
-            } => entry.unlink::<true>(),
-            State::Settled { .. } => entry.unlink::<true>(),
-            State::InFlight { .. } => entry.move_to_back(ABANDONED),
+        match entry.get_mut() {
+            State::Queued { .. } | State::Settled(_) => drop(entry.remove()),
+            state @ State::InFlight(_) => {
+                *state = State::Abandoned;
+                entry.move_to_back(ABANDONED);
+            }
             State::Abandoned => {}
         }
     }
@@ -215,9 +204,9 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
     }
 
     pub(in crate::client) fn retry(&self, work: maint::Work<'_, 'd>) {
+        // SAFETY: moving queued keys and charging their turns cannot call user code.
+        let table = unsafe { &mut *self.slots.get() };
         while let Some(lease) = work.lease() {
-            // SAFETY: the table loan ends before the next external operation.
-            let table = unsafe { &mut *self.slots.get() };
             let Some(mut front) = table.front(DEFERRED) else {
                 break;
             };
@@ -237,22 +226,21 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
             let Some(mut entry) = table.entry(ticket.target().key()) else {
                 return;
             };
-            match entry.get_mut() {
-                State::InFlight { waiter } => {
-                    let waiter = waiter.take();
-                    *entry.get_mut() = State::Settled { result };
+            let state = entry.get_mut();
+            match state {
+                State::InFlight(waiter) => {
+                    let waiter = *waiter;
+                    *state = State::Settled(result);
                     waiter
                 }
                 State::Abandoned => {
                     entry.remove();
-                    None
+                    return;
                 }
-                State::Queued { .. } | State::Settled { .. } => None,
+                State::Queued { .. } | State::Settled(_) => return,
             }
         };
-        if let Some(waiter) = waiter {
-            waiter.wake();
-        }
+        waiter.wake();
     }
 
     pub(in crate::client) fn take_cancel<'turn>(
@@ -280,7 +268,9 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
     ) {
         let target = cancel.target();
         self.end(cancel, Ok(()));
-        if let Some(ticket) = ticket.filter(|ticket| ticket.target() != target) {
+        if let Some(ticket) = ticket
+            && ticket.target() != target
+        {
             self.complete(ticket, Err(side::Error::Stale));
         }
     }
@@ -299,18 +289,19 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
         let Some(mut entry) = table.entry(cancel.target().key()) else {
             return;
         };
-        if matches!(entry.get_mut(), State::Abandoned) {
+        let state = entry.get_mut();
+        if matches!(state, State::Abandoned) {
             match result {
                 Ok(()) => {
                     entry.remove();
                 }
-                Err(error) => *entry.get_mut() = State::Settled { result: Err(error) },
+                Err(error) => *state = State::Settled(Err(error)),
             }
         }
     }
 
     pub(in crate::client) fn reject(&self) -> Rejection {
-        let (payload, waiter) = {
+        let (queued, waiter) = {
             // SAFETY: the user payload leaves this loan before its destructor runs.
             let table = unsafe { &mut *self.slots.get() };
             let lane = if table.is_vacant(QUEUED) {
@@ -321,23 +312,17 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
             let Some(mut front) = table.front(lane) else {
                 return Rejection::Empty;
             };
-            let pointer = ptr::from_mut(front.get_mut());
-            let State::Queued { value, waiter } = (unsafe { &mut *pointer }) else {
+            let state = front.get_mut();
+            let State::Queued { waiter, .. } = state else {
                 return Rejection::Empty;
             };
-            let (value, waiter) = unsafe { (ptr::read(value), ptr::read(waiter)) };
-            unsafe {
-                pointer.write(State::Settled {
-                    result: Err(side::Error::IntakeClosed),
-                });
-            }
+            let waiter = *waiter;
+            let queued = mem::replace(state, State::Settled(Err(side::Error::IntakeClosed)));
             front.unlink::<false>();
-            (value, waiter)
+            (queued, waiter)
         };
-        drop(payload);
-        if let Some(waiter) = waiter {
-            waiter.wake();
-        }
+        drop(queued);
+        waiter.wake();
         Rejection::Settled
     }
 
@@ -368,56 +353,52 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
             return quota::Admission::Empty;
         }
         // SAFETY: the native admission chain invokes no application code.
-        // All user Drop and wake operations occur after this table loan ends.
+        // The table loan ends before payload Drop can abandon or repoll this ticket.
         let table = unsafe { &mut *self.slots.get() };
         let Some(mut front) = table.front(QUEUED) else {
             return quota::Admission::Empty;
         };
         let target = conn::Id::from_key(front.key());
-        let state = ptr::from_mut(front.get_mut());
-        let State::Queued { value, waiter } = (unsafe { &mut *state }) else {
+        let mut state = front.as_mut_ptr();
+        // SAFETY: the retained occupied row is initialized and exclusively borrowed.
+        let slot = unsafe { state.as_mut() };
+        let State::Queued { value, waiter } = slot else {
             return quota::Admission::Empty;
         };
         let payload = ptr::NonNull::from(value);
-        let waiter = ptr::from_mut(waiter);
+        let waiter = *waiter;
         drop(lease.commit());
         let params = match links.pool.slab.get(target.key().parts()) {
-            Some(slot) if slot.control.io().is_connected() => {
-                let address = *links.addresses.prepared(&slot.control);
-                let options = slot.state.options();
+            Some(conn) if conn.control.io().is_connected() => {
                 let now = driver.driver_ref().clock().now();
                 match now.try_add(<E::Timing as timing::Policy>::CONNECT_DEADLINE) {
-                    Ok(until) => Ok((address, options, until)),
+                    Ok(until) => Ok((conn, until)),
                     Err(cause) => Err(side::Error::ConnectDeadline(cause)),
                 }
             }
             _ => Err(side::Error::Stale),
         };
-        let (address, options, until) = match params {
+        let (conn, until) = match params {
             Ok(params) => params,
             Err(cause) => {
-                let payload = unsafe { payload.as_ptr().read() };
-                let waiter = unsafe { waiter.read() };
-                unsafe {
-                    state.write(State::InFlight { waiter });
-                }
+                let queued = mem::replace(slot, State::InFlight(waiter));
                 front.unlink::<false>();
-                drop(payload);
+                drop(queued);
                 self.complete(side::Ticket { target }, Err(cause));
                 return quota::Admission::Item(Ok(()));
             }
         };
         let mut backing = MaybeUninit::new(side::Ticket { target });
-        let ticket = ptr::NonNull::from(unsafe { backing.assume_init_mut() });
         let before = <side::Enabled<&Self> as liveness::Schedule<'d, ID, _>>::earliest(liveness);
+        // SAFETY: both owners are initialized. Submission moves them only on success.
         let result = unsafe {
             oneshot::raw::submit(
                 &mut liveness.io.io,
                 &links.outbound,
                 target.key().lane(),
-                address,
-                options,
-                ticket,
+                *links.addresses.prepared(&conn.control),
+                conn.state.options(),
+                ptr::NonNull::from(&mut backing).cast(),
                 payload,
                 until,
                 <E::Timing as timing::Policy>::SEND_DEADLINE,
@@ -426,16 +407,13 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
         };
         let cause = match result {
             Ok(()) => {
-                let waiter = unsafe { waiter.read() };
-                unsafe {
-                    state.write(State::InFlight { waiter });
-                }
+                // SAFETY: the native owner now holds the payload. Do not drop it here.
+                unsafe { state.write(State::InFlight(waiter)) };
                 front.unlink::<false>();
                 liveness.sync(before, backoff);
                 return quota::Admission::Item(Ok(()));
             }
             Err(oneshot::Rejection::Busy(cause)) => {
-                liveness.sync(before, backoff);
                 front.move_to_back(DEFERRED);
                 return quota::Admission::Item(Err(cause));
             }
@@ -445,15 +423,10 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
             }
             Err(oneshot::Rejection::Outside(cause)) => side::Error::Route(cause),
         };
-        let payload = unsafe { payload.as_ptr().read() };
-        let waiter = unsafe { waiter.read() };
-        unsafe {
-            state.write(State::InFlight { waiter });
-        }
+        let queued = mem::replace(slot, State::Settled(Err(cause)));
         front.unlink::<false>();
-        liveness.sync(before, backoff);
-        self.complete(side::Ticket { target }, Err(cause));
-        drop(payload);
+        waiter.wake();
+        drop(queued);
         quota::Admission::Item(Ok(()))
     }
 }

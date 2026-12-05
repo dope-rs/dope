@@ -94,8 +94,7 @@ impl Scratch {
 }
 
 pub(super) union Inputs<R: Return> {
-    open: mem::ManuallyDrop<fs::raw::OpenRequest>,
-    directory: mem::ManuallyDrop<fs::raw::OpenRequest<fs::Dir>>,
+    open: mem::ManuallyDrop<fs::raw::OpenRequest<()>>,
     pub(super) read: mem::ManuallyDrop<Read<R>>,
     pub(super) watch: mem::ManuallyDrop<Watch<R>>,
     metadata: mem::ManuallyDrop<Metadata>,
@@ -146,17 +145,18 @@ impl<'d, R: Return> Entry<'d, R> {
     where
         R::Item: buffer::raw::Target,
     {
-        // SAFETY: sealed Input fixes O to the exact union member named by KIND.
+        // SAFETY: only the exact sealed Read and Watch requests need preparation.
         unsafe {
             let input = &raw mut request;
             match O::KIND {
                 read::raw::Kind::Read => (*input.cast::<Read<R>>()).prepare(),
                 read::raw::Kind::Watch => (*input.cast::<Watch<R>>()).prepare(),
-                read::raw::Kind::Open | read::raw::Kind::Directory | read::raw::Kind::Metadata => {}
+                read::raw::Kind::Open | read::raw::Kind::Metadata => {}
             }
         }
-        // SAFETY: the sealed request is one of Inputs' exact members. All union
-        // members start at offset zero; FREE owns this vacant, aligned storage.
+        // SAFETY: every sealed input fits its union member at offset zero. OpenRequest<T>
+        // has the same repr(C) fields for all T, differing only in a PhantomData.
+        // The typed ticket takes the original O; the erased path only submits or drops it.
         unsafe { (*self.input.get()).as_mut_ptr().cast::<O>().write(request) };
         self.kind.set(O::KIND);
         self.reply.set(Reply::Waiting);
@@ -165,7 +165,7 @@ impl<'d, R: Return> Entry<'d, R> {
 
     pub(super) fn fail(&self, cause: Error) {
         let result = match self.kind.get() {
-            read::raw::Kind::Open | read::raw::Kind::Directory => Results {
+            read::raw::Kind::Open => Results {
                 open: mem::ManuallyDrop::new(Err(cause)),
             },
             read::raw::Kind::Read | read::raw::Kind::Watch => Results {
@@ -205,10 +205,7 @@ pub(super) fn discard<const NATURAL: bool, R: Return>(slot: &Slot<'_, '_, R>, do
     // and its typed payload were published together in the same fixed slot.
     unsafe {
         match slot.state().kind.get() {
-            read::raw::Kind::Open => release::<NATURAL, fs::raw::OpenRequest, R>(slot, done),
-            read::raw::Kind::Directory => {
-                release::<NATURAL, fs::raw::OpenRequest<fs::Dir>, R>(slot, done)
-            }
+            read::raw::Kind::Open => release::<NATURAL, fs::raw::OpenRequest<()>, R>(slot, done),
             read::raw::Kind::Read => release::<NATURAL, Read<R>, R>(slot, done),
             read::raw::Kind::Watch => release::<NATURAL, Watch<R>, R>(slot, done),
             read::raw::Kind::Metadata => release::<NATURAL, Metadata, R>(slot, done),
@@ -236,9 +233,6 @@ impl<'d, R: Return<Item: buffer::raw::Target>> Entry<'d, R> {
             match self.kind.get() {
                 read::raw::Kind::Open => slots
                     .try_file(&mut *driver, (*input).open.submission(target))
-                    .map(Active::Open),
-                read::raw::Kind::Directory => slots
-                    .try_file(&mut *driver, (*input).directory.submission(target))
                     .map(Active::Open),
                 read::raw::Kind::Read => {
                     let (file, output, offset) = (*(*input).read).borrow();

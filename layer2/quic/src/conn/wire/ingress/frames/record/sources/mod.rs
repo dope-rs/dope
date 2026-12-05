@@ -12,7 +12,7 @@ use crate::errors::detail;
 use crate::stream::{self, retain};
 use crate::wire::frame::body;
 
-pub(super) mod raw;
+pub(in crate::conn::wire::ingress) mod raw;
 
 pub(in crate::conn) struct Payload<'body> {
     wire: ops::Range<usize>,

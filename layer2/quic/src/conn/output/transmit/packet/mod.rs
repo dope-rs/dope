@@ -1,265 +1,32 @@
 use crate::conn;
 use crate::conn::output::{
     Activity, AmpError, AmpSent,
-    control::encode,
     journals::Transmission,
-    transmit::{
-        self, Admission,
-        builder::{ack, app::terminal},
-        effects, permit, stage,
-    },
+    transmit::{self, Admission, builder::ack, effects, permit, stage},
 };
-use crate::conn::stream::state::transmit::log::journal;
-use crate::conn::wire::{
-    packet::{self, Destination},
-    path::OutputRoute,
-};
+use crate::conn::wire::{packet::Destination, path::OutputRoute};
 use crate::errors::SendFailure;
-use crate::proto::{
-    datagram,
-    path::Peer,
-    recovery::{numbers, pmtud},
-};
+use crate::proto::{datagram, path::Peer};
 use crate::{
     security::crypto,
     stream,
     wire::{
         frame,
         packet::{
-            LONG_INITIAL, LONG_ZERO_RTT, TAG_LEN,
+            TAG_LEN,
             header::{self, Payload, widths::Width},
             kind, short,
         },
     },
 };
-use o3::{
-    buffer::{self, write::Sink as _},
-    depot::array,
-};
+use o3::{buffer::write::Sink as _, depot::array};
 use records::Record;
-use std::{net::SocketAddr, num::NonZero, slice, time};
+use std::{num::NonZero, time};
 
-mod app;
-mod long;
+mod raw;
 mod records;
+pub(super) mod sealed;
 pub(in crate::conn::output::transmit) mod seals;
-
-pub(in crate::conn::output) fn emit<
-    const LONG: bool,
-    const TYPE: u8,
-    const CLOSE: bool,
-    const PTO: bool,
-    const ACK: bool,
-    const DATAGRAM: bool,
-    const INSPECT: bool,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    const TRACKED: usize,
-    const C: usize,
-    const S: usize,
-    const P: usize,
-    const N: usize,
-    const RANGE: usize,
-    const TARGETS: usize,
-    O: packet::raw::Sink<RANGE>,
->(
-    conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
-    sink: &mut O,
-    controls: &mut array::Vec<encode::Written, C>,
-    streams: &mut array::Vec<journal::Entry, S>,
-    active: &O::Destination,
-    maximum: usize,
-    now: time::Instant,
-    probes: [pmtud::Probe; P],
-    chosen: [numbers::Packet; N],
-    targets: &mut [Option<SocketAddr>; TARGETS],
-) -> Result<Option<(bool, bool)>, Admission> {
-    let (route, cid, maximum, selected) = match chosen.first() {
-        Some(number) => conn.path.output_route(&conn.control, maximum, number),
-        None => (
-            OutputRoute::ACTIVE,
-            conn.path.peer.id(),
-            maximum.min(usize::from(conn.path.address.max_payload().get())),
-            None,
-        ),
-    };
-    let target = O::Destination::select(active, selected);
-    let limit = maximum.min(usize::from(target.max_payload().get())) as u16;
-    let outer = u32::from(limit) + target.overhead() as u32;
-    let Some(mut reserved) = sink.reserve(outer, target.overhead())? else {
-        return Ok(None);
-    };
-    let target = &target;
-    let result: Result<Option<(bool, bool, [usize; RANGE])>, Admission> = 'packet: {
-        let keys = &conn.handshake.keys;
-        let app = if CLOSE || !LONG { keys.write() } else { None };
-        let phase = if let Some(key) = app {
-            key.is_key_phase()
-        } else {
-            if (CLOSE || (LONG && TYPE != LONG_INITIAL && TYPE != LONG_ZERO_RTT))
-                && keys.long.handshake().is_some()
-            {
-                // SAFETY: the original native reservation retains this exact outer extent.
-                let out = unsafe { O::out(&mut reserved, outer) };
-                break 'packet unsafe {
-                    long::write::<
-                        kind::Handshake,
-                        CLOSE,
-                        PTO,
-                        ACK,
-                        DOMAIN,
-                        B,
-                        TRACKED,
-                        _,
-                        C,
-                        S,
-                        RANGE,
-                    >(conn, controls, streams, out, target, now)
-                };
-            }
-            if (CLOSE || (LONG && TYPE == LONG_INITIAL)) && keys.long.initial().is_some() {
-                // SAFETY: this is the original reservation and admitted outer extent.
-                let out = unsafe { O::out(&mut reserved, outer) };
-                break 'packet unsafe {
-                    long::write::<kind::Initial, CLOSE, PTO, ACK, DOMAIN, B, TRACKED, _, C, S, RANGE>(
-                        conn, controls, streams, out, target, now,
-                    )
-                };
-            }
-            if !CLOSE && LONG && TYPE == LONG_ZERO_RTT && keys.long.early().is_some() {
-                // SAFETY: this is the original reservation and admitted outer extent.
-                let out = unsafe { O::out(&mut reserved, outer) };
-                break 'packet unsafe {
-                    long::write::<kind::ZeroRtt, CLOSE, PTO, ACK, DOMAIN, B, TRACKED, _, C, S, RANGE>(
-                        conn, controls, streams, out, target, now,
-                    )
-                };
-            }
-            break 'packet Ok(None);
-        };
-        // SAFETY: key selection succeeded after the original native reservation.
-        let out = unsafe { O::out(&mut reserved, outer) };
-        let close = if CLOSE {
-            let Some(close) = conn.egress.lifecycle.close() else {
-                break 'packet Ok(None);
-            };
-            Some(close)
-        } else {
-            None
-        };
-        let probe = probes.first().copied();
-        if let Some(probe) = probe
-            && (!permit::can_track(&conn.egress)
-                || probe.get() > out.remaining() - target.overhead())
-        {
-            break 'packet Ok(None);
-        }
-        let number = match chosen.into_iter().next() {
-            Some(number) => number,
-            None => {
-                let Some(number) = conn::Epoch::Application
-                    .bind(&conn.egress.recovery.spaces)
-                    .next()
-                else {
-                    break 'packet Ok(None);
-                };
-                number
-            }
-        };
-        let header = short::Ref::new(cid.as_ref_id(), number.encoding(), phase);
-        let prefix = target.prefix();
-        let start = prefix.len();
-        let head = buffer::raw::Initializer::len(&header);
-        let closing = if let Some(close) = close {
-            let Some(limit) = (out.remaining() - start)
-                .checked_sub(head + conn::TAG_LEN)
-                .and_then(NonZero::new)
-            else {
-                break 'packet Ok(None);
-            };
-            let Some((code, fixed)) = terminal::admit(close, conn::Epoch::Application, limit)
-            else {
-                break 'packet Ok(None);
-            };
-            Some((close, limit, code, fixed))
-        } else {
-            None
-        };
-        let space = if let Some(probe) = probe {
-            let Some(space) = probe.get().checked_sub(head + conn::TAG_LEN + 1) else {
-                break 'packet Ok(None);
-            };
-            space
-        } else {
-            0
-        };
-        let layout = header.layout();
-        let width = Width::from_pn(layout.encoding());
-        let minimum = start + head + Payload::new(1, width).get();
-        let Ok(mut out) = out.try_tail::<{ conn::TAG_LEN }>(minimum) else {
-            break 'packet Ok(None);
-        };
-        // SAFETY: the same empty suffix admits this prefix, header, minimum body and tag.
-        unsafe {
-            let (len, spare) = out.spare_parts();
-            let target = spare.as_mut_ptr();
-            target
-                .cast::<u8>()
-                .copy_from_nonoverlapping(prefix.as_ptr(), start);
-            buffer::raw::Initializer::initialize(
-                header,
-                slice::from_raw_parts_mut(target.add(start), head),
-            );
-            *len += (start + head) as u32;
-        }
-        let body = out.len();
-        let limit = body + out.remaining();
-        *controls = array::Vec::new();
-        *streams = array::Vec::new();
-        conn.scratch.frames.clear();
-        if let Some((close, room, code, fixed)) = closing {
-            // SAFETY: the original reason truncation stays in this exact body limit.
-            if let Err(error) = unsafe {
-                terminal::write_close(
-                    close,
-                    conn.peer.local,
-                    &mut out,
-                    room,
-                    fixed,
-                    code,
-                    conn::Epoch::Application,
-                )
-            } {
-                break 'packet Err(error);
-            }
-        }
-        // SAFETY: this reservation owns the initialized header and its admitted body and tag.
-        unsafe {
-            app::seal::<CLOSE, PTO, ACK, DATAGRAM, INSPECT, DOMAIN, B, TRACKED, C, S, RANGE, O>(
-                conn, out, controls, streams, target, now, layout, width, number, route, probe,
-                space, start, body, limit,
-            )
-        }
-    };
-    match result {
-        Ok(Some((done, flight, range))) => {
-            // SAFETY: the same writer completed native protection and packet publication.
-            unsafe { O::publish(reserved, target, range) };
-            if let Some(entry) = targets.first_mut() {
-                *entry = target.address();
-            }
-            Ok(Some((done, flight)))
-        }
-        Ok(None) => {
-            O::recycle(reserved);
-            Ok(None)
-        }
-        Err(error) => {
-            O::recycle(reserved);
-            Err(error)
-        }
-    }
-}
 
 pub(crate) fn try_pooled<'pool, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,

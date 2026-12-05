@@ -1,4 +1,5 @@
 use crate::cases::stream::receive::resident;
+use crate::common::suite::drive::WAIT;
 use crate::common::{recovery, runtime, suite::owners::Pair};
 use dope::core::executor::{drive::clock, session};
 use dope::runtime::shutdown;
@@ -26,7 +27,10 @@ pub(super) fn close<'case: 'd, 'd>(
         bound,
         |mut conn, mut sender, terminal, _, _| {
             resident::writable(&mut sender);
-            let stream = conn.registry().resolve_recv(id).expect("terminal receive direction");
+            let stream = conn
+                .registry()
+                .resolve_recv(id)
+                .expect("terminal receive direction");
             while let Some(event) = conn.receiver().poll_event() {
                 match event {
                     event::Item::Readable { id: actual } => assert_eq!(actual.id(), id),
@@ -46,9 +50,13 @@ pub(super) fn close<'case: 'd, 'd>(
             if read != 4 {
                 return ControlFlow::Continue(());
             }
-            let stream = sender.registry().resolve_send(id).expect("terminal send direction");
+            let stream = sender
+                .registry()
+                .resolve_send(id)
+                .expect("terminal send direction");
             sender
-                .sender().send(stream, b"credit")
+                .sender()
+                .send(stream, b"credit")
                 .expect("stream-only credit payload");
             ControlFlow::Break(())
         },
@@ -78,7 +86,10 @@ pub(super) fn close<'case: 'd, 'd>(
                 router::Set::new(root, now.into_raw()).run(client, |client| {
                     let (_, mut sender) = client.expect("client connection");
                     resident::writable(&mut sender);
-                    let stream = conn.registry().resolve_recv(id).expect("terminal receive direction");
+                    let stream = conn
+                        .registry()
+                        .resolve_recv(id)
+                        .expect("terminal receive direction");
                     while let Some(event) = conn.receiver().poll_event() {
                         match event {
                             event::Item::Readable { id: actual } => assert_eq!(actual.id(), id),
@@ -102,7 +113,10 @@ pub(super) fn close<'case: 'd, 'd>(
                     if read != 6 {
                         return ControlFlow::Continue(());
                     }
-                    let stream = sender.registry().resolve_send(id).expect("stream before close");
+                    let stream = sender
+                        .registry()
+                        .resolve_send(id)
+                        .expect("stream before close");
                     let due = now
                         .try_add(Duration::from_secs(1))
                         .expect("application deadline");
@@ -110,8 +124,14 @@ pub(super) fn close<'case: 'd, 'd>(
                     sender.set_ready(true);
                     sender.close(Code::from_u16(401), b"expired".to_vec());
                     assert_eq!(sender.view().output().lifecycle.state, State::Closing);
-                    assert!(matches!(sender.sender().open_bidi(), Err(Error::NotEstablished)));
-                    assert_eq!(sender.sender().send(stream, b"late"), Err(Error::NotEstablished));
+                    assert!(matches!(
+                        sender.sender().open_bidi(),
+                        Err(Error::NotEstablished)
+                    ));
+                    assert_eq!(
+                        sender.sender().send(stream, b"late"),
+                        Err(Error::NotEstablished)
+                    );
                     let data = b"late".to_vec();
                     let storage = (data.as_ptr(), data.capacity());
                     assert!(matches!(
@@ -173,12 +193,11 @@ pub(super) fn close<'case: 'd, 'd>(
                 && other.is_none()
                 && matches!(&peers.server.handler().0, Some(Ok(())))
             {
-                let _ = turn.finish().map_err(runtime::Error::Drive)?;
+                turn.finish().map_err(runtime::Error::Drive)?;
                 break;
             }
         }
-        turn.wait(bound, Duration::from_millis(10))
-            .map_err(runtime::Error::Drive)?;
+        turn.wait(bound, WAIT).map_err(runtime::Error::Drive)?;
     }
     Ok(())
 }

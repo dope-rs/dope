@@ -1,6 +1,5 @@
-use dope::core::executor::Build as _;
-
 use crate::common::retry::{BIND, ENDPOINT};
+use crate::common::suite::drive::{Step, WAIT, once};
 
 use crate::common::{
     peer, recovery,
@@ -33,6 +32,7 @@ use dope_quic::{
         packet::{cid, long::retry},
     },
 };
+use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{Error, udp::Socket},
     scenario::TIMEOUT,
@@ -91,12 +91,9 @@ fn admits_address_tokens() {
     let read = initial_key(&original, Side::Client).expect("server Initial key");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    source.run(
-        settings,
-        (),
-        (),
+    Executor(source, settings).run(
         &mut teardown,
-        |(), _, core| {
+        |core| {
             let mut events = relay::Events::default();
             let bound: Bound<Span> = Duration::from_secs(2).into();
             let endpoint = plan
@@ -162,30 +159,24 @@ fn admits_address_tokens() {
                             .expect("Retry integrity")
                             .expect("bound Retry");
                     }
-                    loop {
-                        let mut turn = app.turn(bound).expect("token observation turn");
-                        if let Some((endpoint, _)) = turn.step() {
-                            let events = endpoint.handler();
-                            assert_eq!(events.created.len(), usize::from(admitted));
-                            assert!(events.established.is_empty());
-                            assert!(events.received.is_empty());
-                            assert!(events.diagnostics.is_none());
-                            assert_eq!(events.certificates, 0);
-                            assert!(
-                                events.socket_failures.is_none(),
-                                "{:?}",
-                                events.socket_failures
-                            );
-                            if let Some(&handle) = events.created.first() {
-                                let (_, _, view) = endpoint.inspect(handle).expect("admitted row");
-                                assert!(view.output().activity.peer_address_validated);
-                            }
-                            let _ = turn.finish().expect("finish token observation");
-                            break;
+                    once(app, bound, WAIT, |Step(endpoint, _)| {
+                        let events = endpoint.handler();
+                        assert_eq!(events.created.len(), usize::from(admitted));
+                        assert!(events.established.is_empty());
+                        assert!(events.received.is_empty());
+                        assert!(events.diagnostics.is_none());
+                        assert_eq!(events.certificates, 0);
+                        assert!(
+                            events.socket_failures.is_none(),
+                            "{:?}",
+                            events.socket_failures
+                        );
+                        if let Some(&handle) = events.created.first() {
+                            let (_, _, view) = endpoint.inspect(handle).expect("admitted row");
+                            assert!(view.output().activity.peer_address_validated);
                         }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("token observation wait");
-                    }
+                    })
+                    .expect("token observation");
                 }
                 stop.fire().expect("shutdown");
                 app.run(TIMEOUT).map(|_| ())

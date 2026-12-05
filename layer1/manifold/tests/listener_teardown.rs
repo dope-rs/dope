@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use {
     common::{
         manifold::{
@@ -27,7 +28,7 @@ use {
             settings::Receive,
         },
         executor::{
-            Build as _, drive,
+            drive,
             session::{self, Session},
         },
         io::{
@@ -84,12 +85,9 @@ fn forced_releases_owner() {
     let returned = Gate::new();
     let events = Rc::new(Trace::new());
     let mut reports = Reports::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        driver,
-        (),
-        (),
+    Executor((), driver).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
                 let install =
@@ -190,12 +188,9 @@ fn forced_detaches_credit() {
     let retained = LocalGate::new();
     let retained = retained.handle();
     let mut reports = Reports::<_>::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        driver,
-        (),
-        (),
+    Executor((), driver).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
                 let install =
@@ -277,31 +272,17 @@ fn forced_detaches_credit() {
 #[test]
 fn shutdown_scans_capacity() {
     let setup = Listener::new::<4096>(Default::default());
-    let (logic, wiring) = (
-        Drain {
-            payload: Vec::new(),
-            gate: Gate::new(),
-        },
-        Identity,
-    );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-                logic,
-                wiring,
-                |case| assert!(case.inspect().local_addr().ip().is_loopback()),
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+            Drain {
+                payload: Vec::new(),
+                gate: Gate::new(),
+            },
+            Identity,
+            |case| assert!(case.inspect().local_addr().ip().is_loopback()),
+        )
+        .result()
+        .expect("listener lifecycle");
 }
 
 #[test]
@@ -309,58 +290,41 @@ fn reply_drains_first() {
     let want = Pattern(12_000).bytes();
     let gate = Gate::new();
     let setup = Listener::new::<64>(Default::default());
-    let (logic, wiring) = (
-        Drain {
-            payload: want.clone(),
-            gate: gate.clone(),
-        },
-        Identity,
-    );
-    {
-        let reports = setup
-            .try_run::<Bundle<Tcp, Identity, Throughput>, _, _>(
-                logic,
-                wiring,
-                |case| {
-                    Peer::at(case.inspect().local_addr())
-                        .exchange(b"GET\n".to_vec(), |peer| {
-                            fibers::TEST
-                                .try_wait(case, &gate, 1)
-                                .expect("drive progress");
-                            let got = peer
-                                .finish()
-                                .expect("finish client peer")
-                                .expect("client peer failed");
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+            Drain {
+                payload: want.clone(),
+                gate: gate.clone(),
+            },
+            Identity,
+            |case| {
+                Peer::at(case.inspect().local_addr())
+                    .exchange(b"GET\n".to_vec(), |peer| {
+                        fibers::TEST
+                            .try_wait(case, &gate, 1)
+                            .expect("drive progress");
+                        let got = peer
+                            .finish()
+                            .expect("finish client peer")
+                            .expect("client peer failed");
 
-                            assert_eq!(got, want, "reply truncated or corrupted on the drain path");
-                            assert_eq!(gate.hits(), 1, "connection must close exactly once");
-                        })
-                        .expect("peer spawn failed");
-                },
-                |native| {
-                    native
-                        .expect("native lifecycle")
-                        .expect("application lifecycle")
-                },
-            )
-            .expect("listener layout");
-        assert!(
-            reports.events().expect("reclaimed events").is_empty(),
-            "{reports:?}"
-        );
-    }
+                        assert_eq!(got, want, "reply truncated or corrupted on the drain path");
+                        assert_eq!(gate.hits(), 1, "connection must close exactly once");
+                    })
+                    .expect("peer spawn failed");
+            },
+        )
+        .result()
+        .expect("listener lifecycle");
 }
 
 #[test]
 fn control_closes_idle() {
     let config = One::driver().expect("settings");
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let closed = Gate::new();
             let id = Rc::new(Cell::new(None));
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
@@ -416,12 +380,9 @@ fn control_closes_idle() {
 fn reinstall_rejects_stale() {
     let config = One::driver().expect("settings");
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let mut previous = None;
             for _ in 0..2 {
                 let accepted = Gate::new();
@@ -519,12 +480,9 @@ fn buffers_resume_peer() {
     let accepted = accepted.handle();
     let received = received.handle();
     let mut reports = Reports::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        driver,
-        (),
-        (),
+    Executor((), driver).run(
         &mut reports,
-        |(), _, session| {
+        |session| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                 cfg, Identity,

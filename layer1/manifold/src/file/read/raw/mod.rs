@@ -24,7 +24,6 @@ use crate::file::read::{
 #[derive(Clone, Copy)]
 pub enum Kind {
     Open,
-    Directory,
     Read,
     Watch,
     Metadata,

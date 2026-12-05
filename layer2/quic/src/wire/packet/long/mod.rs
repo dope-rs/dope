@@ -161,31 +161,15 @@ impl<P: buffer::raw::Source> Admission<P> {
     }
 
     pub fn dcid(&self) -> cid::Ref<'_> {
-        // SAFETY: admission retains the exact source whose CID extent was decoded.
-        unsafe {
-            self.route
-                .dcid
-                .get(self.packet.as_ref().get_unchecked(self.route.start..))
-        }
+        raw::fields(self).0.dcid()
     }
 
     pub fn scid(&self) -> cid::Ref<'_> {
-        // SAFETY: admission retains the exact source whose CID extent was decoded.
-        unsafe {
-            self.route
-                .scid
-                .get(self.packet.as_ref().get_unchecked(self.route.start..))
-        }
+        raw::fields(self).0.scid()
     }
 
     pub fn token(&self) -> &[u8] {
-        // SAFETY: construction admitted this token in the retained stable source.
-        unsafe {
-            self.packet
-                .as_ref()
-                .get_unchecked(self.route.start..)
-                .get_unchecked(self.route.token.clone())
-        }
+        raw::fields(self).1
     }
 
     pub(crate) fn datagram_len(&self) -> usize {
@@ -203,63 +187,10 @@ impl<P: buffer::raw::Source> Admission<P> {
 
 impl<P: buffer::raw::Mutable> Admission<P> {
     pub fn decrypt(
-        mut self,
+        self,
         key: &crypto::Key<kind::Initial, origin::Peer, op::Open>,
     ) -> Result<(Admission<Datagram<P>>, Option<error::Error>), conn::Error> {
-        let dcid = self.route.dcid;
-        let mut failure = None;
-        loop {
-            let start = self.route.start;
-            let len = self.route.len.saturating_add(start);
-            // SAFETY: the decoded extent belongs to this unchanged datagram owner.
-            let packet = unsafe { self.packet.as_mut().get_unchecked_mut(start..len.get()) };
-            let plain = Protected::<kind::Initial, _>::new(
-                packet,
-                Proof {
-                    scid: self.route.scid,
-                    pn_offset: self.route.pn_offset,
-                },
-            )
-            .decrypt(key, 0);
-            let error = match plain {
-                Ok(plain) => {
-                    let (number, _, body) = plain.into_bound();
-                    let body = start + body.start..start + body.end;
-                    return Ok((
-                        Admission {
-                            packet: Datagram {
-                                packet: self.packet,
-                                initial: Some(Initial { len, number, body }),
-                            },
-                            route: self.route,
-                        },
-                        failure,
-                    ));
-                }
-                Err(
-                    error @ (error::Error::Decrypt(_)
-                    | error::Error::Sample { .. }
-                    | error::Error::Number { .. }),
-                ) => error,
-                Err(error) => return Err(error.into()),
-            };
-            let bytes = self.packet.as_ref();
-            // SAFETY: decryption does not change the admitted first packet's CID bytes.
-            let original = unsafe { dcid.get(bytes) };
-            match Route::next(bytes, len.get(), original) {
-                Ok(Some(route)) => {
-                    failure.get_or_insert(error);
-                    self.route = route;
-                }
-                Ok(None) | Err(_) => {
-                    let error = match failure {
-                        Some(first) => first,
-                        None => error,
-                    };
-                    return Err(error.into());
-                }
-            }
-        }
+        raw::open(self, key)
     }
 }
 
@@ -310,9 +241,6 @@ impl<P: buffer::raw::Source> AsRef<[u8]> for Datagram<P> {
         self.packet.as_ref()
     }
 }
-
-// SAFETY: shared access forwards the original source unchanged; cursor mutation is exclusive.
-unsafe impl<P: buffer::raw::Source> buffer::raw::Source for Datagram<P> {}
 
 /// A protected long header refined to its encoded packet kind.
 pub enum Parsed<P> {
@@ -394,9 +322,9 @@ impl<P: buffer::raw::Source> Parsed<P> {
 
     pub(crate) fn scid_ref(&self) -> cid::Ref<'_> {
         match self {
-            Self::Initial(packet) => packet.scid_ref(),
-            Self::ZeroRtt(packet) => packet.scid_ref(),
-            Self::Handshake(packet) => packet.scid_ref(),
+            Self::Initial(packet) => raw::scid(packet),
+            Self::ZeroRtt(packet) => raw::scid(packet),
+            Self::Handshake(packet) => raw::scid(packet),
         }
     }
 }
@@ -413,12 +341,7 @@ impl<K: kind::Long, P> Protected<K, P> {
 
 impl<K: kind::Long, P: buffer::raw::Source> Protected<K, P> {
     pub fn scid(&self) -> cid::Id {
-        self.scid_ref().into_owned()
-    }
-
-    fn scid_ref(&self) -> cid::Ref<'_> {
-        // SAFETY: parsing binds the decoded extent to this exact stable source.
-        unsafe { self.proof.scid.get(self.packet.as_ref()) }
+        raw::scid(self).into_owned()
     }
 }
 
@@ -451,9 +374,7 @@ impl<K: kind::Long, P: buffer::raw::Source> Decrypted<K, P> {
     }
 
     pub fn body(&self) -> &[u8] {
-        // SAFETY: successful open_long admitted this range in this exact
-        // stable owner, whose extent cannot change through shared access.
-        unsafe { self.packet.as_ref().get_unchecked(self.body.clone()) }
+        raw::body(self)
     }
 
     pub fn into_parts(self) -> (u64, P, ops::Range<usize>) {

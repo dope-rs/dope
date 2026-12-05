@@ -4,6 +4,7 @@ use std::{
     cell::Cell,
     convert,
     marker::PhantomData,
+    mem::MaybeUninit,
     net::SocketAddr,
     ops::ControlFlow,
     os::{
@@ -12,50 +13,58 @@ use std::{
     },
     pin::Pin,
     task::Poll,
+    time::Duration,
 };
 
-use crate::common;
+use crate::common::{self, wake::Seen};
 use dope_core::{
+    Errno,
     driver::{
-        life::{Lifecycle, domain},
+        life::{Core, Lifecycle, domain},
         retained::flight,
         route::{self, KeyTag},
         schedule::Turn,
         settings,
     },
-    executor::{self, Build, root},
+    executor::{self, Build, drive, root, session, session::Session},
     io::{
         event,
         fd::handles::{Datagram, Descriptor},
         socket::{
             install::{self, Install},
+            option::Tuning,
             peer, pending,
         },
     },
 };
 use o3::mem::slot;
 
-pub struct Tuned<'a, 'place, 'd, ID: route::Identity, const N: usize> {
-    pub pending: &'a mut [Option<slot::Occupied<'place, pending::raw::Owner<'d, kind::Tuning>>>; N],
-    pub targets: [route::Operation<'d, ID, kind::Tuning>; N],
-    pub done: &'a mut Result<
-        [Option<Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>>; N],
-        Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>,
-    >,
+type Completion<'d> = Entry<flight::Complete<'d>, kind::Tuning, Result<u32, Errno>>;
+
+#[derive(Debug)]
+pub enum Failure {
+    Session(session::Error<Result<usize, drive::Error>>),
+    Drive(drive::Error),
+    Unexpected(route::Token, Result<u32, Errno>),
+    Missing,
+    Authority,
+}
+
+pub struct Tuned<'a, 'd, ID: route::Identity, const N: usize> {
+    pub targets: [Option<route::Operation<'d, ID, kind::Tuning>>; N],
+    pub done: &'a mut Result<[Option<Completion<'d>>; N], Failure>,
     pub count: &'a Cell<usize>,
 }
 
-impl<'d, ID: route::Identity, const N: usize> executor::raw::Layout<'d>
-    for Tuned<'_, '_, 'd, ID, N>
-{
+impl<'d, ID: route::Identity, const N: usize> executor::raw::Layout<'d> for Tuned<'_, 'd, ID, N> {
     type Scope = PhantomData<ID>;
     type ParkPlan = ();
 }
 
-// SAFETY: each original pending descriptor remains exclusively borrowed by
-// this installed owner, with its exact route retained until native completion.
+// SAFETY: this observer only consumes terminal tuning entries on its admitted
+// route. Descriptor and native flight ownership stay with the submitter or driver.
 unsafe impl<'d, ID: route::Identity, const N: usize> executor::raw::App<'d>
-    for Tuned<'_, '_, 'd, ID, N>
+    for Tuned<'_, 'd, ID, N>
 {
     const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
 
@@ -75,18 +84,68 @@ unsafe impl<'d, ID: route::Identity, const N: usize> executor::raw::App<'d>
             let index = this
                 .targets
                 .iter()
-                .position(|target| target.matches(done.token()));
+                .position(|target| target.is_some_and(|target| target.matches(done.token())));
             if let Some(index) = index
-                && this.pending[index].is_some()
                 && slots[index].is_none()
             {
                 slots[index] = Some(done);
             } else {
-                *this.done = Err(done);
+                *this.done = Err(Failure::Unexpected(done.token().into(), done.outcome()));
             }
         }
         this.count.set(this.count.get() + 1);
         ControlFlow::Continue(())
+    }
+}
+
+pub(crate) fn try_wait<'d, ID: route::Identity, const N: usize>(
+    core: &mut Core<'_, 'd, (), impl Report<Event = common::Reported>>,
+    targets: [Option<route::Operation<'d, ID, kind::Tuning>>; N],
+) -> Result<[Option<Completion<'d>>; N], Failure> {
+    let count = Cell::new(0);
+    let mut done = Ok([const { None }; N]);
+    let seen = Seen {
+        count: &count,
+        expected: targets.iter().flatten().count(),
+        first: None,
+    };
+    Session::run(
+        core,
+        Tuned {
+            targets,
+            done: &mut done,
+            count: &count,
+        },
+        |app| app.drive_on(Duration::from_secs(1), seen),
+    )
+    .map_err(Failure::Session)?
+    .map_err(Failure::Drive)?;
+    done
+}
+
+pub(crate) fn try_complete<'place, 'd>(
+    owner: slot::Occupied<'place, pending::raw::Owner<'d, kind::Tuning>>,
+    done: Option<Completion<'d>>,
+) -> Result<(slot::Occupied<'place, Descriptor<'d>>, Result<(), Errno>), Failure> {
+    Tuning::complete(owner, &done.ok_or(Failure::Missing)?).map_err(|_| Failure::Authority)
+}
+
+impl<'d, ID: route::Identity> Tuned<'_, 'd, ID, 1> {
+    pub fn try_settle(
+        core: &mut Core<'_, 'd, (), impl Report<Event = common::Reported>>,
+        target: route::Operation<'d, ID, kind::Tuning>,
+        tuning: Tuning<'d>,
+    ) -> Result<(Descriptor<'d>, Result<(), Errno>), Failure> {
+        match tuning {
+            Tuning::Applied(fd) => Ok((fd, Ok(()))),
+            Tuning::Pending(pending) => {
+                let mut place = MaybeUninit::uninit();
+                let owner = slot::raw::Vacant::new(&mut place).insert(pending);
+                let [done] = try_wait(core, [Some(target)])?;
+                let (fd, outcome) = try_complete(owner, done)?;
+                Ok((fd.into_inner(), outcome))
+            }
+        }
     }
 }
 
@@ -137,38 +196,6 @@ unsafe impl<'d, const N: usize> executor::raw::App<'d> for Connected<'_, '_, 'd,
 pub struct Notified<'a> {
     pub source: UnixStream,
     pub observed: &'a Cell<usize>,
-}
-
-pub struct Dropped<'a, 'd> {
-    pub done:
-        &'a Cell<Option<Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>>>,
-    pub count: &'a Cell<usize>,
-}
-
-impl<'d> executor::raw::Layout<'d> for Dropped<'_, 'd> {
-    type Scope = PhantomData<KeyTag<1>>;
-    type ParkPlan = ();
-}
-
-// SAFETY: the native driver retains the abandoned tuning until its exact
-// completion; this observer consumes that admitted terminal route once.
-unsafe impl<'d> executor::raw::App<'d> for Dropped<'_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<1>>();
-
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
-        event: Dispatch<'event, 'd, Self::Scope>,
-        _: Turn<'_, 'd>,
-        _: &mut Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let member = match event.select() {
-            event::Selected::Tuning(member) => member,
-            other => return ControlFlow::Break(other.dispatch()),
-        };
-        this.done.set(Some(member.take().0));
-        this.count.set(this.count.get() + 1);
-        ControlFlow::Continue(())
-    }
 }
 
 impl AsFd for Notified<'_> {

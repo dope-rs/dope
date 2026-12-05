@@ -47,8 +47,6 @@ use crate::{
     },
 };
 
-use crate::network::listener::writer::memory::release::Gate;
-
 pub(in crate::network::listener) mod flow;
 pub(in crate::network::listener) mod memory;
 pub(in crate::network::listener) mod phase;
@@ -373,7 +371,7 @@ pub(in crate::network::listener) fn release_payload<'w, 'd: 'w, ID, A>(
     key: pool::Key<'d, ID>,
     body: slot::Occupied<'_, (Payload<A::Egress>, MaybeUninit<A::EgressTag>)>,
     cause: handler::Disposition,
-    headers: &Gate<'d, memory::Header, ID>,
+    headers: &listener::raw::Gate<'d, memory::Header, ID>,
 ) where
     ID: Identity,
     A: handler::Application<'w, 'd, ID>,

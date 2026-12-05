@@ -13,6 +13,7 @@ use dope_core::{
 };
 use dope_runtime::process::{self, control};
 use dope_test::alloc::Tracker;
+use dope_test::harness::Executor;
 use o3::{alloc, depot::capacity};
 use process::failure::{bus, config, create, execute};
 
@@ -340,12 +341,9 @@ fn workers_shutdown() {
             iter::repeat_n((), count),
             |(), context, gate| {
                 let mut reported = Report(None);
-                let request = context.run(
-                    Configured::quic::<2, 8>().config(),
-                    (),
-                    (),
+                let request = Executor(context, Configured::quic::<2, 8>().config()).run(
                     &mut reported,
-                    |_, _, core| {
+                    |core| {
                         for _ in 0..installs {
                             Session::run(core, Empty {}, |_| ()).expect("repeated installation");
                         }
@@ -361,7 +359,7 @@ fn workers_shutdown() {
                             .expect("worker session");
                         result.ok().expect("validated session")
                     },
-                    |result| result.expect("worker teardown"),
+                    |native| native.expect("worker teardown"),
                 );
                 assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
                 Ok::<_, Infallible>(request)
@@ -388,12 +386,9 @@ fn terminal_failure() {
                     Watch::try_term().expect("pre-install termination");
                 }
                 let mut reported = Report(None);
-                let request = context.run(
-                    Configured::quic::<2, 8>().config(),
-                    (),
-                    (),
+                let request = Executor(context, Configured::quic::<2, 8>().config()).run(
                     &mut reported,
-                    |_, _, core| {
+                    |core| {
                         let result = Session::run(core, Empty {}, |app| {
                             if cpu == failed {
                                 let error = terminal.fail();
@@ -414,7 +409,7 @@ fn terminal_failure() {
                             .expect("worker session");
                         result.ok().expect("validated session")
                     },
-                    |result| result.expect("worker teardown"),
+                    |native| native.expect("worker teardown"),
                 );
                 assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
                 request
@@ -463,12 +458,9 @@ fn cancel_gated_startup() {
                         Watch::try_term().expect("pre-install termination");
                     }
                     let mut reported = Report(None);
-                    let request = context.run(
-                        topology::PROFILE_CONFIG,
-                        (),
-                        (),
+                    let request = Executor(context, topology::PROFILE_CONFIG).run(
                         &mut reported,
-                        |_, _, core| {
+                        |core| {
                             let result = Session::run(core, Empty {}, |app| {
                                 if matches!(mode, Cancellation::AfterInstall) {
                                     Watch::try_term().expect("installed termination");
@@ -482,7 +474,7 @@ fn cancel_gated_startup() {
                                 .expect("worker application");
                             result.ok().expect("validated application")
                         },
-                        |result| result.expect("worker teardown"),
+                        |native| native.expect("worker teardown"),
                     );
                     assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
                     Ok::<_, Infallible>(request)

@@ -1,4 +1,3 @@
-use dope_core::executor::Build as _;
 pub mod common;
 
 #[global_allocator]
@@ -12,6 +11,7 @@ use dope_core::driver::{
     settings,
     settings::Schedule,
 };
+use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Events};
 use settings::demands::slots;
 
@@ -32,12 +32,9 @@ fn drains_empty() {
     )));
 
     let mut reports = Events(Vec::new());
-    ().run(
-        config,
-        (),
-        (),
+    Executor((), config).run(
         &mut reports,
-        |_, _, core| {
+        |core| {
             let (_, context, control) = core.split();
             let site = context.driver_ref();
             let key = site
@@ -81,12 +78,9 @@ fn preserves_sparse_rounds() {
                 .resolve(Schedule::new(capacity, config.schedule().timers())),
         );
         let mut reports = Events(Vec::new());
-        ().run(
-            config,
-            (),
-            (),
+        Executor((), config).run(
             &mut reports,
-            |_, _, core| {
+            |core| {
                 let site = core.driver().driver_ref();
                 let slots = (0..count)
                     .map(|index| {

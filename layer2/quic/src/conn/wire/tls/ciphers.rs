@@ -53,6 +53,20 @@ pub(super) struct Failures {
     limit: u64,
 }
 
+pub(in crate::conn::wire) enum OpenError {
+    AeadLimitReached,
+    Crypto(error::Error),
+}
+
+impl From<OpenError> for conn::Error {
+    fn from(error: OpenError) -> Self {
+        match error {
+            OpenError::AeadLimitReached => Self::AeadLimitReached,
+            OpenError::Crypto(error) => Self::Crypto(error),
+        }
+    }
+}
+
 impl Failures {
     const fn new(limit: u64) -> Self {
         Self { count: 0, limit }
@@ -66,16 +80,14 @@ impl Failures {
         Ok(())
     }
 
-    pub(super) fn record(&mut self) -> Result<(), conn::Error> {
-        let Some(next) = self.count.checked_add(1) else {
-            return Err(conn::Error::AeadLimitReached);
-        };
-        if next >= self.limit {
-            Err(conn::Error::AeadLimitReached)
-        } else {
-            self.count = next;
-            Ok(())
+    pub(super) fn reject(&mut self, error: error::Error) -> OpenError {
+        if matches!(error, error::Error::Decrypt(Error::DecryptError)) {
+            if self.count >= self.limit.saturating_sub(1) {
+                return OpenError::AeadLimitReached;
+            }
+            self.count += 1;
         }
+        OpenError::Crypto(error)
     }
 }
 
@@ -154,23 +166,14 @@ pub(in crate::conn::wire) struct LongRead<'key, K: kind::Long> {
 }
 
 impl<K: kind::Long> LongRead<'_, K> {
-    pub(in crate::conn::wire) fn decrypt<P>(
+    pub(in crate::conn::wire) fn decrypt<P: buffer::raw::Mutable>(
         self,
         packet: long::Protected<K, P>,
         next: u64,
-    ) -> Result<long::Decrypted<K, P>, conn::Error>
-    where
-        P: buffer::raw::Mutable,
-    {
-        match packet.decrypt(self.key, next) {
-            Ok(packet) => Ok(packet),
-            Err(error) => {
-                if matches!(error, error::Error::Decrypt(Error::DecryptError)) {
-                    self.fails.record()?;
-                }
-                Err(conn::Error::Crypto(error))
-            }
-        }
+    ) -> Result<long::Decrypted<K, P>, OpenError> {
+        packet
+            .decrypt(self.key, next)
+            .map_err(|error| self.fails.reject(error))
     }
 }
 
