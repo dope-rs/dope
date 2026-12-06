@@ -1,5 +1,5 @@
 use crate::{
-    io::{Close, Retry},
+    io::Retry,
     memory,
     memory::buffer::{canary::Failure, provided},
 };
@@ -12,17 +12,14 @@ type Inspection<S, E> = Failure<
     E,
 >;
 
-/// One owner retains canary payloads, registration entries, and their scalar.
-pub trait Storage: Close<State: Retry + memory::Failure> + Sized {
+/// One owner retains canary payloads and registration entries.
+pub trait Storage: Sized {
     type Layout: memory::raw::Canary;
     type Index: Copy;
+    type State: Retry<Owner: From<Self>> + memory::Failure;
     type Error: provided::Failure<Cleanup = Self::State>;
 
     fn new() -> Result<Self, Self::Error>;
-
-    /// # Safety
-    /// No kernel operation or other borrower may access the payload scalar.
-    unsafe fn option(&mut self) -> &libc::c_int;
 
     /// # Safety
     /// A unique CQE transfers any valid reported slot; no other access remains.

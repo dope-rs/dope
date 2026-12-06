@@ -8,10 +8,10 @@ use crate::{
     table::token::host,
 };
 
-type Created<S, C, G> = (
+type Created<S, C, G, E> = (
     <S as Source<C>>::Backend,
     <<S as Source<C>>::Backend as Buffer>::Context,
-    <S as Create<C, G>>::Receive,
+    <S as Create<C, G, E>>::Receive,
 );
 
 /// Arms a shutdown source owned outside the native engine.
@@ -40,17 +40,16 @@ pub trait Poll {
 }
 
 /// Creates the native runtime and its external receive owners in backend order.
-pub trait Create<C, G>: Source<C>
+pub trait Create<C, G, E>: Source<C>
 where
     Self::Backend: Buffer,
 {
     type Receive;
-    type Error;
 
     /// # Safety
     /// Retain the returned buffer context alongside the backend until native
     /// quiescence and destruction, including every returned partial cleanup owner.
-    unsafe fn try_new(config: &G) -> Result<Created<Self, C, G>, Self::Error>;
+    unsafe fn try_new(config: &G) -> Result<Created<Self, C, G, E>, E>;
 }
 
 /// # Safety

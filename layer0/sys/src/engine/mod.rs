@@ -1,6 +1,6 @@
 use std::{ops::ControlFlow, task};
 
-use o3::{buffer, mem::slot};
+use o3::{alloc, buffer, mem::slot};
 
 use crate::{io, io::reactor::event::fault, memory};
 
@@ -13,9 +13,6 @@ pub mod ring;
 pub mod shutdown;
 pub use cancel::Cancel;
 pub use install::Install;
-
-pub type Progress<H> = (ControlFlow<H, Drain>, ControlFlow<()>);
-pub type Dispatch<H, P, F> = Result<Progress<H>, Failure<P, F>>;
 
 /// Exact completed receive ownership and its original projection context.
 pub trait Buffer {
@@ -40,6 +37,27 @@ pub trait Source<C> {
 pub trait Storage<C, L, P: Copy, R: Copy>: Removal {
     type Cleanup: memory::Cleanup<P>;
     type Release: memory::Cleanup<(R, Self::Slot)>;
+}
+
+pub enum Rejected<F, C, R> {
+    Refused(F),
+    Cleanup(C),
+    Release(R),
+}
+
+impl<F: From<alloc::Error>, C, R> From<alloc::Error> for Rejected<F, C, R> {
+    fn from(cause: alloc::Error) -> Self {
+        Self::Refused(cause.into())
+    }
+}
+
+impl<P: Into<F>, F, C, R> From<Result<P, C>> for Rejected<F, C, R> {
+    fn from(result: Result<P, C>) -> Self {
+        match result {
+            Ok(cause) => Self::Refused(cause.into()),
+            Err(state) => Self::Cleanup(state),
+        }
+    }
 }
 
 /// Selects the native fixed-file target retained by a failed removal.
@@ -87,15 +105,6 @@ pub trait Mode<'d, Q = (), O = ()>: Sized {
 pub enum Failure<P, F> {
     Native(P),
     Completion(fault::Dispatch<F>),
-}
-
-impl<P, F> From<(task::Poll<()>, F)> for Failure<P, F> {
-    fn from((state, fault): (task::Poll<()>, F)) -> Self {
-        Self::Completion(fault::Dispatch {
-            drain: state.into(),
-            fault,
-        })
-    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]

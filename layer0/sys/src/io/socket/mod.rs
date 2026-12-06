@@ -1,16 +1,11 @@
 use std::{
     mem, net, num,
-    os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd},
-    ptr,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
 use option::fast;
 
-use crate::{
-    Cloexec, Errno, Nonblock,
-    io::{self, fd},
-    kernel::errno,
-};
+use crate::{Cloexec, Errno, Nonblock, kernel::errno};
 
 pub mod accept;
 pub mod addr;
@@ -262,19 +257,16 @@ pub trait Socket: errno::Source {
         kind: libc::c_int,
         protocol: libc::c_int,
     ) -> Result<OwnedFd, E> {
-        let raw = unsafe { libc::socket(domain, kind, protocol) };
-        unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Self, E>(raw) }
+        raw::open::<Self, E>(domain, kind, protocol)
     }
 
     fn listen<E: From<Errno>>(file: BorrowedFd<'_>, backlog: libc::c_int) -> Result<(), E> {
-        // SAFETY: listen returns exactly zero or minus one; errno is read immediately.
-        unsafe { io::raw::status::<Self, E>(libc::listen(file.as_raw_fd(), backlog)) }
+        raw::listen::<Self, E>(file, backlog)
     }
 
     /// Half-closes one socket in the requested direction.
     fn shutdown<E: From<Errno>>(file: BorrowedFd<'_>, how: How) -> Result<(), E> {
-        // SAFETY: shutdown returns exactly zero or minus one; errno is read immediately.
-        unsafe { io::raw::status::<Self, E>(libc::shutdown(file.as_raw_fd(), how.raw())) }
+        raw::shutdown::<Self, E>(file, how)
     }
 
     /// Observes the connected peer into caller-owned native address storage.
@@ -302,29 +294,14 @@ pub trait Socket: errno::Source {
         file: BorrowedFd<'_>,
         input: &'a [u8],
     ) -> Result<&'a [u8], E> {
-        const { assert!(FLAGS & !(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) == 0) };
-        let raw =
-            unsafe { libc::send(file.as_raw_fd(), input.as_ptr().cast(), input.len(), FLAGS) };
-        // SAFETY: send returns minus one or a count within the supplied input.
-        unsafe { io::raw::Buffer::try_native::<Self, E>(input, raw) }
+        raw::send::<Self, E, FLAGS>(file, input, None)
     }
 
     fn recv<'a, const FLAGS: libc::c_int, E: From<Errno>>(
         file: BorrowedFd<'_>,
         output: &'a mut [u8],
     ) -> Result<&'a mut [u8], E> {
-        const { assert!(FLAGS & !(libc::MSG_DONTWAIT | libc::MSG_PEEK | libc::MSG_WAITALL) == 0) };
-        let raw = unsafe {
-            libc::recv(
-                file.as_raw_fd(),
-                output.as_mut_ptr().cast(),
-                output.len(),
-                FLAGS,
-            )
-        };
-        // SAFETY: the admitted flags exclude MSG_TRUNC, so recv cannot report a
-        // successful count beyond the supplied output capacity.
-        unsafe { io::raw::Buffer::try_native::<Self, E>(output, raw) }
+        raw::recv::<Self, E, FLAGS>(file, output, None)
     }
 
     fn recv_now<'a, E: From<Errno>>(
@@ -340,20 +317,7 @@ pub trait Socket: errno::Source {
         input: &'a [u8],
         address: addr::Addr<'_>,
     ) -> Result<&'a [u8], E> {
-        let (address, len) = address.parts();
-        // SAFETY: the input and admitted address retain their complete extents.
-        let raw = unsafe {
-            libc::sendto(
-                file.as_raw_fd(),
-                input.as_ptr().cast(),
-                input.len(),
-                libc::MSG_NOSIGNAL,
-                address.cast(),
-                len.raw(),
-            )
-        };
-        // SAFETY: sendto returns -1 or a count within this exact input extent.
-        unsafe { io::raw::Buffer::try_native::<Self, E>(input, raw) }
+        raw::send::<Self, E, { libc::MSG_NOSIGNAL }>(file, input, Some(address))
     }
 
     /// Receives one datagram and its source into caller-owned storage.
@@ -362,19 +326,6 @@ pub trait Socket: errno::Source {
         output: &'a mut [u8],
         address: &mut addr::Storage,
     ) -> Result<&'a mut [u8], E> {
-        let (storage, len) = address.prepare();
-        // SAFETY: the exclusive output and address borrows retain their full extents.
-        let raw = unsafe {
-            libc::recvfrom(
-                file.as_raw_fd(),
-                output.as_mut_ptr().cast(),
-                output.len(),
-                0,
-                ptr::from_mut(storage).cast(),
-                len,
-            )
-        };
-        // SAFETY: without MSG_TRUNC, recvfrom returns -1 or initializes at most output.len().
-        unsafe { io::raw::Buffer::try_native::<Self, E>(output, raw) }
+        raw::recv::<Self, E, 0>(file, output, Some(address))
     }
 }

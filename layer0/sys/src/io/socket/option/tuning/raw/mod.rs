@@ -7,9 +7,8 @@ pub use chain::Chain;
 use crate::io::socket::option::tuning::Occupied;
 
 /// # Safety
-/// Quiescence requires every pinned chain to have released its target.
-/// `into_storage` must keep all kernel-reachable addresses valid and stationary
-/// until the returned owner is dropped, including during a failed shutdown.
+/// Quiescent chains hold no targets. After `into_storage`, even a failed shutdown
+/// keeps kernel-reachable addresses valid and stationary until the returned owner drops.
 pub unsafe trait Quiesce {
     type Storage;
 

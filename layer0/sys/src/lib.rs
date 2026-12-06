@@ -133,21 +133,15 @@ impl fd::Flags for Cloexec {
     const READ: libc::c_int = libc::F_GETFD;
     const WRITE: libc::c_int = libc::F_SETFD;
     const BIT: libc::c_int = libc::FD_CLOEXEC;
-}
 
-impl From<fd::Failure> for Cloexec {
-    fn from(error: fd::Failure) -> Self {
-        match error {
-            fd::Failure::Get(error) => Self::Get(error),
-            fd::Failure::Set(error) => Self::Set(error),
+    fn failure<const SET: bool>(error: Errno) -> Self {
+        if SET {
+            Self::Set(error)
+        } else {
+            Self::Get(error)
         }
     }
 }
-
-const _: () = {
-    assert!(mem::size_of::<Cloexec>() == 8);
-    assert!(mem::align_of::<Cloexec>() == mem::align_of::<Errno>());
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -160,18 +154,19 @@ impl fd::Flags for Nonblock {
     const READ: libc::c_int = libc::F_GETFL;
     const WRITE: libc::c_int = libc::F_SETFL;
     const BIT: libc::c_int = libc::O_NONBLOCK;
-}
 
-impl From<fd::Failure> for Nonblock {
-    fn from(error: fd::Failure) -> Self {
-        match error {
-            fd::Failure::Get(error) => Self::Get(error),
-            fd::Failure::Set(error) => Self::Set(error),
+    fn failure<const SET: bool>(error: Errno) -> Self {
+        if SET {
+            Self::Set(error)
+        } else {
+            Self::Get(error)
         }
     }
 }
 
 const _: () = {
+    assert!(mem::size_of::<Cloexec>() == 8);
+    assert!(mem::align_of::<Cloexec>() == mem::align_of::<Errno>());
     assert!(mem::size_of::<Nonblock>() == 8);
     assert!(mem::align_of::<Nonblock>() == mem::align_of::<Errno>());
 };

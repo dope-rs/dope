@@ -17,7 +17,6 @@ type Cancelled<W, S> = Result<S, Stopped<Progress<W, S>, Fault<W, S>>>;
 pub trait Wait<S>: Sized {
     type Ring;
     type Owned;
-    type Target;
     type Probe: Copy;
     type Outcome: Outcome<Probe = Self::Probe>;
     type Error;
@@ -39,20 +38,12 @@ pub trait Wait<S>: Sized {
 
     fn finish(
         self,
-        ring: impl for<'a> Fn(&'a mut S) -> &'a mut Self::Ring,
+        ring: impl for<'a> FnOnce(&'a mut S) -> &'a mut Self::Ring,
     ) -> Transition<(S, Self::Outcome), S, Self>;
 
     fn next(self, ring: impl for<'a> FnOnce(&'a mut S) -> &'a mut Self::Ring) -> Advanced<Self, S>;
 
     fn cancel(self, ring: impl for<'a> Fn(&'a mut S) -> &'a mut Self::Ring) -> Cancelled<Self, S>;
-
-    /// # Safety
-    /// The scalar stays at the same live address within state until terminal completion.
-    unsafe fn option(
-        state: S,
-        access: impl for<'a> FnOnce(&'a mut S) -> (&'a mut Self::Ring, Self::Target, &'a libc::c_int),
-        probe: Self::Probe,
-    ) -> Result<Self, Stopped<S, Fault<Self, S>>>;
 
     /// # Safety
     /// The inspector must retain the same owner and every outstanding kernel borrow.

@@ -33,7 +33,7 @@ pub unsafe trait Receive: Layout {
 
 /// Fixed receive storage used by native capability canaries.
 /// # Safety
-/// `LAYOUT` has two slots, each large enough for a `libc::c_int`.
+/// `LAYOUT` has two slots so that multishot probes exercise slot reuse.
 pub unsafe trait Canary: Receive {
     const LAYOUT: Self;
 }

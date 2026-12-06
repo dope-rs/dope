@@ -17,16 +17,3 @@ pub trait Create: Ready {
     /// Keep this exact Context live until the reactor and every returned owner close.
     unsafe fn new(ring: Self::Ring, context: &Self::Context) -> Result<Self, Failure<Self>>;
 }
-
-/// Constructs and registers receive storage, retaining every failed resource.
-pub trait Bind<P>: Ready {
-    type Cleanup: crate::memory::Cleanup<P>;
-
-    /// # Safety
-    /// Keep the returned Context beside this reactor until native quiescence and
-    /// destruction. Every failed registration retains its own exact Context.
-    unsafe fn bind(
-        ring: Self::Ring,
-        layout: Self::Layout,
-    ) -> Result<(Self, Self::Context), Result<P, Self::Cleanup>>;
-}

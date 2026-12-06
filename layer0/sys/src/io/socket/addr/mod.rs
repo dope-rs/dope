@@ -1,13 +1,12 @@
 //! Native socket addresses.
 
-use std::{
-    marker, mem, net, num,
-    os::fd::{AsRawFd as _, BorrowedFd},
-    ptr,
-};
+use std::{marker, mem, net, num, os::fd::BorrowedFd, ptr};
 
-use crate::{Errno, io, kernel};
-use io::socket::{self, Domain};
+use crate::{
+    Errno,
+    io::socket::{self, Domain},
+    kernel,
+};
 
 mod internet;
 pub use internet::Internet;
@@ -26,7 +25,7 @@ pub struct Socklen(num::NonZero<libc::socklen_t>);
 
 impl Socklen {
     /// Exact length of one admitted address payload.
-    const fn of<T>() -> Self {
+    pub(super) const fn of<T>() -> Self {
         const {
             assert!(
                 mem::size_of::<T>() > 0 && mem::size_of::<T>() <= CAPACITY,
@@ -90,9 +89,7 @@ impl Unix {
     }
 
     fn encode<S: Source>(bytes: &[u8], name: Name) -> Result<Self, PathError> {
-        // SAFETY: zero initializes every native address field and path byte.
-        let mut raw: libc::sockaddr_un = unsafe { mem::zeroed() };
-        let capacity = raw.sun_path.len();
+        let capacity = socket::raw::UNIX_CAPACITY;
         let (prefix, suffix) = match name {
             Name::Path => {
                 PathError::check(bytes, capacity - usize::from(S::UNIX_TERMINATED))?;
@@ -106,20 +103,12 @@ impl Unix {
                 (1, 0)
             }
         };
-        for (dst, byte) in raw.sun_path.iter_mut().skip(prefix).zip(bytes) {
-            *dst = *byte as libc::c_char;
-        }
         let len = num::NonZero::<libc::socklen_t>::MIN.saturating_add(
             (mem::offset_of!(libc::sockaddr_un, sun_path) + prefix + bytes.len() + suffix - 1)
                 as libc::socklen_t,
         );
         let len = Socklen(len);
-        // SAFETY: the native header occupies the first two initialized bytes.
-        unsafe {
-            ptr::from_mut(&mut raw)
-                .cast::<[u8; 2]>()
-                .write(S::header(Domain::Unix, len))
-        };
+        let raw = socket::raw::unix::<S>(bytes, prefix, len);
         Ok(Self { raw, len })
     }
 
@@ -151,7 +140,7 @@ impl Storage<Length> {
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            storage: unsafe { mem::zeroed() },
+            storage: Buffer(socket::raw::empty()),
             len: Length(CAPACITY as libc::socklen_t),
         }
     }
@@ -176,21 +165,10 @@ impl Storage<Socklen> {
     /// Copies one exact native address view into a fresh buffer.
     #[must_use]
     pub fn from_addr(source: Addr<'_>) -> Self {
-        let (addr, len) = source.parts();
-        let mut out = Self {
-            storage: unsafe { mem::zeroed() },
-            len,
-        };
-        // SAFETY: the borrowed view retains its complete native payload; the
-        // admitted length fits this distinct destination without losing padding.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                addr.cast::<u8>(),
-                ptr::from_mut(&mut out.storage).cast(),
-                len.get(),
-            )
-        };
-        out
+        Self {
+            storage: Buffer(socket::raw::copy(source)),
+            len: source.len,
+        }
     }
 }
 
@@ -231,16 +209,7 @@ impl Storage<Socklen> {
 
 impl Storage<Length> {
     pub fn to_std(&self) -> Result<net::SocketAddr, Error> {
-        let actual = self.len.0 as usize;
-        if actual > CAPACITY {
-            return Err(Error::Storage {
-                actual,
-                capacity: CAPACITY,
-            });
-        }
-        // SAFETY: length admission covers these immutable native fields;
-        // native ABI padding need not be initialized.
-        unsafe { Internet::decode(ptr::from_ref(&self.storage.0).cast(), actual) }
+        socket::raw::observed(&self.storage, self.len.0 as usize)
     }
 }
 
@@ -303,9 +272,7 @@ impl<'a> Addr<'a> {
     }
 
     pub fn into_std(self) -> Result<net::SocketAddr, Error> {
-        // SAFETY: this borrow retains its admitted native extent and initialized
-        // fields; the shared decoder accepts unaligned fields and ABI padding.
-        unsafe { Internet::decode(self.addr.as_ptr().cast(), self.len.get()) }
+        socket::raw::decoded(self)
     }
 
     pub fn local<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
@@ -325,21 +292,13 @@ impl<'a> Addr<'a> {
         self,
         file: BorrowedFd<'_>,
     ) -> Result<(), E> {
-        // SAFETY: bind borrows this admitted extent and returns zero or -1 with errno.
-        unsafe {
-            let status = libc::bind(file.as_raw_fd(), self.addr.as_ptr(), self.len.raw());
-            io::raw::status::<S, E>(status)
-        }
+        socket::raw::apply::<S, E, false>(file, self)
     }
 
     pub fn try_connect<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
         self,
         file: BorrowedFd<'_>,
     ) -> Result<(), E> {
-        // SAFETY: connect borrows this admitted extent and returns zero or -1 with errno.
-        unsafe {
-            let status = libc::connect(file.as_raw_fd(), self.addr.as_ptr(), self.len.raw());
-            io::raw::status::<S, E>(status)
-        }
+        socket::raw::apply::<S, E, true>(file, self)
     }
 }

@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, mem::MaybeUninit};
+use std::{marker::PhantomData, mem::MaybeUninit, ptr};
 
 use o3::{
     base::num::bounded,
@@ -13,11 +13,63 @@ use crate::{
     Errno,
     io::reactor::{
         complete::flags::Flow,
-        event::{Entry, Item, Kind, Received, Retryable, kind},
+        event::{Accepted, Entry, Item, Kind, Received, Retryable, kind},
     },
     memory::buffer::Access,
     table::{Slots, token::host::Flight},
 };
+
+fn detach<T>(owner: slot::Occupied<'_, T>) -> &mut T {
+    let ptr = owner.into_uninit().get_mut().as_mut_ptr();
+    // SAFETY: the occupied slot disarmed its destructor and retained this exclusive, initialized value.
+    unsafe { &mut *ptr }
+}
+
+unsafe fn field<V>(value: &mut V) -> slot::Occupied<'_, V> {
+    let dst = ptr::from_mut(value).cast::<MaybeUninit<V>>();
+    // SAFETY: the caller transfers the detached owner's only remaining destructor at its original address.
+    unsafe { slot::raw::Vacant::new(&mut *dst).assume_init() }
+}
+
+pub(super) fn batch<'e, F: Flight, K: kind::Flight, V>(
+    owner: slot::Occupied<'e, Entry<F, K, Item<V>>>,
+) -> (F::Target<K>, Flow, slot::Occupied<'e, V>) {
+    let entry = detach(owner);
+    // SAFETY: the target and flow are Copy, only the nested value owns destruction.
+    (entry.target, entry.value.flow, unsafe {
+        field(&mut entry.value.value)
+    })
+}
+
+pub(super) fn outcome<'e, F: Flight, K: kind::Flight, V, E: Copy>(
+    owner: slot::Occupied<'e, Entry<F, K, Result<V, E>>>,
+) -> (F::Target<K>, Result<slot::Occupied<'e, V>, E>) {
+    let entry = detach(owner);
+    // SAFETY: the copied target has no destructor, leaving only the result.
+    (entry.target, unsafe { outcome_field(&mut entry.value) })
+}
+
+pub(super) fn accepted<'e, F: Flight, V, E: Copy>(
+    owner: slot::Occupied<'e, Accepted<F, V, E>>,
+) -> (
+    F::Target<kind::Accept>,
+    Flow,
+    Result<slot::Occupied<'e, V>, E>,
+) {
+    let entry = detach(owner);
+    // SAFETY: the target, flow and error are Copy; only the accepted value can own destruction.
+    (entry.target, entry.value.flow, unsafe {
+        outcome_field(&mut entry.value.value)
+    })
+}
+
+unsafe fn outcome_field<V, E: Copy>(value: &mut Result<V, E>) -> Result<slot::Occupied<'_, V>, E> {
+    match value {
+        // SAFETY: only the success arm can own destruction.
+        Ok(value) => Ok(unsafe { field(value) }),
+        Err(error) => Err(*error),
+    }
+}
 
 #[repr(C)]
 struct Payload<V> {

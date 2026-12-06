@@ -33,7 +33,6 @@ default-members = [
 edition = "2024"
 rust-version = "1.100"
 version = "0.76.0"
-description = "The manifold runtime"
 repository = "https://github.com/dope-rs/dope"
 readme = "README.md"
 license = "MIT"
@@ -48,13 +47,13 @@ dope-runtime = { path = "layer1/runtime", version = "0.76.0" }
 dope-manifold = { path = "layer1/manifold", version = "0.76.0" }
 dope-fiber = { path = "layer2/fiber", version = "0.76.0" }
 dope-uring = { path = "layer0/uring", version = "0.76.0" }
-dope-sys = { path = "layer0/sys", version = "0.76.0" }
+dope-sys = { path = "layer0/sys", version = "0.77.0" }
 dope-kqueue = { path = "layer0/kqueue", version = "0.76.0" }
 dope-gen = { path = "layer1/gen", version = "0.76.0" }
 dope-tls = { path = "layer2/tls", version = "0.76.0" }
 engine = { package = "dope", path = "layer1/dope" }
 fibers = { package = "dope-fiber", path = "layer2/fiber" }
-o3 = { path = "../o3", version = "0.62.0" }
+o3 = { path = "../o3", version = "0.63.0" }
 libc = "0.2.191"
 pin-project = "1.1.13"
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }

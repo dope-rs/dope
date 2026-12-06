@@ -1,39 +1,20 @@
-use std::{
-    mem,
-    os::fd::{AsRawFd as _, BorrowedFd, IntoRawFd as _, OwnedFd},
-};
+use std::os::fd::{BorrowedFd, OwnedFd};
 
-use crate::{
-    Errno,
-    io::fd,
-    kernel::{self, errno},
-};
+use crate::{Errno, kernel::errno};
 
 pub mod raw;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
-    Get(Errno),
-    Set(Errno),
-}
-
-pub trait Flags: From<Failure> + Sized {
+pub trait Flags: Sized {
     const READ: libc::c_int;
     const WRITE: libc::c_int;
     const BIT: libc::c_int;
+    fn failure<const SET: bool>(error: Errno) -> Self;
 }
 
 /// Native descriptor operations using the calling thread's exact error slot.
 pub trait Fd: errno::Source {
     fn try_limit() -> Result<(libc::rlim_t, libc::rlim_t), Errno> {
-        let mut limit = mem::MaybeUninit::uninit();
-        // SAFETY: the output holds one complete resource limit.
-        let result = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) };
-        // SAFETY: getrlimit returns zero or -1 with this thread's errno.
-        unsafe { kernel::raw::Status::new(result).try_zero::<Self, Errno>() }?;
-        // SAFETY: the successful query initialized both limit fields.
-        let limit = unsafe { limit.assume_init() };
-        Ok((limit.rlim_cur, limit.rlim_max))
+        raw::try_limit::<Self>()
     }
 
     /// Adds a descriptor flag, retrying only each interrupted native attempt.
@@ -54,24 +35,18 @@ pub trait Fd: errno::Source {
     /// Consumes descriptor ownership through one native close attempt.
     /// The returned errno is observable; ownership is never issued for a retry.
     fn close<E: From<Errno>>(file: OwnedFd) -> Result<(), E> {
-        // SAFETY: ownership is transferred exactly once to this close attempt.
-        let raw = unsafe { libc::close(file.into_raw_fd()) };
-        // SAFETY: close returns zero or -1; no intervening syscall changes errno.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }
+        raw::close::<Self, E>(file)
     }
 
     fn duplicate<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<OwnedFd, E> {
-        // SAFETY: the descriptor is live; F_DUPFD_CLOEXEC creates a new owned descriptor.
-        let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        // SAFETY: a successful result is the fresh descriptor returned above.
-        unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Self, E>(raw) }
+        raw::duplicate::<Self, E>(file)
     }
 
     fn set<const COMMAND: libc::c_int, E: From<Errno>>(
         file: BorrowedFd<'_>,
         flags: libc::c_int,
     ) -> Result<(), E> {
-        set::<Self, E, COMMAND, false>(file, flags, E::from)
+        set::<Self, E, COMMAND, false>(file, flags)
     }
 
     /// Applies scalar descriptor flags, retrying only interrupted attempts.
@@ -79,75 +54,44 @@ pub trait Fd: errno::Source {
         file: BorrowedFd<'_>,
         flags: libc::c_int,
     ) -> Result<(), E> {
-        set::<Self, E, COMMAND, true>(file, flags, E::from)
+        set::<Self, E, COMMAND, true>(file, flags)
     }
     fn read<'a, E: From<Errno>>(
         file: BorrowedFd<'_>,
         output: &'a mut [u8],
     ) -> Result<&'a mut [u8], E> {
-        // SAFETY: output exclusively owns the writable extent until read returns.
-        let raw = unsafe { libc::read(file.as_raw_fd(), output.as_mut_ptr().cast(), output.len()) };
-        // SAFETY: read returns -1 or initializes at most this exact output extent.
-        unsafe { crate::io::raw::Buffer::try_native::<Self, E>(output, raw) }
+        raw::read::<Self, E>(file, output)
     }
 
     fn write<'a, E: From<Errno>>(file: BorrowedFd<'_>, input: &'a [u8]) -> Result<&'a [u8], E> {
-        let raw = raw::write(file, input);
-        // SAFETY: write returns -1 or a count no larger than this exact input extent.
-        unsafe { crate::io::raw::Buffer::try_native::<Self, E>(input, raw) }
+        raw::try_write::<Self, E>(file, input)
     }
 }
 
-impl<T: errno::Source> Fd for T {}
+impl<S: errno::Source> Fd for S {}
 
 fn update<S: Fd + ?Sized, E: Flags, const RETRY: bool, const ENABLED: bool>(
     file: BorrowedFd<'_>,
 ) -> Result<(), E> {
-    const {
-        assert!(
-            (E::READ == libc::F_GETFD && E::WRITE == libc::F_SETFD)
-                || (E::READ == libc::F_GETFL && E::WRITE == libc::F_SETFL)
-        );
-    }
-    // SAFETY: READ admits only a live descriptor's scalar get command; errno
-    // is captured immediately after each native failure on the same thread.
-    let flags = unsafe {
-        kernel::raw::try_retry::<_, E, RETRY>(
-            || {
-                kernel::raw::Status::new(libc::fcntl(file.as_raw_fd(), E::READ))
-                    .try_value::<S, Errno>()
-            },
-            |error| E::from(Failure::Get(error)),
-        )
-    }?
-    .get();
+    let flags = raw::flags::<S, E, false, RETRY>(file, 0).map_err(E::failure::<false>)?;
     let flags = if ENABLED {
         flags | E::BIT
     } else {
         flags & !E::BIT
     };
-    if E::WRITE == libc::F_SETFD {
-        set::<S, E, { libc::F_SETFD }, RETRY>(file, flags, |error| E::from(Failure::Set(error)))
-    } else {
-        set::<S, E, { libc::F_SETFL }, RETRY>(file, flags, |error| E::from(Failure::Set(error)))
-    }
+    raw::flags::<S, E, true, RETRY>(file, flags).map_err(E::failure::<true>)?;
+    Ok(())
 }
 
-fn set<S: Fd + ?Sized, E, const COMMAND: libc::c_int, const RETRY: bool>(
+fn set<S: Fd + ?Sized, E: From<Errno>, const COMMAND: libc::c_int, const RETRY: bool>(
     file: BorrowedFd<'_>,
     flags: libc::c_int,
-    classify: impl FnOnce(Errno) -> E,
 ) -> Result<(), E> {
     const { assert!(COMMAND == libc::F_SETFD || COMMAND == libc::F_SETFL) };
-    // SAFETY: COMMAND admits only scalar flag updates on this borrowed
-    // descriptor; errno is captured immediately after each native failure.
-    unsafe {
-        kernel::raw::try_retry::<_, E, RETRY>(
-            || {
-                kernel::raw::Status::new(libc::fcntl(file.as_raw_fd(), COMMAND, flags))
-                    .try_zero::<S, Errno>()
-            },
-            classify,
-        )
+    if COMMAND == libc::F_SETFD {
+        raw::flags::<S, crate::Cloexec, true, RETRY>(file, flags)?;
+    } else {
+        raw::flags::<S, crate::Nonblock, true, RETRY>(file, flags)?;
     }
+    Ok(())
 }

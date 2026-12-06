@@ -1,6 +1,6 @@
 /// # Safety
 /// Copies preserve domains: capacities have <= `MAX` slots; `Physical::into` keeps its index.
-/// Iteration yields exactly `count` indices from zero in ascending order; `nth` returns the ordinal-th.
+/// Iteration yields exactly `count` indices from zero in ascending order.
 pub unsafe trait Slots {
     type Index: Copy + Eq;
     type Physical: Copy + Eq + Into<Self::Index>;
@@ -12,10 +12,6 @@ pub unsafe trait Slots {
 
     fn offset(index: Self::Index) -> usize;
     fn count(capacity: Self::Capacity) -> usize;
-    /// Returns the `ordinal`-th index of `capacity`.
-    /// # Safety
-    /// `ordinal` is below `count(capacity)`.
-    unsafe fn nth(capacity: Self::Capacity, ordinal: usize) -> Self::Index;
 }
 
 /// A borrowed native changelist with a type-level upper bound.

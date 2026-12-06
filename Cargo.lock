@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "dope-sys"
-version = "0.76.0"
+version = "0.77.0"
 dependencies = [
  "libc",
  "o3",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "o3"
-version = "0.62.0"
+version = "0.63.0"
 
 [[package]]
 name = "oid-registry"

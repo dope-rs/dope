@@ -68,20 +68,6 @@ impl<const MIN: libc::c_int, const MAX: libc::c_int> Status<MIN, MAX> {
     }
 }
 
-/// Retries only interrupted native attempts, preserving each leaf's success domain.
-pub(crate) fn try_retry<T, E, const RETRY: bool>(
-    mut call: impl FnMut() -> Result<T, Errno>,
-    classify: impl FnOnce(Errno) -> E,
-) -> Result<T, E> {
-    loop {
-        match call() {
-            Ok(value) => return Ok(value),
-            Err(error) if RETRY && error.is_intr() => continue,
-            Err(error) => return Err(classify(error)),
-        }
-    }
-}
-
 impl Status<-1, 0> {
     /// Decodes a native zero-or-minus-one operation without erasing errno.
     ///

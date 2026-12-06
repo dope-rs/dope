@@ -224,9 +224,9 @@ impl PrefixPlan {
             actual: packet.len(),
             required: num::NonZero::<usize>::from(self.extent()).saturating_add(1),
         };
-        let (prefix, packet, rest) = source
-            .try_split_at(self.extent().into())
-            .map_err(|_| short)?;
+        let Ok((prefix, packet, rest)) = source.try_split_at(self.extent().into()) else {
+            return Err(short);
+        };
         let first = *packet.first().ok_or(short)?;
         if self.tags.contains(&first) {
             return Err(PrefixError::Nested(first));
