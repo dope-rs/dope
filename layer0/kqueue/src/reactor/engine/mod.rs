@@ -3,10 +3,9 @@ use crate::{
     reactor::{Guard, Key, NativeFault, NativeReport, Owned, Slot, Slots},
     sockets::Handle,
 };
-use delivery::Delivery;
 use dope_sys::{
     Errno,
-    engine::{self, Drain, Failure, Mode, Pending as _, admit, register, shutdown},
+    engine::{self, Drain, Failure, Mode, admit, register, shutdown},
     io::{
         Close,
         reactor::{
@@ -38,15 +37,14 @@ use o3::{
     buffer::{self, storage::provided},
     mem::{self, slot},
 };
-use poll::Poll;
-use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, task, time};
+use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, task};
 mod backend;
-mod delivery;
-mod poll;
-mod socket;
+mod sealed;
 
 type Token<C> = <Engine<C> as engine::Buffer>::Token;
 type Fault<F> = <F as host::Flight>::Fault;
+type Dispatch<H, E, F> = Result<(ControlFlow<H, Drain>, ControlFlow<()>), Failure<E, Fault<F>>>;
+
 pub struct Engine<C: ready::Driver> {
     pub(in crate::reactor) state: C::State,
     pub(in crate::reactor) pending: C::Queue,
@@ -217,7 +215,7 @@ where
         work: M::Work,
         pending: &mut M::Pending<'p>,
         observer: &O,
-    ) -> engine::Dispatch<M::Held, <Self as ready::Backend<C>>::Failure, Fault<F>>
+    ) -> Dispatch<M::Held, <Self as ready::Backend<C>>::Failure, F>
     where
         C::Context: ready::raw::Decode + 'd,
         E: entry::Context<Outbound = A::Outbound, Handle = Handle, Failure = F::AcceptFailure>,
@@ -251,7 +249,7 @@ where
             + engine::raw::Owner<'d, Self, D, A>,
     {
         let cursor = {
-            let (backend, _, _, _, _, _) = unsafe { mode.parts() };
+            let backend = sealed::Delivery::borrow(mode).engine;
             backend.check().map_err(Failure::Native)?;
             if quota.remaining() == 0 {
                 0
@@ -260,7 +258,7 @@ where
             }
         };
         let mut status = ControlFlow::Continue(());
-        let mut schedule = Poll::new(cursor);
+        let mut schedule = sealed::Poll::new(cursor);
         let result = 'turn: loop {
             let mut before = quota.remaining();
             if before == 0 {
@@ -268,15 +266,19 @@ where
             }
             let mut step = 0usize;
             while schedule
-                .completions::<Q, O, C, D, A, M, Tag>(mode, quota, &mut step, &mut before)
+                .completions(
+                    &mut sealed::Delivery::borrow(mode),
+                    quota,
+                    &mut step,
+                    &mut before,
+                )
                 .map_err(Failure::Native)?
             {
                 let start = quota.remaining();
                 {
-                    let mut budget =
-                        quota.lease_up_to::<event::raw::Completion<'d, F>>(quota.remaining());
+                    let mut budget = quota.lease_up_to::<event::raw::Completion<'d, F>>(start);
                     {
-                        let (_, _, _, _, _, deferred) = unsafe { mode.parts() };
+                        let deferred = sealed::Delivery::borrow(mode).deferred;
                         if *deferred && let Some(take) = budget.take() {
                             take.commit();
                             *deferred = false;
@@ -286,38 +288,26 @@ where
                     'drain: while let Some(take) = budget.take() {
                         let mut storage = MaybeUninit::uninit();
                         let event = {
-                            let (backend, flights, files, report, source, deferred) =
-                                unsafe { mode.parts() };
-                            let Some(entry) = backend.pending.pop_front() else {
+                            let mut delivery = sealed::Delivery::borrow(mode);
+                            let Some(entry) = delivery.engine.pending.pop_front() else {
                                 break;
                             };
                             take.commit();
-                            let mut delivery = Delivery {
-                                engine: backend,
-                                flights,
-                                files,
-                                report,
-                            };
                             let keyed = match entry {
                                 complete::Dequeued::Reclaim(done) => {
-                                    if let Err(fault) =
-                                        delivery.reclaim::<false, B>(done, source, deferred)
-                                    {
+                                    if let Err(fault) = delivery.reclaim::<false, B>(done) {
                                         break 'turn Err(fault);
                                     }
                                     continue 'drain;
                                 }
                                 complete::Dequeued::Emit(crate::Event(Some(keyed))) => keyed,
                                 complete::Dequeued::Emit(crate::Event(None)) => {
-                                    *source = None;
+                                    *delivery.source = None;
                                     status = M::observed(observer);
                                     continue 'drain;
                                 }
                             };
-                            // SAFETY: this completion retains its original flight and descriptor domain.
-                            let Some(flight) =
-                                (unsafe { flights.bind(keyed.ud, delivery.files.as_ref()) })
-                            else {
+                            let Some(flight) = delivery.flight(keyed.ud) else {
                                 delivery.dispose::<false, B>(keyed.ud, keyed.state);
                                 continue 'drain;
                             };
@@ -338,12 +328,12 @@ where
                 break Ok(());
             }
         };
-        let (backend, _, _, _, _, _) = unsafe { mode.parts() };
+        let backend = sealed::Delivery::borrow(mode).engine;
         let more = backend.has_pending() || backend.can_resume() || backend.has_changes();
         let drain = if more { Drain::Pending } else { Drain::Drained };
         match result {
             Ok(()) => Ok((ControlFlow::Continue(drain), status)),
-            Err(fault) => Err(Failure::Completion(fault::Dispatch { drain, fault })),
+            Err(fault) => Err(Failure::Completion(fault::Dispatch::new(drain, fault))),
         }
     }
 
@@ -401,28 +391,25 @@ where
         <Self as ready::Backend<C>>::Failure: Copy,
         O: engine::raw::Owner<'d, Self, D, A>,
     {
-        // SAFETY: all parts are the original native engine and its generation owners.
-        let (backend, flights, files, report, source, pending) = unsafe { owner.parts() };
-        let reactor = match backend.quiesce() {
+        let mut delivery = sealed::Delivery::borrow(owner);
+        let reactor = match delivery.engine.quiesce() {
             Ok(()) => None,
             Err(ready::Failures { first, rest }) => {
-                report.report(event::Reclaimed::Reactor(first.into()));
+                delivery
+                    .report
+                    .report(event::Reclaimed::Reactor(first.into()));
                 for cause in rest.into_iter().flatten() {
-                    report.report(event::Reclaimed::Reactor(cause.into()));
+                    delivery
+                        .report
+                        .report(event::Reclaimed::Reactor(cause.into()));
                 }
                 Some(first)
             }
         };
-        let mut delivery = Delivery {
-            engine: backend,
-            flights,
-            files,
-            report,
-        };
         let mut done = None;
         while let Some(entry) = delivery.engine.pending.pop_front() {
             let (complete::Dequeued::Emit(value) | complete::Dequeued::Reclaim(value)) = entry;
-            if let Err(cause) = delivery.reclaim::<RESUME, B>(value, source, pending) {
+            if let Err(cause) = delivery.reclaim::<RESUME, B>(value) {
                 done.get_or_insert(cause);
                 delivery.report.report(event::Reclaimed::Fault(cause));
             }
@@ -441,10 +428,7 @@ where
     }
 }
 
-impl<C> Engine<C>
-where
-    C: ready::Driver<Context: ready::raw::Decode>,
-{
+impl<C: ready::Driver<Context: ready::raw::Decode>> Engine<C> {
     pub fn commit<'a, 'd, O, D, A, Tag>(
         owner: &'a mut O,
         quota: mem::raw::Shared<'_, Tag>,
@@ -457,24 +441,11 @@ where
         A: AsRef<D::Driver<'d>>,
         D::Driver<'d>: engine::Pending,
     {
-        // SAFETY: the owner retains this engine with its original descriptor domain.
-        let (backend, _, files, _, _, _) = unsafe { owner.parts() };
-        if backend.has_changes() && quota.remaining() != 0 {
-            // SAFETY: all registered loans remain held by this same owner.
-            unsafe {
-                Poll::service(
-                    backend,
-                    &quota,
-                    Some(time::Duration::ZERO),
-                    quota.remaining(),
-                    0,
-                )
-            }?;
-        }
-        backend.check()?;
-        let changes = backend.has_changes();
+        use engine::Pending as _;
+        let mut loan = sealed::Delivery::borrow(owner);
+        let changes = sealed::Poll::flush(&mut loan, &quota)?;
         drop(quota);
-        let pending = retry || files.as_ref().has_deferred();
+        let pending = retry || loan.files.as_ref().has_deferred();
         Ok(changes || pending)
     }
 }

@@ -1,22 +1,17 @@
-pub(crate) use data::Data;
-use dope_sys::{io::reactor::retry::Context, table::change};
-use kind::Kind;
-pub(crate) use pending::Pending;
-pub(crate) use record::Record;
-pub(crate) use retry::Retry;
-pub(crate) use state::{State, removal::Removal, vacancy::Vacancy};
-
 use crate::store::change::Id;
-
-mod kind;
-mod pending;
-mod record;
-mod state;
-
-type File<C> = Id<<<C as Context>::Slots as change::raw::Slots>::Physical>;
+use dope_sys::{io::reactor::retry::Context, table::change};
 
 mod data;
+mod pending;
 mod retry;
+mod state;
 
-mod send;
-mod write;
+pub(crate) use data::{Data, Payload};
+use pending::Record;
+pub(crate) use pending::{Kind, Pending};
+pub(crate) use retry::Retry;
+pub(crate) use state::State;
+
+pub(crate) const ARM: u16 = libc::EV_ADD | libc::EV_CLEAR | libc::EV_ONESHOT;
+
+type File<C> = Id<<<C as Context>::Slots as change::raw::Slots>::Physical>;

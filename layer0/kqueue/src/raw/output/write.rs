@@ -4,6 +4,11 @@ use std::{
     os::fd::{self, AsFd as _},
 };
 
+use crate::{
+    Backend,
+    output::{self, Data, Kind, Pending, Retry, State},
+    store::table::Files,
+};
 use dope_sys::{
     Errno,
     engine::admit,
@@ -22,12 +27,6 @@ use dope_sys::{
     },
 };
 use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
-
-use crate::{
-    Backend,
-    output::{Data, Kind, Pending, Retry, State},
-    store::table::Files,
-};
 
 impl<'a, C, E, P> retry::raw::Write<'a, C, E, P> for Retry<'a, C, E, P>
 where
@@ -114,12 +113,7 @@ where
             Err(errno) => errno,
         };
         if errno == Errno::IN_PROGRESS || errno.is_block() {
-            let pending = Pending {
-                target: key,
-                file: file.id(),
-                kind: Kind::Connect,
-            };
-            Self::insert(self.state, file, pending, errno, vacant);
+            Self::insert(self.state, file, key, Kind::Connect, errno, vacant);
             return;
         }
         vacant.push(E::connected(key, C::connected(Err(errno))));
@@ -145,46 +139,65 @@ where
         error: Option<Errno>,
         vacant: impl Vacancy<Event = E>,
     ) {
-        let Some(pending) = self.state.occupied(key).map(retry::Occupied::remove) else {
+        let Some(owner) = self.state.occupied(key) else {
             return;
         };
         if let Some(errno) = error {
-            vacant.push(pending.rejected(errno));
+            vacant.push(owner.remove().rejected(errno));
             return;
         }
-        let op = match &pending.kind {
+        let record = owner.record();
+        let op = match &record.kind {
             Kind::Data(_) => C::SEND,
             Kind::Connect => C::CONNECT,
         };
         let file = match self.poll.execute(
-            || self.files.try_socket(pending.file),
+            || self.files.try_socket(record.file),
             |cause| P::Failure::missing(op, cause),
         ) {
             ControlFlow::Continue(file) => file.as_fd(),
-            ControlFlow::Break(()) => return,
+            ControlFlow::Break(()) => {
+                owner.remove();
+                return;
+            }
         };
-        match pending.kind {
+        match &record.kind {
             Kind::Data(write) => {
-                match unsafe { <Data<C> as retry::raw::Send<C>>::attempt(&write, file) } {
-                    retry::Attempt::Ready(result) => vacant.push(E::sent(key, result)),
-                    retry::Attempt::Blocked(errno) => {
-                        self.arm(pending.file, key, Kind::Data(write), errno, vacant)
-                    }
+                // SAFETY: dispatch retains the original input until this flight completes.
+                if let retry::Attempt::Ready(result) =
+                    unsafe { retry::raw::Send::attempt(write, file) }
+                {
+                    owner.remove();
+                    vacant.push(E::sent(key, result));
+                    return;
                 }
             }
-            Kind::Connect => {
-                let result = match self.poll.execute(
-                    || <Data<C> as retry::raw::Send<C>>::connected(file),
-                    |errno| P::Failure::system(C::SOCKET_ERROR, errno),
-                ) {
-                    ControlFlow::Continue(retry::Attempt::Ready(result)) => result,
-                    ControlFlow::Continue(retry::Attempt::Blocked(errno)) => {
-                        self.arm(pending.file, key, Kind::Connect, errno, vacant);
-                        return;
-                    }
-                    ControlFlow::Break(()) => return,
-                };
-                vacant.push(E::connected(key, result));
+            Kind::Connect => match self.poll.execute(
+                || <Data<C> as retry::raw::Send<C>>::connected(file),
+                |errno| P::Failure::system(C::SOCKET_ERROR, errno),
+            ) {
+                ControlFlow::Continue(retry::Attempt::Blocked(_)) => {}
+                ControlFlow::Continue(retry::Attempt::Ready(result)) => {
+                    owner.remove();
+                    vacant.push(E::connected(key, result));
+                    return;
+                }
+                ControlFlow::Break(()) => {
+                    owner.remove();
+                    return;
+                }
+            },
+        }
+        match self
+            .poll
+            .execute(|| self.files.write(record.file), P::Failure::from)
+        {
+            ControlFlow::Continue(Some(interest)) => interest.arm(output::ARM, key.into()),
+            ControlFlow::Continue(None) => {
+                vacant.push(owner.remove().rejected(Errno::BAD_DESCRIPTOR))
+            }
+            ControlFlow::Break(()) => {
+                owner.remove();
             }
         }
     }
@@ -200,15 +213,11 @@ where
             ControlFlow::Continue(file) => file,
             ControlFlow::Break(()) => return,
         };
-        match unsafe { <Data<C> as retry::raw::Send<C>>::attempt(&write, socket) } {
+        // SAFETY: the caller retains the submitted input and every message pointee.
+        match unsafe { retry::raw::Send::attempt(&write, socket) } {
             retry::Attempt::Ready(result) => vacant.push(E::sent(key, result)),
             retry::Attempt::Blocked(errno) => {
-                let pending = Pending {
-                    target: key,
-                    file: file.id(),
-                    kind: Kind::Data(write),
-                };
-                Self::insert(self.state, file, pending, errno, vacant);
+                Self::insert(self.state, file, key, Kind::Data(write), errno, vacant);
             }
         }
     }

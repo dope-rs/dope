@@ -9,7 +9,7 @@ use crate::{
 };
 use dope_sys::{
     Buffer as _, Errno,
-    engine::register,
+    engine::{self, register},
     io::{
         fd::Fd as _,
         reactor::{
@@ -23,9 +23,9 @@ use dope_sys::{
             },
             retry,
         },
-        socket::{self, Prepare as _},
+        socket::{Create, Prepare as _},
     },
-    memory::{self, buffer::Access},
+    memory::buffer::Access,
     table::{self, Files as _, change, reclaim::Queue as _, token::host},
 };
 use o3::{
@@ -35,11 +35,47 @@ use o3::{
 
 use std::os::fd::OwnedFd;
 
+mod poll;
+mod socket;
+pub(super) use poll::Poll;
+
 pub(super) struct Delivery<'a, 'd, C: ready::Driver, D, A, R> {
     pub(super) engine: &'a mut Engine<C>,
-    pub(super) flights: &'d D,
+    flights: &'d D,
     pub(super) files: A,
     pub(super) report: &'a mut R,
+    pub(super) source: &'a mut Option<register::Source<'d>>,
+    pub(super) deferred: &'a mut bool,
+}
+
+impl<'a, 'd, C, D, A, R> Delivery<'a, 'd, C, D, A, R>
+where
+    C: ready::Driver,
+    D: host::raw::Drain + 'd,
+{
+    pub(super) fn borrow<O>(owner: &'a mut O) -> Self
+    where
+        O: engine::raw::Owner<'d, Engine<C>, D, A, Report = R>,
+    {
+        // SAFETY: this loan keeps the engine with its own tables until application re-entry.
+        let (engine, flights, files, report, source, deferred) = unsafe { owner.parts() };
+        Self {
+            engine,
+            flights,
+            files,
+            report,
+            source,
+            deferred,
+        }
+    }
+
+    pub(super) fn flight(&self, key: D::Key) -> Option<D::Flight<'d>>
+    where
+        A: AsRef<D::Driver<'d>>,
+    {
+        // SAFETY: only entries dequeued from this same native owner are resolved here.
+        unsafe { self.flights.bind(key, self.files.as_ref()) }
+    }
 }
 
 impl<
@@ -60,7 +96,7 @@ impl<
     PollCause,
     CancelFailure,
     Missing,
-    Create,
+    Creation,
 > Delivery<'_, 'd, C, D, A, R>
 where
     C: ready::Driver,
@@ -74,7 +110,7 @@ where
     F: host::Flight<
             Key = Key<C>,
             Fault = NativeFault<C, F, A, Control, Selection, Limit, Returned, Overflow, Class>,
-            Reported = NativeReport<C, F, A, PollCause, CancelFailure, Missing, Create>,
+            Reported = NativeReport<C, F, A, PollCause, CancelFailure, Missing, Creation>,
         >,
     F::Observation: for<'s> From<&'s C::Observation>,
     C::Observation: complete::Capture<fault::Echo<Key<C>>, A::Physical, Flow>,
@@ -86,8 +122,8 @@ where
             Accepted = <Slots<C> as table::raw::Slots>::Accepted,
         > + AsRef<G>,
     Token<C>: 'd,
-    Create: From<socket::Create>,
-    F::SocketFailure: From<socket::Create>,
+    Creation: From<Create>,
+    F::SocketFailure: From<Create>,
     R: event::Report<Event = F::Reported>,
     Engine<C>: table::Retire<'d, A::Retirement>,
     F::Reported:
@@ -103,8 +139,7 @@ where
         G: Access<provided::raw::Root<'d, Token<C>, B, ()>, F::Exhausted>,
         B: buffer::raw::Fixed<Token<C>> + 'd,
     {
-        // SAFETY: the queued buffer and driver reference come from this same native owner.
-        unsafe { memory::raw::Release::release(self.engine, buffer) };
+        drop(buffer);
         self.files.as_ref().release();
     }
 
@@ -385,8 +420,6 @@ where
     pub(super) fn reclaim<const RESUME: bool, B>(
         &mut self,
         done: Event<E, Token<C>>,
-        source: &mut Option<register::Source<'d>>,
-        pending: &mut bool,
     ) -> Result<(), Fault<F>>
     where
         G: Access<provided::raw::Root<'d, Token<C>, B, ()>, F::Exhausted>,
@@ -394,17 +427,16 @@ where
     {
         let Some(Keyed { ud: key, state }) = done.0 else {
             self.retire();
-            let owned = source.take().is_some();
+            let owned = self.source.take().is_some();
             if RESUME && owned {
-                *pending = true;
+                *self.deferred = true;
             } else {
                 self.report.report(event::Reclaimed::Shutdown);
             }
             return Ok(());
         };
         let mut result = Ok(());
-        // SAFETY: this completion and the flight table belong to the same native owner.
-        if let Some(flight) = unsafe { self.flights.bind(key, self.files.as_ref()) } {
+        if let Some(flight) = self.flight(key) {
             match &state {
                 Native::AcceptSuccess { flow, .. }
                 | Native::AcceptFailure { flow, .. }

@@ -1,7 +1,6 @@
-pub(crate) use control::Control;
 pub(crate) use handle::Handle;
+pub(crate) use sealed::Control;
 
 mod handle;
 
-mod control;
-mod source;
+mod sealed;

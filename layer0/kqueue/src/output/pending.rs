@@ -2,12 +2,11 @@ use std::os::fd;
 
 use dope_sys::{Errno, io::reactor::retry, table::change::Id as _};
 
-use crate::output::{File, Kind, Record};
+use crate::output::{Data, File};
 
 pub struct Pending<C: retry::Context> {
-    pub(super) target: C::Key,
-    pub(super) file: File<C>,
-    pub(super) kind: Kind<C>,
+    pub(crate) target: C::Key,
+    pub(crate) record: Record<C>,
 }
 
 impl<C: retry::Context> retry::Entry for Pending<C> {
@@ -20,7 +19,7 @@ impl<C: retry::Context> retry::Entry for Pending<C> {
     }
 
     fn fd(&self) -> fd::RawFd {
-        self.file.fd()
+        self.record.file.fd()
     }
 
     fn file(record: &Self::Record) -> Self::File {
@@ -28,26 +27,29 @@ impl<C: retry::Context> retry::Entry for Pending<C> {
     }
 
     fn into_parts(self) -> (Self::Target, Self::Record) {
-        (
-            self.target,
-            Record {
-                file: self.file,
-                kind: self.kind,
-            },
-        )
+        (self.target, self.record)
     }
 
     fn from_parts(target: Self::Target, record: Self::Record) -> Self {
-        let Record { file, kind } = record;
-        Self { target, file, kind }
+        Self { target, record }
     }
 }
 
 impl<C: retry::Context> Pending<C> {
-    pub(super) fn rejected<E: retry::Complete<C>>(self, errno: Errno) -> E {
-        match &self.kind {
+    pub(crate) fn rejected<E: retry::Complete<C>>(self, errno: Errno) -> E {
+        match &self.record.kind {
             Kind::Data(_) => E::sent(self.target, C::sent(Err(errno))),
             Kind::Connect => E::connected(self.target, C::connected(Err(errno))),
         }
     }
+}
+
+pub struct Record<C: retry::Context> {
+    pub(crate) file: File<C>,
+    pub(crate) kind: Kind<C>,
+}
+
+pub(crate) enum Kind<C: retry::Context> {
+    Data(Data<C>),
+    Connect,
 }

@@ -48,7 +48,7 @@ dope-manifold = { path = "layer1/manifold", version = "0.76.0" }
 dope-fiber = { path = "layer2/fiber", version = "0.76.0" }
 dope-uring = { path = "layer0/uring", version = "0.76.0" }
 dope-sys = { path = "layer0/sys", version = "0.77.0" }
-dope-kqueue = { path = "layer0/kqueue", version = "0.76.0" }
+dope-kqueue = { path = "layer0/kqueue", version = "0.77.0" }
 dope-gen = { path = "layer1/gen", version = "0.77.0" }
 dope-tls = { path = "layer2/tls", version = "0.76.0" }
 engine = { package = "dope", path = "layer1/dope" }

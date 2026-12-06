@@ -73,7 +73,7 @@ where
         R: From<D> + From<(D, C::Output, <C::Native as admit::Native>::Permit)>,
         E: From<(D, C::Error)>,
     {
-        match self.state.set(slot, options.map(|(_, options)| options)) {
+        match self.state.set(slot, options.unzip().1) {
             Ok(()) => Ok(fd.into()),
             Err(cause) => Err((fd, C::Error::from(cause)).into()),
         }
@@ -95,7 +95,7 @@ where
         let Some(native) = self.state.view().files.borrow(slot) else {
             return Err((fd, C::Error::from(Errno::BAD_DESCRIPTOR)).into());
         };
-        match Backend::peer_uid(native) {
+        match crate::raw::peer_uid(native) {
             Ok(uid) => Ok((fd, uid).into()),
             Err(cause) => Err((fd, C::Error::from(cause)).into()),
         }

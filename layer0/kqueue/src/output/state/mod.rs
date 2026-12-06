@@ -1,21 +1,14 @@
-pub(in crate::output) mod removal;
-pub(in crate::output) mod vacancy;
+mod sealed;
 
 use std::{mem, os::fd};
 
 use dope_sys::{io::reactor::retry, table::change::Id as _};
 use o3::{
     alloc,
-    depot::{
-        self,
-        map::{self, Plan},
-    },
+    depot::map::{self, Found, Plan},
 };
 
-use crate::{
-    output::{Removal, Vacancy},
-    store::hash,
-};
+use crate::store::hash;
 
 pub struct State<E: retry::Entry> {
     by_target: map::raw::Flat<(usize, E::Record)>,
@@ -48,24 +41,7 @@ impl<E: retry::Entry> retry::State<E> for State<E> {
 
     fn vacancy(&mut self, pending: E) -> Result<Self::Vacancy<'_>, E> {
         let key = pending.target().into();
-        let Some(map::Entry::Vacant(task)) =
-            self.by_target.try_entry(hash(key), |entry| entry.0 == key)
-        else {
-            return Err(pending);
-        };
-        let raw = pending.fd() as usize;
-        // SAFETY: identical plans and paired commit/remove/clear keep both lengths
-        // equal. The retained primary vacancy proves spare secondary capacity.
-        let source = unsafe { depot::raw::Proof::new((&mut self.by_fd, task)) };
-        let (fd, task) = source.admit(hash(raw), |entry| entry.0 == raw);
-        let map::Entry::Vacant(fd) = fd else {
-            return Err(pending);
-        };
-        Ok(Vacancy {
-            pending,
-            task: (key, task),
-            fd: (raw, fd),
-        })
+        sealed::reserve(self, pending, key)
     }
 
     fn occupied(&mut self, target: E::Target) -> Option<Self::Occupied<'_>> {
@@ -101,5 +77,42 @@ impl<E: retry::Entry> retry::State<E> for State<E> {
     fn clear(&mut self) {
         self.by_target.clear();
         self.by_fd.clear();
+    }
+}
+
+pub struct Removal<'a, E: retry::Entry> {
+    task: Found<&'a mut map::raw::Flat<(usize, E::Record)>>,
+    fd: Found<&'a mut map::raw::Flat<(usize, E::Target)>>,
+}
+
+impl<E: retry::Entry> retry::Occupied for Removal<'_, E> {
+    type Entry = E;
+
+    fn record(&self) -> &E::Record {
+        &self.task.get().1
+    }
+
+    fn remove(self) -> E {
+        let (_, target) = self.fd.remove();
+        E::from_parts(target, self.task.remove().1)
+    }
+}
+
+pub struct Vacancy<'a, E: retry::Entry> {
+    pending: E,
+    task: Reserved<'a, E::Record>,
+    fd: Reserved<'a, E::Target>,
+}
+
+/// The retained index key and its exact exclusively borrowed insertion slot.
+type Reserved<'a, V> = (usize, map::Vacancy<&'a mut map::raw::Flat<(usize, V)>, u64>);
+
+impl<E: retry::Entry> retry::Vacancy for Vacancy<'_, E> {
+    fn commit(self) {
+        let (target, record) = self.pending.into_parts();
+        let (key, task) = self.task;
+        let (raw, fd) = self.fd;
+        task.insert((key, record));
+        fd.insert((raw, target));
     }
 }

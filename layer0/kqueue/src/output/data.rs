@@ -4,9 +4,9 @@ use dope_sys::{
 };
 
 #[repr(transparent)]
-pub struct Data<C: retry::Context>(pub(in crate::output) Payload<C>);
+pub struct Data<C: retry::Context>(pub(crate) Payload<C>);
 
-pub(in crate::output) enum Payload<C: retry::Context> {
+pub(crate) enum Payload<C: retry::Context> {
     Bytes {
         ptr: *const u8,
         len: <C::Extent as memory::raw::Extent>::Length,

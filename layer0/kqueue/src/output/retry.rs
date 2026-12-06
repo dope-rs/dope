@@ -1,5 +1,9 @@
-use std::{marker::PhantomData, ops::ControlFlow};
+use std::{marker::PhantomData, ops::ControlFlow, os::fd};
 
+use crate::{
+    output::{ARM, Kind, Pending, Record, State},
+    store::{change::Interest, table::Files},
+};
 use dope_sys::{
     Errno,
     io::reactor::{
@@ -8,24 +12,16 @@ use dope_sys::{
         retry::{self, State as _, Vacancy as _},
     },
     table::{
-        Error, Files as _,
+        Error,
         change::{self, Interest as _},
     },
 };
 
-use crate::{
-    output::{File, Kind, Pending, State},
-    store::{
-        change::Interest,
-        table::{Files, Output},
-    },
-};
-
 pub struct Retry<'a, C: retry::Context, E, P> {
-    pub(in crate::output) files: &'a mut Files<C::Slots>,
-    pub(in crate::output) state: &'a mut State<Pending<C>>,
-    pub(in crate::output) poll: &'a mut P,
-    pub(in crate::output) event: PhantomData<fn() -> E>,
+    pub(crate) files: &'a mut Files<C::Slots>,
+    pub(crate) state: &'a mut State<Pending<C>>,
+    pub(crate) poll: &'a mut P,
+    pub(crate) event: PhantomData<fn() -> E>,
 }
 
 impl<C, E, P> Retry<'_, C, E, P>
@@ -38,12 +34,18 @@ where
             Failure: ready::Failure<Operation = C::Operation>,
         >,
 {
-    pub(in crate::output) fn file<'a>(
+    pub(crate) fn file<'a>(
         files: &'a mut Files<C::Slots>,
         poll: &mut P,
         slot: <C::Slots as change::raw::Slots>::Physical,
         op: C::Operation,
-    ) -> ControlFlow<(), Output<'a, C::Slots>> {
+    ) -> ControlFlow<
+        (),
+        (
+            fd::BorrowedFd<'a>,
+            Interest<'a, C::Slots, { libc::EVFILT_WRITE }>,
+        ),
+    > {
         poll.execute(
             || files.output(slot),
             |error| match error {
@@ -53,9 +55,9 @@ where
         )
     }
 
-    pub(in crate::output) fn arm(
-        &mut self,
-        file: File<C>,
+    pub(crate) fn insert(
+        state: &mut State<Pending<C>>,
+        file: Interest<'_, C::Slots, { libc::EVFILT_WRITE }>,
         key: C::Key,
         kind: Kind<C>,
         errno: Errno,
@@ -63,31 +65,11 @@ where
     ) {
         let pending = Pending {
             target: key,
-            file,
-            kind,
+            record: Record {
+                file: file.id(),
+                kind,
+            },
         };
-        let file = match self
-            .poll
-            .execute(|| self.files.write(file), P::Failure::from)
-        {
-            ControlFlow::Continue(Some(file)) => file,
-            ControlFlow::Continue(None) => {
-                vacant.push(pending.rejected(Errno::BAD_DESCRIPTOR));
-                return;
-            }
-            ControlFlow::Break(()) => return,
-        };
-        Self::insert(self.state, file, pending, errno, vacant);
-    }
-
-    pub(in crate::output) fn insert(
-        state: &mut State<Pending<C>>,
-        file: Interest<'_, C::Slots, { libc::EVFILT_WRITE }>,
-        pending: Pending<C>,
-        errno: Errno,
-        vacant: impl Vacancy<Event = E>,
-    ) {
-        let key = pending.target;
         let vacancy = match state.vacancy(pending) {
             Ok(vacancy) => vacancy,
             Err(pending) => {
@@ -95,7 +77,7 @@ where
                 return;
             }
         };
-        file.arm(libc::EV_ADD | libc::EV_CLEAR | libc::EV_ONESHOT, key.into());
+        file.arm(ARM, key.into());
         vacancy.commit();
     }
 }

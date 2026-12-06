@@ -1,7 +1,7 @@
 use std::{
     marker, mem, ops,
     os::fd::{self, AsFd as _, AsRawFd as _},
-    ptr, time,
+    ptr, slice, time,
 };
 
 use o3::mem::quota;
@@ -19,7 +19,7 @@ use dope_sys::{
 };
 
 use crate::{
-    reactor::{CAPACITY, Events, Kernel},
+    reactor::CAPACITY,
     store::{change::Batch, table::Files},
 };
 
@@ -44,8 +44,8 @@ where
     type Failure = F;
     type Files = Files<S>;
     type Storage = [mem::MaybeUninit<libc::kevent>; CAPACITY];
-    type Event<'a> = Kernel<'a>;
-    type Events<'a> = Events<'a>;
+    type Event<'a> = &'a crate::raw::Event;
+    type Events<'a> = slice::Iter<'a, crate::raw::Event>;
     fn try_new() -> Result<Self, reactor::Create> {
         const { assert!(LANES > 0) };
         Ok(Self {
@@ -138,7 +138,7 @@ where
         let empty = updates.as_slice().is_empty();
         if empty && limit == 0 {
             batch.commit();
-            return Ok(Events([].iter()));
+            return Ok([].iter());
         }
         let ready = match crate::raw::Queue::wait(
             self.kq.as_fd(),
@@ -160,7 +160,7 @@ where
                 }
             }
         };
-        Ok(Events(ready.iter()))
+        Ok(ready.iter())
     }
 
     /// EV_CLEAR consumes readiness once, preventing repeated shutdown completions.
@@ -206,7 +206,7 @@ where
                     }
                 };
                 let mut failures = received.iter().zip(staged).filter_map(|(receipt, change)| {
-                    let errno = match Kernel(receipt).error() {
+                    let errno = match receipt.error() {
                         None => return None,
                         Some(errno)
                             if change.flags & libc::EV_DELETE != 0
@@ -221,7 +221,7 @@ where
                     } else {
                         Filter::Write
                     };
-                    Some(F::revoke(receipt.ident, filter, errno))
+                    Some(F::revoke(receipt.ident(), filter, errno))
                 });
                 let Some(first) = failures.next() else {
                     break;

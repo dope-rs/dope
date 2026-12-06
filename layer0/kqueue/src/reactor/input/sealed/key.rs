@@ -1,7 +1,7 @@
-use crate::reactor::input::entry::Kind;
+use crate::reactor::input::Kind;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Id {
+pub struct Key {
     pub(in crate::reactor::input) key: usize,
     pub(in crate::reactor::input) kind: Kind,
 }

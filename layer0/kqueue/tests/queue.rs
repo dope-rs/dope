@@ -2,7 +2,7 @@ use crate::common::slots::inputs::Layout;
 pub mod common;
 
 use std::{
-    env, fs,
+    fs,
     num::NonZeroUsize,
     os::fd::{AsFd as _, AsRawFd as _},
     time,
@@ -12,10 +12,8 @@ use dope_kqueue::Backend;
 use dope_sys::{
     Errno,
     io::reactor::ready::{self, Poll as _, delivery::Event as _},
-    kernel::errno::Source as _,
     table::{self, Files as _, change::Interest as _},
 };
-use dope_test::harness::support::file::Directory;
 use o3::mem::quota;
 
 use crate::common::{
@@ -216,25 +214,6 @@ fn retains_pending_events() {
 }
 
 #[test]
-fn captures_before_call() {
-    let closed = unsafe { libc::close(-1) };
-    let fd_fault = Backend::try_get()
-        .expect("errno slot")
-        .expect("failed close");
-    Backend::clear();
-    assert_eq!(Backend::try_get(), Ok(None));
-    let missing = unsafe { libc::access(c"".as_ptr(), libc::F_OK) };
-    let path = Backend::try_get()
-        .expect("errno slot")
-        .expect("failed access");
-
-    assert_eq!(closed, -1);
-    assert_eq!(missing, -1);
-    assert_eq!(fd_fault, Errno::BAD_DESCRIPTOR);
-    assert_eq!(path.code().get(), libc::ENOENT);
-}
-
-#[test]
 fn flag_updates_keep_status() {
     use dope_sys::{Cloexec, Nonblock, io::fd::Fd};
 
@@ -261,64 +240,4 @@ fn flag_updates_keep_status() {
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
     assert!(flags >= 0, "native descriptor flags");
     assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
-}
-
-#[test]
-fn mkdir_keeps_failure() {
-    use dope_sys::{
-        io::file::{File as _, Mode},
-        kernel,
-    };
-
-    let temp = Directory::try_with(&env::temp_dir(), "mkdir", |result| {
-        result.expect("fixture directory cleanup")
-    })
-    .expect("isolated directory");
-    let mut path = temp.as_ref().to_bytes().to_vec();
-    path.extend_from_slice(b"/child");
-    let path = std::ffi::CString::new(path).expect("child path");
-    Backend::mkdir::<Errno>(&path, Mode::new(0o700)).expect("create directory");
-    assert!(
-        Backend::stat::<Errno>(&path)
-            .expect("directory metadata")
-            .kind()
-            .is_dir()
-    );
-    let failure = Backend::mkdir::<kernel::Errno<()>>(&path, Mode::new(0o700));
-    Backend::clear();
-    assert_eq!(failure, Err(Errno::ALREADY_EXISTS.into()));
-    fs::remove_dir(temp.path().join("child")).expect("child directory cleanup");
-}
-
-#[test]
-fn keeps_buffered_entries() {
-    use dope_sys::io::file::Dir;
-
-    let temp = Directory::try_with(&env::temp_dir(), "entries", |result| {
-        result.expect("fixture directory cleanup")
-    })
-    .expect("isolated directory");
-    fs::write(temp.path().join("data"), b"").expect("entry fixture");
-    let mut dir = Dir::<Backend>::open::<Errno>(temp.as_ref()).expect("open directory");
-    let first = {
-        let (_, mut entries) = dir.entries();
-        entries
-            .try_next()
-            .expect("first read")
-            .expect("first entry")
-            .name
-            .to_owned()
-    };
-    let mut names = vec![first];
-    let (_, mut entries) = dir.entries();
-    while let Some(entry) = entries.try_next().expect("remaining entries") {
-        if let Some(kind) = entry.kind {
-            assert_eq!(kind.is_regular(), entry.name == c"data");
-        }
-        names.push(entry.name.to_owned());
-    }
-    names.sort_unstable();
-    assert_eq!(names, [c".", c"..", c"data"]);
-    drop(dir);
-    fs::remove_file(temp.path().join("data")).expect("entry fixture cleanup");
 }

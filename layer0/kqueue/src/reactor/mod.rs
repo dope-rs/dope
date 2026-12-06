@@ -10,7 +10,6 @@ pub(crate) use guard::Guard;
 pub(crate) use state::State;
 pub(crate) use trace::Trace;
 pub(crate) use watch::Poll;
-use watch::{Events, Kernel};
 
 mod engine;
 pub mod entry;

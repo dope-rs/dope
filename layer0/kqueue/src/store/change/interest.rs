@@ -1,8 +1,8 @@
 use std::ptr;
 
-use dope_sys::table::change::{self, Id as _};
+use dope_sys::table::change::{self, Filter, Id as _};
 
-use crate::store::change::{Entry, Id, event};
+use crate::store::change::{Entry, Id, entry::Update};
 
 pub struct Interest<'a, S: change::raw::Slots, const FILTER: i16> {
     pub(super) id: Id<S::Physical>,
@@ -41,17 +41,27 @@ impl<S: change::raw::Slots> change::Write for Interest<'_, S, { libc::EVFILT_WRI
 }
 
 impl<S: change::raw::Slots, const FILTER: i16> Interest<'_, S, FILTER> {
+    pub(crate) const KIND: Filter = if FILTER == libc::EVFILT_READ {
+        Filter::Read
+    } else {
+        Filter::Write
+    };
+
     fn upsert(self, flags: u16, data: *mut libc::c_void) {
         if let Some(mut current) = self.entry.get()
             && current.flags & libc::EV_ADD != 0
             && flags & (libc::EV_ADD | libc::EV_DELETE) == 0
         {
             current.flags |= flags;
-            current.udata = data;
+            current.data = data;
             self.entry.set(Some(current));
             return;
         }
-        let event = event(self.id.fd(), FILTER, flags, data);
-        self.entry.set(Some(event));
+        self.entry.set(Some(Update {
+            fd: self.id.fd(),
+            filter: Self::KIND,
+            flags,
+            data,
+        }));
     }
 }

@@ -32,6 +32,8 @@ impl AsFd for Source<'_> {
     }
 }
 
+impl executor::Source for Source<'_> {}
+
 impl executor::Startup for Source<'_> {
     type Error = Infallible;
     type Target = Infallible;

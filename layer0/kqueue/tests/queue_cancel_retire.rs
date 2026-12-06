@@ -283,9 +283,6 @@ fn receipts_full() {
         .write(id)
         .expect("write cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
-    let Failures { first, rest } = poll
-        .revoke(&mut files)
-        .expect_err("invalid descriptor changes must fail");
     let write = Failure::Revoke {
         fd: usize::MAX,
         filter: change::Filter::Write,
@@ -296,15 +293,16 @@ fn receipts_full() {
         filter: change::Filter::Read,
         errno: Errno::BAD_DESCRIPTOR,
     };
-    assert_eq!(first, write);
-    assert!(rest.into_iter().flatten().eq([read]));
+    assert!(
+        matches!(poll.revoke(&mut files), Err(Failures { first, rest })
+        if first == write && rest.into_iter().flatten().eq([read]))
+    );
     assert_eq!(files.changes().len(), 2);
     assert_eq!(poll.check(), Err(write));
-    let Failures { first, rest } = poll
-        .revoke(&mut files)
-        .expect_err("failed reactor must retain retirement failure");
-    assert_eq!(first, write);
-    assert!(rest.into_iter().all(|entry| entry.is_none()));
+    assert!(
+        matches!(poll.revoke(&mut files), Err(Failures { first, rest })
+        if first == write && rest.iter().all(Option::is_none))
+    );
     assert_eq!(files.changes().len(), 2);
 }
 
@@ -324,8 +322,8 @@ fn missing_update_fails() {
         errno: Errno::NOT_FOUND,
     };
     assert_eq!(
-        poll.revoke(&mut files).expect_err("missing filter").first,
-        failure
+        poll.revoke(&mut files).map_err(|failures| failures.first),
+        Err(failure)
     );
     assert_eq!(poll.check(), Err(failure));
     assert_eq!(files.changes().len(), 1);

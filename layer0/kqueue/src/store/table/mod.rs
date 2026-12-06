@@ -1,3 +1,3 @@
 mod files;
 
-pub(crate) use files::{Files, Output};
+pub(crate) use files::Files;

@@ -4,12 +4,8 @@ use dope_sys::{
     Errno,
     io::{
         reactor::{
-            complete, read,
-            ready::{
-                self,
-                delivery::{self, Decoded},
-                store::{self, Parts, State as _},
-            },
+            read,
+            ready::store::{self, Parts},
             retry,
         },
         socket::option::{self, Source as _, Step as _},
@@ -106,40 +102,5 @@ impl<C: store::Context> store::State<C> for State<C> {
     {
         let arm = read::Arm::new(&mut self.files, &mut self.reads, &mut self.poll);
         read::raw::Poll::new(arm, &self.recv, query)
-    }
-}
-
-pub(super) unsafe fn dispatch<C>(
-    state: &mut C::State,
-    vacant: impl complete::Vacancy<Event = <C::Context as store::Exec>::Event>,
-    event: impl delivery::Event,
-) where
-    C: ready::Driver<Context: ready::raw::Decode>,
-{
-    let filter = event.filter();
-    let error = event.error();
-    let eof = event.is_eof();
-    let data = unsafe { <C::Context as ready::raw::Decode>::decode(event.data()) };
-    if filter == libc::EVFILT_WRITE {
-        if let Decoded::Public(target) = data {
-            unsafe { retry::raw::Write::dispatch(&mut state.write(), target, error, vacant) };
-        }
-        return;
-    }
-    match data {
-        Decoded::Public(key) => {
-            if let Some(poll) = state.poll(registry::Query::Echo(key)) {
-                unsafe { read::raw::Poll::dispatch(poll, filter, error, vacant) };
-            }
-        }
-        Decoded::Shutdown(interest) => {
-            if matches!(interest, dope_sys::engine::register::Interest::Readable)
-                || eof
-                || error.is_some()
-            {
-                vacant.push(<C::Context as ready::raw::Decode>::SHUTDOWN);
-            }
-        }
-        Decoded::Empty => {}
     }
 }

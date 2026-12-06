@@ -26,11 +26,6 @@ unsafe impl change::raw::Slots for Slots {
     fn count(capacity: Capacity) -> usize {
         capacity.0.get() as usize
     }
-    unsafe fn nth(_: Capacity, ordinal: usize) -> Index {
-        // SAFETY: the caller passes an ordinal below `count(capacity)`, so it names
-        // one of the four indices the bounded domain admits.
-        unsafe { bounded::raw::U32::from_proven(ordinal as u32) }
-    }
 }
 
 // SAFETY: the fixed accepted prefix is one of the table's two rows. Accepted

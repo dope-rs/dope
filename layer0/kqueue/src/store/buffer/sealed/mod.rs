@@ -1,9 +1,12 @@
-use std::mem;
+mod context;
+
+pub(in crate::store::buffer) use context::Context;
 
 use o3::buffer::{
     self,
     pool::{self, owners, state},
 };
+use std::mem;
 
 /// Initialized storage issued only by an ABI-bounded receive pool.
 #[repr(transparent)]

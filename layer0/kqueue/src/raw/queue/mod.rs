@@ -10,6 +10,9 @@ use o3::base::marker::ThreadBound;
 
 use crate::Backend;
 
+mod event;
+pub(crate) use event::Event;
+
 #[derive(Debug)]
 #[repr(transparent)]
 pub(crate) struct Queue(fd::OwnedFd, ThreadBound);
@@ -50,7 +53,7 @@ impl Queue {
         events: &'a mut [mem::MaybeUninit<libc::kevent>; N],
         limit: usize,
         timeout: Option<&libc::timespec>,
-    ) -> Result<&'a [libc::kevent], Errno> {
+    ) -> Result<&'a [Event], Errno> {
         const {
             assert!(C::MAX <= libc::c_int::MAX as usize);
             assert!(N <= libc::c_int::MAX as usize);

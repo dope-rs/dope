@@ -147,7 +147,10 @@ impl Request<'_> {
                 let result = Backend::write_at(file, input, offset);
                 return done.write(result);
             }
-            State::Sync { file, mode } => super::sync(file, mode),
+            State::Sync { file, mode } => match mode {
+                file::Sync::Data => crate::raw::sync_data(file),
+                file::Sync::All => Backend::sync(file),
+            },
             State::Rename { dir, old, new } => Backend::rename_at(dir, old, new),
             State::Unlink { dir, name } => Backend::unlink_at(dir, name),
         };

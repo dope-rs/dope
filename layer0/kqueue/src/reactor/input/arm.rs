@@ -7,7 +7,7 @@ use dope_sys::{
         reactor::{
             Full,
             complete::{self, Vacancy},
-            read::{self, Call as _, Enabled, Family},
+            read::{self, Enabled, Family},
             ready::{self, Failure as _},
         },
         request,
@@ -21,10 +21,7 @@ use dope_sys::{
 };
 
 use crate::{
-    reactor::input::{
-        File, Slot,
-        entry::{Id, Kind},
-    },
+    reactor::input::{File, Key, Kind, Slot},
     store::{registry::Registry, table::Files},
 };
 
@@ -68,15 +65,8 @@ where
     ) {
         self.start(
             slot,
-            Kind::Accept,
-            |file| {
-                <Slot<C> as read::raw::Entry<C>>::accept(
-                    file,
-                    key,
-                    Some(ptr::NonNull::from(addr)),
-                    E::LAST,
-                )
-            },
+            key,
+            Kind::Accept((Some(ptr::NonNull::from(addr)), E::LAST)),
             vacant,
         );
     }
@@ -87,12 +77,7 @@ where
         slot: <C::Slots as change::raw::Slots>::Physical,
         vacant: impl Vacancy<Event = E>,
     ) {
-        self.start(
-            slot,
-            Kind::Accept,
-            |file| <Slot<C> as read::raw::Entry<C>>::accept(file, key, None, E::MORE),
-            vacant,
-        );
+        self.start(slot, key, Kind::Accept((None, E::MORE)), vacant);
     }
 
     fn recv(
@@ -101,12 +86,7 @@ where
         slot: <C::Slots as change::raw::Slots>::Physical,
         vacant: impl Vacancy<Event = E>,
     ) {
-        self.start(
-            slot,
-            Kind::Recv,
-            |file| <Slot<C> as read::raw::Entry<C>>::recv(file, key),
-            vacant,
-        );
+        self.start(slot, key, Kind::Recv, vacant);
     }
 
     fn message<I: request::Context>(
@@ -119,8 +99,8 @@ where
     {
         self.start(
             <I::Target as From<&I::Datagram<'_>>>::from(fd),
+            key,
             Kind::Message,
-            |file| <Slot<C> as read::raw::Entry<C>>::message(file, key),
             vacant,
         );
     }
@@ -147,8 +127,8 @@ where
         if let Some(interest) = interest {
             interest.delete();
         }
-        let call = owner.remove().operation();
-        fail(call.key(), call.family(), Errno::CANCELED, vacant);
+        let slot = owner.remove();
+        fail(slot.key, slot.family(), Errno::CANCELED, vacant);
         Ok(())
     }
 
@@ -166,7 +146,7 @@ where
         }
     }
 
-    fn finish(&mut self, id: Id) {
+    fn finish(&mut self, id: Key) {
         if let Some(call) = self.reads.take(id) {
             self.delete(call.file());
         }
@@ -186,8 +166,8 @@ where
     fn start(
         &mut self,
         fixed: <C::Slots as change::raw::Slots>::Physical,
-        kind: Kind,
-        make: impl FnOnce(File<C>) -> Slot<C>,
+        key: C::Key,
+        kind: Kind<(Option<ptr::NonNull<addr::Storage>>, C::Flow)>,
         vacant: impl Vacancy<Event = E>,
     ) {
         let op = kind.operation::<C>();
@@ -201,14 +181,17 @@ where
             ControlFlow::Continue(file) => file,
             ControlFlow::Break(()) => return,
         };
-        let slot = make(file.id());
+        let slot = Slot {
+            file: file.id(),
+            key,
+            kind,
+        };
         let vacancy = match self.reads.try_vacant(slot) {
             Ok(vacancy) => vacancy,
             Err((slot, cause)) => {
-                let call = slot.operation();
-                match call.family() {
+                match slot.family() {
                     Family::Accept => vacant.push(E::rejected(
-                        call.key(),
+                        slot.key,
                         accept::Error::Registration(cause),
                         E::LAST,
                     )),
@@ -220,7 +203,7 @@ where
                             }
                             registry::Failure::TargetFull => Errno::TOO_MANY_FILES,
                         };
-                        vacant.push(E::control(call.key(), Err(errno), E::LAST));
+                        vacant.push(E::control(slot.key, Err(errno), E::LAST));
                     }
                 }
                 return;

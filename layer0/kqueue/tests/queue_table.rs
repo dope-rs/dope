@@ -87,7 +87,7 @@ fn rejects_replacement() {
 }
 
 #[test]
-fn keeps_accepted_prefix() {
+fn keeps_accepted_prefix() -> Result<(), &'static str> {
     for install in [false, true] {
         let mut files = Files::try_new(Layout).expect("file table must allocate");
         let slot = Physical::at::<0>();
@@ -104,7 +104,8 @@ fn keeps_accepted_prefix() {
         let (second, mut spare) = try_pair().expect("socket pair");
         let second = files
             .establish(second)
-            .expect_err("outbound rows must stay reserved");
+            .err()
+            .ok_or("outbound rows must stay reserved")?;
         assert_eq!(files.raw(Physical::at::<1>()), None);
         assert_eq!(
             peer.try_exchange(&files, slot).expect("connected peer"),
@@ -131,6 +132,7 @@ fn keeps_accepted_prefix() {
             0
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -159,19 +161,19 @@ fn rejects_stale_identity() {
         0
     );
     assert_eq!(
-        files.try_socket(id).expect_err("vacant identity"),
-        Missing::Vacant {
+        files.try_socket(id).err(),
+        Some(Missing::Vacant {
             index: slot.index()
-        }
+        })
     );
     files.install(slot, second).expect("replacement socket");
     assert_eq!(
-        files.try_socket(id).expect_err("replaced identity"),
-        Missing::Replaced {
+        files.try_socket(id).err(),
+        Some(Missing::Replaced {
             index: slot.index(),
             expected,
             actual
-        },
+        }),
     );
     assert_eq!(
         next.try_exchange(&files, slot).expect("connected peer"),

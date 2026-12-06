@@ -22,7 +22,7 @@ use crate::{
     store::change::{Changes, Id, Interest},
 };
 
-pub(crate) type Output<'a, S> = (fd::BorrowedFd<'a>, Interest<'a, S, { libc::EVFILT_WRITE }>);
+type Watch<'a, S, const FILTER: i16> = (fd::BorrowedFd<'a>, Interest<'a, S, FILTER>);
 
 pub struct Files<S: table::raw::Slots> {
     table: Box<[Option<Handle>]>,
@@ -59,10 +59,8 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
         let Some(vacant) = self.available.get::<0>().pop_from(index::Ordinal::new(0)) else {
             return Err(handle);
         };
-        // SAFETY: this vacancy comes from the bitmap created with exactly
-        // count(self.accepted) rows and retains that original prefix domain.
-        let index = unsafe { S::nth(self.accepted, vacant.index().raw()) };
-        if let Ok(accepted) = S::Accepted::try_from((index, self.accepted))
+        if let Some(index) = self.accepted.into_iter().nth(vacant.index().raw())
+            && let Ok(accepted) = S::Accepted::try_from((index, self.accepted))
             && let Some(entry) = self.table.get_mut(S::offset(index))
         {
             *entry = Some(handle);
@@ -73,9 +71,7 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
     }
 
     fn close(&mut self, slot: S::Physical) -> closed::File<S::Missing> {
-        use crate::store::change;
-
-        let index = (slot).into();
+        let index = slot.into();
         if let Some(cause) = S::excludes(self.capacity, index) {
             return closed::File::Missing(cause);
         }
@@ -86,9 +82,7 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
         let Some(handle) = entry.take() else {
             return closed::File::Missing(S::vacant(index));
         };
-        // SAFETY: this admitted offset belongs to the table constructed with the
-        // same immutable capacity as Changes; neither backing can resize.
-        unsafe { change::raw::discard(&mut self.changes, offset) };
+        self.changes.discard(offset);
         self.availability(index, true);
         closed::File::Closed(Backend::close(Backend::into_fd(handle)))
     }
@@ -132,42 +126,28 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
         &mut self,
         slot: S::Physical,
     ) -> Result<<Self::Changes as change::Changes>::Read<'_>, Error<S::Index, S::Missing>> {
-        let index = (slot).into();
-        let raw = self.descriptor(index).map_err(Error::Missing)?;
-        self.changes
-            .read(Id::new(slot, raw))
-            .ok_or(Error::Index(Index::new(index, Filter::Read)))
+        Ok(self.output(slot)?.1)
     }
 
     fn try_write(
         &mut self,
         slot: S::Physical,
     ) -> Result<<Self::Changes as change::Changes>::Write<'_>, Error<S::Index, S::Missing>> {
-        self.output(slot).map(|(_, interest)| interest)
+        Ok(self.output(slot)?.1)
     }
 
     fn read(
         &mut self,
         id: Id<S::Physical>,
     ) -> Result<Option<<Self::Changes as change::Changes>::Read<'_>>, Index<S::Index>> {
-        let index = (id.slot()).into();
-        let error = Index::new(index, Filter::Read);
-        if !Self::matches(&self.table, id, error)? {
-            return Ok(None);
-        }
-        self.changes.read(id).map(Some).ok_or(error)
+        self.tracked(id, Filter::Read)
     }
 
     fn write(
         &mut self,
         id: Id<S::Physical>,
     ) -> Result<Option<<Self::Changes as change::Changes>::Write<'_>>, Index<S::Index>> {
-        let index = (id.slot()).into();
-        let error = Index::new(index, Filter::Write);
-        if !Self::matches(&self.table, id, error)? {
-            return Ok(None);
-        }
-        self.changes.write(id).map(Some).ok_or(error)
+        self.tracked(id, Filter::Write)
     }
 
     fn try_delete(
@@ -192,25 +172,34 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
 }
 
 impl<S: table::raw::Slots> Files<S> {
-    pub(crate) fn output(
+    pub(crate) fn output<const FILTER: i16>(
         &mut self,
         slot: S::Physical,
-    ) -> Result<Output<'_, S>, Error<S::Index, S::Missing>> {
+    ) -> Result<Watch<'_, S, FILTER>, Error<S::Index, S::Missing>> {
         let index = slot.into();
         let socket = Self::handle(&self.table, self.capacity, index)
             .map_err(Error::Missing)?
             .as_fd();
         let interest = self
             .changes
-            .write(Id::new(slot, socket.as_raw_fd()))
-            .ok_or(Error::Index(Index::new(index, Filter::Write)))?;
+            .interest(
+                Id::new(slot, socket.as_raw_fd()),
+                Interest::<S, FILTER>::KIND,
+            )
+            .ok_or(Error::Index(Index::new(index, Interest::<S, FILTER>::KIND)))?;
         Ok((socket, interest))
     }
 
-    fn descriptor(&self, index: S::Index) -> Result<fd::RawFd, S::Missing> {
-        Ok(Self::handle(&self.table, self.capacity, index)?
-            .as_fd()
-            .as_raw_fd())
+    fn tracked<const FILTER: i16>(
+        &mut self,
+        id: Id<S::Physical>,
+        filter: Filter,
+    ) -> Result<Option<Interest<'_, S, FILTER>>, Index<S::Index>> {
+        let error = Index::new(id.slot().into(), filter);
+        if !Self::matches(&self.table, id, error)? {
+            return Ok(None);
+        }
+        self.changes.interest(id, filter).map(Some).ok_or(error)
     }
 
     /// Records one availability transition for `index`.

@@ -1,12 +1,10 @@
-use std::num;
-
+use crate::store::buffer::Buffer;
 use dope_sys::memory;
 use o3::buffer;
-
-use crate::store::buffer::Buffer;
+use std::num;
 
 #[repr(transparent)]
-pub struct Context<L>(pub(super) L);
+pub struct Context<L>(pub(in crate::store::buffer) L);
 
 impl<L: memory::raw::Layout> memory::Context for Context<L> {
     type Layout = L;

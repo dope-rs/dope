@@ -198,7 +198,7 @@ fn cancels_persistent_read() {
     let source = quota::Ledger::<()>::new(2);
     let mut budget = quota::Lease::<()>::reserve_all(&source);
     let mut storage = Poll::storage();
-    pending
+    let _ = pending
         .poll
         .wait(
             &mut pending.files,
@@ -222,7 +222,7 @@ fn cancels_persistent_read() {
     Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
         .try_cancel::<Failure>(next, read::Family::Recv, &mut pending.queue)
         .expect("replacement read");
-    pending
+    let _ = pending
         .poll
         .wait(
             &mut pending.files,
