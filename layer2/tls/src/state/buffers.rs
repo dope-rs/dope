@@ -13,8 +13,10 @@ impl<'d> Reserve<'d> {
     pub(super) fn copy(
         mut self,
         plain: &[u8],
-    ) -> Result<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>, error::Error>
-    {
+    ) -> Result<
+        storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>,
+        error::Error,
+    > {
         self.0
             .try_append(plain)
             .map_err(|cause| error::Error::Consume {

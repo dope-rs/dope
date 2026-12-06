@@ -18,11 +18,7 @@ use crate::{
         deadline, side,
     },
     network::{
-        conn::{
-            pool::{self, outbound::AddressTable, pending},
-            setup,
-            slot::types,
-        },
+        conn::{setup, slot::types},
         wire::{
             self,
             open::{Error, Runtime as _},
@@ -38,17 +34,10 @@ use crate::{
 use dope_core::{
     driver::{
         self, result,
-        retained::flight,
-        route::{
-            Identity,
-            table::{self, conn::Capacity, entries::vacant},
-        },
+        route::{Identity, table::entries::vacant},
         schedule::{self, clock},
     },
-    io::{
-        fd::{handles, outbound},
-        socket::Prepared as _,
-    },
+    io::{fd::handles, socket::Prepared as _},
 };
 use o3::depot::{self, arena::slab, index::Initialized};
 
@@ -163,34 +152,8 @@ where
             return Step::Idle;
         };
         let target = drive.target();
-        let liveness::Links {
-            pool,
-            outbound,
-            addresses: peers,
-            primary,
-        } = &mut self.links;
-        let pool::Connections {
-            keys,
-            flights,
-            slab,
-            runtime,
-            pending,
-            ..
-        } = &mut **pool;
         let state = &mut self.state;
-        match stage::<ID, N, E::Transport, E::Wire>(
-            &mut slab.slab,
-            **keys,
-            flights,
-            runtime,
-            pending,
-            outbound,
-            peers,
-            *primary,
-            key,
-            &plan,
-            driver,
-        ) {
+        let (conn, cause) = match self.links.stage(key, &plan, driver) {
             open::Attempt::Submitted(mut staged) => {
                 let slot = &mut **staged.get_mut();
                 let conn = slot.key();
@@ -205,24 +168,17 @@ where
                         );
                         drop(staged.publish());
                         drive.reset_retry();
+                        return Step::Continue;
                     }
                     Err(cause) => {
-                        let mut resident = staged.publish();
+                        let resident = staged.publish().into_mut();
                         Closing::apply(
-                            resident.get_mut().state.closing.state.get_mut(),
+                            resident.state.closing.state.get_mut(),
                             Directive::reconnect(close::Reason::Transport),
                         );
-                        pending.bound(conn).wake();
-                        drop(resident);
-                        attempt::Report::<'w, 'd, E::Wire, ID, N, _>::report(
-                            cause,
-                            state.controller.reported(key),
-                            &mut state.app,
-                            driver,
-                        );
+                        (conn, cause)
                     }
                 }
-                Step::Continue
             }
             open::Attempt::Deferred(cause) => {
                 if let Err(error) = state.controller.defer(key, plan) {
@@ -233,7 +189,7 @@ where
                         driver,
                     );
                 }
-                cause.into()
+                return cause.into();
             }
             open::Attempt::Failed(error) => {
                 if let Err(cause) = state.controller.reject(key) {
@@ -244,15 +200,23 @@ where
                         driver,
                     );
                 }
-                report::<ID, E::Wire, N, F, _>(
+                return report::<ID, E::Wire, N, F, _>(
                     &mut state.app,
                     &state.failure,
                     state.controller.reported(key),
                     error,
                     driver,
-                )
+                );
             }
-        }
+        };
+        self.links.pool.pending.bound(conn).wake();
+        attempt::Report::<'w, 'd, E::Wire, ID, N, _>::report(
+            cause,
+            state.controller.reported(key),
+            &mut state.app,
+            driver,
+        );
+        Step::Continue
     }
 }
 
@@ -316,71 +280,74 @@ where
     }
 }
 
-pub(crate) fn stage<'slot, 'w, 'd: 'w, ID, N, T, W>(
-    nodes: &'slot mut table::Slab<ManuallyDrop<engine::Slot<'w, 'd, ID, N, W>>, ID>,
-    keys: pool::Keyspace<'d, ID>,
-    flights: &flight::raw::Slots<'d, ID>,
-    runtime: &mut <W as wire::Spec>::Runtime<'w, 'd, ID>,
-    pending: &pending::Queue<'d, ID>,
-    outbound: &outbound::Reserved<'d, ID>,
-    peers: &mut AddressTable<'d, ID, T::Prepared>,
-    capacity: Capacity,
-    attempt: attempt::Id<'d, ID>,
-    plan: &attempt::StreamTarget<T>,
-    driver: &mut driver::Local<'d>,
-) -> open::Attempt<
-    vacant::Staged<'slot, ManuallyDrop<engine::Slot<'w, 'd, ID, N, W>>, ID>,
+type Staged<'a, 'w, 'd, ID, N, W> = open::Attempt<
+    vacant::Staged<'a, ManuallyDrop<engine::Slot<'w, 'd, ID, N, W>>, ID>,
     Error<'w, W>,
->
+>;
+
+impl<'w, 'd: 'w, ID: Identity + 'd, N, E> liveness::Links<'w, 'd, ID, N, E>
 where
-    ID: Identity + 'd,
-    N: app::Application<'w, 'd, W, ID>,
-    W: wire::Spec + 'd,
-    T: dope_net::Transport,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
 {
-    use open::Attempt::{Deferred, Failed, Submitted};
-    let lease = match pending.reserve(nodes, capacity) {
-        Ok(lease) => lease,
-        Err(slab::Vacancy::Full) => return Deferred(open::Deferred::Capacity),
-        Err(slab::Vacancy::IdentityExhausted) => {
-            return Failed(open::Failure::IdentityExhausted);
+    pub(crate) fn stage(
+        &mut self,
+        attempt: attempt::Id<'d, ID>,
+        plan: &attempt::StreamTarget<E::Transport>,
+        driver: &mut driver::Local<'d>,
+    ) -> Staged<'_, 'w, 'd, ID, N, E::Wire> {
+        use open::Attempt::{Deferred, Failed, Submitted};
+        let pool = &mut *self.pool;
+        let lease = match pool.pending.reserve(&mut pool.slab.slab, self.primary) {
+            Ok(lease) => lease,
+            Err(slab::Vacancy::Full) => return Deferred(open::Deferred::Capacity),
+            Err(slab::Vacancy::IdentityExhausted) => {
+                return Failed(open::Failure::IdentityExhausted);
+            }
+        };
+        let key = pool.keys.bind_table(lease.key());
+        let fd = match self.outbound.bind(key.target()) {
+            Ok(fd) => fd,
+            Err(slab::Vacancy::Full) => return Deferred(open::Deferred::Capacity),
+            Err(slab::Vacancy::IdentityExhausted) => {
+                return Failed(open::Failure::IdentityExhausted);
+            }
+        };
+        // SAFETY: the address table and vacancy use the same admitted Links extent.
+        let address: &mut MaybeUninit<<E::Transport as dope_net::Transport>::Prepared> = unsafe {
+            depot::raw::Proof::<_, Initialized<()>>::new((
+                &mut self.addresses,
+                key.index().into_usize(),
+            ))
         }
-    };
-    let key = keys.bind_table(lease.key());
-    let fd = match outbound.bind(key.target()) {
-        Ok(fd) => fd,
-        Err(slab::Vacancy::Full) => return Deferred(open::Deferred::Capacity),
-        Err(slab::Vacancy::IdentityExhausted) => {
-            return Failed(open::Failure::IdentityExhausted);
-        }
-    };
-    // SAFETY: the caller splits one Links value; its admitted extents pair this vacancy.
-    let address: &mut MaybeUninit<T::Prepared> = unsafe {
-        depot::raw::Proof::<_, Initialized<()>>::new((&mut *peers, key.index().into_usize()))
-    }
-    .into();
-    let (wire, send) = match runtime.try_open() {
-        Ok(Some(opened)) => opened,
-        Ok(None) => return Deferred(open::Deferred::WireBackpressure),
-        Err(error) => return Failed(open::Failure::Wire(error)),
-    };
-    let open = match handles::Creation::try_new(driver, flights, fd, plan.peer.stream_spec()) {
-        Ok(open) => open,
-        Err(error) => {
-            let outcome = match error.cause() {
-                result::SubmitCause::Full => Deferred(open::Deferred::Submission(error)),
-                result::SubmitCause::IdentityExhausted => Failed(open::Failure::Submission(error)),
+        .into();
+        let (wire, send) = match pool.runtime.try_open() {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Deferred(open::Deferred::WireBackpressure),
+            Err(error) => return Failed(open::Failure::Wire(error)),
+        };
+        let open =
+            match handles::Creation::try_new(driver, &pool.flights, fd, plan.peer.stream_spec()) {
+                Ok(open) => open,
+                Err(error) => {
+                    let outcome = match error.cause() {
+                        result::SubmitCause::Full => Deferred(open::Deferred::Submission(error)),
+                        result::SubmitCause::IdentityExhausted => {
+                            Failed(open::Failure::Submission(error))
+                        }
+                    };
+                    drop(lease);
+                    pool.runtime.retry(wire, send);
+                    return outcome;
+                }
             };
-            drop(lease);
-            runtime.retry(wire, send);
-            return outcome;
-        }
-    };
-    let state = conn::State::opening(side::Primary::new(attempt), plan.options);
-    address.write(plan.peer);
-    let setup = setup::Setup::creating(open);
-    setup.ready_handle().set_target(key.target().dispatch());
-    Submitted(lease.stage(ManuallyDrop::new(types::Entry::new(
-        setup, wire, send, key, state,
-    ))))
+        let state = conn::State::opening(side::Primary::new(attempt), plan.options);
+        address.write(plan.peer);
+        let setup = setup::Setup::creating(open);
+        setup.ready_handle().set_target(key.target().dispatch());
+        Submitted(lease.stage(ManuallyDrop::new(types::Entry::new(
+            setup, wire, send, key, state,
+        ))))
+    }
 }

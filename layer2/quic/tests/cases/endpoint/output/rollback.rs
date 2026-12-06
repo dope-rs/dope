@@ -88,9 +88,8 @@ fn journal_keeps_prefix() {
         let settings = retry::Events::settings(32, (serve.as_ref(), dial.as_ref()))
             .expect("native endpoint claims");
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut srv_log = Events {
                     accepted: Vec::with_capacity(64),
                     settled: Vec::with_capacity(64),
@@ -340,8 +339,8 @@ fn journal_keeps_prefix() {
                         assert!(server.transmitted.is_empty());
                         assert!(client.error.is_none(), "{:?}", client.error);
                         assert!(server.error.is_none(), "{:?}", server.error);
-                        if (cli_err.is_none() || peers.client.len() == 0)
-                            && (srv_err.is_none() || peers.server.len() == 0)
+                        if (cli_err.is_none() || peers.client.is_empty())
+                            && (srv_err.is_none() || peers.server.is_empty())
                             && client.accepted.len() == client.settled.len()
                             && server.accepted.len() == server.settled.len()
                         {
@@ -419,9 +418,8 @@ fn journal_keeps_prefix() {
                 assert!(srv_log.transmitted.is_empty(), "{:?}", srv_log.transmitted);
                 assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
                 assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("native retirement");
         if complete {
             break;

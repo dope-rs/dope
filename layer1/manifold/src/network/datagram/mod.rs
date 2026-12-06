@@ -1,8 +1,11 @@
-use std::{net, num};
+use std::{marker::PhantomData, net, num, ops::ControlFlow};
 
 use dope_core::{
-    driver::{result, route::indices},
-    io::datagram,
+    driver::{
+        result,
+        route::{self, indices},
+    },
+    io::{datagram, event},
 };
 use o3::{base::num::bounded::Overflow, buffer::bytes::bounded, mem};
 
@@ -12,6 +15,10 @@ pub mod plan;
 mod prepared;
 pub mod send;
 pub mod socket;
+
+type Tag<ID, K> = <ID as route::Materialize<K>>::With;
+type Delivery<'event, 'd, ID, T> =
+    ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<T>>;
 
 pub use prepared::Prepared;
 pub const GSO_LIMITS: Option<datagram::GsoLimits> = datagram::GSO_LIMITS;

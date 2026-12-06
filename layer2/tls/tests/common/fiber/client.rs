@@ -1,28 +1,24 @@
 use dope::core::executor::{Build as _, session::Session};
 use rustls::ClientConnection;
-use std::convert::Infallible;
 use std::{io::Write as _, sync::Arc};
 
 use dope::core::{
     driver::{
-        life::creation,
-        route::{Id, KeyTag, table::conn::Capacity},
-        settings::{claim::Needs, errors::Claim},
+        route::{Id, table::conn::Capacity},
+        settings::claim::Needs,
     },
-    executor::{drive, session},
     io::transfer::Length as _,
 };
 use dope::manifold::{
-    app::{creation::Error, env::Bundle},
-    client::{attempt::queue::mailbox, conn::engine},
+    app::creation::Error,
     network::wire::{open, terminal},
     timing::Balanced,
 };
 use dope::net::tcp::Tcp;
 use dope_fiber::net::{client, error::read};
 use dope_test::{
-    harness::{peer, peer::AcceptScript, scenario::TIMEOUT},
-    reclaim::{self, Reports},
+    harness::{peer::AcceptScript, scenario::TIMEOUT},
+    reclaim::Reports,
 };
 use dope_tls::tls::{Tls, client::Plan, endpoint};
 use o3::{
@@ -38,67 +34,17 @@ pub const PING: &[u8] = b"ping";
 pub const PONG: &[u8] = b"pong";
 pub const ACK: &[u8] = b"ack";
 
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct Client<'scope, 'w, 'd: 'w> {
-    #[pin]
-    #[app]
-    pub machine: engine::Machine<
-        'w,
-        'd,
-        KeyTag<0>,
-        &'scope client::Port<'w, 'd, Tcp, Tls<ClientConnection>>,
-        &'scope mailbox::Domain<
-            'd,
-            Tcp,
-            (),
-            client::Outcome<'d, KeyTag<0>, open::Error<'w, Tls<ClientConnection>>>,
-        >,
-        Bundle<Tcp, Tls<ClientConnection>, Balanced>,
-    >,
-}
-
 pub struct Case<const N: usize> {
     pub server: ServerConfig,
     pub plans: [(Plan, Option<HandshakeKind>); N],
 }
 
 impl<const N: usize> Case<N> {
-    pub fn run(
-        self,
-        alpn: Option<&[u8]>,
-        mut finish: impl for<'error> FnMut(
-            Result<
-                Result<
-                    Result<
-                        Result<
-                            Result<(Vec<u8>, Option<bool>), Either<String, consume::Error>>,
-                            drive::Error,
-                        >,
-                        session::Error<
-                            Result<
-                                Result<(Vec<u8>, Option<bool>), Either<String, consume::Error>>,
-                                drive::Error,
-                            >,
-                        >,
-                    >,
-                    Error,
-                >,
-                creation::Cause<'error, &'error Infallible>,
-            >,
-        ),
-    ) -> Result<
-        (
-            [Result<Result<Result<Vec<crate::common::Reported>, reclaim::Error>, Claim>, Error>; N],
-            Result<Result<(), native::Error>, peer::Finish>,
-        ),
-        peer::Spawn,
-    > {
+    pub fn run(self, alpn: Option<&[u8]>) {
         let Self { server, plans } = self;
         let server = Arc::new(server);
         let kinds = plans.each_ref().map(|(_, kind)| *kind);
-        AcceptScript::with(
+        let (reports, peer) = AcceptScript::with(
             move |accept| {
                 for expected in kinds {
                     let socket = accept.accept().map_err(native::Error::Peer)?;
@@ -157,7 +103,7 @@ impl<const N: usize> Case<N> {
                         let store = plan.try_build(core.driver().storage())?;
                         let handle = store.handle();
                         let machine = store.machine_in(wire, core.driver())?;
-                        Ok(Session::run_for(core, machine, TIMEOUT, |app| {
+                        Ok::<_, Error>(Session::run_for(core, machine, TIMEOUT, |app| {
                             app.drive(dope_fiber::fiber!('_ => async move {
                                 let mut stream = handle.connect(addr).await
                                     .map_err(|cause| Either::Left(format!("{:?}", cause.map_ref(open::Error::cause))))?;
@@ -179,16 +125,30 @@ impl<const N: usize> Case<N> {
                                         lease.try_consume(count).map_err(Either::Right)?;
                                     }
                                 }
-                                Ok((received, None))
+                                Ok::<_, Either<String, consume::Error>>((received, None))
                             }))
                         }))
                     },
-                    &mut finish,
+                    |native| {
+                        assert!(
+                            matches!(&native, Ok(Ok(Ok(Ok(Ok((bytes, rejected))))))
+                                if rejected.unwrap_or(bytes.as_slice() == b"x")),
+                            "TLS session: {native:?}"
+                        );
+                    },
                 );
-                Ok(Ok(reports.into_events()))
+                Ok::<_, Error>(Ok(reports.into_events()))
             });
                 (reports, server.finish())
             },
         )
+        .expect("native TLS peer started");
+        for report in reports {
+            assert!(
+                matches!(&report, Ok(Ok(Ok(events))) if events.is_empty()),
+                "native retirement: {report:?}"
+            );
+        }
+        peer.expect("peer joined").expect("native TLS peer");
     }
 }

@@ -2,14 +2,14 @@ use {
     crate::common::Buffer,
     dope_core::{
         driver::{route::Identity, schedule::ready::task::owner},
-        io::{socket, transfer},
+        io::socket,
     },
     dope_manifold::{
         app::receive::Failure,
         network::wire::{
             self, failure, open,
             receive::{self, eof, mode, publish, reserve},
-            send::{self, progress, reclaim},
+            send::{self, progress},
             terminal,
         },
     },
@@ -141,42 +141,32 @@ pub struct Wire {
 }
 
 impl Wire {
-    pub(crate) fn receive<'w, 'd: 'w, T>(
-        &mut self,
-        output: T,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>,
-    ) -> T
+    fn sent(&mut self, store: &Buffer<64>) {
+        if self.terminal_inflight && store.bytes.is_empty() {
+            self.terminal_inflight = false;
+            self.probe.observe(Event::ControlSent);
+        }
+    }
+
+    fn receive<'w, 'd: 'w>(&mut self, end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>)
     where
         Self: 'w,
     {
         match self.probe.mode {
             Mode::EofOnData { control } => {
                 self.terminal_control = control;
-                {
-                    let output = output;
-                    end.eof();
-                    output
-                }
+                end.eof();
             }
             Mode::CleanOnData => {
-                let output = output;
                 end.terminal(terminal::Terminal::Clean);
-                output
             }
             Mode::FailOnData { .. } | Mode::StallOnData => {
                 self.terminal_control = true;
-                {
-                    let output = output;
-                    end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
-                        Fault::Protocol,
-                    )));
-                    output
-                }
+                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
+                    Fault::Protocol,
+                )));
             }
-            Mode::FailOnEof | Mode::CleanOnEof { .. } => {
-                drop(end);
-                output
-            }
+            Mode::FailOnEof | Mode::CleanOnEof { .. } => {}
         }
     }
 }
@@ -208,7 +198,8 @@ impl receive::Policy<Wire> for Ingress {
         'd: 'w,
         'w: 'a + 'input,
     {
-        wire.receive(Some(&*bytes).into_iter(), end)
+        wire.receive(end);
+        Some(&*bytes).into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
@@ -220,8 +211,9 @@ impl receive::Policy<Wire> for Ingress {
         'd: 'w,
         'w: 'a,
     {
-        wire.receive(Some(bytes.into()), end)
-            .map(receive::Chunk::from_raw)
+        let bytes = bytes.into();
+        wire.receive(end);
+        Some(receive::Chunk::from_raw(bytes))
     }
 }
 
@@ -272,7 +264,6 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = Ingress;
-    type Reclaim = reclaim::OnSubmit;
 
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         wire: &mut Self::Connection<'w, ID>,
@@ -294,23 +285,17 @@ impl wire::Spec for Wire {
     fn after_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
     {
-        send::Consume::consume_max(store, sent);
-        if wire.terminal_inflight && store.bytes.is_empty() {
-            wire.terminal_inflight = false;
-            wire.probe.observe(Event::ControlSent);
-        }
+        wire.sent(store);
         (Ok(()), send::Availability::Unchanged)
     }
 
     fn settle_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
         end: Option<terminal::Drain<'_, 'w, Self>>,
     ) -> (Poll<()>, send::Availability)
     where
@@ -319,11 +304,7 @@ impl wire::Spec for Wire {
         if end.is_some() {
             wire.probe.admissions.push(wire.probe.mode.control());
         }
-        send::Consume::consume_max(store, sent);
-        if wire.terminal_inflight && store.bytes.is_empty() {
-            wire.terminal_inflight = false;
-            wire.probe.observe(Event::ControlSent);
-        }
+        wire.sent(store);
         (Poll::Ready(()), send::Availability::Unchanged)
     }
 

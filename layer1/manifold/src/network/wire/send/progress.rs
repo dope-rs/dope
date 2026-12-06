@@ -23,10 +23,6 @@ impl<'a, I: send::Source<'a>> Input<'a, I> {
         scatter::Take::new(&mut self.cursor, limit)
     }
 
-    pub(crate) fn consumed(&self) -> transfer::Len {
-        send::raw::credit(self.total, buffer::raw::Scatter::remaining(&self.cursor))
-    }
-
     pub fn write_to(
         &mut self,
         limit: transfer::Len,

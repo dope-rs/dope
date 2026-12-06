@@ -1,24 +1,29 @@
 pub mod common;
 
+use std::cell::Cell;
+
 use common::{
     fixture,
-    refresh::{ADDRESSES, Failure, LANES, OUTBOUND},
+    refresh::{ADDRESSES, LANES, OUTBOUND, Resolution, Run, Setup},
     stream,
 };
-use dope::core::executor::Build as _;
-use dope_dns::config;
-use dope_test::reclaim::Events;
+use dope::{
+    core::executor::{Build as _, session::Session},
+    manifold::service::discover::{self, RefreshAt as _},
+};
+use dope_dns::{Target, config, lookup::refresh};
+use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 
 #[test]
 fn tcp_quiet_selection() {
     let (server, addrs) = stream::Server::new().expect("stream fixture");
     let servers = config::Servers::try_new(addrs).expect("server list");
     let mut received = Vec::new();
-    let (storage, plan, layout) = fixture::try_prepare::<OUTBOUND, LANES, ADDRESSES>(
+    let (storage, plan, layout) = fixture::prepare::<OUTBOUND, LANES, ADDRESSES>(
         fixture::configure(servers, 2),
         &mut received,
-    )
-    .expect("DNS resources");
+    );
+    let run = Run::new(false, 1);
     let mut reports = Events::default();
     let outcome = ().run(
         layout,
@@ -28,8 +33,33 @@ fn tcp_quiet_selection() {
         |plan, storage, core| {
             let owner = plan
                 .bind(storage.pinned().get_ref(), core.driver())
-                .map_err(Failure::Install)?;
-            server.run(owner, core)
+                .map_err(Setup::Install)?;
+            let target = Target::parse("service.example:443").map_err(Setup::Target)?;
+            let now = core.driver_ref().clock().now();
+            let (result, ()) = Session::lend(core, owner, |core, head| {
+                let resolver = head.root_client();
+                let mut session = match Session::admit(core, head, Some(now.into())) {
+                    Ok(session) => session,
+                    Err(done) => return (done, ()),
+                };
+                let mut query = match resolver
+                    .discovery::<refresh::Transport>(session.driver().state_token(), target)
+                {
+                    Ok(query) => query,
+                    Err(error) => return (session.reject(error), ()),
+                };
+                query.refresh_at(now, discover::Reason::Startup);
+                let next = Cell::new(Some(now.into()));
+                let app = Resolution {
+                    discovery: query,
+                    run: &run,
+                    next: &next,
+                };
+                let done =
+                    session.with_at_for(app, TIMEOUT, |app| server.drive(app, now.into(), &run));
+                (done, ())
+            });
+            Ok::<_, Setup>(result)
         },
         |result| result.expect("DNS scope"),
     );
@@ -40,5 +70,13 @@ fn tcp_quiet_selection() {
         received.is_empty(),
         "unexpected datagram failure: {received:?}"
     );
-    outcome.expect("quiet stream lookup");
+    outcome
+        .expect("stream setup")
+        .expect("stream session")
+        .expect("quiet stream lookup");
+    assert!(
+        run.fault.get().is_none(),
+        "DNS shutdown fault: {:?}",
+        run.fault.get()
+    );
 }

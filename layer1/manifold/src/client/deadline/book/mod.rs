@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, mem, ptr::NonNull};
+use std::{cmp::Ordering, mem};
 
 use crate::{
     client::deadline,
@@ -11,28 +11,15 @@ use dope_core::driver::{
     route::{Identity, KeyTag, table},
     schedule::clock,
 };
-use o3::{
-    alloc,
-    base::time::Positive,
-    depot::{capacity, heap},
-};
+use o3::{base::time::Positive, depot::heap};
 
-mod raw;
+mod sealed;
 
 type Priority<'d> = (clock::Deadline<'d>, deadline::Kind);
-type Heap<'d, ID> = alloc::raw::Block<
-    heap::raw::Capacity<
-        (pool::Key<'d, ID>, Priority<'d>),
-        u32,
-        mem::MaybeUninit<Lane<'d>>,
-        capacity::Count,
-        true,
-    >,
-    u32,
-    NonNull<mem::MaybeUninit<Lane<'d>>>,
->;
+type Entry<'a, 'd, ID> = pool::raw::TimerEntry<'a, 'd, ID, deadline::Kind, Lane<'d>>;
+type Current<'a, 'd, ID> = pool::raw::TimerSlot<'a, 'd, ID, deadline::Kind, Lane<'d>, true>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Lane<'d> {
     fixed: [Option<clock::Deadline<'d>>; deadline::Fixed::COUNT],
     reception: Option<Reception<'d>>,
@@ -45,11 +32,6 @@ struct Reception<'d> {
 }
 
 impl<'d> Lane<'d> {
-    const EMPTY: Self = Self {
-        fixed: [None; deadline::Fixed::COUNT],
-        reception: None,
-    };
-
     fn next(&self) -> Option<Priority<'d>> {
         self.fixed
             .iter()
@@ -84,13 +66,13 @@ impl<'d> Lane<'d> {
 }
 
 pub(in crate::client) struct Book<'d, ID: Identity> {
-    entries: Heap<'d, ID>,
+    entries: pool::raw::Timers<'d, ID, deadline::Kind, Lane<'d>>,
 }
 
 /// Borrows the expired root until its caller removes or reschedules it.
 #[must_use = "an expired deadline must be resolved"]
 pub(in crate::client) struct Expired<'a, 'd, ID: Identity> {
-    slot: raw::Slot<'a, 'd, ID, true>,
+    slot: Current<'a, 'd, ID>,
     kind: deadline::Kind,
 }
 
@@ -103,31 +85,22 @@ pub(in crate::client) enum Rearm {
 impl<'d, ID: Identity> Book<'d, ID> {
     pub(in crate::client) fn try_new(capacity: table::Capacity) -> Result<Self, heap::Error> {
         Ok(Self {
-            entries: heap::raw::Capacity::try_new(capacity.count())?
-                .repeat(mem::MaybeUninit::uninit())?,
+            entries: pool::raw::Timers::try_new(capacity.count())?,
         })
     }
 
-    fn entry(
-        &mut self,
-        source: &types::Control<'_, 'd, ID, impl wire::Spec>,
-    ) -> raw::Entry<'_, 'd, ID> {
-        // SAFETY: client admission bounds primary slots and the book by the same primary capacity.
-        unsafe { raw::Entry::lookup(self, source.key()) }
-    }
-
-    fn arm_fixed(entry: raw::Entry<'_, 'd, ID>, kind: deadline::Fixed, at: clock::Deadline<'d>) {
+    fn arm_fixed(entry: Entry<'_, 'd, ID>, kind: deadline::Fixed, at: clock::Deadline<'d>) {
         let armed = (at, kind.kind());
         match entry {
-            raw::Entry::Occupied(mut slot, first) => {
+            Entry::Occupied(mut slot, first) => {
                 slot.lane().fixed[kind.index()] = Some(at);
                 Self::changed(slot, first, armed);
             }
-            raw::Entry::Vacant(slot) => slot.insert(armed).fixed[kind.index()] = Some(at),
+            Entry::Vacant(slot) => slot.insert(armed).fixed[kind.index()] = Some(at),
         }
     }
 
-    fn changed(mut slot: raw::Slot<'_, 'd, ID, true>, first: Priority<'d>, armed: Priority<'d>) {
+    fn changed(mut slot: Current<'_, 'd, ID>, first: Priority<'d>, armed: Priority<'d>) {
         match armed.cmp(&first) {
             Ordering::Less => slot.replace(armed),
             Ordering::Greater if armed.1 == first.1 => {
@@ -138,7 +111,7 @@ impl<'d, ID: Identity> Book<'d, ID> {
         }
     }
 
-    fn advance(mut slot: raw::Slot<'_, 'd, ID, true>) {
+    fn advance(mut slot: Current<'_, 'd, ID>) {
         match slot.lane().next() {
             Some(next) => slot.replace(next),
             None => slot.remove(),
@@ -151,7 +124,7 @@ impl<'d, ID: Identity> Book<'d, ID> {
         kind: deadline::Fixed,
         at: clock::Deadline<'d>,
     ) {
-        Self::arm_fixed(self.entry(source), kind, at);
+        Self::arm_fixed(sealed::entry(self, source), kind, at);
     }
 
     pub(in crate::client) fn arm_after(
@@ -171,9 +144,10 @@ impl<'d, ID: Identity> Book<'d, ID> {
         now: clock::Moment<'d>,
         window: Positive,
     ) {
-        let mut entry = self.entry(source);
-        if let raw::Entry::Occupied(slot, _) = &mut entry
-            && slot.lane().fixed[kind.index()].is_some()
+        let mut entry = sealed::entry(self, source);
+        if entry
+            .lane()
+            .is_some_and(|lane| lane.fixed[kind.index()].is_some())
         {
             return;
         }
@@ -185,7 +159,7 @@ impl<'d, ID: Identity> Book<'d, ID> {
         source: &types::Control<'_, 'd, ID, impl wire::Spec>,
         kind: deadline::Kind,
     ) {
-        if let raw::Entry::Occupied(mut slot, first) = self.entry(source) {
+        if let Entry::Occupied(mut slot, first) = sealed::entry(self, source) {
             slot.lane().cancel(kind);
             if first.1 == kind {
                 Self::advance(slot);
@@ -200,25 +174,22 @@ impl<'d, ID: Identity> Book<'d, ID> {
         seen: Option<clock::Moment<'d>>,
         window: Positive,
     ) {
-        let mut entry = self.entry(source);
-        let since = match &mut entry {
-            raw::Entry::Occupied(slot, _) => slot.lane().recv_since(now, seen),
-            raw::Entry::Vacant(_) => now,
-        };
+        let mut entry = sealed::entry(self, source);
+        let since = entry.lane().map_or(now, |lane| lane.recv_since(now, seen));
         let recv = Reception {
             at: since.clamp_add(window),
             since,
         };
         let armed = (recv.at, deadline::Kind::Inbound);
         match entry {
-            raw::Entry::Occupied(mut slot, first) => {
+            Entry::Occupied(mut slot, first) => {
                 let lane = slot.lane();
                 if lane.reception != Some(recv) {
                     lane.reception = Some(recv);
                     Self::changed(slot, first, armed);
                 }
             }
-            raw::Entry::Vacant(slot) => slot.insert(armed).reception = Some(recv),
+            Entry::Vacant(slot) => slot.insert(armed).reception = Some(recv),
         }
     }
 
@@ -226,7 +197,7 @@ impl<'d, ID: Identity> Book<'d, ID> {
         &mut self,
         source: &types::Control<'_, 'd, ID, impl wire::Spec>,
     ) {
-        if let raw::Entry::Occupied(slot, _) = self.entry(source) {
+        if let Entry::Occupied(slot, _) = sealed::entry(self, source) {
             slot.remove();
         }
     }
@@ -238,36 +209,23 @@ impl<'d, ID: Identity> Book<'d, ID> {
         window: Positive,
     ) {
         let kind = deadline::Fixed::Send;
-        match self.entry(source) {
-            raw::Entry::Occupied(mut slot, first) => {
-                let lane = slot.lane();
-                let at = match lane.fixed[kind.index()] {
-                    Some(at) => at,
-                    None => now.clamp_add(window),
-                };
-                *lane = Lane::EMPTY;
-                lane.fixed[kind.index()] = Some(at);
-                let next = (at, kind.kind());
-                if next != first {
-                    slot.replace(next);
-                }
-            }
-            raw::Entry::Vacant(slot) => {
-                let at = now.clamp_add(window);
-                slot.insert((at, kind.kind())).fixed[kind.index()] = Some(at);
-            }
-        }
+        let mut entry = sealed::entry(self, source);
+        let at = entry
+            .lane()
+            .and_then(|lane| lane.fixed[kind.index()])
+            .unwrap_or_else(|| now.clamp_add(window));
+        entry.reset((at, kind.kind())).fixed[kind.index()] = Some(at);
     }
 
     pub(in crate::client) fn earliest(&self) -> Option<clock::Deadline<'d>> {
-        Some(raw::Slot::first(self)?.1.0)
+        self.entries.earliest()
     }
 
     pub(in crate::client) fn pop_expired(
         &mut self,
         now: clock::Moment<'d>,
     ) -> Option<Expired<'_, 'd, ID>> {
-        let (slot, kind) = raw::Slot::due(self, now)?;
+        let (slot, (_, kind)) = self.entries.due(now)?;
         Some(Expired { slot, kind })
     }
 }

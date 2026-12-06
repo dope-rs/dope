@@ -7,23 +7,13 @@ use dope::{
         dope_sys::table::closed::File,
         driver::{
             route::{self, KeyTag, kind::Kind},
-            settings::{self, claim, errors},
+            settings::{self, claim},
         },
         io::datagram::ReceiveError,
     },
     manifold::timing::Balanced,
 };
-use dope_dns::{
-    config, storage,
-    topology::{Plan, Prepare},
-};
-
-#[derive(Debug)]
-pub enum Error {
-    Storage(storage::Error),
-    Resolver(Prepare),
-    Claim(errors::Claim),
-}
+use dope_dns::{config, storage, topology::Plan};
 
 pub struct Received<'a>(&'a mut Vec<ReceiveError>);
 
@@ -33,22 +23,21 @@ impl dope_dns::Report for Received<'_> {
     }
 }
 
-pub(crate) fn try_prepare<const OUTBOUND: usize, const LANES: usize, const ADDRESSES: usize>(
+type Prepared<'a, const O: usize, const L: usize, const A: usize> = (
+    storage::Plan<L, A>,
+    Plan<KeyTag<0>, KeyTag<1>, O, L, A, Received<'a>>,
+    settings::Config,
+);
+
+pub(crate) fn prepare<const OUTBOUND: usize, const LANES: usize, const ADDRESSES: usize>(
     config: config::Config,
     received: &mut Vec<ReceiveError>,
-) -> Result<
-    (
-        storage::Plan<LANES, ADDRESSES>,
-        Plan<KeyTag<0>, KeyTag<1>, OUTBOUND, LANES, ADDRESSES, Received<'_>>,
-        settings::Config,
-    ),
-    Error,
-> {
-    let storage = storage::Plan::new(config).map_err(Error::Storage)?;
-    let resolver = Plan::new(Default::default(), Received(received)).map_err(Error::Resolver)?;
-    let needs = claim::Needs::from_tree(&resolver).map_err(Error::Claim)?;
-    let layout = needs.resolve::<Balanced>().map_err(Error::Claim)?;
-    Ok((storage, resolver, layout))
+) -> Prepared<'_, OUTBOUND, LANES, ADDRESSES> {
+    let storage = storage::Plan::new(config).expect("DNS storage");
+    let resolver = Plan::new(Default::default(), Received(received)).expect("DNS resolver");
+    let needs = claim::Needs::from_tree(&resolver).expect("DNS resource claim");
+    let layout = needs.resolve::<Balanced>().expect("DNS layout");
+    (storage, resolver, layout)
 }
 
 pub(crate) fn shutdown(report: crate::common::Reported) -> Result<(), crate::common::Reported> {

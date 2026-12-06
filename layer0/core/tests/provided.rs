@@ -20,9 +20,8 @@ fn forgotten_account() {
 
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::new::<route::Route>(config, []);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let context = core.driver();
             let (socket, address) =
                 Install::bind_udp(context, ([127, 0, 0, 1], 0).into(), common::DATAGRAM)
@@ -78,9 +77,8 @@ fn forgotten_account() {
                 },
             )
             .expect("forgotten account owner retirement");
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     assert!(
         matches!(reports.events(), Ok([])) || matches!(reports.matches_one(&Canceled), Ok(true)),
         "unexpected reclamation: {reports:?}"

@@ -117,7 +117,7 @@ where
             .map(|lane| unsafe { pin::Pin::new_unchecked(lane) })
     }
 
-    pub fn len(&self) -> usize {
+    pub fn capacity(&self) -> usize {
         self.lanes.len()
     }
 

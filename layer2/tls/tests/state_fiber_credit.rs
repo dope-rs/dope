@@ -376,13 +376,7 @@ fn run_credit(body: &'static [u8], recv: Receive, joined: bool, fail: bool, esca
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(
-        reports
-            .events()
-            .expect("reclamation observations")
-            .is_empty(),
-        "unexpected reclaimed completions: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[global_allocator]

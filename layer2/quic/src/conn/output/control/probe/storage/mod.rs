@@ -1,6 +1,8 @@
 use o3::{alloc::array, depot::capacity};
 use std::{mem, num::NonZero, ops, ptr, slice};
 
+type Block<T> = array::raw::Block<mem::MaybeUninit<T>, NonZero<u32>, capacity::Count>;
+
 /// Two inline values followed by one retained allocation at the path limit.
 #[repr(C)]
 pub(in crate::conn::output::control) struct Vec<T, const MAX: usize> {
@@ -10,7 +12,7 @@ pub(in crate::conn::output::control) struct Vec<T, const MAX: usize> {
 #[repr(C)]
 union Cells<T> {
     inline: mem::ManuallyDrop<Inline<T>>,
-    block: mem::ManuallyDrop<array::raw::Block<mem::MaybeUninit<T>, NonZero<u32>, capacity::Count>>,
+    block: mem::ManuallyDrop<Block<T>>,
 }
 
 #[repr(C)]
@@ -50,10 +52,7 @@ impl<T, const MAX: usize> Vec<T, MAX> {
     pub(in crate::conn::output::control) fn try_grow(
         &self,
         request: usize,
-    ) -> Result<
-        Option<array::raw::Block<mem::MaybeUninit<T>, NonZero<u32>, capacity::Count>>,
-        capacity::Reason,
-    > {
+    ) -> Result<Option<Block<T>>, capacity::Reason> {
         let len = self.state().len;
         let target = len
             .get()
@@ -83,7 +82,7 @@ impl<T, const MAX: usize> Vec<T, MAX> {
 
     fn parts_mut(&mut self) -> (&mut capacity::Count, &mut [mem::MaybeUninit<T>]) {
         if self.state().resident.is_some() {
-            unsafe { (&mut *self.storage.block).parts_mut() }
+            unsafe { (*self.storage.block).parts_mut() }
         } else {
             let inline = unsafe { &mut *self.storage.inline };
             (&mut inline.state.len, &mut inline.entries)

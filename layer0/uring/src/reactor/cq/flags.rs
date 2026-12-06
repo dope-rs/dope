@@ -38,6 +38,10 @@ impl Flags {
     pub const fn new(raw: u32) -> Self {
         Self(raw)
     }
+
+    pub(crate) const fn bid(self) -> Buffer {
+        Buffer((self.0 >> SHIFT) as u16)
+    }
 }
 
 impl complete::Flags for Flags {
@@ -49,7 +53,7 @@ impl complete::Flags for Flags {
         let buffer = if raw & BUFFER == 0 {
             None
         } else {
-            Some(Buffer((raw >> SHIFT) as u16))
+            Some(self.bid())
         };
         Meta {
             buffer,

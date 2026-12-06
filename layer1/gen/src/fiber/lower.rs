@@ -196,7 +196,12 @@ impl visit_mut::VisitMut for Lower<'_> {
                 let brand_ty = self.brand_ty;
                 let repeat = self.repeat;
                 let span = awaited.await_token.span;
-                let base = &*awaited.base;
+                let mut base = &*awaited.base;
+                while let syn::Expr::Paren(paren) = base
+                    && paren.attrs.is_empty()
+                {
+                    base = &paren.expr;
+                }
                 let attrs = &awaited.attrs;
                 *node = parse_quote_spanned! {span=>
                     #(#attrs)* #brand_ty::awaitable::<_, #repeat>(#base, &mut #brand).await

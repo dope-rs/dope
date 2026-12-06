@@ -57,21 +57,7 @@ pub enum Build<E, N> {
     Native(N),
 }
 
-pub enum Error<O, B, T, E, Q: executor::Startup = ()> {
-    Create {
-        operation: O,
-        cause: executor::Error,
-    },
-    Output(E),
-    Run(lending::Error<B, Result<T, E>, Q::Error>),
-    Close(
-        domain::Closing<
-            Infallible,
-            Result<Result<T, E>, lending::Error<B, Result<T, E>, Q::Error>>,
-            Q,
-        >,
-    ),
-}
+pub type Run<B, T, E, X> = session::LoanResult<B, Result<T, E>, X>;
 
 #[derive(Debug)]
 pub enum Cause<'a, B, E, X> {
@@ -85,64 +71,70 @@ pub enum Cause<'a, B, E, X> {
     },
 }
 
-impl<O, B, T, E, Q: executor::Startup> Error<O, B, T, E, Q> {
-    pub fn build(cause: B) -> Self {
-        Self::Run(lending::Error::Build(cause))
-    }
+pub type Finished<'a, B, T, E = executor::drive::Error, X = Infallible> =
+    Result<T, Diagnostic<'a, B, T, E, X>>;
 
-    pub fn completed(
-        result: Result<
-            Result<Result<T, E>, lending::Error<B, Result<T, E>, Q::Error>>,
-            domain::Error<
-                Infallible,
-                Result<Result<T, E>, lending::Error<B, Result<T, E>, Q::Error>>,
-                Q,
-            >,
-        >,
-    ) -> Result<T, Self> {
-        match result {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(cause))) => Err(Self::Output(cause)),
-            Ok(Err(cause)) => Err(Self::Run(cause)),
-            Err(domain::Error::Storage(never)) => match never {},
-            Err(domain::Error::Close(close)) => Err(Self::Close(close)),
+pub struct Diagnostic<'a, B, T, E, X> {
+    pub cause: Cause<'a, B, E, X>,
+    pub output: Option<Result<&'a T, &'a E>>,
+}
+
+impl<'a, B, T, E, X> Diagnostic<'a, B, T, E, X> {
+    pub fn build(cause: &'a B) -> Self {
+        Self {
+            cause: Cause::Build(cause),
+            output: None,
         }
     }
 
-    pub fn cause(&self) -> Cause<'_, B, E, Q::Error> {
-        match self {
-            Self::Create { cause, .. } => Cause::Create(cause.kind()),
-            Self::Output(cause) => Cause::Output(cause),
-            Self::Run(lending::Error::Build(cause)) => Cause::Build(cause),
-            Self::Run(lending::Error::Run(error)) => Cause::Session(error.cause()),
-            Self::Close(close) => {
-                let retained = match close.result() {
-                    Ok(Ok(output)) => Ok(output.as_ref().map(|_| ())),
-                    Ok(Err(lending::Error::Build(cause))) => Err(crate::BranchError::First(cause)),
-                    Ok(Err(lending::Error::Run(error))) => {
-                        Err(crate::BranchError::Second(error.cause()))
-                    }
-                    Err(never) => match *never {},
-                };
-                Cause::Close {
-                    failure: close.failure(),
-                    retained,
+    pub fn create(cause: &'a executor::Error<'_>) -> Self {
+        Self {
+            cause: Cause::Create(cause.kind()),
+            output: None,
+        }
+    }
+}
+
+pub fn finish<B, T, E, X, Report, R>(
+    report: &mut Report,
+    observation: domain::Observation<'_, Run<B, T, E, X>>,
+    finish: impl FnOnce(&mut Report, Finished<'_, B, T, E, X>) -> R,
+) -> R {
+    let diagnostic = match observation {
+        Ok(Ok((Ok(value), None))) => return finish(report, Ok(value)),
+        Ok(Ok((Err(ref cause), None))) => Diagnostic {
+            cause: Cause::Output(cause),
+            output: Some(Err(cause)),
+        },
+        Ok(Ok((ref output, Some(ref shutdown)))) => Diagnostic {
+            cause: Cause::Session(shutdown.cause()),
+            output: Some(output.as_ref()),
+        },
+        Ok(Err(lending::Error::Build(ref cause))) => Diagnostic::build(cause),
+        Ok(Err(lending::Error::Run(ref cause))) => Diagnostic {
+            cause: Cause::Session(cause.cause()),
+            output: None,
+        },
+        Err((failure, prior)) => {
+            let (retained, output) = match prior {
+                Ok((output, shutdown)) => {
+                    let output = output.as_ref();
+                    let retained = match shutdown {
+                        None => Ok(output.map(|_| ())),
+                        Some(shutdown) => Err(crate::BranchError::Second(shutdown.cause())),
+                    };
+                    (retained, Some(output))
                 }
+                Err(lending::Error::Build(cause)) => (Err(crate::BranchError::First(cause)), None),
+                Err(lending::Error::Run(cause)) => {
+                    (Err(crate::BranchError::Second(cause.cause())), None)
+                }
+            };
+            Diagnostic {
+                cause: Cause::Close { failure, retained },
+                output,
             }
         }
-    }
-
-    pub fn output(&self) -> Option<Result<&T, &E>> {
-        match self {
-            Self::Create { .. } | Self::Run(lending::Error::Build(_)) => None,
-            Self::Output(error) => Some(Err(error)),
-            Self::Run(lending::Error::Run(error)) => error.output().map(Result::as_ref),
-            Self::Close(close) => match close.result() {
-                Ok(Ok(output)) => Some(output.as_ref()),
-                Ok(Err(lending::Error::Build(_))) => None,
-                Ok(Err(lending::Error::Run(error))) => error.output().map(Result::as_ref),
-                Err(never) => match *never {},
-            },
-        }
-    }
+    };
+    finish(report, Err(diagnostic))
 }

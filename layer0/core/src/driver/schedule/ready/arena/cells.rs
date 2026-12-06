@@ -129,7 +129,7 @@ pub(in crate::driver::schedule::ready) enum Entry<'a> {
 
 #[repr(transparent)]
 pub(in crate::driver::schedule::ready) struct Slots {
-    pub(in crate::driver::schedule::ready) block: tail::Block<Layout, Tile>,
+    pub(in crate::driver::schedule::ready) block: tail::raw::Block<Layout, Tile>,
 }
 
 pub(in crate::driver::schedule::ready) struct Table {
@@ -151,7 +151,7 @@ impl Table {
 
 impl Slots {
     pub(in crate::driver::schedule::ready) fn header(&self) -> Layout {
-        *tail::View::new(&self.block).header()
+        *tail::raw::View::new(&self.block).header()
     }
 
     pub(in crate::driver::schedule::ready) fn resident<I: Index>(
@@ -165,7 +165,11 @@ impl Slots {
         let lane = dynamic % TILE_SLOTS;
         // SAFETY: exact index capabilities name live ready slots. `Local` is
         // created only after the arena bounds and descriptor boundary are proved.
-        let tile = unsafe { tail::View::new(&self.block).as_slice().get_unchecked(tile) };
+        let tile = unsafe {
+            tail::raw::View::new(&self.block)
+                .as_slice()
+                .get_unchecked(tile)
+        };
         let cell = unsafe { tile.cells.get_unchecked(lane) };
         Resident {
             cell,

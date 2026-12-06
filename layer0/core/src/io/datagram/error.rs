@@ -1,11 +1,11 @@
 use std::net;
 
-use dope_sys::io::socket::{addr, route, route::install};
+use dope_sys::io::socket::{Create, addr, route, route::install};
 use o3::alloc;
 
 use crate::{
     Errno,
-    io::{datagram, socket, socket::Create},
+    io::{datagram, socket},
 };
 
 /// Exact routed-group construction failure.

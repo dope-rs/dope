@@ -235,8 +235,10 @@ unsafe impl<'d, L: executor::raw::App<'d>> executor::raw::App<'d> for App<'_, L>
     }
 }
 
+pub type AcceptPool<'a, 'w, 'd> = Pool<'d, Accept<'a, 'w, 'd, Identity>, (), bool, Tasks>;
+
 pub struct CancelFirst<'s, 'a, 'w, 'd: 'w> {
-    pub tasks: Scope<'s, Pin<&'s mut Pool<'d, Accept<'a, 'w, 'd, Identity>, (), bool, Tasks>>>,
+    pub tasks: Scope<'s, Pin<&'s mut AcceptPool<'a, 'w, 'd>>>,
     pub owner: owner::Owner<Tasks>,
     pub handle: server::Handle<'a, 'w, 'd, Identity>,
     pub accepted: &'a Cell<bool>,
@@ -255,7 +257,7 @@ impl<'a, 'w, 'd: 'w> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
     >;
 
     fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, target, work, mut driver) = context.into_parts();
+        let (this, target, work, driver) = context.into_parts();
         let this = this.get_mut();
         if this.accepted.get()
             && let Some(first) = this.first.take()
@@ -286,7 +288,7 @@ impl<'a, 'w, 'd: 'w> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
                 .as_mut()
                 .select(owner::Scope::Exact(this.owner), work)
             {
-                Selection::Ready(item) => policies::poll(item, &mut driver),
+                Selection::Ready(item) => policies::poll(item, driver),
                 Selection::Idle | Selection::Yielded => break,
             };
             this.tasks.as_mut().wake(owner::Scope::Exact(this.owner));

@@ -1,11 +1,8 @@
-use std::{convert::Infallible, time};
+use std::time;
 
 use dope_core::{
     dope_sys::io::reactor::event::Report,
-    driver::{
-        life::{Core, creation},
-        settings::Config,
-    },
+    driver::{life::Core, settings::Config},
     executor::Build,
 };
 
@@ -21,12 +18,11 @@ pub mod support;
 pub struct Executor<B>(pub B, pub Config);
 
 impl<B: Build> Executor<B> {
-    pub fn run<'env, Events, F, R, T>(
+    pub fn try_run<'env, Events, F, R>(
         self,
         reports: &'env mut Events,
         body: F,
-        finish: impl for<'a> FnOnce(Result<R, creation::Cause<'a, &'a Infallible>>) -> T,
-    ) -> T
+    ) -> Result<R, String>
     where
         B::Shutdown: 'env,
         Events: Report<Event = crate::Reported>,
@@ -37,8 +33,8 @@ impl<B: Build> Executor<B> {
             (),
             body,
             reports,
-            |body, _storage, core| body(core),
-            finish,
+            |body, _, core| body(core),
+            |result| result.map_err(|cause| format!("{cause:?}")),
         )
     }
 }

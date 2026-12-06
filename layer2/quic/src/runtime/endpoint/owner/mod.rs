@@ -1,4 +1,4 @@
-use crate::runtime::endpoint::{Payload, udp};
+use crate::runtime::endpoint::{Wire, udp};
 use crate::wire::packet::long::retry;
 use dope::core::driver::route;
 pub mod pool;
@@ -50,17 +50,19 @@ const _: () = assert!(mem::size_of::<Pooled<'static>>() == 0);
 use crate::proto::{cid, datagram::Size};
 use dope::manifold::network::datagram::socket;
 
+pub(super) type SocketState<'d, const ID: u8, Q, U> =
+    socket::raw::State<'d, route::KeyTag<ID>, Wire<Q, U>>;
+
 pub struct Socket<'d, const ID: u8, H, B: stream::Recv, M, Q, U: udp::Protocol = udp::Off>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     M: Binding<'d, ID>,
 {
-    pub(super) datagram:
-        socket::raw::State<'d, route::KeyTag<ID>, Payload<Q, U::Buffer, U::Receipt>>,
+    pub(super) datagram: SocketState<'d, ID, Q, U>,
     pub(super) udp: U,
     pub(super) rotation: cid::Schedule,
     pub(super) packet: Size,
-    pub(super) state: router::State<'d, M::Mode, H::Connection, ID, B>,
+    pub(super) state: router::HandlerState<'d, M::Mode, H, ID, B>,
     pub(super) server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
     pub(super) retry: Option<retry::Key>,
 }

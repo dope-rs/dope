@@ -1,17 +1,38 @@
 mod create;
 mod dir;
 mod open;
+mod queue;
 mod receive;
+mod receiver;
 mod retain;
 
-use std::mem::MaybeUninit;
+pub(crate) use queue::Queue;
+pub(crate) use receiver::Receiver;
+
+use std::{mem::MaybeUninit, os::fd::OwnedFd};
 
 use dope_sys::{
-    io::file::{self, metadata},
+    Errno,
+    io::{
+        file::{self, metadata},
+        pipe,
+    },
     kernel,
 };
 
 use crate::Backend;
+
+pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
+    let mut fds = MaybeUninit::<[OwnedFd; 2]>::uninit();
+    // SAFETY: OwnedFd has RawFd's representation. Zero transfers both new descriptors.
+    unsafe {
+        let status = libc::pipe(fds.as_mut_ptr().cast());
+        kernel::raw::Status::new(status)
+            .try_zero::<Backend, Errno>()
+            .map_err(pipe::Error::Open)?;
+        Ok(fds.assume_init().into())
+    }
+}
 
 #[repr(transparent)]
 pub struct Metadata(MaybeUninit<metadata::Metadata>);

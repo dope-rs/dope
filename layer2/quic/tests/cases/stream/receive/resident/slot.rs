@@ -48,7 +48,10 @@ pub(super) fn reused<'case: 'd, 'd>(
             return ControlFlow::Continue(());
         };
         assert!(handle.try_attach(&mut conn) == Ok(Attach::Added));
-        let (held, eof) = conn.receiver().try_hold_eof(handle).expect("admitted resident");
+        let (held, eof) = conn
+            .receiver()
+            .try_hold_eof(handle)
+            .expect("admitted resident");
         assert!(held.is_none() && eof);
         while let Some(event) = conn.receiver().poll_event() {
             assert!(
@@ -58,7 +61,10 @@ pub(super) fn reused<'case: 'd, 'd>(
         }
         assert!(handle.try_release(&mut conn).is_ok());
         let stream = sender.sender().open_uni().expect("first stream");
-        sender.sender().send(stream, b"first").expect("first payload");
+        sender
+            .sender()
+            .send(stream, b"first")
+            .expect("first payload");
         sender.sender().finish(stream).expect("first FIN");
         ControlFlow::Break(stream.id())
     })?;
@@ -86,7 +92,10 @@ pub(super) fn reused<'case: 'd, 'd>(
                     owner.bind(&conn, local).expect("same resident generation")
                 }
                 None => {
-                    let handle = conn.registry().handle(first).expect("first resident handle");
+                    let handle = conn
+                        .registry()
+                        .handle(first)
+                        .expect("first resident handle");
                     assert!(handle.try_attach(&mut conn) == Ok(Attach::Added));
                     assert!(handle.try_bind(&mut conn, 17) == Ok(Bind::Added));
                     binding = Some((conn.registry().origin(), handle.local()));
@@ -97,7 +106,10 @@ pub(super) fn reused<'case: 'd, 'd>(
                 assert!(!conn.registry().is_recv_eof(stream));
             }
             loop {
-                let (held, eof) = conn.receiver().try_hold_eof(handle).expect("resident stream");
+                let (held, eof) = conn
+                    .receiver()
+                    .try_hold_eof(handle)
+                    .expect("resident stream");
                 if let Some(held) = held {
                     let bytes = held.as_ref();
                     assert!(!bytes.is_empty(), "positive receive payload");
@@ -106,14 +118,16 @@ pub(super) fn reused<'case: 'd, 'd>(
                     assert_eq!(b"first".get(read..end), Some(bytes));
                     read = end;
                     if eof {
-                        assert!(matches!(conn.receiver().try_hold_eof(handle), Ok((None, true))));
+                        assert!(matches!(
+                            conn.receiver().try_hold_eof(handle),
+                            Ok((None, true))
+                        ));
                     }
                     let held = held.detach(&mut conn);
                     let held = {
                         let error = held
                             .release(&mut sender)
-                            .err()
-                            .expect("foreign connection preserves the receipt");
+                            .expect_err("foreign connection preserves the receipt");
                         assert_eq!(error.kind(), hold::ErrorKind::ForeignConnection);
                         error.into_inner()
                     };
@@ -126,8 +140,7 @@ pub(super) fn reused<'case: 'd, 'd>(
                     let credit = {
                         let error = credit
                             .release(&mut sender)
-                            .err()
-                            .expect("foreign connection preserves stream credit");
+                            .expect_err("foreign connection preserves stream credit");
                         assert_eq!(error.kind(), hold::ErrorKind::ForeignConnection);
                         error.into_inner()
                     };
@@ -143,7 +156,10 @@ pub(super) fn reused<'case: 'd, 'd>(
                 if eof {
                     assert_eq!(read, b"first".len());
                     assert!(conn.registry().is_recv_eof(stream));
-                    assert!(matches!(conn.receiver().try_hold_eof(handle), Ok((None, true))));
+                    assert!(matches!(
+                        conn.receiver().try_hold_eof(handle),
+                        Ok((None, true))
+                    ));
                     let (origin, local) = binding.expect("attached resident");
                     assert!(
                         Bound::try_new(&mut conn, handle, 18).err()
@@ -162,7 +178,10 @@ pub(super) fn reused<'case: 'd, 'd>(
                         Err(stale) if stale.local() == local && stale.actual().is_none()
                     ));
                     let stream = sender.sender().open_uni().expect("second stream");
-                    sender.sender().send(stream, b"second").expect("second payload");
+                    sender
+                        .sender()
+                        .send(stream, b"second")
+                        .expect("second payload");
                     return ControlFlow::Break((stream.id(), origin, local));
                 }
             }
@@ -183,7 +202,10 @@ pub(super) fn reused<'case: 'd, 'd>(
             }
         };
         assert_eq!(stream.id(), second);
-        let handle = conn.registry().handle(second).expect("second resident handle");
+        let handle = conn
+            .registry()
+            .handle(second)
+            .expect("second resident handle");
         if read == 0 {
             let reused = handle.local().key();
             assert_eq!(reused.raw().get() as u32, retired.key().raw().get() as u32);
@@ -207,7 +229,10 @@ pub(super) fn reused<'case: 'd, 'd>(
             assert_eq!(b"second".get(read..end), Some(bytes));
             read = end;
             if read == b"second".len() {
-                assert!(matches!(conn.receiver().try_hold_eof(handle), Ok((None, false))));
+                assert!(matches!(
+                    conn.receiver().try_hold_eof(handle),
+                    Ok((None, false))
+                ));
             }
             held.release(&mut conn);
             if read == b"second".len() {

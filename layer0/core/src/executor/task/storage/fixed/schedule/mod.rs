@@ -1,7 +1,7 @@
 use std::{marker, pin};
 
 use o3::{
-    base::{marker::ThreadBound, num::Epoch},
+    base::num::Epoch,
     depot::{arena::slab::external, capacity},
 };
 
@@ -21,7 +21,7 @@ pub struct Pool<'d, F, D, T: Copy = (), Source = T> {
     pub(in crate::executor::task::storage) slots: external::Pinned<raw::Node<'d, F, T>, Epoch>,
     #[pin]
     pub(in crate::executor::task::storage) queue: owned::Queue<'d, Source>,
-    domain: marker::PhantomData<(fn(&'d (), D) -> (&'d (), D), ThreadBound)>,
+    domain: super::Domain<'d, D>,
 }
 
 impl<'d, F, D, T: Copy, Source> Pool<'d, F, D, T, Source> {

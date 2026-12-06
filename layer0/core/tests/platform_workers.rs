@@ -1,6 +1,6 @@
 use std::{cell::Cell, num::NonZero};
 
-use dope_core::platform::thread::Builder;
+use dope_core::platform::thread::{Builder, Join};
 
 pub mod common;
 use common::rt::thread::{Order, Owned, STACK, Write};
@@ -71,11 +71,10 @@ fn failed_start_drops_input() {
     let mut builder = Builder::try_new(1).expect("worker storage");
     builder.try_push(Owned(&mut drops), 13).expect("task");
     builder.scope(|mut workers| {
-        let (parent, _) = workers
-            .start(NonZero::<usize>::MIN)
-            .err()
-            .expect("invalid stack");
-        assert_eq!(*parent, 13);
+        assert!(matches!(
+            workers.start(NonZero::<usize>::MIN),
+            Err((&13, _))
+        ));
     });
     assert_eq!(drops, 1);
 }
@@ -122,4 +121,11 @@ fn drops_uncollected() {
         drop(output);
         assert_eq!((first, second), (1, 1), "yield first: {take}");
     }
+}
+
+#[test]
+fn drops_unclaimed_output() {
+    let mut drops = 0;
+    Join::scope(Owned(&mut drops), STACK, |_| {}).expect("join");
+    assert_eq!(drops, 1);
 }

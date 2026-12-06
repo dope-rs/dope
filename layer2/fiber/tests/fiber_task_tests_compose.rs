@@ -88,9 +88,8 @@ where
 #[test]
 fn awaits_share_ceiling() {
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -122,9 +121,8 @@ fn awaits_share_ceiling() {
                 "entry admits the first descent and subsequent awaits consume credits"
             );
             assert!(turn.turn().app().permit().is_none());
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -132,9 +130,8 @@ fn awaits_share_ceiling() {
 fn returns_keep_admission() {
     for failed in [false, true] {
         let mut reports = Events::default();
-        Executor((), Config::for_profile::<Throughput>()).run(
-            &mut reports,
-            |session| {
+        Executor((), Config::for_profile::<Throughput>())
+            .try_run(&mut reports, |session| {
                 let (_, context, control) = session.split();
                 let turn = control.begin();
                 let driver = context.context();
@@ -174,9 +171,8 @@ fn returns_keep_admission() {
                 assert_eq!(entered.get(), 2);
                 assert_eq!(Rc::strong_count(&retained), 1);
                 assert!(turn.turn().app().permit().is_none());
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         reports.assert_empty();
     }
 }
@@ -184,9 +180,8 @@ fn returns_keep_admission() {
 #[test]
 fn lazy_waits_for_admission() {
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -225,9 +220,8 @@ fn lazy_waits_for_admission() {
             assert_eq!(entered.get(), 0);
             assert_eq!(Rc::strong_count(&retained), 2);
             assert!(turn.turn().app().permit().is_none());
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -235,9 +229,8 @@ fn lazy_waits_for_admission() {
 fn owned_retains_state() {
     for complete in [false, true] {
         let mut reports = Events::default();
-        Executor((), Config::for_profile::<Throughput>()).run(
-            &mut reports,
-            |session| {
+        Executor((), Config::for_profile::<Throughput>())
+            .try_run(&mut reports, |session| {
                 let (_, context, control) = session.split();
                 let turn = control.begin();
                 let driver = context.context();
@@ -287,9 +280,8 @@ fn owned_retains_state() {
                     }
                 }
                 assert_eq!(drops.get(), 1);
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         reports.assert_empty();
     }
 }
@@ -297,9 +289,8 @@ fn owned_retains_state() {
 #[test]
 fn pins_preserve_admission() {
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -321,18 +312,16 @@ fn pins_preserve_admission() {
                 let mut context = Context::new(root.target(), turn.turn().app(), driver);
                 assert_eq!(context.poll(borrowed.as_mut()), Poll::Ready(7));
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
 #[test]
 fn stream_retires_once() {
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -374,18 +363,16 @@ fn stream_retires_once() {
                 }
             }
             assert_eq!(state.drops.get(), 1);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
 #[test]
 fn nested_completion() {
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -440,9 +427,8 @@ fn nested_completion() {
             assert_eq!(polls.get(), 1);
             assert_eq!(drops.get(), 1);
             assert_eq!(right.get(), 0);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -452,9 +438,8 @@ fn race_restores_left() {
     let left = Rc::new(Cell::new(0));
     let right = Rc::new(Cell::new(0));
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -469,9 +454,8 @@ fn race_restores_left() {
                 (schedule::LIMIT - 3, [Some(true); 2], true)
             );
             assert_eq!(activity, (0, 0));
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 
     assert_eq!((left.get(), right.get()), (2, 1));
@@ -480,9 +464,8 @@ fn race_restores_left() {
 #[test]
 fn race_resumes_skipped() {
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |scope| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |scope| {
             {
                 let (_, context, control) = scope.split();
                 let core = context.driver_ref();
@@ -538,9 +521,8 @@ fn race_resumes_skipped() {
                     assert_eq!((left.get(), right.get()), (1, 1));
                 }
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -552,9 +534,8 @@ fn nested_race_restores() {
     let back = Rc::new(Cell::new(0));
     let ready = Rc::new(Cell::new(false));
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -600,9 +581,8 @@ fn nested_race_restores() {
                 ));
                 assert_eq!((recv.get(), tick.get(), back.get()), (2, 1, 1));
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -612,9 +592,8 @@ fn join_rotates_first() {
     let left = Rc::new(Cell::new(0));
     let right = Rc::new(Cell::new(0));
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -626,9 +605,8 @@ fn join_rotates_first() {
                 poll_twice(join.as_mut(), turn.turn(), driver).expect("ready slot"),
                 (schedule::LIMIT - 3, [Some(true); 2], true)
             );
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 
     assert_eq!((left.get(), right.get()), (1, 2));
@@ -637,9 +615,8 @@ fn join_rotates_first() {
 #[test]
 fn join_retains_completion() {
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -686,8 +663,7 @@ fn join_retains_completion() {
                 };
             }
             assert_eq!((drops.get(), released.get()), (1, 1));
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }

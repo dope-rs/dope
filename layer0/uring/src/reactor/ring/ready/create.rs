@@ -7,7 +7,7 @@ use dope_sys::{
 
 use crate::reactor::ring::{
     Ready,
-    ready::{Error, Failure, GROUP, Producer, Ring, buffers, complete, ready},
+    ready::{Error, Failure, GROUP, Ring, buffers, complete, ready},
 };
 
 impl<T: complete::raw::Token, L: memory::raw::Receive> ready::raw::Create for Ready<T, L> {
@@ -15,7 +15,7 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::raw::Create for Re
         ring: Ring<T>,
         context: &buffers::raw::Context<L>,
     ) -> Result<Self, Failure<T, L>> {
-        let producer = match Producer::new(context) {
+        let producer = match buffers::raw::Producer::new(context) {
             Ok(producer) => producer,
             Err(error) => return Err(Error::Open { ring, error }),
         };

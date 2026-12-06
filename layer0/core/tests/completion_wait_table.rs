@@ -29,9 +29,8 @@ const CONFIG: Config = Config::new(
 #[test]
 fn rearm_is_affine() {
     let mut reports = reclaim::Events(Vec::new());
-    Executor((), CONFIG).run(
-        &mut reports,
-        |scope| {
+    Executor((), CONFIG)
+        .try_run(&mut reports, |scope| {
             let (_, context, schedule) = scope.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -47,41 +46,38 @@ fn rearm_is_affine() {
                 Tracker::counts(|| table::Table::try_new(driver, 2).expect("exact table registry"));
             assert_eq!(build, [1, 0]);
             assert!(matches!(
-                registry.try_wake_one(2),
+                registry.try_slot(2),
                 Err(bounds) if bounds.index == 2 && bounds.len == 2
             ));
-            let mut wait = table::Registration::new();
-            let mut occupied = table::Registration::new();
+            let first = registry.try_slot(0).expect("first table slot");
+            let second = registry.try_slot(1).expect("second table slot");
+            let wake_a = wake::Waker::from(slot_a.target());
+            let wake_b = wake::Waker::from(slot_b.target());
 
             let ((), alloc) = Tracker::usage(|| {
+                let mut wait = None;
+                let mut occupied = None;
+                first.try_keep(&mut wait, &wake_a).expect("first owner");
                 assert!(matches!(
-                    registry.try_register(0, &mut wait, &wake::Waker::from(slot_a.target())),
-                    Ok(())
-                ));
-                assert!(matches!(
-                    registry.try_register(0, &mut occupied, &wake::Waker::from(slot_b.target())),
+                    first.try_keep(&mut occupied, &wake_b),
                     Err(table::Error::Occupied { .. })
                 ));
                 assert!(matches!(
-                    registry.try_register(1, &mut wait, &wake::Waker::from(slot_b.target())),
+                    second.try_keep(&mut wait, &wake_b),
                     Err(table::Error::Active { .. })
                 ));
-                assert!(matches!(
-                    registry.try_register(0, &mut wait, &wake::Waker::from(slot_b.target())),
-                    Ok(())
-                ));
-                assert!(matches!(registry.try_wake_one(0), Ok(wake::Once::Woke)));
-                assert!(matches!(
-                    registry.try_register(0, &mut wait, &wake::Waker::from(slot_a.target())),
-                    Ok(())
-                ));
+                first.try_keep(&mut wait, &wake_b).expect("replace wake");
+                assert!(matches!(first.wake(), wake::Once::Woke));
+                first
+                    .try_keep(&mut wait, &wake_a)
+                    .expect("rearm parked owner");
                 let work = turn.turn().app();
                 let left = work.remaining();
                 assert!(registry.drain_one(work) == wake::Drain::Empty);
                 assert_eq!(work.remaining(), left);
                 registry.begin_drain();
                 assert!(matches!(
-                    registry.try_register(0, &mut wait, &wake::Waker::from(slot_b.target())),
+                    first.try_keep(&mut wait, &wake_b),
                     Err(table::Error::Draining { .. })
                 ));
                 assert!(registry.drain_one(work) == wake::Drain::Woke);
@@ -89,24 +85,20 @@ fn rearm_is_affine() {
                 assert!(registry.drain_one(work) == wake::Drain::Empty);
                 assert_eq!(work.remaining(), left - 1);
                 assert!(!registry.is_draining());
-                wait.clear();
-                assert!(matches!(
-                    registry.try_register(0, &mut occupied, &wake::Waker::from(slot_a.target())),
-                    Ok(())
-                ));
-                occupied.clear();
+                drop(wait);
+                first
+                    .try_keep(&mut occupied, &wake_a)
+                    .expect("reuse after release");
             });
             assert_eq!(alloc, (0, 0));
 
             assert!(matches!(slot_a.take(), Readiness::Ready));
             assert!(matches!(slot_b.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
-            drop((wait, occupied));
             let ((), release) = Tracker::counts(move || assert!(!registry.has_waiters()));
             assert_eq!(release, [0, 1]);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports.0.is_empty(),
         "unexpected reclaimed operations: {:?}",
@@ -117,9 +109,8 @@ fn rearm_is_affine() {
 #[test]
 fn foreign_keeps_owner() {
     let mut reports = reclaim::Events(Vec::new());
-    Executor((), CONFIG).run(
-        &mut reports,
-        |scope| {
+    Executor((), CONFIG)
+        .try_run(&mut reports, |scope| {
             let (_, context, schedule) = scope.split();
             let _turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -133,33 +124,29 @@ fn foreign_keeps_owner() {
             let busy = (driver.ready().make_slot(full)).expect("occupied ready slot");
             let source = (table::Table::try_new(driver, 1)).expect("source table");
             let dst = table::Table::try_new(driver, 2).expect("exact table");
-            let mut wait = table::Registration::new();
-            let mut occupied = table::Registration::new();
-
+            let source = source.try_slot(0).expect("source slot");
+            let dst = dst.try_slot(0).expect("destination slot");
+            let mut wait = None;
+            let mut occupied = None;
+            let next = wake::Waker::from(busy.target());
+            source
+                .try_keep(&mut wait, &wake::Waker::from(old_slot.target()))
+                .expect("initial owner");
+            dst.try_keep(&mut occupied, &next)
+                .expect("occupied destination");
             assert!(matches!(
-                source.try_register(0, &mut wait, &wake::Waker::from(old_slot.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                dst.try_register(0, &mut occupied, &wake::Waker::from(busy.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                dst.try_register(0, &mut wait, &wake::Waker::from(busy.target())),
+                dst.try_keep(&mut wait, &next),
                 Err(table::Error::Active { .. })
             ));
             assert!(
-                matches!(source.try_wake_one(0), Ok(wake::Once::Woke)),
+                matches!(source.wake(), wake::Once::Woke),
                 "failed move must retain the source",
             );
-            wait.clear();
-
             assert!(matches!(old_slot.take(), Readiness::Ready));
             assert!(matches!(busy.take(), Readiness::Idle));
             assert!(!driver.ready().has_ready());
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports.0.is_empty(),
         "unexpected reclaimed operations: {:?}",

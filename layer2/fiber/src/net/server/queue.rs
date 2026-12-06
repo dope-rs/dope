@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use crate::core::driver;
 use crate::manifold::app::receive;
 use crate::manifold::app::receive::Failure;
@@ -25,6 +24,7 @@ use o3::buffer::resident;
 use o3::buffer::storage;
 use o3::mem::slot;
 use std::convert;
+use std::net::IpAddr;
 use std::pin;
 #[pin_project::pin_project]
 pub struct Queue<'scope, 'w, 'd: 'w, W: wire::Spec, F, ID: Identity> {
@@ -103,8 +103,6 @@ where
         let port = self.get_mut().port;
         port.activate(conn.id(), work)
     }
-
-
 
     const RETENTION: limits::Retention = port::Plan::RETENTION;
 
@@ -225,7 +223,6 @@ where
     }
 
     /// Peer-address faults close the socket; the sink accepts only wire failures.
-
     fn wire_failed(
         app: pin::Pin<&mut Self>,
         _: &mut (),

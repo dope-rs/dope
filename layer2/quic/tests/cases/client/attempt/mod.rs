@@ -37,9 +37,8 @@ fn rejects_foreign_attempt() {
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(16, (first.as_ref(), second.as_ref())).expect("driver claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>(), Id::fixed::<2>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut first_rx = failure::Events::new(writable::Off, []);
             let mut next_rx = failure::Events::new(writable::Off, []);
             let (first, second, timeout, bound) = {
@@ -149,8 +148,7 @@ fn rejects_foreign_attempt() {
             })
             .expect("session completion")
             .expect("application completion");
-        },
-        |native| native.expect("native driver retirement"),
-    );
+        })
+        .expect("native driver retirement");
     teardown.verify().expect("exact receive retirement");
 }

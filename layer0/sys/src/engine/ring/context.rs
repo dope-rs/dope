@@ -5,5 +5,5 @@ pub trait Context {
     type Observation: Copy + Eq;
     type Token: token::Codec;
     type Layout: memory::raw::Receive;
-    type Tuning: tuning::Create + tuning::Quiesce;
+    type Tuning: tuning::Create + tuning::raw::Quiesce;
 }

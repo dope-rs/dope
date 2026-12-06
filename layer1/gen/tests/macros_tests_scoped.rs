@@ -19,9 +19,7 @@ fn repeated_awaits() {
         &mut native::Report,
         |_, _, sess| {
             let result = Session::run_for(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
-                let output = app
-                    .drive(sum_repeated())
-                    .expect("repeated fiber stalled");
+                let output = app.drive(sum_repeated()).expect("repeated fiber stalled");
                 assert_eq!(output, 10)
             });
             assert!(result.is_ok(), "application teardown");

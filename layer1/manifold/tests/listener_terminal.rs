@@ -23,6 +23,16 @@ use dope_test::harness::{
     signals::{Gate, Progress as _},
 };
 
+fn expect_success(event: Observation<'_>) {
+    assert!(matches!(
+        event,
+        Observation::Deadline(Ok(()))
+            | Observation::Write(Ok(()))
+            | Observation::Owned(Ok(()))
+            | Observation::Replay
+    ));
+}
+
 #[test]
 fn keeps_write_failure() {
     use dope_manifold::network::{conn::egress, listener::conn::Failure};
@@ -81,15 +91,7 @@ fn hard_abort_wins() {
                 retired: done.clone(),
                 events: Rc::clone(&events),
                 ingress: Ingress::Fail,
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(
-                        event,
-                        Observation::Deadline(Ok(()))
-                            | Observation::Write(Ok(()))
-                            | Observation::Owned(Ok(()))
-                            | Observation::Replay
-                    ))
-                },
+                observe: expect_success,
             },
             Rc::clone(&wire),
             |case| {
@@ -143,15 +145,7 @@ fn app_failure_wins() {
                 retired: done.clone(),
                 events: Rc::clone(&events),
                 ingress: Ingress::Fail,
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(
-                        event,
-                        Observation::Deadline(Ok(()))
-                            | Observation::Write(Ok(()))
-                            | Observation::Owned(Ok(()))
-                            | Observation::Replay
-                    ))
-                },
+                observe: expect_success,
             },
             Rc::clone(&wire),
             |case| {
@@ -201,15 +195,7 @@ fn keeps_accept_failure() {
                 retired: done.clone(),
                 events: Rc::clone(&events),
                 ingress: Ingress::AcceptFailure(cause),
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(
-                        event,
-                        Observation::Deadline(Ok(()))
-                            | Observation::Write(Ok(()))
-                            | Observation::Owned(Ok(()))
-                            | Observation::Replay
-                    ))
-                },
+                observe: expect_success,
             },
             Rc::clone(&wire),
             |case| {
@@ -244,15 +230,7 @@ fn drains_scoped_tail() {
                 close: close.clone(),
                 retired: done.clone(),
                 events: Rc::clone(&events),
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(
-                        event,
-                        Observation::Deadline(Ok(()))
-                            | Observation::Write(Ok(()))
-                            | Observation::Owned(Ok(()))
-                            | Observation::Replay
-                    ))
-                },
+                observe: expect_success,
             },
             Rc::clone(&wire),
             |case| {
@@ -316,15 +294,7 @@ fn sends_control_first() {
                     retired: done.clone(),
                     events: Rc::clone(&events),
                     ingress: Ingress::Fail,
-                    observe: |event: Observation<'_>| {
-                        assert!(matches!(
-                            event,
-                            Observation::Deadline(Ok(()))
-                                | Observation::Write(Ok(()))
-                                | Observation::Owned(Ok(()))
-                                | Observation::Replay
-                        ))
-                    },
+                    observe: expect_success,
                 },
                 Rc::clone(&wire),
                 |case| {
@@ -375,15 +345,7 @@ fn abandons_stalled_control() {
                 retired: done.clone(),
                 events: Rc::clone(&events),
                 ingress: Ingress::Close,
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(
-                        event,
-                        Observation::Deadline(Ok(()))
-                            | Observation::Write(Ok(()))
-                            | Observation::Owned(Ok(()))
-                            | Observation::Replay
-                    ))
-                },
+                observe: expect_success,
             },
             Rc::clone(&wire),
             |case| {

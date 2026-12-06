@@ -6,6 +6,13 @@ use crate::reply::{
 };
 use o3::mem::{Lease, lease};
 
+type Reserved<'a, 's, 'd, E, K, const KINDS: usize> = (
+    Lease<order::raw::Refund<'a, 's, 'd, payload::Failure, KINDS>, lease::Open>,
+    order::raw::Slot<'a, 's, 'd, K>,
+    &'a mut reply::raw::End<E>,
+    &'a mut reply::raw::Signal<'d>,
+);
+
 pub struct Failure<'a, 's, 'd, E, K = (), const KINDS: usize = 1> {
     order: order::raw::Slot<'a, 's, 'd, K>,
     owner: &'a mut pool::Owner<KINDS>,
@@ -42,15 +49,7 @@ impl<'a, 's, 'd, E, K, const KINDS: usize> Failure<'a, 's, 'd, E, K, KINDS> {
     pub unsafe fn try_reserve(
         self,
         usage: usage::Usage,
-    ) -> Result<
-        (
-            Lease<order::raw::Refund<'a, 's, 'd, payload::Failure, KINDS>, lease::Open>,
-            order::raw::Slot<'a, 's, 'd, K>,
-            &'a mut reply::raw::End<E>,
-            &'a mut reply::raw::Signal<'d>,
-        ),
-        usage::Acquire,
-    > {
+    ) -> Result<Reserved<'a, 's, 'd, E, K, KINDS>, usage::Acquire> {
         let Self {
             order,
             owner,

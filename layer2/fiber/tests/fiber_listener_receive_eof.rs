@@ -112,8 +112,5 @@ fn writes_after_eof() {
         },
         |native| native.expect("driver lifecycle"),
     );
-    assert!(
-        reports.events().expect("native reclamation").is_empty(),
-        "unexpected reclamation: {reports:?}"
-    );
+    reports.assert_empty();
 }

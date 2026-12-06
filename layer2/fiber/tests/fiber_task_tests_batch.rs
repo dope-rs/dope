@@ -34,9 +34,8 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn indexed_construction() {
     let mut reports = Events::default();
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -91,9 +90,8 @@ fn indexed_construction() {
             assert_eq!(drops.get(), 0);
             drop(batch);
             assert_eq!(drops.get(), 8);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -101,9 +99,8 @@ fn indexed_construction() {
 fn construction_has_ceiling() {
     let mut reports = Events::default();
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let driver = session.driver();
             let core = driver.driver_ref();
             let root = core.ready().make_slot(
@@ -144,9 +141,8 @@ fn construction_has_ceiling() {
                 assert!(batch.try_push(Ready::new(())).is_ok());
             });
             assert_eq!(allocs, 0);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -154,9 +150,8 @@ fn construction_has_ceiling() {
 fn batches_share_ceiling() {
     let mut reports = Events::default();
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -206,9 +201,8 @@ fn batches_share_ceiling() {
                 ));
                 assert_eq!(polls.get(), schedule::LIMIT);
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -216,9 +210,8 @@ fn batches_share_ceiling() {
 fn idle_retargets_root() {
     let mut reports = Events::default();
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -272,18 +265,16 @@ fn idle_retargets_root() {
             assert!(matches!(first.take(), Readiness::Idle));
             assert!(matches!(second.take(), Readiness::Ready));
             assert_eq!(polls.get(), 1);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
 #[test]
 fn nested_wake_reaches_root() {
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -345,9 +336,8 @@ fn nested_wake_reaches_root() {
                 );
             };
             assert_eq!((polls.get(), drops.get()), (3, 1));
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -357,9 +347,8 @@ fn rejects_foreign_wake() {
     use std::{mem, pin::Pin};
 
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -407,9 +396,8 @@ fn rejects_foreign_wake() {
                 panic!("current member");
             };
             assert!(outputs.eq([7]));
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -418,9 +406,8 @@ fn changed_root_reclaims() {
     use dope::core::executor::task::batch::{Error, RootError};
 
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -483,8 +470,7 @@ fn changed_root_reclaims() {
                 Polled::polled(context.try_poll(batch.as_mut())).expect("poll budget")
             };
             assert!(matches!(poll, Poll::Ready(Ok(_))));
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }

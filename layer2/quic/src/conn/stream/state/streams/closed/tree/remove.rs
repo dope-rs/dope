@@ -1,5 +1,5 @@
 use crate::conn::stream::state::streams::closed;
-use crate::conn::stream::state::streams::closed::storage::index::{Index, RawIndex};
+use crate::conn::stream::state::streams::closed::storage::sealed::index::{Index, RawIndex};
 use crate::conn::stream::state::streams::closed::tree::edit::Edit;
 use crate::conn::stream::state::streams::closed::tree::entry::Location;
 use crate::conn::stream::state::streams::closed::tree::path::Path;
@@ -157,11 +157,10 @@ impl<'edit, 'owner, L> Remove<'edit, 'owner, L> {
     ) -> Option<Removed> {
         let node = self.edit.node(parent)?;
         let (right, key_at) = node.right(gap)?;
-        let left = node.child(gap).brand();
+        let left = node.child(gap);
         let right = right.brand();
         let pivot = node.key(key_at);
-        let peer = self.edit.node(right)?.snapshot();
-        self.edit.node_mut(left)?.append(pivot, peer)?;
+        self.edit.storage.merge(left, right.raw(), pivot)?;
         self.edit.node_mut(parent)?.remove::<true>(key_at)?;
         self.edit.release(right)?;
         Some(Removed)

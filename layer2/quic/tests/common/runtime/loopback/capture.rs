@@ -160,11 +160,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         handle: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.events.established.push(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            self.events.established.push(handle);
         }
         Disposition::Accept
     }

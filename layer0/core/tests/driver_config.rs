@@ -230,9 +230,8 @@ fn stream_datagram() {
     use dope_core::io::socket::install;
 
     let mut reports = Events(Vec::new());
-    Executor((), settings::Config::for_profile::<StreamOnly>()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::for_profile::<StreamOnly>())
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let address = SocketAddr::from(([127, 0, 0, 1], 0));
             let first = (TcpListener::bind(address)).expect("first adoption input");
@@ -250,9 +249,8 @@ fn stream_datagram() {
                     "receive capacity must fail before socket validation"
                 );
             }
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 

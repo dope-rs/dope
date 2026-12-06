@@ -35,7 +35,6 @@ pub(in crate::conn::wire::ingress) trait Source<B: stream::Recv>:
 
     fn prepare<'wire, 'source>(
         self,
-        bytes: usize,
         records: &mut record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
         work: &mut scratch::Buffers,
         state: &State<'source, B>,
@@ -70,7 +69,6 @@ impl<B: stream::Recv> Source<B> for Copied<B> {
 
     fn prepare<'wire, 'source>(
         self,
-        _: usize,
         _: &mut record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
         _: &mut scratch::Buffers,
         _: &State<'source, B>,
@@ -166,12 +164,12 @@ where
 
     fn prepare<'wire, 'source>(
         self,
-        bytes: usize,
         records: &mut record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
         work: &mut scratch::Buffers,
         state: &State<'source, stream::RecvBuffer<'d, ADAPTIVE>>,
     ) -> Result<Self::Backing, detail::Preparation> {
         const POLICY: hold::Policy = hold::Policy::new(1, 4);
+        let bytes = records.payloads.bytes;
         let Some(logical) = NonZero::new(bytes) else {
             return Ok(Storage::Compact(storage::Shared::new()));
         };

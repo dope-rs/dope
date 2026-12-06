@@ -48,9 +48,8 @@ fn uid_and_retirement() {
     let config =
         Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<1, 1>());
     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let listener =
                 Install::bind_unix(driver, &address, Backlog::fixed::<2>()).expect("Unix listener");
@@ -179,9 +178,8 @@ fn uid_and_retirement() {
             if let Some(listener) = listener {
                 core.split().1.release(listener);
             }
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     for event in reports.events().expect("valid reclamation") {
         assert!(
             matches!(event, Reclaimed::Accept {

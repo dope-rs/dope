@@ -1,11 +1,11 @@
 use std::cell;
 
+use crate::network::conn::Receive;
+use crate::network::wire::terminal;
 use dope_core::driver::{
     result::{SubmitCause, SubmitError},
     schedule::ready,
 };
-use crate::network::conn::Receive;
-use crate::network::wire::terminal;
 
 use crate::network::conn::slot::{
     transmit::outcome::Progress,
@@ -51,8 +51,10 @@ impl State {
     }
 
     pub(crate) fn discard<E>(
-        &mut self, recv: &mut Receive<'_>,
-        end: &mut terminal::State<E>, ready: ready::Handle<'_>,
+        &mut self,
+        recv: &mut Receive<'_>,
+        end: &mut terminal::State<E>,
+        ready: ready::Handle<'_>,
     ) {
         self.waiting = false;
         self.close.flags.set(Fact::Discarded);
@@ -99,11 +101,7 @@ impl State {
         }
     }
 
-    pub(in crate::network::conn) fn close_due(
-        &self,
-        sending: bool,
-        gate: CloseGate,
-    ) -> Readiness {
+    pub(in crate::network::conn) fn close_due(&self, sending: bool, gate: CloseGate) -> Readiness {
         if sending {
             return Readiness::Waiting;
         }

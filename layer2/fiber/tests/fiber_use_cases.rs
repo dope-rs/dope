@@ -45,9 +45,8 @@ use crate::common::{
 fn preserves_batch_child() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Tasks>()).run(
-            &mut reports,
-            |session| {
+        Executor((), Config::for_profile::<Tasks>())
+            .try_run(&mut reports, |session| {
                 let count = (((Session::run_for(session, (), scenario::TIMEOUT, |app| {
                     app.drive(dope_fiber::fiber!('_ => async move {
                         const N: usize = LIMIT;
@@ -63,9 +62,8 @@ fn preserves_batch_child() {
                 .expect("batch crossed the application turn boundary"))
                 .expect("batch crossed the application turn boundary");
                 assert_eq!(count, LIMIT);
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -79,9 +77,8 @@ fn preserves_batch_child() {
 fn binds_exact_waker() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Tasks>()).run(
-            &mut reports,
-            |sess| {
+        Executor((), Config::for_profile::<Tasks>())
+            .try_run(&mut reports, |sess| {
                 let driver = sess.driver().driver_ref();
                 let targets = driver.targets::<KeyTag<0>>();
                 let first = (driver
@@ -100,9 +97,8 @@ fn binds_exact_waker() {
 
                 assert!(stored.get().is_some_and(|current| current == same));
                 assert!(stored.get().is_some_and(|current| current != distinct));
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -116,7 +112,7 @@ fn binds_exact_waker() {
 fn admits_one_task() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Tasks>()).run(&mut reports, |core| {
+        Executor((), Config::for_profile::<Tasks>()).try_run(&mut reports, |core| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -179,7 +175,7 @@ fn admits_one_task() {
                     ));
                 });
             }
-        }, |native| native.expect("native lifecycle"));
+        }).expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -193,9 +189,8 @@ fn admits_one_task() {
 fn revokes_plane_bindings() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Tasks>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<Tasks>())
+            .try_run(&mut reports, |core| {
                 let driver = core.driver();
                 let core = driver.driver_ref();
                 let targets = core.targets::<KeyTag<0>>();
@@ -225,9 +220,8 @@ fn revokes_plane_bindings() {
                             .insert((Ready::new(()), target));
                     }
                 });
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -241,9 +235,8 @@ fn revokes_plane_bindings() {
 fn consumes_exact_wake() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<WakeProfile>()).run(
-            &mut reports,
-            |session| {
+        Executor((), Config::for_profile::<WakeProfile>())
+            .try_run(&mut reports, |session| {
                 let wake = Slot::empty();
                 let state = Rc::new(WakeState {
                     allowed: Cell::new(false),
@@ -285,9 +278,8 @@ fn consumes_exact_wake() {
                 assert!(result.is_ok(), "application teardown");
                 assert!(state.matched.get());
                 assert_eq!(state.polls_before_wake.get(), Some(1));
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",

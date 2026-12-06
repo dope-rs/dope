@@ -6,6 +6,7 @@ use std::{
     mem,
     num::NonZero,
     os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd},
+    ptr,
 };
 
 use dope_sys::{
@@ -13,18 +14,16 @@ use dope_sys::{
     io::{
         fd,
         file::{self, metadata, watch::Event},
+        pipe,
         reactor::{complete, submit},
         socket::addr,
     },
     kernel,
 };
-use o3::{
-    alloc::BoxArrayExt as _,
-    base::{marker::ThreadBound, num::bounded},
-};
+use o3::{alloc::BoxArrayExt as _, base::marker::ThreadBound};
 
 use crate::{
-    Backend, Cpus,
+    Backend,
     reactor::{op::sockets, sq},
 };
 
@@ -60,12 +59,51 @@ const _: () = {
     assert!(mem::align_of::<Metadata>() == 8);
 };
 
-/// Retains the native mask index already admitted by the CPU iterator.
+pub(crate) fn pipe(flags: libc::c_int) -> Result<(OwnedFd, OwnedFd), pipe::Error> {
+    let mut fds = mem::MaybeUninit::<[OwnedFd; 2]>::uninit();
+    // SAFETY: OwnedFd has RawFd's representation. Zero transfers both new descriptors.
+    unsafe {
+        let status = libc::pipe2(fds.as_mut_ptr().cast(), flags);
+        kernel::raw::Status::new(status)
+            .try_zero::<Backend, Errno>()
+            .map_err(pipe::Error::Open)?;
+        Ok(fds.assume_init().into())
+    }
+}
+
+/// Transfers an anonymous writable mapping, including a successful null address.
+pub(crate) fn try_map<const FLAGS: libc::c_int>(
+    bytes: NonZero<usize>,
+) -> Result<*mut libc::c_void, Errno> {
+    const { assert!(FLAGS & !libc::MAP_NORESERVE == 0) };
+    // SAFETY: mmap validates this nonempty anonymous mapping request.
+    let address = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            bytes.get(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | FLAGS,
+            -1,
+            0,
+        )
+    };
+    if address == libc::MAP_FAILED {
+        // SAFETY: mmap just failed on this thread without an intervening call.
+        Err(unsafe { kernel::raw::Code::last::<Backend>().into() })
+    } else {
+        Ok(address)
+    }
+}
+
 /// # Safety
-/// `index` was yielded by this backend's range bounded by `Cpus::LIMIT`.
-pub(crate) unsafe fn cpu(index: u16) -> bounded::raw::U32<0, { Cpus::LIMIT as u32 - 1 }> {
-    // SAFETY: the caller retains the iterator's exact native mask bound.
-    unsafe { bounded::raw::U32::from_proven(u32::from(index)) }
+/// `address` and `bytes` name one complete live mapping owned by the caller.
+/// Success consumes the mapping; failure leaves ownership with the caller.
+pub(crate) unsafe fn try_unmap<E: From<Errno>>(
+    address: *mut libc::c_void,
+    bytes: NonZero<usize>,
+) -> Result<(), E> {
+    // SAFETY: this complete live mapping belongs to the caller; munmap returns zero or -1.
+    unsafe { kernel::raw::Status::new(libc::munmap(address, bytes.get())).try_zero::<Backend, E>() }
 }
 
 /// A deferred request whose host retains every encoded address.

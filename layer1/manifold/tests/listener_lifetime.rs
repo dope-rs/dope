@@ -448,7 +448,7 @@ fn retained_honors_deadline() {
 
         let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        Executor((), settings).run(&mut reports, |session| {
+        Executor((), settings).try_run(&mut reports, |session| {
             let target = Rc::new(Cell::new(None));
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
@@ -521,8 +521,8 @@ fn retained_honors_deadline() {
                 u32::from(!postpone),
                 "actual deadline admission; activation={trigger}, postpone={postpone}",
             );
-        }, |native| native.expect("native lifecycle"));
+        }).expect("native lifecycle");
 
-        assert!(reports.events().expect("reclaimed events").is_empty());
+        reports.assert_empty();
     }
 }

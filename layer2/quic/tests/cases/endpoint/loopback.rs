@@ -94,7 +94,7 @@ fn saturated_progress() {
                     Id::fixed::<SERVER_ROUTE>(),
                     Id::fixed::<CLIENT_ROUTE>(),
                 ]);
-                let output = Executor(source, config).run(&mut teardown, |core| {
+                let output = Executor(source, config).try_run(&mut teardown, |core| {
                     let srv_log = Rc::new(Events::default());
                     let cli_log = Rc::new(Events::default());
                     let elapsed = Rc::new(Cell::new(false));
@@ -222,7 +222,7 @@ fn saturated_progress() {
                     assert_eq!(done.delivered(), SATURATED_DATAGRAMS);
                     assert_eq!(done.bytes(), SATURATED_DATAGRAMS * APPLICATION_PAYLOAD);
                     (srv_done, cli_done)
-                }, |native| native.expect("domain completion"));
+                }).expect("domain completion");
                 teardown
                     .verify()
                     .expect("both endpoint receive operations must retire exactly once");

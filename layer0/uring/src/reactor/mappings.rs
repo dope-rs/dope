@@ -1,6 +1,11 @@
 use std::{alloc::Layout, mem, num, ptr};
 
-use dope_sys::{io::Close, kernel, memory::Error};
+use dope_sys::{
+    Errno,
+    io::{Close, Retry},
+    kernel,
+    memory::{Error, Failure},
+};
 use o3::{base::marker::ThreadBound, mem::Rejected};
 
 use crate::Backend;
@@ -13,7 +18,11 @@ pub struct Buffer<T> {
     thread: ThreadBound,
 }
 
-type Cleanup = Rejected<Region, Error>;
+#[derive(Debug)]
+pub struct Unmap {
+    region: Region,
+    cause: Errno,
+}
 
 #[derive(Debug)]
 pub struct Region {
@@ -25,7 +34,7 @@ pub struct Region {
 #[derive(Debug)]
 pub(crate) enum Open {
     Failure(Error),
-    Cleanup { primary: Error, current: Cleanup },
+    Cleanup { primary: Error, current: Unmap },
 }
 
 impl Open {
@@ -57,25 +66,21 @@ impl<T> Buffer<T> {
                 supported: page,
             }));
         }
-        let raw = Backend::try_map::<{ libc::MAP_NORESERVE }>(bytes).map_err(|cause| {
-            Open::Failure(Error::Map {
-                bytes: bytes,
-                cause,
-            })
-        })?;
+        let raw = crate::raw::try_map::<{ libc::MAP_NORESERVE }>(bytes)
+            .map_err(|cause| Open::Failure(Error::Map { bytes, cause }))?;
         let Some(ptr) = ptr::NonNull::new(raw.cast()) else {
             return Err(Open::close(
-                Error::Null { bytes: bytes },
+                Error::Null { bytes },
                 Region {
                     ptr: raw,
-                    bytes: bytes,
+                    bytes,
                     thread: ThreadBound::NEW,
                 },
             ));
         };
         let mapping = Self {
             ptr,
-            bytes: bytes,
+            bytes,
             thread: ThreadBound::NEW,
         };
         // SAFETY: this constructor exclusively owns the complete writable mapping.
@@ -107,7 +112,7 @@ impl<T> Buffer<T> {
         self.ptr.as_ptr()
     }
 
-    fn into_region(self) -> Region {
+    pub(super) fn into_region(self) -> Region {
         let Self { ptr, bytes, thread } = self;
         Region {
             ptr: ptr.as_ptr().cast(),
@@ -118,27 +123,43 @@ impl<T> Buffer<T> {
 }
 
 impl Close for Region {
-    type State = Cleanup;
+    type State = Unmap;
 
     fn try_close(self) -> Result<(), Self::State> {
         let Self { ptr, bytes, thread } = self;
         // SAFETY: this owner retains the complete successful mapping.
-        match unsafe { Backend::try_unmap(ptr, bytes) } {
+        match unsafe { crate::raw::try_unmap(ptr, bytes) } {
             Ok(()) => Ok(()),
-            Err(cause) => Err(Rejected::new(
-                Self { ptr, bytes, thread },
-                Error::Unmap {
-                    address: ptr,
-                    bytes,
-                    cause,
-                },
-            )),
+            Err(cause) => Err(Unmap {
+                region: Self { ptr, bytes, thread },
+                cause,
+            }),
         }
     }
 }
 
+impl Failure for Unmap {
+    fn failure(&self) -> Error {
+        Error::Unmap {
+            address: self.region.ptr,
+            bytes: self.region.bytes,
+            cause: self.cause,
+        }
+    }
+}
+
+impl Retry for Unmap {
+    type Failure = Error;
+    type Owner = Region;
+
+    fn recover(self) -> Rejected<Region, Error> {
+        let failure = self.failure();
+        Rejected::new(self.region, failure)
+    }
+}
+
 impl<T> Close for Buffer<T> {
-    type State = Cleanup;
+    type State = Unmap;
 
     fn try_close(self) -> Result<(), Self::State> {
         self.into_region().try_close()
@@ -147,5 +168,5 @@ impl<T> Close for Buffer<T> {
 
 const _: () = {
     assert!(mem::size_of::<Buffer<u8>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Cleanup>() >= mem::size_of::<Region>());
+    assert!(mem::size_of::<Unmap>() == 3 * mem::size_of::<usize>());
 };

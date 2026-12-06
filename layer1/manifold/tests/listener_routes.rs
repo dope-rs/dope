@@ -64,9 +64,8 @@ fn local_slots_reuse() {
             .expect("listener resources");
         let runtime = settings;
         let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        Executor((), runtime).run(
-            &mut reports,
-            |session| {
+        Executor((), runtime)
+            .try_run(&mut reports, |session| {
                 let mut config = One::config();
                 config.per_ip = Some(per_ip);
                 if burst {
@@ -177,9 +176,8 @@ fn local_slots_reuse() {
                     },
                 )
                 .expect("both listeners retire");
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         if burst {
             assert!(reports.events().expect("reclamation").iter().all(|event| {
                 matches!(event, Reclaimed::AcceptRoute {
@@ -187,7 +185,7 @@ fn local_slots_reuse() {
                 } if error.code().get() == 23)
             }));
         } else {
-            assert!(reports.events().expect("reclamation").is_empty());
+            reports.assert_empty();
             assert_eq!((first.accepted.get(), second.accepted.get()), (1, 2));
             assert_eq!((first.closed.hits(), second.closed.hits()), (1, 2));
         }
@@ -240,9 +238,8 @@ fn control_keeps_failure() {
             .resolve::<Throughput>()
             .expect("listener resources");
         let mut reports = Events::default();
-        let result = Executor((), runtime).run(
-            &mut reports,
-            |session| {
+        let result = Executor((), runtime)
+            .try_run(&mut reports, |session| {
                 let install =
                     listener::Install::<KeyTag<0>, Bundle<Native, Identity, Throughput>, _>::new(
                         config, Identity,
@@ -265,15 +262,15 @@ fn control_keeps_failure() {
                 }
 
                 if !retiring && !timeout && consts::OS != "macos" {
-                    let done = Session::run(session, host, |app| app.drive_until(wait));
+                    let done = session::Observed::run(session, host, |app| app.drive_until(wait));
                     let result = watch.finish(done);
                     assert!(matches!(
                         result,
-                        Ok(Err(ExecutionError::Accept { cause, drive: None })) if cause == expected,
+                        Ok((Err(ExecutionError::Accept { cause, drive: None }), None)) if cause == expected,
                     ));
                     return Ok::<(), creation::Error>(());
                 }
-                let done = Session::run_for(
+                let done = session::Observed::run_for(
                     session,
                     host,
                     if timeout && consts::OS != "macos" {
@@ -302,25 +299,25 @@ fn control_keeps_failure() {
                     },
                 );
                 match watch.finish(done) {
-                    Ok(Err(ExecutionError::Accept { cause, drive: None })) if !timeout => {
+                    Ok((Err(ExecutionError::Accept { cause, drive: None }), None)) if !timeout => {
                         assert_eq!(cause, expected);
                     }
-                    Err(session::Error::Quiesce {
-                        output:
-                            Err(ExecutionError::Accept {
-                                cause,
-                                drive: Some(drive::Error::Timeout),
-                            }),
-                        drive: drive::Error::QuiescenceTimeout,
-                        disarm: None,
-                    }) if timeout => assert_eq!(cause, expected),
-                    Ok(Ok(())) if consts::OS == "macos" => {}
+                    Ok((
+                        Err(ExecutionError::Accept {
+                            cause,
+                            drive: Some(drive::Error::Timeout),
+                        }),
+                        Some(session::Shutdown {
+                            drive: drive::Error::QuiescenceTimeout,
+                            disarm: None,
+                        }),
+                    )) if timeout => assert_eq!(cause, expected),
+                    Ok((Ok(()), None)) if consts::OS == "macos" => {}
                     result => panic!("listener outcome: {result:?}"),
                 }
                 Ok(())
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         result.expect("listener");
     }
 }
@@ -342,9 +339,8 @@ fn burst_recovers() {
         .expect("listener layout");
     let (result, reports) = {
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let outcome = Executor((), settings).run(
-            &mut reports,
-            |session| {
+        let outcome = Executor((), settings)
+            .try_run(&mut reports, |session| {
                 let install =
                     setup.into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(wiring);
                 let hash = random::HashState::new(
@@ -382,9 +378,8 @@ fn burst_recovers() {
                         .expect("recovery receive");
                 })
                 .map_err(Failure::Application)
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         (outcome, reports)
     };
     result.expect("listener run");

@@ -1,7 +1,7 @@
 use crate::conn::stream::state::streams::closed;
 use crate::conn::stream::state::streams::closed::storage;
-use crate::conn::stream::state::streams::closed::storage::index::{Index, RawIndex};
-use crate::conn::stream::state::streams::closed::storage::node::Interval;
+use crate::conn::stream::state::streams::closed::storage::sealed::index::{Index, RawIndex};
+use crate::conn::stream::state::streams::closed::storage::sealed::node;
 use crate::conn::stream::state::streams::closed::tree::edit::Edit;
 use crate::conn::stream::state::streams::closed::tree::path::Path;
 use o3::depot::array;
@@ -10,7 +10,7 @@ use std::mem::MaybeUninit;
 
 #[derive(Clone, Copy)]
 struct Split<'owner, L> {
-    interval: Interval,
+    interval: node::Interval,
     right: Index<'owner, L>,
 }
 
@@ -24,14 +24,14 @@ pub(super) struct Applied;
 pub(super) struct Insert<'edit, 'owner, L> {
     edit: &'edit mut Edit<'owner, L>,
     path: Path<'owner, L>,
-    interval: Interval,
+    interval: node::Interval,
 }
 
 impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
     pub(super) const fn new(
         edit: &'edit mut Edit<'owner, L>,
         path: Path<'owner, L>,
-        interval: Interval,
+        interval: node::Interval,
     ) -> Self {
         Self {
             edit,
@@ -49,12 +49,11 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
     fn apply(
         root: &mut RawIndex,
         path: Path<'owner, L>,
-        interval: Interval,
+        interval: node::Interval,
         held: &mut storage::Reserved<'_>,
     ) -> Option<Applied> {
         if path.is_empty() {
-            let index: Index<'owner, L> = held.take()?;
-            let node = held.node_mut(index)?;
+            let (index, node) = held.take::<L>()?;
             node.keys[0] = interval;
             node.set_len(1)?;
             *root = index.raw();
@@ -116,7 +115,7 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
         held: &mut storage::Reserved<'_>,
         index: Index<'owner, L>,
         gap: array::Index<{ closed::MAX_CHILDREN }>,
-        interval: Interval,
+        interval: node::Interval,
         right: Option<Index<'owner, L>>,
     ) -> Option<Place<'owner, L>> {
         let node = held.node_mut(index)?;
@@ -124,23 +123,10 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
         if node.is_leaf() == right.is_some() {
             return None;
         }
-        if len >= closed::MAX_KEYS {
-            return Some(Place::Split(Self::split(
-                held, index, gap, interval, right,
-            )?));
+        if len < closed::MAX_KEYS {
+            node.insert::<true>(gap, interval, right.map(Index::raw))?;
+            return Some(Place::Complete);
         }
-        node.insert::<true>(gap, interval, right.map(Index::raw))?;
-        Some(Place::Complete)
-    }
-
-    fn split(
-        held: &mut storage::Reserved<'_>,
-        index: Index<'owner, L>,
-        gap: array::Index<{ closed::MAX_CHILDREN }>,
-        interval: Interval,
-        right: Option<Index<'owner, L>>,
-    ) -> Option<Split<'owner, L>> {
-        let node = held.node(index)?;
         let leaf = node.is_leaf();
         let mut keys = MaybeUninit::uninit();
         let keys = gap.insert(&node.keys, interval, &mut keys);
@@ -154,23 +140,21 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
             None => children.write([RawIndex::NONE; closed::MAX_CHILDREN + 1]),
         };
 
-        let sibling = held.take()?;
-        let node = held.node_mut(index)?;
         node.keys[..closed::MIN_KEYS].copy_from_slice(&keys[..closed::MIN_KEYS]);
         node.set_len(closed::MIN_KEYS)?;
         if !leaf {
             node.children[..closed::MIN_DEGREE].copy_from_slice(&children[..closed::MIN_DEGREE]);
         }
-        let node = held.node_mut(sibling)?;
+        let (sibling, node) = held.take()?;
         node.keys[..closed::MIN_DEGREE].copy_from_slice(&keys[closed::MIN_DEGREE..]);
         node.set_len(closed::MIN_DEGREE)?;
         if !leaf {
             node.children[..=closed::MIN_DEGREE].copy_from_slice(&children[closed::MIN_DEGREE..]);
         }
-        Some(Split {
+        Some(Place::Split(Split {
             interval: keys[closed::MIN_KEYS],
             right: sibling,
-        })
+        }))
     }
 
     fn grow(
@@ -179,8 +163,7 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
         split: Split<'owner, L>,
     ) -> Option<Applied> {
         let old: Index<'owner, L> = root.brand();
-        let index: Index<'owner, L> = held.take()?;
-        let node = held.node_mut(index)?;
+        let (index, node) = held.take::<L>()?;
         node.keys[0] = split.interval;
         node.children[0] = old.raw();
         node.children[1] = split.right.raw();

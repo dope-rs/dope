@@ -19,7 +19,7 @@ fn segments_datagrams() {
     sender
         .connect(receiver.local_addr().expect("receive address"))
         .expect("connect datagrams");
-    let mut cap = Control::acquire().expect("native segmentation");
+    let mut cap = Control::CAPABILITY.expect("native segmentation");
     let mut payload = [0; 2345];
     for (offset, byte) in payload.iter_mut().enumerate() {
         *byte = offset as u8;
@@ -73,7 +73,7 @@ fn segments_from_source() {
         let local = net::SocketAddr::new(local, sender.local_addr().expect("send address").port());
         let (selected, mut source) = Backend::source(local, peer).expect("select source");
         let address = addr::Internet::from_std::<Backend>(&peer);
-        let mut cap = Control::acquire().expect("native segmentation");
+        let mut cap = Control::CAPABILITY.expect("native segmentation");
         let payload = [0x71; 2401];
         for size in [1200, 900] {
             let size = num::NonZero::new(size).expect("nonzero segment size");

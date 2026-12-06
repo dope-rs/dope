@@ -30,9 +30,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn one_credit_progress() {
     let mut reports = Events::default();
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |scope| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |scope| {
             let (_, context, control) = scope.split();
             let core = context.driver_ref();
             let root = core
@@ -82,9 +81,8 @@ fn one_credit_progress() {
                 };
                 assert_eq!(output, expected);
             }
-        },
-        |native| native.expect("driver lifecycle"),
-    );
+        })
+        .expect("driver lifecycle");
     assert!(
         reports.0.is_empty(),
         "unexpected reclaimed operations: {:?}",
@@ -108,9 +106,8 @@ fn reports_timer_errors() {
         let config = settings::Config::default();
         let schedule = settings::Schedule::fixed::<0, 0>()
             .resolve(settings::Schedule::new(config.schedule().ready(), timers));
-        Executor((), config.set_schedule(schedule)).run(
-            &mut reports,
-            |core| {
+        Executor((), config.set_schedule(schedule))
+            .try_run(&mut reports, |core| {
                 Session::run(core, (), |app| {
                     let harness = Harness::new(guard);
                     assert!(matches!(
@@ -124,9 +121,8 @@ fn reports_timer_errors() {
                     ));
                 })
                 .expect("application drive and teardown");
-            },
-            |native| native.expect("driver lifecycle"),
-        );
+            })
+            .expect("driver lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",

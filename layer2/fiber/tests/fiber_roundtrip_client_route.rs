@@ -170,13 +170,7 @@ fn roundtrip() {
                 },
                 |native| native.expect("driver lifecycle"),
             );
-            assert!(
-                reports
-                    .events()
-                    .expect("reclamation observations")
-                    .is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
+            reports.assert_empty();
         },
     )
     .expect("reply server");
@@ -234,13 +228,7 @@ fn reuses_cancelled_slot() {
                 },
                 |native| native.expect("driver lifecycle"),
             );
-            assert!(
-                reports
-                    .events()
-                    .expect("reclamation observations")
-                    .is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
+            reports.assert_empty();
         },
     )
     .expect("reply server");
@@ -328,13 +316,7 @@ fn reuses_settled_slot() {
                 },
                 |result| result.expect("driver lifecycle"),
             );
-            assert!(
-                reports
-                    .events()
-                    .expect("reclamation observations")
-                    .is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
+            reports.assert_empty();
         },
     )
     .expect("the settled-cancel reply-server thread must start");

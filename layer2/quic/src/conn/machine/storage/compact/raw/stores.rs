@@ -6,10 +6,12 @@ use crate::conn::machine::storage::{self, compact};
 use o3::alloc::array;
 use o3::depot::{capacity, queue::links};
 
+type Slots<T, G, S = ()> =
+    array::raw::Block<mem::MaybeUninit<compact::Slot<T, G>>, capacity::Count, S>;
+
 #[repr(transparent)]
 pub(in crate::conn) struct Core<T, G: Step> {
-    pub(in crate::conn::machine::storage::compact) slots:
-        array::raw::Block<mem::MaybeUninit<compact::Slot<T, G>>, capacity::Count, State>,
+    pub(in crate::conn::machine::storage::compact) slots: Slots<T, G, State>,
 }
 
 pub(in crate::conn) struct State {
@@ -70,10 +72,7 @@ where
         &self,
         added: capacity::Count,
         limit: capacity::Count,
-    ) -> Result<
-        Option<array::raw::Block<mem::MaybeUninit<compact::Slot<T, G>>, capacity::Count>>,
-        capacity::Reason,
-    > {
+    ) -> Result<Option<Slots<T, G>>, capacity::Reason> {
         let resident = self.capacity();
         let used = limit.raw() - self.available().raw();
         let total = used
@@ -231,10 +230,7 @@ where
 
     /// # Safety
     /// `spare` must cover this core's complete initialized prefix.
-    pub(in crate::conn) unsafe fn replace(
-        &mut self,
-        spare: array::raw::Block<mem::MaybeUninit<compact::Slot<T, G>>, capacity::Count>,
-    ) {
+    pub(in crate::conn) unsafe fn replace(&mut self, spare: Slots<T, G>) {
         let len = self.state().initialized().get();
         // SAFETY: replace admits the spare for this exclusive core's initialized prefix.
         unsafe { self.slots.relocate(spare, [(0, 0, len)]) };

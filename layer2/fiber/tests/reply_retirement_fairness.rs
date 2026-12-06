@@ -23,9 +23,8 @@ fn retire_lanes_fairly() {
     let mut reports = Events::default();
     let drops = Drops::new();
     let failures = Drops::new();
-    Executor((), Config::for_profile::<profile::Tasks>()).run(
-        &mut reports,
-        |scope| {
+    Executor((), Config::for_profile::<profile::Tasks>())
+        .try_run(&mut reports, |scope| {
             let (_, context, control) = scope.split();
             let driver = context.context();
             let layout = layout::Layout::new(capacity(2, 2, 10, 10, 10), limit(8, 8, 8))
@@ -42,27 +41,27 @@ fn retire_lanes_fairly() {
                 let other = arena
                     .try_lane(reply::raw::LaneIndex::new::<1>())
                     .expect("other lane");
-                let source = reply::raw::Receiver::try_new(
-                    lane,
-                    driver.region_token(),
-                    [recv::Accepted::Complete],
-                    (),
-                )
-                .expect("reply registration");
-                for _ in 0..8 {
-                    assert!(
-                        reply::raw::Push::new(lane, driver.region_token())
-                            .try_push(Counted::mixed(&drops))
-                            .is_ok()
-                    );
-                }
-                reply::raw::Push::new(lane, driver.region_token()).complete();
-                let Poll::Ready(Ok(batch)) =
-                    (unsafe { source.poll_all(driver.region_token(), None) })
-                else {
-                    panic!("completed batch")
+                let batch = {
+                    let source = reply::raw::Receiver::try_new(
+                        lane,
+                        driver.region_token(),
+                        [recv::Accepted::Complete],
+                        (),
+                    )
+                    .expect("reply registration");
+                    for _ in 0..8 {
+                        assert!(
+                            reply::raw::Push::new(lane, driver.region_token())
+                                .try_push(Counted::mixed(&drops))
+                                .is_ok()
+                        );
+                    }
+                    reply::raw::Push::new(lane, driver.region_token()).complete();
+                    match unsafe { source.poll_all(driver.region_token(), None) } {
+                        Poll::Ready(Ok(batch)) => batch,
+                        _ => panic!("completed batch"),
+                    }
                 };
-                drop(source);
                 let pending = reply::raw::Receiver::try_new(
                     other,
                     driver.region_token(),
@@ -102,9 +101,8 @@ fn retire_lanes_fairly() {
                 assert!(released);
                 assert_eq!(arena.inflight().get(), 0);
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -112,9 +110,8 @@ fn retire_lanes_fairly() {
 fn retained_order_release() {
     let mut reports = Events::default();
     let drops = Drops::new();
-    Executor((), Config::for_profile::<profile::Tasks>()).run(
-        &mut reports,
-        |scope| {
+    Executor((), Config::for_profile::<profile::Tasks>())
+        .try_run(&mut reports, |scope| {
             {
                 let (_, context, control) = scope.split();
                 let driver = context.context();
@@ -263,8 +260,7 @@ fn retained_order_release() {
                     drop(value);
                 }
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }

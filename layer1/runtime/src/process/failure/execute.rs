@@ -1,13 +1,15 @@
 //! Worker execution and process-watch failures.
-use std::convert::Infallible;
+use std::{convert::Infallible, num::NonZeroUsize};
 
 use dope_core::{
-    dope_sys::io::socket::record,
-    platform::{affinity, signal, thread},
+    Backend,
+    dope_sys::{io::socket::record, thread::signal},
+    executor::drive::clock,
+    platform::{affinity, thread},
 };
 use o3::alloc;
 
-use crate::process::failure::{bus, config};
+use crate::process::failure::bus;
 
 /// One process-control failure observed before worker return completes.
 #[derive(Debug)]
@@ -16,7 +18,14 @@ pub enum Cause<S, I = Infallible> {
         cpu: affinity::Cpu,
         cause: I,
     },
-    Config(config::Error),
+    ResourceCount {
+        actual: usize,
+        required: NonZeroUsize,
+    },
+    ResourceIterator {
+        yielded: usize,
+        required: NonZeroUsize,
+    },
     Allocation(alloc::Error),
     Signal(signal::Acquire),
     Entropy(dope_core::Errno),
@@ -28,11 +37,14 @@ pub enum Cause<S, I = Infallible> {
         cpu: affinity::Cpu,
         source: bus::Read,
     },
-    BusState(bus::State),
-    WorkerFailed {
+    StartupEvent(bus::Startup),
+    RuntimeEvent {
         cpu: affinity::Cpu,
+        event: bus::Event,
     },
-    WorkerMissing {
+    Drain(bus::Drain),
+    ShutdownEvent(bus::Shutdown),
+    WorkerFailed {
         cpu: affinity::Cpu,
     },
     WorkerSpawn {
@@ -41,6 +53,7 @@ pub enum Cause<S, I = Infallible> {
     },
     Poll(dope_core::Errno),
     TerminationWait(dope_core::Errno),
+    HeartbeatDeadline(clock::Range),
     WatchReady(S),
     WatchPulse(S),
     WatchDrain(S),
@@ -99,7 +112,7 @@ pub enum Worker<W> {
 pub enum Fault<S, W, I = Infallible> {
     Control(Cause<S, I>),
     Stop(dope_core::Errno),
-    Release(signal::Release),
+    Release(signal::Release<Backend>),
     Worker(Worker<W>),
 }
 
@@ -109,7 +122,7 @@ pub enum Fault<S, W, I = Infallible> {
 pub struct Error<S, W, I = Infallible> {
     control: Option<Cause<S, I>>,
     stop: Option<dope_core::Errno>,
-    release: Option<signal::Release>,
+    release: Option<signal::Release<Backend>>,
     workers: Vec<Worker<W>>,
 }
 
@@ -164,8 +177,8 @@ impl<S, I> From<alloc::Error> for Cause<S, I> {
     }
 }
 
-impl<S, W, I> From<signal::Error<Error<S, W, I>>> for Error<S, W, I> {
-    fn from(error: signal::Error<Error<S, W, I>>) -> Self {
+impl<S, W, I> From<signal::Error<Backend, Error<S, W, I>>> for Error<S, W, I> {
+    fn from(error: signal::Error<Backend, Error<S, W, I>>) -> Self {
         match error {
             signal::Error::Acquire(error) => Self::failed(Cause::Signal(error), None, Vec::new()),
             signal::Error::AcquireRelease { acquire, release } => {

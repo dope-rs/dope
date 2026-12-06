@@ -16,9 +16,8 @@ use o3::base::num::Epoch;
 #[test]
 fn take_keeps_ready() {
     let mut reports = Events(Vec::new());
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let target = site
@@ -69,18 +68,16 @@ fn take_keeps_ready() {
             assert!(matches!(ready.take(), Readiness::Ready));
             assert!(matches!(ready.take(), Readiness::Idle));
             assert_eq!(activity.finish(), [0; 4].into());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
 #[test]
 fn revoke_keeps_ready() {
     let mut reports = Events(Vec::new());
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let target = site
@@ -115,9 +112,8 @@ fn revoke_keeps_ready() {
                 assert!(matches!(ready.take(), Readiness::Ready));
                 assert!(matches!(ready.take(), Readiness::Idle));
             }
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -126,9 +122,8 @@ fn detach_keeps_ready() {
     use common::contract::credits;
     use dope_core::executor::session;
     let mut reports = Events(Vec::new());
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let site = core.driver().driver_ref();
             let target = site
                 .targets::<KeyTag<0>>()
@@ -169,8 +164,7 @@ fn detach_keeps_ready() {
                     Err(Arm::Stale(_))
                 ));
             }
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }

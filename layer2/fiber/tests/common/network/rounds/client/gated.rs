@@ -5,7 +5,6 @@ use dope::core::io::transfer;
 use dope::core::io::transfer::Length;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
-use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::route::Identity;
@@ -125,30 +124,26 @@ impl receive::Policy<Wire> for Recv {
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         wire: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Self::Batch<'input>
     where
         Wire: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
-        let output = if !wire.established {
+        if !wire.established {
             wire.established = true;
             wire.probe.established.hit();
             None.into_iter()
         } else {
             Some(&*bytes).into_iter()
-        };
-        {
-            drop(end);
-            output
         }
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         wire: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Wire: 'w,
@@ -158,20 +153,14 @@ impl receive::Policy<Wire> for Recv {
         if !wire.established {
             wire.established = true;
             wire.probe.established.hit();
-            return {
-                drop(end);
-                None
-            };
+            return None;
         }
         let held = Cursor {
             view: bytes,
             probe: Rc::clone(&wire.probe),
         };
         wire.probe.retained.hit();
-        {
-            drop(end);
-            Some(receive::Chunk::from_raw(held))
-        }
+        Some(receive::Chunk::from_raw(held))
     }
 }
 
@@ -202,7 +191,6 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = Recv;
-    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<Probe> {

@@ -41,14 +41,12 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Eve
     }
 }
 
-impl<'h, 'd, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
-    for Pin<&'h mut Events<'d, ID>>
-{
+impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mut Events<'d, ID>> {
     type Mode = evidence::Off;
 }
 
-impl<'h, 'peer, 'd, const ID: u8> events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
-    for Pin<&'h mut Events<'d, ID>>
+impl<'d, const ID: u8> events::Sink<id::Handle<id::Driver<'d>, ID>, &SocketAddr>
+    for Pin<&mut Events<'d, ID>>
 {
 }
 
@@ -271,9 +269,8 @@ fn recycles_control_credit() {
         .expect("both endpoint claims");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let (server, client) = {
                 let driver = core.driver();
                 (
@@ -307,9 +304,8 @@ fn recycles_control_credit() {
             )
             .expect("native session retirement")
             .expect("control retry application");
-        },
-        |native| native.expect("native driver retirement"),
-    );
+        })
+        .expect("native driver retirement");
     teardown
         .verify()
         .expect("both endpoint completion and cancellation");

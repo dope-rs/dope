@@ -44,6 +44,8 @@ pub struct Packet<B, R> {
     pub receipt: R,
 }
 
+pub(super) type Outgoing<U> = Packet<<U as Protocol>::Buffer, <U as Protocol>::Receipt>;
+
 impl<B: AsRef<[u8]>, R> AsRef<[u8]> for Packet<B, R> {
     fn as_ref(&self) -> &[u8] {
         self.buffer.as_ref()

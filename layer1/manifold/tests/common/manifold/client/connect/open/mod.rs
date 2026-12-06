@@ -2,11 +2,7 @@ use std::{cell::Cell, convert::Infallible, mem, rc::Rc};
 
 use dope_core::{
     Errno,
-    driver::{
-        self,
-        route::Identity,
-        schedule::{app::Work, ready},
-    },
+    driver::{self, route::Identity, schedule::app::Work},
 };
 use dope_manifold::{
     app::receive::{self, limits::Retention},
@@ -21,7 +17,6 @@ use dope_manifold::{
         wire::{
             self, domain, failure, open,
             receive::{Chunk, Transparent, mode},
-            send::reclaim,
         },
     },
     service::bindings::failures::start,
@@ -67,7 +62,6 @@ impl wire::Spec for First {
     type TerminalFailure = failure::Never;
     type Bootstrap = Self;
     type Receive = Transparent;
-    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, First, ID> for Opening {
@@ -112,7 +106,6 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = Transparent<mode::Disabled>;
-    type Reclaim = reclaim::OnComplete;
 }
 
 pub(crate) struct Delay {
@@ -161,7 +154,6 @@ impl wire::Spec for DeferredWire {
 
     type Bootstrap = Self;
     type Receive = Transparent;
-    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, DeferredWire, ID> for DeferredWire {
@@ -276,8 +268,6 @@ impl<'w, 'd: 'w, ID: Identity + 'd, W: wire::Spec + 'd, S: State<Wire = W>>
         _: conn::Id<'d, ID>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(cause));

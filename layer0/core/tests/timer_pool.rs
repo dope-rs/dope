@@ -22,9 +22,8 @@ fn reuses_slot_no_alloc() {
         config.schedule().ready(),
         slots::Slots::fixed::<1>(),
     ));
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (_, life, schedule) = core.split();
             let mut turn = schedule.begin();
             let driver = life.context();
@@ -52,8 +51,7 @@ fn reuses_slot_no_alloc() {
                 }
             });
             assert_eq!(alloc, (0, 0));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }

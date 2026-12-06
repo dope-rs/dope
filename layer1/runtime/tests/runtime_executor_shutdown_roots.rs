@@ -11,7 +11,7 @@ use o3::base::time::Positive;
 
 use crate::common::{
     runtime::executor::shutdown::{Count, DrainProbe, roots::*},
-    scenario::rt::Configured,
+    scenario::rt::QUIC,
 };
 
 #[test]
@@ -22,8 +22,8 @@ fn manual_observes_drop() {
     let ordered = Rc::new(Cell::new(true));
     let mut reports = Events::default();
 
-    ().try_run(
-        Configured::quic::<2, 8>().config(),
+    ().run(
+        QUIC,
         (),
         (),
         &mut reports,
@@ -54,15 +54,9 @@ fn manual_observes_drop() {
                 .is_ok()
             );
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
+        |result| result.expect("executor completion"),
     );
+    reports.assert_empty();
 
     assert!(root.get());
     assert!(
@@ -84,45 +78,38 @@ fn terminal_drops_root() {
     assert!(trig.fire().is_ok(), "fire shutdown");
     let mut reports = Events::default();
 
-    source
-        .try_run(
-            Configured::quic::<2, 8>().config(),
-            (),
-            (),
-            &mut reports,
-            |_, _, sess| {
-                assert!(
-                    Session::run_for(
-                        sess,
-                        Count {
-                            stops: Rc::clone(&stops),
-                            ends: Rc::clone(&ends),
-                            root: None
-                        },
-                        TIMEOUT,
-                        |app| {
-                            assert!(matches!(
-                                app.drive(Dropped {
-                                    dropped: Rc::clone(&drop),
-                                    valid: Rc::clone(&valid),
-                                }),
-                                Err(drive::Error::Shutdown)
-                            ));
-                            assert!(drop.get(), "root drops before application shutdown");
-                        }
-                    )
-                    .is_ok()
-                );
-            },
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("executor completion");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
+    source.run(
+        QUIC,
+        (),
+        (),
+        &mut reports,
+        |_, _, sess| {
+            assert!(
+                Session::run_for(
+                    sess,
+                    Count {
+                        stops: Rc::clone(&stops),
+                        ends: Rc::clone(&ends),
+                        root: None
+                    },
+                    TIMEOUT,
+                    |app| {
+                        assert!(matches!(
+                            app.drive(Dropped {
+                                dropped: Rc::clone(&drop),
+                                valid: Rc::clone(&valid),
+                            }),
+                            Err(drive::Error::Shutdown)
+                        ));
+                        assert!(drop.get(), "root drops before application shutdown");
+                    }
+                )
+                .is_ok()
+            );
+        },
+        |result| result.expect("executor completion"),
     );
+    reports.assert_empty();
 
     assert!(drop.get());
     assert!(valid.get(), "root is alive whenever polled");
@@ -155,64 +142,57 @@ fn drain_orders_completion() {
             Positive::from_millis::<50>()
         };
         let mut reports = Events::default();
-        source
-            .try_run(
-                Configured::quic::<2, 8>().config(),
-                (),
-                (),
-                &mut reports,
-                |_, _, sess| {
-                    let result = Session::run(
-                        sess,
-                        DrainProbe {
-                            begun: Rc::clone(&begun),
-                            forced: Rc::clone(&forced),
-                            remaining: left,
-                            deadline: None,
-                            shutdown: None,
-                        },
-                        |app| {
-                            let root = Outcome {
-                                output,
-                                polls: &polls,
-                                dropped: &dropped,
-                                begun: &begun,
-                            };
-                            if !draining {
-                                return match app.drive_until(root).expect("root or shutdown") {
-                                    ControlFlow::Break(output) => output,
-                                    ControlFlow::Continue(request) => {
-                                        let _: Requested<shutdown::Source> = request;
-                                        Ok(())
-                                    }
-                                };
-                            }
-                            match app.drive_drain(config, root).expect("root or shutdown") {
+        source.run(
+            QUIC,
+            (),
+            (),
+            &mut reports,
+            |_, _, sess| {
+                let result = Session::run(
+                    sess,
+                    DrainProbe {
+                        begun: Rc::clone(&begun),
+                        forced: Rc::clone(&forced),
+                        remaining: left,
+                        deadline: None,
+                        shutdown: None,
+                    },
+                    |app| {
+                        let root = Outcome {
+                            output,
+                            polls: &polls,
+                            dropped: &dropped,
+                            begun: &begun,
+                        };
+                        if !draining {
+                            return match app.drive_until(root).expect("root or shutdown") {
                                 ControlFlow::Break(output) => output,
-                                ControlFlow::Continue(report) => {
-                                    let expected = if left == usize::MAX {
-                                        drain::Outcome::Forced
-                                    } else {
-                                        drain::Outcome::Quiesced
-                                    };
-                                    assert!(report.outcome() == expected);
+                                ControlFlow::Continue(request) => {
+                                    let _: Requested<shutdown::Source> = request;
                                     Ok(())
                                 }
+                            };
+                        }
+                        match app.drive_drain(config, root).expect("root or shutdown") {
+                            ControlFlow::Break(output) => output,
+                            ControlFlow::Continue(report) => {
+                                let expected = if left == usize::MAX {
+                                    drain::Outcome::Forced
+                                } else {
+                                    drain::Outcome::Quiesced
+                                };
+                                assert!(report.outcome() == expected);
+                                Ok(())
                             }
-                        },
-                    )
-                    .expect("application cleanup");
-                    assert_eq!(result, if output.is_pending() { Ok(()) } else { Err(19) });
-                },
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("executor completion");
-        assert!(
-            reports.0.is_empty(),
-            "unexpected reclaimed operations: {:?}",
-            reports.0
+                        }
+                    },
+                )
+                .expect("application cleanup");
+                assert_eq!(result, if output.is_pending() { Ok(()) } else { Err(19) });
+            },
+            |result| result.expect("executor completion"),
         );
+        reports.assert_empty();
         assert!(dropped.get(), "root drops before drain begins");
         assert_eq!(polls.get(), Some(1));
         assert_eq!(begun.get(), draining && output.is_pending());

@@ -12,12 +12,9 @@ use o3::{
 use route::table;
 
 use crate::{
-    Backend, Engine,
+    Engine,
     driver::{
-        life::{
-            domain,
-            native::{Loan, host::Host},
-        },
+        life::native::Loan,
         retained::flight,
         route::{lease::Registry, queues},
         schedule::{
@@ -67,8 +64,8 @@ pub mod schedule;
 pub mod settings;
 pub mod storage;
 
-use result::{IoOperation, Kernel, Opcode, SubmitError};
-use storage::resident::{Alloc, Arena};
+use result::{IoOperation, Opcode, SubmitError};
+use storage::resident::Alloc;
 
 type ReceiveArena = <Engine as engine::Buffer>::Arena<Shared>;
 type ReceiveRoot<'d> = <Engine as engine::Buffer>::Root<'d, Shared>;
@@ -88,10 +85,12 @@ pub struct Local<'d> {
     ),
 }
 
+pub(crate) type LocalMarker<T> = marker::PhantomData<(fn(T) -> T, ThreadBound)>;
+
 /// Keeps every derived capability in the exact driver lifetime that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
-pub(crate) struct Invariant<'d>(marker::PhantomData<(fn(&'d ()) -> &'d (), ThreadBound)>);
+pub(crate) struct Invariant<'d>(LocalMarker<&'d ()>);
 
 #[must_use = "application binding must be consumed during startup"]
 pub struct Binding<'d> {
@@ -118,34 +117,6 @@ impl<'d> Binding<'d> {
     }
 }
 
-#[repr(transparent)]
-pub struct Driver {
-    runtime: domain::raw::Runtime,
-}
-
-impl Driver {
-    pub fn try_new(config: settings::Config) -> Result<Self, result::CreateError> {
-        let plan = settings::Plan::try_new(&config).map_err(result::CreateError::Plan)?;
-        let seed = Seed::acquire().map_err(|error| {
-            result::CreateError::kernel(result::IoOperation::Entropy, Kernel::from(error))
-        })?;
-        Self::try_build(plan, seed)
-    }
-
-    pub fn try_seed(config: settings::Config, seed: Seed) -> Result<Self, result::CreateError> {
-        let plan = settings::Plan::try_new(&config).map_err(result::CreateError::Plan)?;
-        Self::try_build(plan, seed)
-    }
-
-    fn try_build(plan: settings::Plan<'_>, seed: Seed) -> Result<Self, result::CreateError> {
-        let resident = Arena::try_new(plan.config().domains().get() as usize)?;
-        let (shared, backend) = Shared::try_new(seed, plan)?;
-        Ok(Self {
-            runtime: domain::raw::Runtime::new(backend, resident, shared),
-        })
-    }
-}
-
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Reference<'d> {
@@ -164,7 +135,7 @@ impl<'d> Reference<'d> {
         arena.descriptors().accept_cap()
     }
 
-    fn new(shared: ReceiveRoot<'d>) -> Self {
+    fn new(shared: ReceiveRoot<'d>, _: region::Identity<'d>) -> Self {
         Self {
             shared,
             brand: Invariant(marker::PhantomData),
@@ -271,8 +242,6 @@ const _: () = {
     assert!(
         mem::align_of::<Opcode>() == mem::align_of::<<crate::Backend as kernel::Source>::Code>()
     );
-    assert!(mem::size_of::<Driver>() == mem::size_of::<domain::raw::Runtime>());
-    assert!(mem::align_of::<Driver>() == mem::align_of::<domain::raw::Runtime>());
     assert!(mem::size_of::<Reference<'_>>() == mem::size_of::<usize>());
     assert!(mem::align_of::<Reference<'_>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Invariant<'_>>() == 0);
@@ -343,35 +312,6 @@ pub(crate) struct Shared<B = <Engine as engine::Buffer>::Context> {
     timer: heap::raw::Store<time::Instant, slot::Slot, timer::Tag>,
 }
 
-impl Shared {
-    pub(in crate::driver) fn try_new(
-        seed: Seed,
-        plan: settings::Plan<'_>,
-    ) -> Result<(ReceiveArena, Engine), result::CreateError> {
-        let config = plan.config();
-        let init = ReceiveArena::try_allocate(config.receive().count().into())?;
-        let schedule = schedule::State::try_new(plan)?;
-        let timer = heap::raw::Store::try_new(config.schedule().timers().count().get())?;
-        // SAFETY: all fallible host allocation precedes native creation.
-        // This infallible assembly retains the returned context beside
-        // its backend throughout the same driver generation and teardown.
-        let (backend, buffer, receive) =
-            unsafe { <Backend as engine::raw::Create<Host<Backend>, _>>::try_new(config) }?;
-        let shared = Self {
-            random_seed: seed,
-            schedule,
-            receive,
-            buffer,
-            retire: queues::Pending::new(),
-            generations: [const { Cell::new(Some(Epoch::INITIAL)) }; route::CAPACITY],
-            sequence: sequence::Owner::new(),
-            timer,
-        };
-        let shared = init.initialize(shared);
-        Ok((shared, backend))
-    }
-}
-
 impl<B> Shared<B> {
     pub(in crate::driver) const fn random_seed(&self) -> &Seed {
         &self.random_seed
@@ -411,8 +351,7 @@ unsafe impl<B: native::raw::Context> native::raw::Context for Shared<B> {
         self.buffer.resident()
     }
 
-    unsafe fn project(&self, bid: u16, len: usize) -> &mut [u8] {
-        // SAFETY: Root admitted this fresh BID and prefix against this mapping.
-        unsafe { self.buffer.project(bid, len) }
+    fn buffer_ptr(&self, bid: u16) -> *mut u8 {
+        self.buffer.buffer_ptr(bid)
     }
 }

@@ -1,9 +1,6 @@
 /// Thread-local CPU-affinity capabilities.
 pub mod affinity;
 
-/// Process-signal acquisition and scoped waiting.
-pub mod signal;
-
 /// Borrowed descriptor readiness with owned poll storage.
 pub mod poll;
 

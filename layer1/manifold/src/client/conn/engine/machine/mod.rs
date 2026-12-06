@@ -1,21 +1,21 @@
 use crate::client::conn::engine::{
-    Drive, Peers, RecvStore, State, Storage,
+    Drive, Peers, RecvStore, State,
     ops::{close, fail, opens},
     shutdown::{self, state},
     transfer::{self, send},
 };
 use crate::{
-    app::{Maintain, Park, creation, env},
+    app::{Maintain, Park, env},
     client::{
         app::{self, Stop as _},
         attempt,
         conn::Id,
         session,
-        side::{self, complete::Complete, mode::Mode, startup::Startup},
+        side::{self, complete::Complete, mode::Mode},
     },
     network::{
         client::cycle::Cycle,
-        conn::pool::{change, recv::delivery},
+        conn::pool::recv::delivery,
         wire::{self, open::Runtime, receive::Policy},
     },
     service::{
@@ -27,7 +27,6 @@ use crate::{
 use dope_core::{
     dope_sys::io::reactor::event::Report,
     driver::{
-        self,
         life::{self, finish::Finish},
         route::{self, Identity, kind::Any, table},
         schedule::{self, clock},
@@ -37,8 +36,6 @@ use dope_core::{
     io::event::{Dispatch, Selected},
     topology::lending,
 };
-use dope_net::link::egress::Config;
-use o3::base::time::Positive;
 use std::{marker::PhantomData, ops::ControlFlow, pin};
 
 mod startup;
@@ -88,56 +85,6 @@ where
         slot.io().wake_target().wake();
         Ok(())
     }
-
-    pub fn prepare<R>(
-        wire: R,
-        ingress: Storage<'w, 'd, ID, N, E::Wire>,
-        failure: F,
-        app: N,
-        ctl: S,
-        aux: X,
-        caps: side::Capacities,
-        egress: Config,
-        ttl: Option<Positive>,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<Self, creation::Error>
-    where
-        X: Startup<'d, ID>,
-        S::Discovery: Default,
-        R: change::Prepare<'w, 'd, ID, E::Wire>,
-    {
-        let (aux, io, total) =
-            aux.prepare::<<E::Transport as dope_net::Transport>::Prepared>(caps, driver)?;
-        let (links, liveness, drive) = startup::reserve::<ID, N, S, E, X, R>(
-            wire,
-            &app,
-            &ingress,
-            &ctl,
-            io,
-            caps.primary(),
-            total,
-            egress,
-            driver,
-        )?;
-        let side = aux.start(drive.target());
-        Ok(Self {
-            peers: Peers {
-                links,
-                state: State {
-                    liveness,
-                    app,
-                    failure,
-                    ingress,
-                    controller: ctl,
-                    side,
-                    shutdown: state::State::new(),
-                    connection_lifetime: ttl,
-                },
-            },
-            drive,
-            discovery: Default::default(),
-        })
-    }
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, const ENDPOINTS: usize, H>
@@ -163,21 +110,16 @@ where
         lookup: D,
         watch: O,
         at: clock::Moment<'d>,
-    ) -> Machine<
+    ) -> crate::network::client::Pooled<
         'w,
         'd,
         ID,
         N,
-        service::Pool<
-            'd,
-            ID,
-            <E as env::Spec>::Transport,
-            R,
-            I,
-            ENDPOINTS,
-            discover::Refreshing<'d, D, O>,
-        >,
         E,
+        R,
+        I,
+        ENDPOINTS,
+        discover::Refreshing<'d, D, O>,
         side::Disabled,
         H,
     > {
@@ -389,8 +331,7 @@ where
                         return ControlFlow::Break(m.dispatch());
                     }
                 } else {
-                    let ((token, result), vacant) = m.take_routed();
-                    drop(vacant);
+                    let (token, result) = m.take_routed();
                     transfer::complete(peers, drive.target(), token, result, work, driver);
                 }
             }

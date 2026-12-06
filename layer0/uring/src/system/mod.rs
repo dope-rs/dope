@@ -1,8 +1,6 @@
-mod cpus;
+pub(crate) mod ffi;
 mod permit;
-pub(crate) mod signal;
 mod timer;
 
-pub(crate) use cpus::Cpus;
 pub(crate) use permit::Fifo;
 pub(crate) use timer::Timer;

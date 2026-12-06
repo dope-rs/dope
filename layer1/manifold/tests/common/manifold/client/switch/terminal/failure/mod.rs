@@ -5,7 +5,7 @@ use {
     dope_core::driver::{
         self,
         route::{Identity, KeyTag},
-        schedule::{app::Work, ready},
+        schedule::app::Work,
     },
     dope_manifold::{
         app::receive::{self, limits::Retention},
@@ -20,7 +20,6 @@ use {
             wire::{
                 self, failure, open,
                 receive::{Chunk, Policy, eof, mode::Disabled, publish, reserve},
-                send::reclaim,
                 terminal,
             },
         },
@@ -46,6 +45,17 @@ pub struct Fault;
 
 pub struct State {
     pub(crate) failed: bool,
+}
+
+impl State {
+    fn receive(&mut self, end: terminal::Both<'_, '_, terminal::Error<'_, Fault>>) {
+        if !self.failed {
+            self.failed = true;
+            end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
+                Cause::Receive,
+            )));
+        }
+    }
 }
 
 pub struct Ingress;
@@ -77,13 +87,7 @@ impl Policy<Fault> for Ingress {
         'w: 'a + 'input,
     {
         let output = Some(&*bytes).into_iter();
-        if wire.failed {
-            drop(end);
-            return output;
-        }
-        wire.failed = true;
-        let failure = terminal::Terminal::Failed(terminal::Error::from_cause(Cause::Receive));
-        end.terminal(failure);
+        wire.receive(end);
         output
     }
 
@@ -97,15 +101,9 @@ impl Policy<Fault> for Ingress {
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(bytes.into());
-        if wire.failed {
-            drop(end);
-            return output.map(Chunk::from_raw);
-        }
-        wire.failed = true;
-        let failure = terminal::Terminal::Failed(terminal::Error::from_cause(Cause::Receive));
-        end.terminal(failure);
-        output.map(Chunk::from_raw)
+        let output = bytes.into();
+        wire.receive(end);
+        Some(Chunk::from_raw(output))
     }
 }
 
@@ -147,7 +145,6 @@ impl wire::Spec for Fault {
 
     type Bootstrap = Self;
     type Receive = Ingress;
-    type Reclaim = reclaim::OnComplete;
 }
 
 pub struct Failure {
@@ -221,8 +218,6 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Failure {
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         self.events.record(Event::Receive(error));

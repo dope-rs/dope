@@ -1,4 +1,5 @@
 use std::{
+    mem::MaybeUninit,
     ops::ControlFlow,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     ptr, slice,
@@ -9,12 +10,30 @@ use o3::{base::num::bounded, buffer};
 use crate::{
     Errno,
     io::{
-        fd,
-        socket::{Create, Domain, Kind, Setup, accept, addr, msg},
+        self, fd,
+        socket::{Create, Domain, Kind, Setup, accept, addr, msg, record},
     },
     kernel::{self, errno},
     memory,
 };
+
+pub(super) fn name<S: kernel::raw::Source + ?Sized, E: From<Errno>, const PEER: bool>(
+    file: BorrowedFd<'_>,
+    storage: &mut addr::Storage,
+) -> Result<(), E> {
+    let (address, len) = storage.prepare();
+    let address = ptr::from_mut(address).cast();
+    // SAFETY: the kernel receives the full exclusive storage and its writable length.
+    // Either query returns zero or -1 with this thread's errno.
+    unsafe {
+        let status = if PEER {
+            libc::getpeername(file.as_raw_fd(), address, len)
+        } else {
+            libc::getsockname(file.as_raw_fd(), address, len)
+        };
+        io::raw::status::<S, E>(status)
+    }
+}
 
 /// Receives streams or datagrams into caller-owned native storage.
 pub trait Receive {
@@ -36,6 +55,16 @@ pub trait Open: AsFd + Sized {
 
 /// Native access to operations retaining caller-owned socket storage.
 pub trait Source: errno::Source {
+    fn try_pair(kind: libc::c_int) -> Result<(OwnedFd, OwnedFd), record::Error> {
+        let mut fds = MaybeUninit::<[OwnedFd; 2]>::uninit();
+        // SAFETY: OwnedFd has RawFd's representation. Zero transfers both new descriptors.
+        unsafe {
+            let status = libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr().cast());
+            io::raw::status::<Self, Errno>(status).map_err(record::Error::Open)?;
+            Ok(fds.assume_init().into())
+        }
+    }
+
     fn accept<E: From<Errno>>(
         file: BorrowedFd<'_>,
         addr: Option<&mut addr::Storage>,

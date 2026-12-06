@@ -380,9 +380,10 @@ fn bind(address: net::SocketAddr, kind: socket::Kind) -> Result<fd::OwnedFd, Err
 }
 
 fn local(socket: fd::BorrowedFd<'_>) -> Result<net::SocketAddr, Error> {
-    let mut address = addr::Storage::empty();
-    addr::Addr::local::<Backend, Errno>(socket, &mut address).map_err(Error::Local)?;
-    address.to_std().map_err(Error::Address)
+    addr::Addr::local::<Backend, Errno>(socket, &mut addr::Storage::empty())
+        .map_err(Error::Local)?
+        .into_std()
+        .map_err(Error::Address)
 }
 
 fn nonempty<const N: usize>() {

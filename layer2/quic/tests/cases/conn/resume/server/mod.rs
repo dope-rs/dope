@@ -343,7 +343,7 @@ fn early_replay_and_tickets() {
                     .expect("actual native receive capacity");
                 let socket = Socket::bind(BIND).expect("client socket");
                 socket.nonblock(true);
-                let read = !resumed || limit.is_some() || counts == &[0];
+                let read = !resumed || limit.is_some() || counts == [0];
                 let mut input = if read {
                     vec![0; ENDPOINT.packet_buffer_bytes as usize]
                 } else {
@@ -351,19 +351,14 @@ fn early_replay_and_tickets() {
                 };
                 let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
                 let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
-                Executor(source, settings).run(
-                    &mut teardown,
-                    |core| {
+                Executor(source, settings)
+                    .try_run(&mut teardown, |core| {
                         let mut relaylog = relay::Events::default();
+                        let exhaust = (resumed && limit == Some(4)) || close;
                         let (endpoint, bound) = {
                             let driver = core.driver();
                             let bound: Bound<Span> =
-                                Duration::from_secs(if (resumed && limit == Some(4)) || close {
-                                    30
-                                } else {
-                                    2
-                                })
-                                .into();
+                                Duration::from_secs(if exhaust { 30 } else { 2 }).into();
                             let target = if resumed {
                                 foreign.as_ref().unwrap_or(&pool)
                             } else {
@@ -380,12 +375,11 @@ fn early_replay_and_tickets() {
                             if let Some(early) = &early {
                                 udp::send(&socket, remote, early).expect("send datagram");
                             }
-                            if (resumed && limit == Some(4)) || close {
+                            if exhaust {
                                 let credited = initial.len() + early.as_ref().map_or(0, Vec::len);
                                 budget::exhaust(
                                     app,
                                     &socket,
-                                    remote,
                                     &initial,
                                     &mut input,
                                     credited as u64,
@@ -448,7 +442,7 @@ fn early_replay_and_tickets() {
                                         );
                                         if resumed
                                             && limit.is_none()
-                                            && counts != &[0]
+                                            && counts != [0]
                                             && received.len() == earlylen
                                         {
                                             assert_eq!(received, &expected[..earlylen]);
@@ -457,20 +451,20 @@ fn early_replay_and_tickets() {
                                             stop.fire().expect("early identity shutdown");
                                             return app.run(TIMEOUT).map(|_| ());
                                         }
-                                        if !resumed || received.len() == earlylen {
-                                            if let Some(finish) = tlsdone.take() {
-                                                if resumed && disable {
-                                                    let ((), count) = Tracker::count(|| {
-                                                        endpoint
-                                                            .authority()
-                                                            .expect("same live authority")
-                                                            .reject_early();
-                                                    });
-                                                    assert_eq!(count, 0);
-                                                }
-                                                let _ = turn.finish().expect("finish early turn");
-                                                break (finish, handle);
+                                        if (!resumed || received.len() == earlylen)
+                                            && let Some(finish) = tlsdone.take()
+                                        {
+                                            if resumed && disable {
+                                                let ((), count) = Tracker::count(|| {
+                                                    endpoint
+                                                        .authority()
+                                                        .expect("same live authority")
+                                                        .reject_early();
+                                                });
+                                                assert_eq!(count, 0);
                                             }
+                                            let _ = turn.finish().expect("finish early turn");
+                                            break (finish, handle);
                                         }
                                     }
                                 }
@@ -731,9 +725,8 @@ fn early_replay_and_tickets() {
                         .expect("native retirement")
                         .expect("application");
                         healthy(&relaylog);
-                    },
-                    |native| native.expect("driver retirement"),
-                );
+                    })
+                    .expect("driver retirement");
                 teardown.verify().expect("endpoint retirement");
             }
         }

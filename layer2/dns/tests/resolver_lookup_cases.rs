@@ -15,7 +15,7 @@ use dope::{
         io::datagram::ReceiveError,
         platform::thread::Join,
     },
-    manifold::{client::close, timing::Balanced},
+    manifold::{app::creation, client::close, timing::Balanced},
     runtime::process::STACK,
 };
 use dope_dns::{
@@ -34,7 +34,7 @@ use crate::common::{
     fixture,
     lookup::{
         cases::*,
-        failure::{App, Run},
+        failure::Run,
         server::{Alter, Cookie, Mode, Peer, Reply},
     },
 };
@@ -391,8 +391,7 @@ fn resolve_configured<const LANES: usize>(
     Vec<ReceiveError>,
 ) {
     let mut received = Vec::new();
-    let (storage, plan, layout) =
-        fixture::try_prepare::<4, LANES, 1>(cfg, &mut received).expect("DNS layout");
+    let (storage, plan, layout) = fixture::prepare::<4, LANES, 1>(cfg, &mut received);
     let mut reports = Events::default();
     let resolved = ().run(
         layout,
@@ -400,11 +399,9 @@ fn resolve_configured<const LANES: usize>(
         plan,
         &mut reports,
         |plan, storage, core| {
-            let resolver = plan
-                .bind(storage.pinned().get_ref(), core.driver())
-                .map_err(App::Install)?;
+            let resolver = plan.bind(storage.pinned().get_ref(), core.driver())?;
             let now = (LANES == 2).then(|| core.driver().driver_ref().clock().now());
-            Session::run_for(
+            Ok::<_, creation::Error>(Session::run_for(
                 core,
                 resolver,
                 TIMEOUT,
@@ -501,15 +498,16 @@ fn resolve_configured<const LANES: usize>(
                         )
                         .map_err(Run::Fiber)?
                 },
-            )
-            .map_err(App::Session)?
-            .map_err(App::Run)
+            ))
         },
         |result| result.expect("DNS scope"),
     );
     for report in reports.0 {
         fixture::reclaim(report).expect("DNS reclaim");
     }
-    let resolved = resolved.expect("DNS lookup application");
+    let resolved = resolved
+        .expect("DNS install")
+        .expect("DNS session")
+        .expect("DNS lookup application");
     (resolved, received)
 }

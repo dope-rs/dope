@@ -73,13 +73,12 @@ impl<'queue, 'd, T, K: Copy, M, D: demand::Mode, P: position::State>
     }
 
     pub(crate) fn append(self, token: &mut region::Token<region::Identity<'d>>, index: Index<'d>) {
-        let links = &self.state().links;
-        let previous = links.back();
-        token.borrow_mut(&self.pool.store.node(index).cell).occupied = true;
-        if let Some(previous) = previous {
-            self.pool.store.set_next(token, previous, Some(index));
-        }
-        unsafe { ends::Cell::push_back(depot::raw::Proof::new((links, index, previous))) };
+        unsafe {
+            token
+                .borrow_mut(&self.pool.store.node(index).cell)
+                .publish()
+        };
+        self.pool.store.link(token, &self.state().links, index);
     }
 }
 
@@ -111,8 +110,8 @@ impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>, D: demand::Mode, P: position
         rest: egress::Resident,
     ) {
         let cell = token.borrow_mut(&self.pool.store.node(index).cell);
-        unsafe { cell.initialize(geometry, self.lane) };
-        self.append(token, index);
+        unsafe { cell.retain(geometry) };
+        self.pool.store.link(token, &self.state().links, index);
         if rest != egress::Resident::ZERO {
             let lane = credit::Lane::new(self);
             M::refund(
@@ -134,11 +133,10 @@ impl<'queue, 'd, T, M: credit::Access<'d>, D: demand::Mode, P: position::State>
         index: Index<'d>,
         body: T,
         geometry: egress::Geometry,
-        rest: egress::Resident,
     ) {
         let cell = token.borrow_mut(&self.pool.store.node(index).cell);
-        cell.value.write((body, MaybeUninit::new(())));
-        unsafe { self.publish(token, index, geometry, rest) };
+        cell.insert(body, geometry);
+        self.pool.store.link(token, &self.state().links, index);
     }
 
     pub fn try_enqueue(
@@ -170,7 +168,7 @@ impl<'queue, 'd, T, M: credit::Access<'d>, D: demand::Mode, P: position::State>
                 ));
             }
         };
-        self.commit(token, index, body, geometry, egress::Resident::ZERO);
+        self.commit(token, index, body, geometry);
         Ok(())
     }
 
@@ -184,13 +182,7 @@ impl<'queue, 'd, T, M: credit::Access<'d>, D: demand::Mode, P: position::State>
             Ok(index) => index,
             Err(cause) => return Err(error::Capacity { load, cause }),
         };
-        self.commit(
-            token,
-            index,
-            load.into_inner(),
-            geometry,
-            egress::Resident::ZERO,
-        );
+        self.commit(token, index, load.into_inner(), geometry);
         Ok(())
     }
 }
@@ -278,11 +270,12 @@ impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
         let node = self.pool.store.node(index);
         let rest = {
             let cell = token.borrow_mut(&node.cell);
-            let stored = unsafe { cell.entry.assume_init_mut() };
-            match stored.consume(transfer::Len::from_nonzero(amount)) {
-                credit::Prefix::Partial => return None,
-                credit::Prefix::Whole { remaining: rest } => rest,
+            let used = transfer::Len::from_nonzero(amount);
+            if let Some(rest) = cell.remaining.checked_sub(used) {
+                cell.remaining = transfer::Len::from_nonzero(rest);
+                return None;
             }
+            used.abs_diff(cell.remaining)
         };
         let (next, body) = unsafe { node.retire(self, account, index, token) };
         *cursor = next;
@@ -335,7 +328,7 @@ impl<'queue, 'token, 'd, T> Front<'queue, 'token, 'd, T> {
         let previous = links.head();
         let cell = front.token.borrow_mut(&queue.pool.store.node(index).cell);
         cell.next = previous;
-        cell.occupied = true;
+        unsafe { cell.publish() };
         unsafe { ends::Cell::push_front(depot::raw::Proof::new((links, index, previous))) };
     }
 }
@@ -370,7 +363,7 @@ impl<'queue, 'd, T> Queue<'queue, 'd, T, (), Local, demand::Fallible, ()> {
         let links = &self.state().links;
         let index = links.head()?;
         let cell = token.borrow_mut(&self.pool.store.node(index).cell);
-        cell.occupied = false;
+        cell.remaining = transfer::Len::ZERO;
         unsafe { depot::raw::EndsPop::advance(links, cell.next) };
         Some(Front {
             queue: self,

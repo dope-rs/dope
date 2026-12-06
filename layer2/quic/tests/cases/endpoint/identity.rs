@@ -48,9 +48,8 @@ fn drop_retires_router() {
 
     let auth = tls::client([0x42; 32]).expect("client authority");
     let mut events = Events::default();
-    Executor((), settings::Config::default()).run(
-        &mut events,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut events, |core| {
             let mut calls = Counter::<0>::default();
             let handle = {
                 let driver = core.driver();
@@ -63,9 +62,8 @@ fn drop_retires_router() {
                     .expect("admitted connection")
             };
             assert_eq!(calls.closed, [handle]);
-        },
-        |native| native.expect("driver"),
-    );
+        })
+        .expect("driver");
     events.assert_empty();
 }
 
@@ -96,9 +94,8 @@ fn alias_and_handle_owners() {
     let mut reports = Reports::new(settings, [route]);
     let mut pending = plans.len();
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    Executor(source, settings).run(
-        &mut reports,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut reports, |core| {
             let mut prior: Option<id::Handle<id::Driver<'_>, 0>> = None;
             for (plan, shutdown) in plans.into_iter().zip([None, Some(stop)]) {
                 let socket = Socket::bind(BIND).expect("peer socket");
@@ -213,9 +210,8 @@ fn alias_and_handle_owners() {
                 assert_eq!(events.certificates, 0);
                 prior = Some(first);
             }
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     let mut stopped = false;
     for event in reports.into_events().expect("native retirement") {
         let Reclaimed::RecvRoute {
@@ -272,9 +268,8 @@ fn shares_server_cid() {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut events = Counter::default();
             let endpoint = plan.bind(&mut events, core.driver()).expect("install");
             let remote = endpoint.local_addr();
@@ -344,8 +339,7 @@ fn shares_server_cid() {
             .expect("native retirement")
             .expect("application");
             assert!(events.received.is_none(), "{:?}", events.received);
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("receive reclaimed");
 }

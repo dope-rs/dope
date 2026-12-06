@@ -2,8 +2,8 @@ use dope::core::driver::settings::Config;
 use dope::core::executor::drive;
 use dope::manifold::timing::Throughput;
 use dope_fiber::reply::{self, Progress, Work, usage};
-use dope_test::{alloc, alloc::Tracker, harness::scenario, reclaim::Events};
 use dope_test::harness::Executor;
+use dope_test::{alloc, alloc::Tracker, harness::scenario, reclaim::Events};
 use std::{array, mem::MaybeUninit, task::Poll};
 
 pub mod common;
@@ -27,7 +27,8 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn retry_after_cancel() {
     let drops = Drops::new();
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
@@ -78,8 +79,7 @@ fn retry_after_cancel() {
                 .expect("reply registration");
                 let error = reply::raw::Push::new(lane, session.driver().region_token())
                     .try_push(Counted::mixed(&drops))
-                    .err()
-                    .expect("retained byte credit");
+                    .expect_err("retained byte credit");
                 let (value, cause) = match error {
                     usage::InsertError::Backpressure { value, cause } => Some((value, cause)),
                     _ => None,
@@ -98,8 +98,7 @@ fn retry_after_cancel() {
                 ));
                 let error = reply::raw::Push::new(lane, session.driver().region_token())
                     .try_push(value)
-                    .err()
-                    .expect("detached reply");
+                    .expect_err("detached reply");
                 assert!(matches!(
                     &error,
                     usage::InsertError::Front {
@@ -125,7 +124,8 @@ fn retry_after_cancel() {
                 next.retire();
                 drop(held);
             };
-        }, |native| native.expect("driver lifecycle"));
+        })
+        .expect("driver lifecycle");
     for event in reports.0 {
         assert!(matches!(event, Reclaimed::Shutdown));
     }
@@ -146,18 +146,14 @@ fn keeps_reply_order() {
                 .try_lane(reply::raw::LaneIndex::ZERO)
                 .expect("lane exists");
             let replies = array::from_fn::<_, 2, _>(|index| {
-                let reply = reply::raw::Receiver::try_new(
-                    lane,
-                    &mut token,
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("reply");
+                let reply =
+                    reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::Payload], ())
+                        .expect("reply");
                 assert_eq!(lane.depth(&token).get(), index + 1);
                 reply
             });
 
-            assert_eq!(lane.depth(&mut token).get(), 2);
+            assert_eq!(lane.depth(&token).get(), 2);
             assert_eq!(reply::raw::Push::new(lane, &mut token).complete().get(), 1);
             assert!((reply::raw::Push::new(lane, &mut token).front()) == (Front::Open));
             assert!((reply::raw::Push::new(lane, &mut token).complete()) == (Depth::ZERO));
@@ -174,7 +170,8 @@ fn drops_one_per_step() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
@@ -221,7 +218,8 @@ fn drops_one_per_step() {
                 assert!((arena.work()) == (Work::Idle));
                 assert_eq!(drops.count(), 4);
             };
-        }, |native| native.expect("driver lifecycle"));
+        })
+        .expect("driver lifecycle");
     reports.assert_stop();
 }
 
@@ -230,7 +228,8 @@ fn complete_during_drain() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
@@ -278,7 +277,8 @@ fn complete_during_drain() {
                 assert!(released.map(|lane| lane.index().get()).eq([0]));
                 assert!((arena.work()) == (Work::Idle));
             };
-        }, |native| native.expect("driver lifecycle"));
+        })
+        .expect("driver lifecycle");
     reports.assert_stop();
 }
 
@@ -288,7 +288,8 @@ fn partial_stays_live() {
         let drops = Drops::new();
         let mut reports = Events(Vec::with_capacity(1));
 
-        Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
+        Executor((), Config::for_profile::<Throughput>())
+            .try_run(&mut reports, |session| {
                 let proof = session.driver().region_token().proof();
                 let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
                 {
@@ -342,7 +343,8 @@ fn partial_stays_live() {
                     assert!(released.map(|lane| lane.index().get()).eq([0]));
                     assert!((arena.work()) == (Work::Idle));
                 };
-            }, |native| native.expect("driver lifecycle"));
+            })
+            .expect("driver lifecycle");
         reports.assert_stop();
     }
 }
@@ -356,7 +358,8 @@ fn failure_uses_budget() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |core| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |core| {
             let (_, driver, control) = core.split();
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
@@ -410,7 +413,8 @@ fn failure_uses_budget() {
                     reply.retire();
                 }
             };
-        }, |native| native.expect("driver lifecycle"));
+        })
+        .expect("driver lifecycle");
     reports.assert_stop();
 
     assert_eq!(drops.count(), 3);

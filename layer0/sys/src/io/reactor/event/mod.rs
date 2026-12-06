@@ -16,6 +16,8 @@ pub mod kind;
 pub mod raw;
 
 type Received<'d> = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
+pub type Accepted<F> =
+    Entry<F, kind::Accept, Item<Result<<F as Flight>::Descriptor, <F as Flight>::AcceptFailure>>>;
 
 #[repr(C)]
 pub struct Item<V> {
@@ -112,7 +114,7 @@ impl From<Retryable> for Errno {
 
 #[repr(u8)]
 pub enum Kind<'d, F: Flight> {
-    Accept(Entry<F, kind::Accept, Item<Result<F::Descriptor, F::AcceptFailure>>>),
+    Accept(Accepted<F>),
     RecvData(Entry<F, kind::Recv, Item<Received<'d>>>) = 1,
     RecvEof(Entry<F, kind::Recv, Item<()>>),
     RecvCancelled(Entry<F, kind::Recv, Item<()>>),
@@ -132,29 +134,31 @@ pub enum Kind<'d, F: Flight> {
 
 impl<F: Flight, K: kind::Flight, V> Entry<F, K, V> {
     fn project<'event>(
-        mut owner: slot::Occupied<'event, Self>,
+        owner: slot::Occupied<'event, Self>,
     ) -> (F::Target<K>, slot::Occupied<'event, V>) {
         let target = owner.target;
-        let value = ptr::from_mut(&mut owner.get_mut().value);
-        drop(owner.into_uninit());
+        let entry = owner.into_uninit().get_mut().as_mut_ptr();
         // SAFETY: Entry's copied target has no destructor; this transfers its sole value.
-        let value =
-            unsafe { slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<V>>()).assume_init() };
+        let value = unsafe {
+            slot::raw::Vacant::new(&mut *(&raw mut (*entry).value).cast::<MaybeUninit<V>>())
+                .assume_init()
+        };
         (target, value)
     }
 }
 
 impl<F: Flight, K: kind::Flight, V> Entry<F, K, Item<V>> {
     pub fn consume<'event>(
-        mut owner: slot::Occupied<'event, Self>,
+        owner: slot::Occupied<'event, Self>,
     ) -> (F::Target<K>, Flow, slot::Occupied<'event, V>) {
         let target = owner.target;
         let flow = owner.value.flow;
-        let value = ptr::from_mut(&mut owner.get_mut().value.value);
-        drop(owner.into_uninit());
+        let entry = owner.into_uninit().get_mut().as_mut_ptr();
         // SAFETY: target and Flow are copied headers; only this field owns destruction.
-        let value =
-            unsafe { slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<V>>()).assume_init() };
+        let value = unsafe {
+            slot::raw::Vacant::new(&mut *(&raw mut (*entry).value.value).cast::<MaybeUninit<V>>())
+                .assume_init()
+        };
         (target, flow, value)
     }
 }
@@ -182,13 +186,14 @@ impl<F: Flight, V, E: Copy> Entry<F, kind::Accept, Item<Result<V, E>>> {
 }
 
 fn project<'event, V, E: Copy>(
-    mut owner: slot::Occupied<'event, Result<V, E>>,
+    owner: slot::Occupied<'event, Result<V, E>>,
 ) -> Result<slot::Occupied<'event, V>, E> {
-    let value = match owner.get_mut() {
+    let result = owner.into_uninit().get_mut().as_mut_ptr();
+    // SAFETY: the consumed Occupied transferred its initialized result unchanged.
+    let value = match unsafe { &mut *result } {
         Ok(value) => ptr::from_mut(value),
         Err(error) => return Err(*error),
     };
-    drop(owner.into_uninit());
     // SAFETY: the selected success field retains the result owner's only destructor.
     Ok(unsafe { slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<V>>()).assume_init() })
 }

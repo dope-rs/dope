@@ -1,7 +1,5 @@
 use dope::core::driver::route::KeyTag;
 
-pub mod common;
-
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors::Claim;
 use dope::core::driver::{route, settings};

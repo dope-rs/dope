@@ -1,10 +1,9 @@
-use o3::depot::arena::slab::{entries, external};
+use o3::depot::arena::slab::{entries::Interior, external::Occupied};
 
 use crate::driver::{route, route::table::Key};
 
 pub struct Current<'a, T, Tag: route::Tag>(
-    pub(in crate::driver::route) 
-        external::Occupied<'a, T, route::Epoch, Tag, entries::Interior<true>>,
+    pub(in crate::driver::route) Occupied<'a, T, route::Epoch, Tag, Interior<true>>,
 );
 
 impl<'a, T, Tag: route::Tag> Current<'a, T, Tag> {

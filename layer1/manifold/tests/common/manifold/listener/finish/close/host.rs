@@ -3,10 +3,12 @@ use o3::buffer::storage;
 use std::net::IpAddr;
 use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
+use dope_core::control;
 use dope_core::{
-    driver::{self, route::KeyTag},
     driver::Seed,
+    driver::{self, route::KeyTag},
 };
+use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::{env::Bundle, receive},
     network::listener::{
@@ -16,8 +18,6 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
-use dope_manifold::network::wire::Identity;
-use dope_core::control;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident};
 
@@ -47,7 +47,16 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            KeyTag<0>,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
     ) -> receive::Outcome {
         self.id.set(Some(conn.id()));
         self.accepted.hit();
@@ -57,11 +66,22 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            KeyTag<0>,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            Fallible,
+        >,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> receive::Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         assert!(
             !conn.control().is_closing(),
             "stale close marked current connection draining"

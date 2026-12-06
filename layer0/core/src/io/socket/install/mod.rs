@@ -74,7 +74,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
         } else {
             crate::Backend::open(domain, Kind::Dgram)
         }
-        .map_err(|error| Error::create(error.origin()))?;
+        .map_err(Error::create)?;
         let handle = socket::Handle::new(handle);
         handle.try_reuse(config).map_err(Error::reuse)?;
         if let Some(fast) = fast {
@@ -93,7 +93,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
     }
 
     fn adopt(file: fd::OwnedFd, kind: Kind) -> Result<socket::Handle, Error> {
-        let handle = socket::Handle::new(crate::Backend::adopt(file).map_err(Error::setup)?);
+        let handle = socket::Handle::new(crate::Backend::adopt(file).map_err(Error::Setup)?);
         let actual =
             crate::Backend::kind::<Errno>(handle.owned().as_fd()).map_err(Error::validate)?;
         match kind {
@@ -113,8 +113,10 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
     }
 
     fn finish(self, handle: socket::Handle) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
-        let local = handle.local_addr().map_err(Error::LocalAddress)?;
-        let local = local.into_std().map_err(Error::Address)?;
+        let local = socket::View::local(handle.owned().as_fd(), &mut addr::Storage::empty())
+            .map_err(Error::LocalAddress)?
+            .into_std()
+            .map_err(Error::Address)?;
         Ok((self.install(handle.into_inner())?, local))
     }
 
@@ -146,8 +148,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
         depth: socket::Backlog,
     ) -> Result<Descriptor<'d>, Error> {
         let entry = reserve(driver)?;
-        let handle = crate::Backend::listener(Domain::Unix)
-            .map_err(|error| Error::create(error.origin()))?;
+        let handle = crate::Backend::listener(Domain::Unix).map_err(Error::create)?;
         let handle = socket::Handle::new(handle);
         handle
             .bind(addr)
@@ -202,7 +203,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
     ) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
         let entry = reserve(driver)?;
         let (fd, local) = listener.into_parts();
-        let handle = socket::Handle::new(crate::Backend::adopt(fd).map_err(Error::setup)?);
+        let handle = socket::Handle::new(crate::Backend::adopt(fd).map_err(Error::Setup)?);
         Ok((entry.install(handle.into_inner())?, local))
     }
 

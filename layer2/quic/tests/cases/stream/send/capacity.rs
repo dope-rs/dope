@@ -6,7 +6,7 @@ use dope_quic::{
     conn::stream::{Error, Event, SendOutcome, abandon},
     errors::{
         Code,
-        detail::{Plan, Slot},
+        detail::{Capacity, Slot},
     },
     stream::send::{self, admit},
     wire::stream::{Direction, Id},
@@ -215,7 +215,7 @@ if peers.server.handler().streams.iter().any(
                         let mut released = Vec::new();
                         assert!(matches!(
                             conn.sender().abandon_with(low, Code::ZERO, &mut Capture(&mut released)),
-                            Err(abandon::Error::Plan(Plan::Capacity { slot: Slot::Resident, needed: 1, available: 0 }))
+                            Err(abandon::Error::Capacity(Capacity { slot: Slot::Resident, needed: 1, available: 0 }))
                         ));
                         assert!(released.is_empty());
                         assert!(conn.view().try_open(low.id()).expect("implicit direction"));

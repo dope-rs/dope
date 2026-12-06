@@ -2,9 +2,9 @@ pub(in crate::io::socket) mod inet;
 pub(in crate::io::socket) mod prepared;
 pub(in crate::io::socket) mod unix;
 
-use std::{net, os::fd};
+use std::net;
 
-use dope_sys::{Errno, io::socket::addr};
+use dope_sys::io::socket::addr;
 
 use crate::{Backend, io::socket};
 
@@ -20,13 +20,6 @@ impl Addr {
 
     pub fn into_std(self) -> Result<net::SocketAddr, socket::Error> {
         self.0.to_std().map_err(socket::Error::from)
-    }
-
-    /// Reads the local address bound to a descriptor.
-    pub fn local(fd: fd::BorrowedFd<'_>) -> Result<Self, addr::Local<Errno>> {
-        let mut buffer = addr::Storage::<addr::Length>::empty();
-        let view = addr::Addr::local::<Backend, Errno>(fd, &mut buffer)?;
-        Ok(Self(addr::Storage::from_addr(view)))
     }
 
     pub(crate) const STORAGE_CAPACITY: usize = addr::CAPACITY;

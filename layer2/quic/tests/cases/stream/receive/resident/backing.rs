@@ -65,7 +65,10 @@ pub(super) fn released<'case: 'd, 'd>(
         let mut held = Vec::new();
         Pair::until(app, client, bound, |mut conn, mut sender, _, capture, _| {
             resident::writable(&mut sender);
-            let stream = conn.registry().resolve_recv(id).expect("retained receive direction");
+            let stream = conn
+                .registry()
+                .resolve_recv(id)
+                .expect("retained receive direction");
             loop {
                 let (part, _) = conn.receiver().hold_eof(stream);
                 let Some(part) = part else { break };
@@ -95,7 +98,10 @@ pub(super) fn released<'case: 'd, 'd>(
                     }
                     grants += 1;
                 }
-            } else if read == total && conn.registry().is_recv_eof(stream) && view.try_done(id) == Ok(true) {
+            } else if read == total
+                && conn.registry().is_recv_eof(stream)
+                && view.try_done(id) == Ok(true)
+            {
                 assert_eq!(view.send().charge().wire_bytes, 0);
                 assert_eq!(view.send().charge().resident_bytes, 0);
                 let (mut logical, mut physical, mut owners) = (0, 0, 0);
@@ -116,7 +122,8 @@ pub(super) fn released<'case: 'd, 'd>(
                 assert!(origin != foreign);
                 assert!(Owner::try_new(&sender, foreign).is_err());
                 let handle = sender
-                    .sender().open_handle(Direction::Bidi)
+                    .sender()
+                    .open_handle(Direction::Bidi)
                     .expect("resident send stream");
                 assert!(handle.try_attach(&mut sender) == Ok(Attach::Added));
                 assert!(handle.try_attach(&mut sender) == Ok(Attach::Present));
@@ -142,7 +149,8 @@ pub(super) fn released<'case: 'd, 'd>(
                     .bind(&sender, local)
                     .expect("resident remains live after unbind");
                 let send = sender
-                    .registry().resolve_send(local.id())
+                    .registry()
+                    .resolve_send(local.id())
                     .expect("inline send direction");
                 assert_eq!(sender.view().try_buffered(local.id()), Ok(0));
                 assert_eq!(sender.view().try_open(local.id()), Ok(true));
@@ -156,7 +164,8 @@ pub(super) fn released<'case: 'd, 'd>(
                     _ => panic!("inline admission"),
                 }
                 let owned = sender
-                    .sender().open_handle(Direction::Uni)
+                    .sender()
+                    .open_handle(Direction::Uni)
                     .expect("owned reset stream");
                 let bytes = vec![0xa5; 257];
                 let capacity = bytes.capacity();
@@ -170,7 +179,8 @@ pub(super) fn released<'case: 'd, 'd>(
                 let mut releases = Vec::new();
                 assert!(
                     sender
-                        .sender().try_reset(handle, Code::from_u8(0x11), &mut Capture(&mut releases))
+                        .sender()
+                        .try_reset(handle, Code::from_u8(0x11), &mut Capture(&mut releases))
                         .is_ok()
                 );
                 assert_eq!(
@@ -180,7 +190,8 @@ pub(super) fn released<'case: 'd, 'd>(
                 assert_eq!(sender.sender().send(send, &[]), Ok(()));
                 sender.sender().finish(send).expect("reset finish is inert");
                 sender
-                    .sender().reset(send, Code::from_u8(0x11), &mut ())
+                    .sender()
+                    .reset(send, Code::from_u8(0x11), &mut ())
                     .expect("repeat reset is inert");
                 assert_eq!(sender.view().try_buffered(local.id()), Ok(0));
                 assert_eq!(sender.view().try_buffered(owned.local().id()), Ok(257));
@@ -194,7 +205,8 @@ pub(super) fn released<'case: 'd, 'd>(
                 for _ in 0..2 {
                     assert!(
                         sender
-                            .sender().try_reset(owned, Code::MAX, &mut Capture(&mut releases))
+                            .sender()
+                            .try_reset(owned, Code::MAX, &mut Capture(&mut releases))
                             .is_ok()
                     );
                 }
@@ -293,7 +305,8 @@ pub(super) fn released<'case: 'd, 'd>(
         assert_eq!(returned, 1, "Owned backing is returned exactly once");
         let request = sender.sender().open_bidi().expect("client Bidi");
         sender
-            .sender().send(request.send(), b"request")
+            .sender()
+            .send(request.send(), b"request")
             .expect("request bytes");
         sender.sender().finish(request.send()).expect("request FIN");
         assert_eq!(
@@ -301,7 +314,10 @@ pub(super) fn released<'case: 'd, 'd>(
             Err(Error::Discarded(admit::Cause::Finished)),
         );
         assert_eq!(sender.sender().send(request.send(), &[]), Ok(()));
-        sender.sender().finish(request.send()).expect("repeat FIN is inert");
+        sender
+            .sender()
+            .finish(request.send())
+            .expect("repeat FIN is inert");
         let reverse = conn.sender().open_bidi().expect("server Bidi");
         assert!(matches!(
             conn.sender().try_send(
@@ -316,7 +332,8 @@ pub(super) fn released<'case: 'd, 'd>(
             ))
             .expect("nonempty retained body");
         assert!(matches!(
-            conn.sender().try_send(reverse.send(), send::Buffer::Retained(body)),
+            conn.sender()
+                .try_send(reverse.send(), send::Buffer::Retained(body)),
             SendOutcome::Accepted,
         ));
         conn.sender().finish(reverse.send()).expect("reverse FIN");

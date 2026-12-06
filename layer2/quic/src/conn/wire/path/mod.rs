@@ -76,7 +76,7 @@ pub enum Address {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Error {
-    Policy { active: Peer, source: Peer },
+    Policy { active: Peer },
     Address(Address),
     Peer(capacity::Reason),
     Probe(probe::Error),
@@ -137,21 +137,6 @@ impl State {
         if let Some(path) = seen {
             self.sweep(path, control);
         }
-    }
-
-    pub(in crate::conn) fn try_admit<const TRACKED: usize>(
-        &mut self,
-        control: &mut control::State,
-        now: time::Instant,
-        pto: time::Duration,
-        mode: Admission,
-        response: bool,
-        effects: &mut conn::Effects<TRACKED>,
-    ) -> Result<Option<Key>, Error> {
-        let Some(source) = self.address.ingress else {
-            return Ok(None);
-        };
-        source.try_admit(self, control, now, pto, mode, response, effects)
     }
 
     pub(in crate::conn) fn try_service<const TRACKED: usize>(
@@ -386,15 +371,14 @@ impl State {
             .map(|(_, cid)| cid);
         if let Some(previous) = previous
             && self.peer.previous().unwrap_or_else(|| self.peer.id()) != &previous
+            && let Some(path) = self.address.previous.as_mut()
         {
-            if let Some(path) = self.address.previous.as_mut() {
-                path.stop();
-                let key = path.path();
-                control.abandon(key);
-                if !control.probe.has_response(key) {
-                    self.address.previous = None;
-                    self.sweep(key, control);
-                }
+            path.stop();
+            let key = path.path();
+            control.abandon(key);
+            if !control.probe.has_response(key) {
+                self.address.previous = None;
+                self.sweep(key, control);
             }
         }
         if self.address.candidate.is_some() {

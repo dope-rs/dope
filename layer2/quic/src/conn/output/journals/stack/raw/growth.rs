@@ -13,7 +13,9 @@ pub(in crate::conn::output::journals) struct Growth<'a, T: Copy, Tag> {
 impl<'a, T: Copy, Tag> Growth<'a, T, Tag> {
     pub(in crate::conn::output::journals::stack) fn new(
         slab: &'a mut stack::raw::Slab<T, Tag>,
-        backing: Option<array::raw::Block<mem::MaybeUninit<stack::raw::Node<T>>, stack::raw::Extent>>,
+        backing: Option<
+            array::raw::Block<mem::MaybeUninit<stack::raw::Node<T>>, stack::raw::Extent>,
+        >,
     ) -> Self {
         Self { slab, backing }
     }

@@ -12,7 +12,7 @@ use dope_sys::{
 
 use crate::{
     Backend,
-    io::socket::{Addr, BindError, Prepared, StreamSpec, addr::prepared},
+    io::socket::{BindError, Prepared, StreamSpec, addr::prepared},
 };
 
 #[derive(Clone, Copy)]
@@ -33,7 +33,7 @@ impl Listener {
     pub fn bind(addr: net::SocketAddr) -> Result<Self, BindError> {
         let address = Inet::from(&addr);
         let domain = address.stream_spec().domain().raw();
-        let fd = Backend::socket(domain, Kind::Stream.raw()).map_err(BindError::socket)?;
+        let fd = Backend::socket(domain, Kind::Stream.raw()).map_err(BindError::Socket)?;
         let borrowed = fd.as_fd();
         address
             .view()
@@ -41,7 +41,7 @@ impl Listener {
             .try_bind::<Backend, Errno>(borrowed)
             .map_err(BindError::Bind)?;
         Backend::listen::<Errno>(borrowed, BACKLOG).map_err(BindError::Listen)?;
-        let local = Addr::local(borrowed)
+        let local = prepared::View::local(borrowed, &mut addr::Storage::empty())
             .map_err(BindError::LocalAddress)?
             .into_std()
             .map_err(BindError::Address)?;

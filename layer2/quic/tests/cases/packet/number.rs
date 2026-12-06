@@ -1,6 +1,6 @@
-use dope_quic::conn::Packets;
 use crate::common::peer;
 use crate::common::suite::peers::{packet::bytes, tls};
+use dope_quic::conn::Packets;
 use std::time::Instant;
 
 use dope_quic::conn::life::options;

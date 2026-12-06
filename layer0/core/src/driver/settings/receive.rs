@@ -56,8 +56,8 @@ impl Receive {
     pub(crate) const fn entries(self) -> u16 {
         self.entries.get()
     }
-    pub(crate) const fn count(self) -> num::NonZero<u16> {
-        self.entries.0
+    pub(crate) fn count<T: From<num::NonZero<u16>>>(self) -> T {
+        self.entries.0.into()
     }
     /// Keeps one receive slot available while other buffers remain accounted.
     pub(crate) const fn accounts(self) -> u32 {

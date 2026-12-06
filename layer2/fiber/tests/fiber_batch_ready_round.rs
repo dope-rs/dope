@@ -33,7 +33,7 @@ fn preserves_ready_round() {
     const WIDTH: usize = 512;
     let mut reports = Events::default();
 
-    ().try_run(
+    ().run(
         Config::for_profile::<Throughput>(),
         (),
         (),
@@ -70,10 +70,8 @@ fn preserves_ready_round() {
                 assert!(polls.iter().all(|polls| polls.get() == Some(2)));
             }
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
+        |result| result.expect("executor completion"),
+    );
     assert!(
         reports.0.is_empty(),
         "unexpected reclaimed operations: {:?}",
@@ -86,7 +84,7 @@ fn preserves_ready_round() {
 fn preserves_parked_child() {
     let mut reports = Events::default();
 
-    ().try_run(
+    ().run(
         Config::for_profile::<Throughput>(),
         (),
         (),
@@ -138,10 +136,8 @@ fn preserves_parked_child() {
             assert_eq!(polls[0].get(), Some(2));
             assert_eq!(polls[1].get(), Some(1));
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
+        |result| result.expect("executor completion"),
+    );
     assert!(
         reports.0.is_empty(),
         "unexpected reclaimed operations: {:?}",

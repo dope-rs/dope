@@ -1,4 +1,4 @@
-use dope_core::dope_sys::io::reactor::event::{Entry, Item, Kind, Report, kind};
+use dope_core::dope_sys::io::reactor::event::{Kind, Report, kind};
 use dope_core::{dope_sys::io::reactor::event, io::event::Selected};
 use std::{
     cell::Cell,
@@ -21,10 +21,7 @@ use dope_core::{
         route, schedule, settings,
     },
     executor::{self, drive, root, session},
-    io::{
-        event::{Dispatch, net::accept},
-        fd::handles,
-    },
+    io::{event::Dispatch, fd::handles},
 };
 
 pub struct Capture<'a, 'd, ID: route::App> {
@@ -119,17 +116,7 @@ impl<'a, 'd> Next<'a, 'd> {
         self,
         app: &mut session::App<'_, 'life, 'd, D, R, Q>,
         address: SocketAddr,
-    ) -> Result<
-        (
-            TcpStream,
-            Entry<
-                flight::Complete<'d>,
-                kind::Accept,
-                Item<Result<handles::Descriptor<'d>, accept::Failure>>,
-            >,
-        ),
-        Failure,
-    >
+    ) -> Result<(TcpStream, event::Accepted<flight::Complete<'d>>), Failure>
     where
         D: executor::raw::App<'d>,
         Q: executor::Startup,

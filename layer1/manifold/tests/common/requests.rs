@@ -21,7 +21,6 @@ use {
             wire::{
                 self, failure, open,
                 receive::{Chunk, Policy, eof, mode, publish, reserve, scoped},
-                send::reclaim,
                 terminal,
             },
         },
@@ -232,7 +231,6 @@ impl wire::Spec for Wire {
     type TerminalFailure = failure::Possible;
     type Bootstrap = Self;
     type Receive = Receive;
-    type Reclaim = reclaim::OnComplete;
 }
 
 pub struct App<'a, I> {

@@ -1,10 +1,5 @@
-use o3::mem;
 use dope_core::io::datagram::ReceiveError;
 use dope_test::harness::signals::Gate;
-use o3::buffer::{
-    bytes::bounded,
-    storage::{Shared, provided},
-};
 
 pub struct Expected<'p> {
     pub gate: Gate,
@@ -13,6 +8,6 @@ pub struct Expected<'p> {
 }
 
 pub struct Exhaustion<'d> {
-    pub retained: Option<bounded::Value<Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, ()>>>>>>,
+    pub retained: Option<super::Retained<'d>>,
     pub done: Gate,
 }

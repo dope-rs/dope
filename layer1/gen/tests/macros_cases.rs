@@ -12,11 +12,11 @@ use std::{
 };
 
 use counter::Counter;
+use engine::core::executor::task::Ready;
 use engine::{
     core::driver::{route, route::indices::SlotIndex, settings::errors::Claim},
     core::executor::session,
 };
-use engine::core::executor::task::Ready;
 
 use crate::common::macros::{fairness::tree::Branch, *};
 
@@ -35,8 +35,7 @@ fn block_ticks_every_field() {
                 Rc::clone(&app.c.calls.tick),
             ];
             let result = Session::run_for(sess, app, TIMEOUT, |app| {
-                app.drive(Ready::new(()))
-                    .expect("dispatcher fiber stalled");
+                app.drive(Ready::new(())).expect("dispatcher fiber stalled");
             });
             assert!(result.is_ok(), "application teardown");
             assert!(ticks.into_iter().all(|ticks| ticks.get() >= 1));
@@ -131,8 +130,7 @@ fn shared_budgets() {
                 },
             };
             let result = Session::run_for(sess, app, TIMEOUT, |app| {
-                app.drive(Ready::new(()))
-                    .expect("priority fiber stalled");
+                app.drive(Ready::new(())).expect("priority fiber stalled");
             });
             assert!(result.is_ok(), "application teardown");
             assert_eq!(

@@ -100,10 +100,10 @@ unsafe impl<'d> Batch<'d> for (send::Buffer<'d>, Option<send::Buffer<'d>>, send:
         if !head.is_empty() {
             linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, head);
         }
-        if let Some(tail) = tail {
-            if !tail.is_empty() {
-                linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, tail);
-            }
+        if let Some(tail) = tail
+            && !tail.is_empty()
+        {
+            linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, tail);
         }
         boundary
     }

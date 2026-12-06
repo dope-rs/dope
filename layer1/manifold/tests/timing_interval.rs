@@ -20,10 +20,9 @@ use crate::common::{
 fn reuses_route_after_ticks() {
     let mut reports = Events(Vec::new());
 
-    Executor((), Runtime::throughput().config()).run(
-        &mut reports,
-        |session| {
-            let armed = Interval::every_second(&mut session.driver()).expect("interval ready slot");
+    Executor((), Runtime::throughput().config())
+        .try_run(&mut reports, |session| {
+            let armed = Interval::every_second(session.driver()).expect("interval ready slot");
             let result = Session::run_for(
                 session,
                 Host::new(armed, Gate::new()),
@@ -37,7 +36,7 @@ fn reuses_route_after_ticks() {
             assert!(result.is_ok(), "armed application teardown");
 
             let gate = Gate::new();
-            let fired = Interval::every_second(&mut session.driver()).expect("interval ready slot");
+            let fired = Interval::every_second(session.driver()).expect("interval ready slot");
             let result = Session::run_for(
                 session,
                 Host::new(fired, gate.clone()),
@@ -47,8 +46,7 @@ fn reuses_route_after_ticks() {
             assert!(result.is_ok(), "ticked application teardown");
 
             let gate = Gate::new();
-            let reused =
-                Interval::every_second(&mut session.driver()).expect("interval ready slot");
+            let reused = Interval::every_second(session.driver()).expect("interval ready slot");
             let result = Session::run_for(
                 session,
                 Host::new(reused, gate.clone()),
@@ -62,9 +60,8 @@ fn reuses_route_after_ticks() {
                 },
             );
             assert!(result.is_ok(), "reused application teardown");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports.0.is_empty(),
         "unexpected reclaimed operations: {:?}",
@@ -76,9 +73,8 @@ fn reuses_route_after_ticks() {
 fn observes_manual_time() {
     let mut reports = Events(Vec::new());
 
-    Executor((), Runtime::throughput().config()).run(
-        &mut reports,
-        |session| {
+    Executor((), Runtime::throughput().config())
+        .try_run(&mut reports, |session| {
             let start = session
                 .driver()
                 .driver_ref()
@@ -87,8 +83,7 @@ fn observes_manual_time() {
                 .try_add(time::Duration::from_millis(1))
                 .expect("manual start must fit the clock");
             let observed = Rc::new(Cell::new(None));
-            let interval =
-                Interval::every_second(&mut session.driver()).expect("interval ready slot");
+            let interval = Interval::every_second(session.driver()).expect("interval ready slot");
             let app = Host::recording(interval, Gate::new(), observed.clone());
             let result = Session::run_at(session, app, start, Duration::from_secs(2), |app| {
                 let now = start
@@ -101,9 +96,8 @@ fn observes_manual_time() {
                 assert_eq!(observed.get(), Some(now.into_raw()));
             });
             assert!(result.is_ok(), "manual application teardown");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports.0.is_empty(),
         "unexpected reclaimed operations: {:?}",

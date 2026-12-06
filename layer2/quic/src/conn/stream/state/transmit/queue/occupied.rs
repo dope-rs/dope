@@ -20,7 +20,7 @@ use control::{encode::Transaction, kind::StreamBlock};
 use log::journal;
 
 use queue::{Data, Handle, Phase, Side, budget};
-use release::{Batch, Observer};
+use release::Batch;
 use resident::slot::{plane, store};
 use send::admit;
 use std::num::NonZero;
@@ -116,18 +116,10 @@ impl<'d, P> Occupied<'_, 'd, P> {
         cause: release::Cause,
         events: &mut Pending,
         effects: &mut conn::Effects<TRACKED>,
-        evidence: &mut E,
-        identity: I,
+        observer: &mut release::Bound<'_, I, E>,
     ) {
         self.data.budget.release(released.budget, events, effects);
-        if let Some(observer) = evidence.receipts() {
-            observer.release(
-                identity,
-                released.proof,
-                admit::Source::new(self.id()),
-                cause,
-            );
-        }
+        observer.notify(released.proof, admit::Source::new(self.id()), cause);
     }
 
     pub(in crate::conn::stream) fn stop_reset<
@@ -141,8 +133,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
         code: errors::Code,
         events: &mut Pending,
         effects: &mut conn::Effects<TRACKED>,
-        evidence: &mut E,
-        identity: I,
+        observer: &mut release::Bound<'_, I, E>,
     ) {
         self.entry.get_mut().stop_error = Some((*code.as_varint()).into());
         let released = self.discard::<E::Mode>(log);
@@ -153,28 +144,18 @@ impl<'d, P> Occupied<'_, 'd, P> {
         control
             .storage
             .remove(&mut self.entry.get_mut().credit.blocked);
-        self.release(
-            released,
-            release::Cause::Stopped,
-            events,
-            effects,
-            evidence,
-            identity,
-        );
+        self.release(released, release::Cause::Stopped, events, effects, observer);
         if reset {
-            if let Some(observer) = evidence.receipts() {
-                observer.release(
-                    identity,
-                    Default::default(),
-                    admit::Source::new(self.id()),
-                    release::Cause::Reset,
-                );
-            }
+            observer.notify(
+                Default::default(),
+                admit::Source::new(self.id()),
+                release::Cause::Reset,
+            );
             self.refresh(true);
         }
     }
 
-    pub(in crate::conn) fn reset<I: Copy, E: release::Sink<I>, const TRACKED: usize>(
+    pub(in crate::conn) fn reset<E: release::Sink, const TRACKED: usize>(
         &mut self,
         log: &mut journal::Journal,
         control: &mut control::State,
@@ -182,7 +163,6 @@ impl<'d, P> Occupied<'_, 'd, P> {
         events: &mut Pending,
         effects: &mut conn::Effects<TRACKED>,
         evidence: &mut E,
-        identity: I,
     ) {
         if self.entry.get().is_reset() {
             return;
@@ -197,8 +177,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
             release::Cause::Reset,
             events,
             effects,
-            evidence,
-            identity,
+            &mut release::Bound::new(evidence, ()),
         );
         self.refresh(true);
     }
@@ -214,7 +193,13 @@ impl<'d, P> Occupied<'_, 'd, P> {
     ) {
         self.entry.get_mut().stop_error = Some((*errors::Code::ZERO.as_varint()).into());
         let released = self.discard::<E::Mode>(log);
-        self.release(released, cause, events, effects, evidence, identity);
+        self.release(
+            released,
+            cause,
+            events,
+            effects,
+            &mut release::Bound::new(evidence, identity),
+        );
     }
 
     pub(in crate::conn::stream) fn reject_early(

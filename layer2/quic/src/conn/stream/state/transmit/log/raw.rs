@@ -92,14 +92,14 @@ fn next_group(groups: &Groups, nodes: &Nodes, next: Option<links::Index>) -> Opt
 fn unlink_probe(group: &GroupEntry<'_>, nodes: &Nodes, queues: &mut journal::Queues) {
     let key = *group.key();
     let at = index(key);
-    let hook = &compact::raw::read(&group).probe;
+    let hook = &compact::raw::read(group).probe;
     if hook.is_linked(at.get()) {
         if queues
             .probe
             .cursor
             .is_some_and(|position| position.group == key)
         {
-            queues.probe.cursor = next_group(&**group.source(), nodes, hook.next_index());
+            queues.probe.cursor = next_group(group.source(), nodes, hook.next_index());
         }
         unsafe {
             depot::raw::Hooks::<1>::chain_unlink(&**group.source(), &queues.probe.chain, at).idle();
@@ -113,15 +113,15 @@ fn advance_probe(node: &NodeEntry<'_>, group: &GroupEntry<'_>, queues: &mut jour
         node: *node.key(),
     };
     if queues.probe.cursor == Some(position) {
-        queues.probe.cursor = match compact::raw::read(&node).delivery.next_index() {
+        queues.probe.cursor = match compact::raw::read(node).delivery.next_index() {
             Some(at) => Some(Position {
                 group: position.group,
-                node: unsafe { node_ref(&**node.source(), at) }.0,
+                node: unsafe { node_ref(node.source(), at) }.0,
             }),
             None => next_group(
-                &**group.source(),
-                &**node.source(),
-                compact::raw::read(&group).probe.next_index(),
+                group.source(),
+                node.source(),
+                compact::raw::read(group).probe.next_index(),
             ),
         };
     }
@@ -156,7 +156,7 @@ pub(super) fn untrack(
         unlink_group::<0>(group, &queues.retry);
     }
     if compact::raw::read(group).nodes.inflight.is_empty() {
-        unlink_probe(group, &**node.source(), queues);
+        unlink_probe(group, node.source(), queues);
     }
     compact::raw::write(node).carriers = 0;
 }
@@ -252,7 +252,7 @@ pub(super) fn transfer<const RESEND: bool>(
         compact::raw::write(node).carriers = 1;
     } else {
         if compact::raw::read(group).nodes.inflight.is_empty() {
-            unlink_probe(group, &**node.source(), queues);
+            unlink_probe(group, node.source(), queues);
         }
         let at = index(*group.key());
         if !compact::raw::read(group).retry.is_linked(at.get()) {
@@ -339,7 +339,7 @@ pub(super) unsafe fn cancel_selected(
     let group: GroupEntry<'_> = unsafe { depot::raw::Proof::new((&mut journal.groups, parent)) };
     cancel(
         group,
-        &**node.source(),
+        node.source(),
         &mut journal.queues,
         &mut journal.ledger,
         &mut journal.retry_work,
@@ -377,8 +377,9 @@ pub(in crate::conn) unsafe fn commit_streams<const N: usize>(
     for &row in fresh {
         // SAFETY: the sealed packet retains this index in its unchanged scheduler window.
         let owner = unsafe { *state.scratch_pending.get_unchecked(usize::from(row[0])) };
-        let live =
-            unsafe { depot::raw::Proof::<_, Initialized<journal::Insert>>::new((&mut state.map, owner)) };
+        let live = unsafe {
+            depot::raw::Proof::<_, Initialized<journal::Insert>>::new((&mut state.map, owner))
+        };
         let mut sender: queue::Occupied<'_, '_, journal::Insert> = live.into();
         let written = Written::restore(row, sender.state().pending);
         let (send, owner) = sender.group();
@@ -395,9 +396,7 @@ pub(in crate::conn) unsafe fn commit_streams<const N: usize>(
                     groups.get(id.index(), id.generation()),
                     Some(group) if group.active && group.owner == send
                 ) =>
-            {
-                unsafe { depot::raw::Proof::new((groups, id)) }
-            }
+            unsafe { depot::raw::Proof::new((groups, id)) },
             _ => {
                 let group: GroupEntry<'_> = unsafe { compact::raw::insert(groups, send) };
                 *owner = Some(*group.key());

@@ -38,7 +38,7 @@ fn keeps_next_datagram() {
     let config = settings::Config::for_profile::<profile::Datagram<3, 8>>()
         .with_domains(settings::Domain::ONE);
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(&mut reports, |core| {
+    Executor((), config).try_run(&mut reports, |core| {
         let driver = core.driver();
         let (socket, address) =
             Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -120,11 +120,8 @@ fn keeps_next_datagram() {
             },
         )
         .expect("datagram owner retirement");
-    }, |native| native.expect("native retirement"));
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    }).expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -132,9 +129,8 @@ fn retires_routed() {
     type Route = KeyTag<7>;
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let (socket, _) = Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
                 .expect("bind receive socket");
@@ -185,9 +181,8 @@ fn retires_routed() {
             )
             .expect("routed owner retirement");
             assert_eq!(observed.get(), 1);
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let reports = reports.events().expect("valid reclamation");
     assert_eq!(reports.len(), 1);
     let (target, result, flow) = reports

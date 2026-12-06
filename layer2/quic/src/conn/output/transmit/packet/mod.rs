@@ -1,8 +1,8 @@
 use crate::conn;
 use crate::conn::output::{
     Activity, AmpError, AmpSent,
-    journals::Transmission,
-    transmit::{self, Admission, builder::ack, effects, permit, stage},
+    journals::{self, Transmission},
+    transmit::{self, Admission, builder::ack, permit, stage},
 };
 use crate::conn::wire::{packet::Destination, path::OutputRoute};
 use crate::errors::SendFailure;
@@ -19,12 +19,11 @@ use crate::{
         },
     },
 };
-use o3::{buffer::write::Sink as _, depot::array};
-use records::Record;
+use o3::buffer::write::Sink as _;
 use std::{num::NonZero, time};
 
 mod raw;
-mod records;
+pub(in crate::conn) mod records;
 pub(super) mod sealed;
 pub(in crate::conn::output::transmit) mod seals;
 
@@ -38,7 +37,7 @@ pub(crate) fn try_pooled<'pool, const DOMAIN: u8, B: stream::Recv, const TRACKED
     conn.mark(conn::Effects::TRANSMIT);
 
     let max = max.min(usize::from(target.max_payload().get()));
-    if conn.egress.lifecycle.state.is_closing() {
+    if conn.protocol.egress.lifecycle.state.is_closing() {
         return Err(SendFailure::Closed(packet));
     }
     let Some(limit) = conn.view().payload_max() else {
@@ -48,7 +47,7 @@ pub(crate) fn try_pooled<'pool, const DOMAIN: u8, B: stream::Recv, const TRACKED
         return Err(SendFailure::TooLarge(packet));
     }
     let pto = match stage::prepare(conn, now) {
-        Ok(pto) if !conn.egress.lifecycle.state.is_closing() => pto,
+        Ok(pto) if !conn.protocol.egress.lifecycle.state.is_closing() => pto,
         Ok(_) => {
             return Err(SendFailure::Closed(packet));
         }
@@ -70,7 +69,7 @@ pub(crate) fn try_pooled<'pool, const DOMAIN: u8, B: stream::Recv, const TRACKED
 
     let outer = target.prefix();
     let prefix = &mut conn.scratch.frames;
-    let dcid = *conn.path.peer.id();
+    let dcid = *conn.protocol.path.peer.id();
     let needed = outer.len() + 1 + dcid.len() + usize::from(number.encoded_len());
     let mut encoded =
         match short::Ref::new(dcid.as_ref_id(), number.encoding(), phase).prefix(prefix, outer) {
@@ -138,46 +137,39 @@ pub(crate) fn try_pooled<'pool, const DOMAIN: u8, B: stream::Recv, const TRACKED
         }
     };
     prefix.clear();
-    let pn = number.protected();
-    let record = match Record::datagram(&mut conn.egress.recovery.packet_journals, pn) {
+    let record = match records::datagram(
+        &mut conn.protocol.egress.recovery.packet_journals,
+        number.protected(),
+    ) {
         Ok(record) => record,
-        Err(error) => {
-            drop(framed);
-            return Err(SendFailure::Admission(packet, error));
-        }
+        Err(error) => return Err(SendFailure::Admission(packet, error)),
     };
-    let timer = match conn
-        .egress
-        .try_datagram(&conn.handshake.keys, &conn.peer, now, pto)
-    {
-        Ok(timer) => timer,
-        Err(error) => {
-            drop(framed);
-            conn.fail_timing(error);
-            return Err(SendFailure::Admission(packet, error.into()));
-        }
-    };
-    let bytes = NonZero::<usize>::MIN.saturating_add(framed.len() - overhead - 1);
-    let amp = match target.admit(&conn.egress.activity, bytes) {
+    let timer =
+        match conn
+            .protocol
+            .egress
+            .try_datagram(&conn.protocol.handshake.keys, &conn.peer, now, pto)
+        {
+            Ok(timer) => timer,
+            Err(error) => {
+                conn.fail_timing(error);
+                return Err(SendFailure::Admission(packet, error.into()));
+            }
+        };
+    let bytes = NonZero::<u16>::MIN.saturating_add((framed.len() - overhead - 1) as u16);
+    let amp = match target.admit(&conn.protocol.egress.activity, bytes.into()) {
         Ok(amp) => amp,
-        Err(error) => {
-            drop(framed);
-            return Err(SendFailure::Admission(packet, error));
-        }
+        Err(error) => return Err(SendFailure::Admission(packet, error)),
     };
     let number = match conn::Epoch::Application
-        .bind_mut(&mut conn.egress.recovery.spaces)
+        .bind_mut(&mut conn.protocol.egress.recovery.spaces)
         .bind(number)
     {
         Ok(number) => number,
-        Err(_) => {
-            drop(framed);
-            return Err(SendFailure::Full(packet));
-        }
+        Err(_) => return Err(SendFailure::Full(packet)),
     };
-    let Some(key) = conn.handshake.keys.write() else {
+    let Some(key) = conn.protocol.handshake.keys.write() else {
         drop(number.release());
-        drop(framed);
         return Err(SendFailure::Full(packet));
     };
     let key = key.permit().map_err(SendFailure::Crypto)?;
@@ -199,35 +191,26 @@ pub(crate) fn try_pooled<'pool, const DOMAIN: u8, B: stream::Recv, const TRACKED
     let number = unsafe { crypto::raw::mask(key.key(), wire, &layout, overhead, number) }
         .map_err(SendFailure::Crypto)?;
     key.finish(&number);
-    let tx = Transmission::new(false, true, true);
+    let sent = journals::Sent::sealed(number, Transmission::new(false, true, true), bytes, now);
     // SAFETY: the same Machine retains the admitted packet-table slot. This
     // pooled producer has no stream, control or CRYPTO selections.
     unsafe {
-        record.commit::<DOMAIN, B, TRACKED, 0, 0>(
-            conn,
-            &mut array::Vec::new(),
-            &mut array::Vec::new(),
-            conn::Epoch::Application,
-            pn,
-            tx,
-            now,
-            bytes.get() as u16,
+        record.commit(
+            &mut conn.protocol,
+            &mut conn.streams.state,
+            &mut records::Frames::<0, 0>::new(&mut conn.scratch.frames),
+            &sent,
             None,
         )
     };
-    effects::commit::<DOMAIN, B, TRACKED, false, false, false>(
+    sent.commit::<kind::OneRtt, DOMAIN, B, TRACKED, false, false, false>(
         conn,
-        conn::Epoch::Application,
         ack,
-        tx,
-        bytes.get(),
         OutputRoute::ACTIVE,
         None,
-        number,
         amp,
-        now,
     );
-    conn.egress.recovery.timer = timer;
+    conn.protocol.egress.recovery.timer = timer;
     Ok(datagram::Sealed {
         lease: packet.lease,
     })

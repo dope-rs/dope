@@ -21,7 +21,7 @@ use crate::network::wire::{
     receive::{discard, mode},
     send, terminal,
 };
-use send::Store as _;
+use send::{Store as _, reclaim::Proof};
 use slot::transmit::outcome::{Handoff, Progress};
 
 pub mod egress;
@@ -204,124 +204,82 @@ impl<'d> Active<'d> {
     pub(crate) fn retire(self) -> Inflight {
         self.inflight
     }
+}
 
-    fn input<'input, 'w, ID, W, I>(
-        active: mem::raw::Vacant<'_, Active<'d>>,
-        state: &mut state::State,
+struct Submission<'a, 'd, ID: Identity> {
+    active: mem::raw::Vacant<'a, Active<'d>>,
+    state: &'a mut state::State,
+    fd: &'a handles::Descriptor<'d>,
+    slots: &'a flight::raw::Slots<'d, ID>,
+    target: route::Target<'d, ID>,
+    source: Source,
+}
+
+impl<'d, ID: Identity> Submission<'_, 'd, ID> {
+    fn input<'input, 'w, W, I>(
+        self,
         wire: &mut W::Connection<'w, ID>,
         storage: &mut W::SendStorage<'w>,
         end: terminal::Send<'_, 'd, terminal::Error<'w, W>>,
-        fd: &handles::Descriptor<'d>,
-        slots: &flight::raw::Slots<'d, ID>,
-        driver: &mut driver::Local<'d>,
-        target: route::Target<'d, ID>,
-        source: Source,
         input: I,
-    ) -> Handoff<W::Reclaim>
+        driver: &mut driver::Local<'d>,
+    ) -> Handoff<<W::SendStorage<'w> as Proof>::Credit>
     where
         'd: 'w + 'input,
-        ID: Identity + 'w,
+        ID: 'w,
         W: wire::Spec + 'w,
         I: send::Source<'input>,
     {
-        use send::reclaim::Policy as _;
         let mut plain = input.input();
         let result = match W::encode::<ID, I>(wire, storage, &mut plain) {
             Poll::Pending => {
-                state.wait_send(true);
-                return Handoff {
-                    progress: Progress::Idle,
-                    credit: W::Reclaim::empty(),
-                };
+                self.state.wait_send(true);
+                return Handoff::blocked();
             }
             Poll::Ready(result) => result,
         };
-        if W::Reclaim::RETAINS_DIRECT_INPUT {
-            let progress = match result {
-                Ok(()) => Self::publish::<_, _, false>(
-                    active, state, source, fd, slots, driver, target, input,
-                ),
-                Err(cause) => {
-                    end.terminal(terminal::Terminal::Failed(cause));
-                    Self::publish::<_, _, true>(
-                        active, state, source, fd, slots, driver, target, input,
-                    )
-                }
-            };
-            return Handoff {
-                progress,
-                credit: W::Reclaim::empty(),
-            };
-        }
-        let credit = W::Reclaim::consumed(plain.consumed());
+        let credit = W::SendStorage::<'w>::consumed(&plain);
         let progress = match result {
-            Ok(()) => Self::publish::<_, _, false>(
-                active,
-                state,
-                source,
-                fd,
-                slots,
-                driver,
-                target,
-                transfer::View::prefix(storage.as_slice()),
-            ),
+            Ok(()) => self.encoded::<W, I, false>(input, storage, driver),
             Err(cause) => {
                 end.terminal(terminal::Terminal::Failed(cause));
-                Self::publish::<_, _, true>(
-                    active,
-                    state,
-                    source,
-                    fd,
-                    slots,
-                    driver,
-                    target,
-                    transfer::View::prefix(storage.as_slice()),
-                )
+                self.encoded::<W, I, true>(input, storage, driver)
             }
         };
         Handoff { progress, credit }
     }
 
-    fn publish<'input, ID, B, const CLOSE: bool>(
-        active: mem::raw::Vacant<'_, Active<'d>>,
-        state: &mut state::State,
-        source: Source,
-        fd: &handles::Descriptor<'d>,
-        slots: &flight::raw::Slots<'d, ID>,
+    fn encoded<'input, 'w, W: wire::Spec + 'w, I: send::Source<'input>, const CLOSE: bool>(
+        self,
+        input: I,
+        storage: &W::SendStorage<'w>,
         driver: &mut driver::Local<'d>,
-        target: route::Target<'d, ID>,
-        payload: B,
     ) -> Progress
     where
-        'd: 'input,
-        ID: Identity,
-        B: send::raw::Payload<'input>,
+        'd: 'w + 'input,
     {
-        state.wait_send(false);
-        // SAFETY: the installed pool retains wire and queue storage; direct callers
-        // additionally establish the original source graph's retention contract.
-        let progress =
-            match unsafe { send::raw::Payload::submit(payload, fd, target, slots, driver) } {
-                Ok(Some(send::Submitted { bytes, flight })) => {
-                    active.insert(Self {
-                        inflight: Inflight::Data(Data { bytes, source }),
-                        flight,
-                    });
-                    Progress::Submitted
-                }
-                Ok(None) => {
-                    if CLOSE {
-                        Progress::Ended
-                    } else {
-                        Progress::Idle
-                    }
-                }
-                Err(error) => return Progress::Rejected(error),
-            };
-        if CLOSE {
-            state.close();
+        use pool::send;
+        if W::SendStorage::<'w>::RETAINS_DIRECT_INPUT {
+            send::raw::publish::<CLOSE, _>(self, input, driver)
+        } else {
+            send::raw::publish::<CLOSE, _>(self, transfer::View::prefix(storage.as_slice()), driver)
         }
-        progress
+    }
+
+    fn buffered<'w, W: wire::Spec + 'w, const CLOSE: bool>(
+        self,
+        storage: &W::SendStorage<'w>,
+        driver: &mut driver::Local<'d>,
+    ) -> Progress
+    where
+        'd: 'w,
+    {
+        use pool::send;
+        if W::SendStorage::<'w>::RETAINS_DIRECT_INPUT {
+            self.state.idle::<CLOSE>()
+        } else {
+            send::raw::publish::<CLOSE, _>(self, transfer::View::prefix(storage.as_slice()), driver)
+        }
     }
 }
 

@@ -34,13 +34,8 @@ fn register_allocates_none() {
             let measure = Tracker::begin();
             {
                 let replies = array::from_fn::<_, 4, _>(|_| {
-                    reply::raw::Receiver::try_new(
-                        lane,
-                        &mut token,
-                        [recv::Accepted::Payload],
-                        (),
-                    )
-                    .expect("reply")
+                    reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::Payload], ())
+                        .expect("reply")
                 });
                 for reply in replies.into_iter().rev() {
                     reply.retire();
@@ -75,8 +70,8 @@ fn reject_skips_build() {
                 } else {
                     recv::Accepted::Payload
                 };
-                let response = reply::raw::Receiver::try_new(lane, &mut token, [accepted], ())
-                    .expect("reply");
+                let response =
+                    reply::raw::Receiver::try_new(lane, &mut token, [accepted], ()).expect("reply");
                 for index in 0..4 {
                     let value = Counted {
                         failure: None,
@@ -101,14 +96,7 @@ fn reject_skips_build() {
                 .expect("full reply");
                 match (group, cause) {
                     (false, usage::Acquire::Backpressure(cause)) => {
-                        assert_eq!(
-                            cause.into_parts(),
-                            (
-                                usage::Resource::Items,
-                                1,
-                                0,
-                            )
-                        );
+                        assert_eq!(cause.into_parts(), (usage::Resource::Items, 1, 0,));
                     }
                     (true, usage::Acquire::Capacity(cause)) => {
                         assert_eq!(
@@ -187,18 +175,11 @@ fn retains_first() {
                 let lane = arena
                     .try_lane(reply::raw::LaneIndex::ZERO)
                     .expect("reply lane");
-                let reply = reply::raw::Receiver::try_new(
-                    lane,
-                    &mut token,
-                    [recv::Accepted::First],
-                    (),
-                )
-                .expect("reply reply");
-                let reserve = Reservation::try_new(
-                    lane,
-                    usage::Usage::new(usage::Bytes::ZERO, 1),
-                )
-                .expect("reserve value credit");
+                let reply =
+                    reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::First], ())
+                        .expect("reply reply");
+                let reserve = Reservation::try_new(lane, usage::Usage::new(usage::Bytes::ZERO, 1))
+                    .expect("reserve value credit");
                 let mut place = MaybeUninit::uninit();
                 let value = slot::raw::Vacant::new(&mut place).insert(Counted::mixed(&drops));
                 let address = ptr::from_ref(&*value);
@@ -215,11 +196,10 @@ fn retains_first() {
                 assert_eq!(drops.count(), 0);
                 drop(reserve);
                 let mut selected = reply::raw::Push::new(lane, &mut token);
-                let input::Target::Single(single) = selected.input().expect("first input")
-                else {
+                let input::Target::Single(single) = selected.input().expect("first input") else {
                     panic!("first input");
                 };
-                let held = single.reserve(amount).ok().expect("first reservation");
+                let held = single.reserve(amount).expect("first reservation");
                 drop(held);
                 assert!(
                     reply::raw::Push::new(lane, &mut token)

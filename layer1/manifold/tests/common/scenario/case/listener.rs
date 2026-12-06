@@ -125,7 +125,7 @@ impl<I> Listener<I> {
     where
         E: env::Spec<Transport = tcp::Tcp, Wire = A::Wire>,
         A: handler::Application<'d, 'd, ID, Input = I>,
-        I: receive::Resources,
+        I: receive::Resources + receive::Mode<E::Wire>,
         domain::Local<W, E::Wire>: change::Prepare<'d, 'd, ID, E::Wire>,
     {
         let install = self.into_install::<ID, E, _>(wire);
@@ -160,14 +160,12 @@ impl<I> Listener<I> {
             Ok(config) => config,
             Err(error) => return Run::Layout(error),
         };
-        let native = match ().try_build(config) {
-            Ok(native) => native,
-            Err(error) => return Run::Create(error),
-        };
         let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let result = native.run(
+        let result = ().run(
+            config,
             (),
             (),
+            &mut reports,
             |(), _, session| {
                 let watch = listener::Watch::new();
                 let native = self
@@ -176,13 +174,12 @@ impl<I> Listener<I> {
                 Session::run_for(session, native, Duration::from_secs(2), run)
                     .map_err(Failure::Application)
             },
-            &mut reports,
+            |result| result.expect("native listener creation and retirement"),
         );
         match result {
-            Err(error) => Run::Retire(error),
-            Ok(Err(error)) => Run::Application(error),
-            Ok(Ok(output)) if matches!(reports.events(), Ok([])) => Run::Complete(output),
-            Ok(Ok(_)) => Run::Reclaim(reports),
+            Err(error) => Run::Application(error),
+            Ok(output) if matches!(reports.events(), Ok([])) => Run::Complete(output),
+            Ok(_) => Run::Reclaim(reports),
         }
     }
 }

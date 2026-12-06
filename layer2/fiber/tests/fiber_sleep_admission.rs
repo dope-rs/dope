@@ -24,33 +24,30 @@ fn sleep_admission() {
             Slots::fixed::<1>(),
         )))
     })
-    .run(
-        &mut reports,
-        |scope| {
-            let (_, context, control) = scope.split();
-            let turn = control.begin();
-            let driver = context.context();
-            let core = driver.driver_ref();
-            let root = core
-                .ready()
-                .make_slot(
-                    core.targets::<KeyTag<0>>()
-                        .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                        .dispatch(),
-                )
-                .expect("ready slot");
-            let sleep = Sleep::new(core.timer(), Duration::ZERO).expect("timer slot");
-            let mut fiber = pin!(Task::new(sleep));
-            {
-                let work = turn.turn().app();
-                let _share = work.share::<{ schedule::LIMIT }>();
-                let mut context = Context::new(root.target(), work, driver);
-                assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(()));
-                assert_eq!(context.poll(fiber.as_mut()), Poll::Pending);
-            }
-        },
-        |native| native.expect("native lifecycle"),
-    );
+    .try_run(&mut reports, |scope| {
+        let (_, context, control) = scope.split();
+        let turn = control.begin();
+        let driver = context.context();
+        let core = driver.driver_ref();
+        let root = core
+            .ready()
+            .make_slot(
+                core.targets::<KeyTag<0>>()
+                    .bind(SlotIndex::ZERO, Epoch::INITIAL)
+                    .dispatch(),
+            )
+            .expect("ready slot");
+        let sleep = Sleep::new(core.timer(), Duration::ZERO).expect("timer slot");
+        let mut fiber = pin!(Task::new(sleep));
+        {
+            let work = turn.turn().app();
+            let _share = work.share::<{ schedule::LIMIT }>();
+            let mut context = Context::new(root.target(), work, driver);
+            assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(()));
+            assert_eq!(context.poll(fiber.as_mut()), Poll::Pending);
+        }
+    })
+    .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -64,53 +61,50 @@ fn until_preserves_origin() {
             Slots::fixed::<2>(),
         )))
     })
-    .run(
-        &mut reports,
-        |scope| {
-            let (_, driver, schedule) = scope.split();
-            let driver = driver.context();
-            let core = driver.driver_ref();
-            let start = core
-                .clock()
-                .now()
-                .try_add(Duration::from_secs(86_400))
-                .expect("manual origin");
-            let deadline = start.try_add(Duration::from_millis(19)).expect("deadline");
-            let root = core
-                .ready()
-                .make_slot(
-                    core.targets::<KeyTag<0>>()
-                        .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                        .dispatch(),
-                )
-                .expect("ready slot");
-            let mut until = Sleep::until(core.timer(), deadline).expect("absolute timer");
-            let mut relative =
-                Sleep::new(core.timer(), Duration::from_millis(10)).expect("relative timer");
-            for (millis, expected) in [
-                (0, (Poll::Pending, Poll::Pending)),
-                (10, (Poll::Pending, Poll::Ready(()))),
-                (19, (Poll::Ready(()), Poll::Pending)),
-            ] {
-                let now = start
-                    .try_add(Duration::from_millis(millis))
-                    .expect("turn time");
-                let turn = schedule.begin_at(Sample::new(now.into_raw()));
-                let mut fiber = pin!(Task::new(PollFn::new(|context| {
-                    Poll::Ready((
-                        until.poll_sleep(&mut *context),
-                        relative.poll_sleep(context),
-                    ))
-                })));
-                {
-                    let work = turn.turn().app();
-                    let _share = work.share::<{ schedule::LIMIT }>();
-                    let mut context = Context::new(root.target(), work, &mut *driver);
-                    assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(expected));
-                }
+    .try_run(&mut reports, |scope| {
+        let (_, driver, schedule) = scope.split();
+        let driver = driver.context();
+        let core = driver.driver_ref();
+        let start = core
+            .clock()
+            .now()
+            .try_add(Duration::from_secs(86_400))
+            .expect("manual origin");
+        let deadline = start.try_add(Duration::from_millis(19)).expect("deadline");
+        let root = core
+            .ready()
+            .make_slot(
+                core.targets::<KeyTag<0>>()
+                    .bind(SlotIndex::ZERO, Epoch::INITIAL)
+                    .dispatch(),
+            )
+            .expect("ready slot");
+        let mut until = Sleep::until(core.timer(), deadline).expect("absolute timer");
+        let mut relative =
+            Sleep::new(core.timer(), Duration::from_millis(10)).expect("relative timer");
+        for (millis, expected) in [
+            (0, (Poll::Pending, Poll::Pending)),
+            (10, (Poll::Pending, Poll::Ready(()))),
+            (19, (Poll::Ready(()), Poll::Pending)),
+        ] {
+            let now = start
+                .try_add(Duration::from_millis(millis))
+                .expect("turn time");
+            let turn = schedule.begin_at(Sample::new(now.into_raw()));
+            let mut fiber = pin!(Task::new(PollFn::new(|context| {
+                Poll::Ready((
+                    until.poll_sleep(&mut *context),
+                    relative.poll_sleep(context),
+                ))
+            })));
+            {
+                let work = turn.turn().app();
+                let _share = work.share::<{ schedule::LIMIT }>();
+                let mut context = Context::new(root.target(), work, &mut *driver);
+                assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(expected));
             }
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        }
+    })
+    .expect("native lifecycle");
     reports.assert_empty();
 }

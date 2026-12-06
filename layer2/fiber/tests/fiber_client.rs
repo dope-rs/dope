@@ -58,11 +58,5 @@ fn failed_dial_reuses_slot() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(
-        reports
-            .events()
-            .expect("reclamation observations")
-            .is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }

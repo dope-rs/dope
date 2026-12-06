@@ -57,7 +57,7 @@ fn groups_keep_storage() {
         let settings = retry::Events::settings(32, (serve.as_ref(), dial.as_ref()))
             .expect("actual native claims");
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        Executor(source, settings).run(&mut teardown, |core| {
+        Executor(source, settings).try_run(&mut teardown, |core| {
             let mut srv_log = Events::default();
             let mut cli_log = Events::default();
             let (server, client, bound) = {
@@ -239,7 +239,7 @@ fn groups_keep_storage() {
             assert!(srv_log.transmitted.is_empty(), "{:?}", srv_log.transmitted);
             assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
             assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
-        }, |native| native.expect("driver retirement"));
+        }).expect("driver retirement");
         teardown.verify().expect("native retirement");
     }
 }

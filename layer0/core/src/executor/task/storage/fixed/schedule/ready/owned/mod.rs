@@ -1,6 +1,9 @@
 use std::{num::NonZero, pin};
 
-use o3::{alloc::Error, depot::{capacity, queue::links}};
+use o3::{
+    alloc::Error,
+    depot::{capacity, queue::links},
+};
 
 use crate::{
     driver::schedule::ready::{

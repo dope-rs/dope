@@ -130,9 +130,8 @@ fn validates_retry() {
         let settings = Events::settings(32, plan.as_ref()).expect("endpoint resources");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -236,9 +235,8 @@ fn validates_retry() {
                 );
                 assert!(events.diagnostics.is_none(), "{:?}", events.diagnostics);
                 assert_eq!(events.certificates, 0);
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("endpoint retirement");
     }
 }
@@ -280,9 +278,8 @@ fn retry_identity_and_limit() {
         let address = socket.local_addr().expect("server address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -395,9 +392,9 @@ fn retry_identity_and_limit() {
                                     assert!(view.next_timer().is_some());
                                     let mut changed = scid.to_owned();
                                     changed[0] ^= 0x80;
-                                    let packets: &[(&[u8], &[u8], &[u8], bool)] = &[
-                                        (bytes::RFC_SCID, &[], scid, false),
-                                        (bytes::RFC_DCID, &token, scid, false),
+                                    let packets = [
+                                        (bytes::RFC_SCID, &[][..], scid, false),
+                                        (bytes::RFC_DCID, token.as_slice(), scid, false),
                                         (&[0x55; 8], b"tok", scid, true),
                                         (
                                             &[0x5a; 8],
@@ -409,7 +406,7 @@ fn retry_identity_and_limit() {
                                         (&[0x20; 8], b"second-token", scid, false),
                                     ];
                                     for &(cid, token, echo, corrupt) in
-                                        if floor { &packets[4..5] } else { packets }
+                                        if floor { &packets[4..5] } else { &packets }
                                     {
                                         let mut retry = try_wire(bytes::RFC_DCID, echo, cid, token)
                                             .expect("Retry");
@@ -457,9 +454,8 @@ fn retry_identity_and_limit() {
                 } else {
                     assert!(events.received.is_empty(), "{:?}", events.received);
                 }
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("endpoint retirement");
     }
 }
@@ -504,9 +500,8 @@ fn retry_binds_full_route() {
     assert_eq!(framed.len(), 1231);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut events = relay::Events::default();
             let deadline = core
                 .driver_ref()
@@ -582,8 +577,7 @@ fn retry_binds_full_route() {
                 events.socket_failures
             );
             assert_eq!(events.certificates, 0);
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("endpoint retirement");
 }

@@ -18,7 +18,11 @@ use crate::{
     },
     security::{relay::Ticket, secrets},
     stream,
-    wire::packet::{QUIC_V1, cid, long::retry, version},
+    wire::packet::{
+        QUIC_V1,
+        long::{self, retry},
+        version,
+    },
 };
 use issuer::Source as _;
 use o3::{
@@ -98,10 +102,10 @@ impl<'a> Reply<'a> {
         A: auth::Mode<'d, DOMAIN>,
     {
         let trigger = packets::Header::new(packet);
-        if let Some(token) = reset::Token::from_tail(packet) {
-            if matches!(root.table.detect(from, token, now), Reset::Accept) {
-                return Ok(true);
-            }
+        if let Some(token) = reset::Token::from_tail(packet)
+            && matches!(root.table.detect(from, token, now), Reset::Accept)
+        {
+            return Ok(true);
         }
         if !trigger.is_short() {
             return Ok(false);
@@ -164,18 +168,25 @@ impl<'a> Reply<'a> {
         reply.slot.commit(output::Flight::plain(from.addr(), reset));
         Ok(false)
     }
-    pub(super) fn retry(
-        outgoing: &'a mut endpoint::raw::Storage,
+    pub(super) fn retry<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>(
+        root: &'a mut State<'d, A, C, DOMAIN, B>,
         from: Peer,
         cfg: &options::Options,
-        dcid: cid::Ref<'_>,
-        scid: cid::Ref<'_>,
-        new_scid: cid::Id,
-        length: usize,
+        init: &long::Admission<impl o3::buffer::raw::Source>,
         key: &retry::Key,
         secret: &secrets::Retry,
         expiry: epoch::TokenExpiry<'_>,
     ) -> Result<(), errors::Receive> {
+        let dcid = init.dcid();
+        let Some((new_scid, _)) = root
+            .binding
+            .next_cid(&root.table.registry, Some(dcid.into_slice()))
+        else {
+            return Ok(());
+        };
+        let scid = init.scid();
+        let length = init.datagram_len();
+        let outgoing = &mut root.outgoing;
         let Some(amp) = length.checked_mul(3) else {
             return Ok(());
         };

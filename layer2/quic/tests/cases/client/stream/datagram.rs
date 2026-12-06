@@ -72,9 +72,8 @@ fn retains_mixed_pull() {
     let retry = Immediate::default();
     let mut teardown =
         recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<2>(), Id::fixed::<1>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut first_rx = Server::default();
             let mut secondrx = Server::default();
             let mut protocol = Pull::default();
@@ -394,9 +393,8 @@ fn retains_mixed_pull() {
             outcome
                 .expect("session completion")
                 .expect("application completion");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     assert!(retry.0.get().is_none());
     teardown.verify().expect("receive retirement");
 }

@@ -31,9 +31,8 @@ fn retains_output_failure() {
         let settings = retry::Events::settings(16, plan.as_ref()).expect("native claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<1>()]);
-        let result = Executor(source, settings).run(
-            &mut report,
-            |core| {
+        let result = Executor(source, settings)
+            .try_run(&mut report, |core| {
                 let mut events = Events::default();
                 let result: Result<
                     endpoint::Endpoint<'_, 1, &mut Events<'_, 1>>,
@@ -54,9 +53,8 @@ fn retains_output_failure() {
                 assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
                 stop.fire().expect("shutdown");
                 result
-            },
-            |native| native.expect("native retirement retains the original bind result"),
-        );
+            })
+            .expect("native retirement retains the original bind result");
         for event in report.events().expect("native retirement") {
             assert!(matches!(event, Reclaimed::Shutdown), "{event:?}");
         }

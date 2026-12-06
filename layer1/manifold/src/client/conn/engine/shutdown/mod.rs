@@ -93,8 +93,8 @@ where
     }
 }
 
-impl<'r, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, side::Enabled<&'r registry::Registry<'d, I, ID>>, F>
+impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
+    for engine::Machine<'w, 'd, ID, A, S, E, side::Enabled<&registry::Registry<'d, I, ID>>, F>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
     A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
@@ -134,16 +134,14 @@ where
                     return;
                 };
                 match plan {
-                    state::Plan::Intake(cursor) => {
-                        match this.peers.state.side.registry.reject() {
-                            registry::Rejection::Settled => {
-                                cursor.intake();
-                                let _ = permit.into_parts();
-                                continue;
-                            }
-                            registry::Rejection::Empty => return,
+                    state::Plan::Intake(cursor) => match this.peers.state.side.registry.reject() {
+                        registry::Rejection::Settled => {
+                            cursor.intake();
+                            let _ = permit.into_parts();
+                            continue;
                         }
-                    }
+                        registry::Rejection::Empty => return,
+                    },
                     state::Plan::Lane(cursor, lane, next) => {
                         cursor.advance(next);
                         lane
@@ -190,19 +188,16 @@ fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
         return;
     };
     let key = pool.keys.bind_table(key);
-    let Ok((resident, recv)) = pool.slab.try_entry(key) else {
+    let (slab, io) = pool.parts();
+    let Ok((resident, recv)) = slab.try_entry(key) else {
         return;
     };
     drop(close::close_entry::<true, _, _, _, _, _, _>(
         &mut this.peers.state,
         this.drive.target(),
-        resident,
-        recv,
+        (resident, recv),
         Reason::Local(LocalOrigin::RuntimeShutdown),
-        &pool.flights,
-        &mut pool.egress,
-        &mut pool.runtime,
-        &pool.pending,
+        io,
         turn,
         driver,
     ));

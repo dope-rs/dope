@@ -150,7 +150,7 @@ fn partial_prefix_finishes() {
                             if !timeout {
                                 socket.write_all(&PREFIX[..PREFIX.len() - 1])?;
                                 socket.read_wait(Some(Duration::from_millis(20)))?;
-                                let error = socket.read(&mut [0]).err().expect(
+                                let error = socket.read(&mut [0]).expect_err(
                                     "incomplete prefix must keep the connection open",
                                 );
                                 assert!(matches!(error, peer::Error::TimedOut)

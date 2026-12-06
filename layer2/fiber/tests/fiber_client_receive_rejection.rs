@@ -88,7 +88,7 @@ fn keeps_receive_rejection() {
         },
         |result| result.expect("driver lifecycle"),
     );
-    assert!(reports.events().expect("native reports").is_empty());
+    reports.assert_empty();
     assert_eq!(
         state.released.handle().hits(),
         0,

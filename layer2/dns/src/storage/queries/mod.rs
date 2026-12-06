@@ -224,8 +224,10 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         work: app::Work<'_, '_>,
         value: pool::Cursor<pool::Width<{ frames::MAX_QUERY_BYTES }>>,
         random: &mut entropy::Datagram<'_>,
-        socket: pin::Pin<&mut socket::raw::State<'d, ID, frames::Datagram, send::Sourced>>,
-        sources: &[Source; config::MAX_SERVERS],
+        (socket, sources): (
+            pin::Pin<&mut socket::raw::State<'d, ID, frames::Datagram, send::Sourced>>,
+            &[Source; config::MAX_SERVERS],
+        ),
     ) -> quota::Admission<Submission> {
         let inner = self.get_mut(token);
         let Some(start) = inner.start_udp(now) else {

@@ -1,16 +1,12 @@
 use crate::network::conn::egress::storage::Lease;
 use o3::buffer::storage;
-use std::cell::UnsafeCell;
-use std::{
-    mem::{self, MaybeUninit},
-    ptr::NonNull,
-};
+use std::mem;
 
 use crate::network::conn::{Consumed, Source};
 use dope_core::driver::route::Identity;
 use dope_net::link::egress::data;
 use memory::direct::{Direct, Motion};
-use o3::{buffer::resident, mem::slot};
+use o3::buffer::resident;
 
 use crate::network::listener::{self, conn, handler::Disposition, writer::memory};
 
@@ -21,12 +17,9 @@ pub(in crate::network::listener) struct Send<'d, B: data::raw::Payload<'d>, K: C
 
 enum State<'d, B: data::raw::Payload<'d>, K: Copy> {
     Queued,
-    Fixed(NonNull<UnsafeCell<memory::Flight<B, K, B::Position>>>),
+    Fixed(memory::Home<'d, B, K>),
     Direct(Direct<'d, B, K>),
-    Failed(
-        conn::Transmit,
-        Option<NonNull<UnsafeCell<memory::Flight<B, K, B::Position>>>>,
-    ),
+    Failed(conn::Transmit, Option<memory::Home<'d, B, K>>),
 }
 
 impl<'d, B: data::raw::Payload<'d>, K: Copy> Default for Send<'d, B, K> {
@@ -36,7 +29,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Default for Send<'d, B, K> {
 }
 
 impl<'d, B: data::raw::Payload<'d>, K: Copy> State<'d, B, K> {
-    fn new(home: Option<NonNull<UnsafeCell<memory::Flight<B, K, B::Position>>>>) -> Self {
+    fn new(home: Option<memory::Home<'d, B, K>>) -> Self {
         match home {
             Some(home) => Self::Fixed(home),
             None => Self::Queued,
@@ -45,18 +38,14 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> State<'d, B, K> {
 }
 
 impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
-    pub(in crate::network::listener) fn new(
-        home: Option<NonNull<UnsafeCell<memory::Flight<B, K, B::Position>>>>,
-    ) -> Self {
+    pub(in crate::network::listener) fn new(home: Option<memory::Home<'d, B, K>>) -> Self {
         Self {
             descriptor: None,
             state: State::new(home),
         }
     }
 
-    pub(in crate::network::listener) fn home(
-        &self,
-    ) -> Option<NonNull<UnsafeCell<memory::Flight<B, K, B::Position>>>> {
+    pub(in crate::network::listener) fn home(&self) -> Option<memory::Home<'d, B, K>> {
         match self.state {
             State::Fixed(home) => Some(home),
             State::Failed(_, home) => home,
@@ -97,7 +86,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
         &mut self,
         failure: Option<conn::Transmit>,
         arena: &'a mut memory::Arena<'d, ID, B, K>,
-    ) -> Option<slot::Occupied<'a, (B, MaybeUninit<K>)>> {
+    ) -> Option<memory::BodySlot<'a, B, K>> {
         let direct = match &mut self.state {
             State::Direct(direct) => direct,
             State::Failed(..) => return None,
@@ -118,7 +107,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
     pub(in crate::network::listener::writer) fn sent<'a, ID: Identity>(
         &mut self,
         arena: &'a mut memory::Arena<'d, ID, B, K>,
-    ) -> Option<slot::Occupied<'a, (B, MaybeUninit<K>)>> {
+    ) -> Option<memory::BodySlot<'a, B, K>> {
         let (home, body) = self.direct()?.retire(arena);
         self.state = State::new(home);
         body
@@ -127,7 +116,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
     pub(in crate::network::listener) fn detach<'a, ID: Identity>(
         &mut self,
         arena: &'a mut memory::Arena<'d, ID, B, K>,
-    ) -> Option<slot::Occupied<'a, (B, MaybeUninit<K>)>> {
+    ) -> Option<memory::BodySlot<'a, B, K>> {
         let body = self.direct()?.retire(arena).1;
         self.state = State::Queued;
         body

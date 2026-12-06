@@ -105,11 +105,5 @@ fn reuses_after_late_error() {
         },
         |result| result.expect("driver lifecycle"),
     );
-    assert!(
-        reports
-            .events()
-            .expect("reclamation observations")
-            .is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }

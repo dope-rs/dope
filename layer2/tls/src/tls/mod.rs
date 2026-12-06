@@ -5,12 +5,11 @@ use crate::{
     state::{self, buffers, direct, staged},
 };
 use dope::core::driver::{route, route::table::conn::Capacity};
-use dope::core::io::transfer;
 use dope::manifold::network::conn::pool::recv::storage;
 use dope::manifold::network::wire::{
     self, domain, failure,
     receive::{Chunk, Policy, eof, mode, publish, reserve},
-    send::{self, Store as _, progress, reclaim},
+    send::{self, Store as _, progress},
     terminal,
 };
 use dope::net;
@@ -71,7 +70,6 @@ impl<R: roles::Protocol> wire::Spec for Tls<R> {
     type TerminalFailure = failure::Possible;
     type Bootstrap = Self;
     type Receive = Self;
-    type Reclaim = reclaim::OnSubmit;
 
     fn has_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(
         run: &endpoint::Runtime<'w, 'd, R, ID>,
@@ -104,12 +102,10 @@ impl<R: roles::Protocol> wire::Spec for Tls<R> {
     fn after_send<'w, ID: route::Identity + 'w>(
         wire: &mut Connection<'w, R, ID>,
         send: &mut output::Storage<'w>,
-        sent: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
     {
-        send::Consume::consume_max(send, sent);
         let Some(egress) = send.buffer.as_mut() else {
             return (Ok(()), send::Availability::Unchanged);
         };
@@ -120,14 +116,17 @@ impl<R: roles::Protocol> wire::Spec for Tls<R> {
     fn settle_send<'w, ID: route::Identity + 'w>(
         wire: &mut Connection<'w, R, ID>,
         send: &mut output::Storage<'w>,
-        sent: transfer::Len,
         end: Option<terminal::Drain<'_, 'w, Self>>,
     ) -> (Poll<()>, send::Availability)
     where
         Self: 'w,
     {
-        send::Consume::consume_max(send, sent);
-        wire.settle(send, end)
+        if let Some(end) = end
+            && wire.resume(send, end).is_pending()
+        {
+            return (Poll::Pending, send::Availability::Unchanged);
+        }
+        (Poll::Ready(()), send.free_empty())
     }
 
     fn flush_send<'w, ID: route::Identity + 'w>(
@@ -156,7 +155,7 @@ impl<R: roles::Protocol> wire::Spec for Tls<R> {
     where
         Self: 'w,
     {
-        wire.settle(send, end).0
+        Self::settle_send::<ID>(wire, send, end).0
     }
 
     fn close_send<'w, ID: route::Identity + 'w>(

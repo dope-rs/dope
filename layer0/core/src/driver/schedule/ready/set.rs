@@ -23,11 +23,12 @@ const SIDE_MASKS: [usize; 2] = [LOW_MASK, LOW_MASK << 1];
 
 /// Ready indices isolated into stable drain batches.
 pub(super) struct Set {
-    cells: array::raw::Block<
-        cell::Cell<usize>,
-        Extent,
-        (cell::Cell<Mode>, [cell::Cell<DynamicIndex>; 2]),
-    >,
+    cells: array::raw::Block<cell::Cell<usize>, Extent, State>,
+}
+
+struct State {
+    mode: cell::Cell<Mode>,
+    cursors: [cell::Cell<DynamicIndex>; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -81,10 +82,10 @@ impl Set {
             capacity,
             shape: bitmap::Shape::<num::NonZero<u32>>::new(words),
         };
-        let state = (
-            cell::Cell::new(Mode::IdleA),
-            [const { cell::Cell::new(FIRST) }; 2],
-        );
+        let state = State {
+            mode: cell::Cell::new(Mode::IdleA),
+            cursors: [const { cell::Cell::new(FIRST) }; 2],
+        };
         let cells = array::raw::Block::try_new(extent, state)?.repeat_with(cell::Cell::default);
         Ok(Self { cells })
     }
@@ -94,7 +95,7 @@ impl Set {
     }
 
     pub(super) fn start(&self) -> Option<Side> {
-        let mode = self.cells.state().0.get();
+        let mode = self.cells.state().mode.get();
         let active = mode.active();
         match mode {
             Mode::DrainingA | Mode::DrainingB => None,
@@ -104,7 +105,7 @@ impl Set {
     }
 
     pub(super) fn draining(&self, side: Side) {
-        self.cells.state().0.set(match side {
+        self.cells.state().mode.set(match side {
             Side::A => Mode::DrainingA,
             Side::B => Mode::DrainingB,
         });
@@ -122,7 +123,7 @@ impl Set {
         } else {
             Mode::paused(pending)
         };
-        self.cells.state().0.set(mode);
+        self.cells.state().mode.set(mode);
     }
 
     fn row(&self, index: DynamicIndex) -> bitmap::raw::Row<&Set> {
@@ -150,7 +151,7 @@ impl Set {
     }
 
     pub(super) fn insert(&self, index: DynamicIndex) {
-        let side = self.cells.state().0.get().active();
+        let side = self.cells.state().mode.get().active();
         let row = self.row(index);
         let shift = (index.get() % ENTRIES_PER_WORD) * 2;
         let current = self.word(row).get();
@@ -205,7 +206,7 @@ impl Set {
     }
 
     fn cursor(&self, side: Side) -> &cell::Cell<DynamicIndex> {
-        &self.cells.state().1[side.index()]
+        &self.cells.state().cursors[side.index()]
     }
 
     fn take(&self, side: Side, start: DynamicIndex) -> Option<DynamicIndex> {

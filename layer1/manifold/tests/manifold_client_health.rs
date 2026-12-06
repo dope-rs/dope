@@ -77,9 +77,8 @@ fn due_backoff_progresses() {
         .resolve::<Balanced>()
         .expect("client layout");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    let result = Executor((), runtime).run(
-        &mut reports,
-        |session| {
+    let result = Executor((), runtime)
+        .try_run(&mut reports, |session| {
             let mut target = Session::<_, errors::Truncated>::new(codec::Pending::<1>);
             target.audit = audit.clone();
             let events = target.events.clone();
@@ -138,11 +137,10 @@ fn due_backoff_progresses() {
                 retained
             })
             .expect("exhausted-maintenance client")
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     drop(result);
-    assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+    reports.assert_empty();
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
     ));
@@ -169,9 +167,8 @@ fn stale_epoch_is_ignored() {
 
     let (_probe, _next) = {
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        let output = Executor((), config).run(
-            &mut reports,
-            |session| {
+        let output = Executor((), config)
+            .try_run(&mut reports, |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                     layout,
                     catalog,
@@ -217,10 +214,9 @@ fn stale_epoch_is_ignored() {
                     (probe, next)
                 })
                 .expect("application lifecycle")
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
         output
     };
 
@@ -248,9 +244,8 @@ fn next_endpoint_connects() {
     let config = (plan.configured()).expect("configure executor");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    Executor((), config).run(
-        &mut reclaim1,
-        |runtime| {
+    Executor((), config)
+        .try_run(&mut reclaim1, |runtime| {
             let target = Session::new(codec::Outbound);
             let events = target.events.clone();
             let errors = target.errors.clone();
@@ -308,10 +303,9 @@ fn next_endpoint_connects() {
                     .eq([good])
             );
             assert!(errors.values().expect("codec observations").is_empty());
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
+        })
+        .expect("native lifecycle");
+    reclaim1.assert_empty();
 }
 
 /// Successful connections and neutral lifetime rotations preserve endpoint selection order.
@@ -332,9 +326,8 @@ fn recovery_keeps_turn() {
     let config = plan.configured().expect("round robin resources");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    Executor((), config).run(
-        &mut reclaim1,
-        |runtime| {
+    Executor((), config)
+        .try_run(&mut reclaim1, |runtime| {
             use dope_manifold::client::session::ingress::Plan;
 
             let target = Session::new(codec::Outbound);
@@ -405,10 +398,9 @@ fn recovery_keeps_turn() {
                 "{:?}",
                 (&observed.conn, &observed.closed, &observed.quarantined)
             );
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
+        })
+        .expect("native lifecycle");
+    reclaim1.assert_empty();
 
     for server in servers {
         for _ in 0..2 {

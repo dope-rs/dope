@@ -18,11 +18,10 @@ use crate::common::{
 fn admission_and_lifecycle() {
     let mut reports = Events(Vec::new());
 
-    Executor((), Runtime::throughput().config()).run(
-        &mut reports,
-        |session| {
+    Executor((), Runtime::throughput().config())
+        .try_run(&mut reports, |session| {
             let config = Host::config::<20, 200>().expect("watchdog config");
-            match watchdog::Watchdog::new(config, &mut session.driver()) {
+            match watchdog::Watchdog::new(config, session.driver()) {
                 Err(creation::Error::Watchdog(timer::Error::Unsupported { deadline })) => {
                     assert_eq!(deadline, Positive::from_millis::<200>());
                 }
@@ -43,8 +42,8 @@ fn admission_and_lifecycle() {
 
                     let start = session.driver().driver_ref().clock().now();
                     let last = start.clamp_add(Duration::MAX);
-                    let watchdog = watchdog::Watchdog::new(config, &mut session.driver())
-                        .expect("fresh watchdog");
+                    let watchdog =
+                        watchdog::Watchdog::new(config, session.driver()).expect("fresh watchdog");
                     let result = Session::run_at(
                         session,
                         Host { watchdog },
@@ -62,9 +61,8 @@ fn admission_and_lifecycle() {
                     );
                 }
             }
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports.0.is_empty(),
         "unexpected reclaimed operations: {:?}",

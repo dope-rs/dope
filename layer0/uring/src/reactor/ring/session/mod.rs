@@ -31,7 +31,7 @@ use crate::{
     Backend, Observed, Ring, error,
     reactor::{
         Held,
-        buffers::{Canary, Payload},
+        buffers::{self, Canary, Payload},
         cq,
         ring::{Outcome, Recover, Released, Resources, Waiting},
         sq,
@@ -375,15 +375,12 @@ impl<T: token::Codec, L: memory::raw::Canary> session::Occupied for Session<T, L
 }
 
 impl<T, L: memory::raw::Canary, F> Close for Session<T, L, F> {
-    type State = Closing<T, L, F>;
+    type State = Held<owned::Closing<buffers::Pending, <Ring<T> as Close>::State>, F>;
 
     fn try_close(self) -> Result<(), Self::State> {
         let Self { owner, file } = self;
-        match owner.try_close() {
-            Ok(()) => Ok(()),
-            Err(state) => Err(Closing::new(state, file)),
-        }
+        let owned::Buffered { owner, storage } = owner;
+        owned::Closing::close(owner.try_close(), storage.into_mappings())
+            .map_err(|state| Held::new(state, file))
     }
 }
-
-type Closing<T, L, F> = Held<owned::Closing<Canary<L>, GROUP, <Ring<T> as Close>::State>, F>;

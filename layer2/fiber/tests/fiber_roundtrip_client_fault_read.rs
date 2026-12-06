@@ -97,13 +97,7 @@ fn emits_plain_first() {
                 },
                 |native| native.expect("driver lifecycle"),
             );
-            assert!(
-                reports
-                    .events()
-                    .expect("reclamation observations")
-                    .is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
+            reports.assert_empty();
         },
     )
     .expect("reply server");
@@ -170,13 +164,7 @@ fn keeps_eof_error() {
                 },
                 |native| native.expect("driver lifecycle"),
             );
-            assert!(
-                reports
-                    .events()
-                    .expect("reclamation observations")
-                    .is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
+            reports.assert_empty();
         },
     )
     .expect("the EOF peer thread must start");

@@ -12,18 +12,18 @@ use dope_sys::{
 };
 
 use crate::reactor::{
-    buffers::{self, Canary, Create, Producer},
+    buffers::{self, Canary, Create},
     cq::Buffer,
 };
 
 impl<L: memory::raw::Canary> canary::raw::Storage for Canary<L> {
     type Layout = L;
     type Index = Buffer;
-    type Error = Create<L>;
+    type Error = Create;
 
-    fn new() -> Result<Self, Create<L>> {
+    fn new() -> Result<Self, Create> {
         let context = buffers::raw::Context::new(L::LAYOUT)?;
-        let producer = match Producer::new(&context) {
+        let producer = match buffers::raw::Producer::new(&context) {
             Ok(producer) => producer,
             Err(state) => return Err(state.close(context)),
         };

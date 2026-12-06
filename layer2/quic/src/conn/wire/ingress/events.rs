@@ -3,6 +3,34 @@ use std::convert::Infallible;
 use crate::errors::detail::Diagnostic;
 use crate::stream::release;
 
+pub(crate) struct Datagram<'a, I, P, E> {
+    pub(crate) delivery: release::Bound<'a, I, E>,
+    peer: P,
+    pub(crate) wire_len: usize,
+}
+
+impl<'a, I: Copy, P: Copy, E: Sink<I, P>> Datagram<'a, I, P, E> {
+    pub(crate) fn new(sink: &'a mut E, identity: I, peer: P, wire_len: usize) -> Self {
+        Self {
+            delivery: release::Bound::new(sink, identity),
+            peer,
+            wire_len,
+        }
+    }
+
+    pub(in crate::conn) fn diagnostic(&mut self, detail: &Diagnostic) {
+        if let Some(observer) = self.delivery.sink.packets() {
+            observer.packet(self.peer, self.wire_len, detail);
+        }
+    }
+
+    pub(in crate::conn) fn certificate(&mut self, error: &rustls::Error) {
+        if let Some(observer) = self.delivery.sink.certificates() {
+            observer.certificate(self.delivery.identity, self.peer, error);
+        }
+    }
+}
+
 pub trait Sink<I = (), P = ()>: release::Sink<I> {
     fn certificates(&mut self) -> Option<&mut impl Certificate<I, P>> {
         None::<&mut Infallible>

@@ -2,8 +2,8 @@ use std::net::IpAddr;
 use std::{convert, mem::MaybeUninit, pin::Pin};
 
 use dope_core::{
-    driver::{self, route::Identity},
     driver::Seed,
+    driver::{self, route::Identity},
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
@@ -37,10 +37,19 @@ pub enum Failure {
     Empty,
     State(u8),
     Close(u8),
-    Timeout { abandon: bool, pending: bool },
-    Work { before: usize, after: usize },
+    Timeout {
+        abandon: bool,
+        pending: bool,
+    },
+    Work {
+        before: usize,
+        after: usize,
+    },
     Receipt,
-    Expiry { expected: deadline::Kind, actual: Option<deadline::Kind> },
+    Expiry {
+        expected: deadline::Kind,
+        actual: Option<deadline::Kind>,
+    },
 }
 
 impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
@@ -80,14 +89,18 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     ) -> handler::Timeout<'d> {
         let pending = matches!(conn.pending(), egress::Pending::Present);
         if !self.abandon || !pending {
-            self.faults.record(Failure::Timeout { abandon: self.abandon, pending });
+            self.faults.record(Failure::Timeout {
+                abandon: self.abandon,
+                pending,
+            });
             return handler::Timeout::CloseAfter;
         }
         let before = conn.work().remaining();
         for _ in 0..2 {
             {
                 let mut slot = MaybeUninit::uninit();
-                let mut output = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+                let mut output = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot)
+                {
                     Ok(output) => output,
                     Err(cause) => {
                         self.faults.record(Failure::Admission(cause));

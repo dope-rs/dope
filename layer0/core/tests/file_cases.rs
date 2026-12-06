@@ -113,9 +113,8 @@ fn sync_completes() {
     use common::{file::Synced, wake::Seen};
     use std::cell::Cell;
 
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
-        &mut reports,
-        |core| {
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let target = target(driver.driver_ref(), 2);
             // SAFETY: the file is borrowed by the concrete installed owner until
@@ -153,9 +152,8 @@ fn sync_completes() {
                 },
             )
             .expect("file sync owner retirement");
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let reports = reports.0;
     assert!(
         reports.is_empty(),
@@ -184,9 +182,8 @@ fn read_at_completes() {
     use common::{file::Read, wake::Seen};
     use std::cell::Cell;
 
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
-        &mut reports,
-        |core| {
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+        .try_run(&mut reports, |core| {
             for (fd, offset, expected) in [
                 (file.as_fd(), fs::Offset::fixed::<7>(), Ok(3)),
                 (file.as_fd(), fs::Offset::fixed::<10>(), Ok(0)),
@@ -250,9 +247,8 @@ fn read_at_completes() {
                     assert_eq!(output, &[0xa5; 8]);
                 }
             }
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let reports = reports.0;
     assert!(reports.is_empty(), "unexpected reclamation: {reports:?}");
     assert_eq!(file.stream_position().expect("current position"), 4);
@@ -271,9 +267,8 @@ fn finish_drains_reads() {
     let mut output = [MaybeUninit::uninit(); 8];
     let mut reports = Events(Vec::new());
 
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
-        &mut reports,
-        |core| {
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+        .try_run(&mut reports, |core| {
             {
                 let driver = core.driver();
                 let target = target(driver.driver_ref(), 4);
@@ -290,9 +285,8 @@ fn finish_drains_reads() {
                 .expect("read admission");
             };
             core.quiesce();
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let reports = reports.0;
     assert_eq!(reports.len(), 1, "retire the original read once");
     match &reports[0] {
@@ -336,9 +330,8 @@ fn creates_component() {
     use common::{file::Opened, wake::Seen};
     use std::cell::Cell;
 
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
-        &mut reports,
-        |core| {
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+        .try_run(&mut reports, |core| {
             for (attempt, request) in [&request, &request, &existing].into_iter().enumerate() {
                 let driver = core.driver();
                 let target = target(driver.driver_ref(), attempt as u16 + 1);
@@ -383,9 +376,8 @@ fn creates_component() {
                 )
                 .expect("file open owner retirement");
             }
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let reports = reports.0;
     assert!(
         reports.is_empty(),
@@ -421,29 +413,26 @@ fn finish_drains_opens() {
         Config::for_profile::<profile::Datagram<2, 8>>()
             .with_queues(QueueLayout::fixed::<256, 256>()),
     )
-    .run(
-        &mut reports,
-        |core| {
-            {
-                let (_, driver, schedule) = core.split();
-                let mut turn = schedule.begin();
-                for (index, request) in requests.iter().enumerate() {
-                    let owner = target(driver.driver_ref(), index as u16);
-                    // SAFETY: the backing owner outlives the runtime scope and its final
-                    // quiescence, including assertion failure and early-return paths.
-                    unsafe { driver.context().submit(request.submission(owner)) }
-                        .expect("retained fixture");
-                }
-                assert!(
-                    driver
-                        .wait(turn.reactor(), Some(Duration::from_secs(1)))
-                        .is_ok()
-                );
-            };
-            core.quiesce();
-        },
-        |native| native.expect("native retirement"),
-    );
+    .try_run(&mut reports, |core| {
+        {
+            let (_, driver, schedule) = core.split();
+            let mut turn = schedule.begin();
+            for (index, request) in requests.iter().enumerate() {
+                let owner = target(driver.driver_ref(), index as u16);
+                // SAFETY: the backing owner outlives the runtime scope and its final
+                // quiescence, including assertion failure and early-return paths.
+                unsafe { driver.context().submit(request.submission(owner)) }
+                    .expect("retained fixture");
+            }
+            assert!(
+                driver
+                    .wait(turn.reactor(), Some(Duration::from_secs(1)))
+                    .is_ok()
+            );
+        };
+        core.quiesce();
+    })
+    .expect("native retirement");
     let reports = reports.0;
     assert_eq!(reports.len(), OPEN_COUNT);
     let mut echoes = Vec::with_capacity(OPEN_COUNT);
@@ -506,9 +495,8 @@ fn reaps_unobserved_open() {
     );
     let mut reports = Events(Vec::new());
 
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
-        &mut reports,
-        |core| {
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+        .try_run(&mut reports, |core| {
             let (_, driver, schedule) = core.split();
             let mut turn = schedule.begin();
             let owner = target(driver.driver_ref(), 0);
@@ -520,9 +508,8 @@ fn reaps_unobserved_open() {
                     .wait(turn.reactor(), Some(Duration::from_secs(1)))
                     .is_ok()
             );
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let reports = reports.0;
     assert!(
         matches!(

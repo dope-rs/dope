@@ -186,17 +186,12 @@ unsafe impl<'d, const N: usize> executor::raw::App<'d> for Received<'_, 'd, N> {
     }
 }
 
+type SocketCompletion<'d> =
+    Entry<flight::Complete<'d>, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>>;
+
 pub struct Socket<'a, 'd> {
     pub target: route::Operation<'d, route::KeyTag<7>, kind::Socket>,
-    pub done: &'a Cell<
-        Option<
-            Entry<
-                flight::Complete<'d>,
-                kind::Socket,
-                Result<handles::CreatedSlot<'d>, socket::Failure>,
-            >,
-        >,
-    >,
+    pub done: &'a Cell<Option<SocketCompletion<'d>>>,
     pub count: &'a Cell<usize>,
 }
 

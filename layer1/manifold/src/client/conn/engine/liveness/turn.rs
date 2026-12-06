@@ -1,5 +1,5 @@
-use crate::client::session::Observation as _;
 use crate::client::conn::engine::ops::close::gate;
+use crate::client::session::Observation as _;
 use dope_core::dope_sys::io::reactor::event::Report;
 
 use dope_core::driver::{
@@ -136,7 +136,8 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
         };
         let rule = Directive::cut_retry(Reason::Timeout(kind));
         let pool = &mut *peers.links.pool;
-        let Ok((mut resident, recv)) = pool.slab.try_entry(key) else {
+        let (slab, io) = pool.parts();
+        let Ok((mut resident, recv)) = slab.try_entry(key) else {
             continue;
         };
         let slot = &mut **resident.get_mut();
@@ -147,13 +148,9 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
         drop(close::close_entry::<true, _, _, _, _, _, _>(
             &mut peers.state,
             target,
-            resident,
-            recv,
+            (resident, recv),
             rule.reason(),
-            &pool.flights,
-            &mut pool.egress,
-            &mut pool.runtime,
-            &pool.pending,
+            io,
             turn.reborrow(),
             driver,
         ));

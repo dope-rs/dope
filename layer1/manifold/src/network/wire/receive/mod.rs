@@ -91,31 +91,27 @@ where
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         (): (),
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
     ) -> Self::Batch<'input>
     where
         W: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
-        let output = Some(&*bytes).into_iter();
-        drop(end);
-        output
+        Some(&*bytes).into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         (): (),
         bytes: crate::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         W: 'w,
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(bytes);
-        drop(end);
-        output
+        Some(bytes)
     }
 }
 

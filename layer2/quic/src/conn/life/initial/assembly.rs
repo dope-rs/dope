@@ -72,10 +72,12 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
         });
         let stream = Streams::try_new(side, strm, flow, *opts).map_err(errors::Connect::Stream)?;
         let mut conn = conn::Machine {
-            egress,
-            control: control::State::new(ctrl),
-            handshake: wire,
-            path: route,
+            protocol: conn::Protocol {
+                egress,
+                control: control::State::new(ctrl),
+                handshake: wire,
+                path: route,
+            },
             streams: stream,
             receive: conn::ReceiveState {
                 packet_numbers: numbers::Spaces::new(timer.ack_ms(), timer.ack_exponent()),
@@ -104,7 +106,7 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
                 .transmit
                 .peer
                 .data_credit
-                .raise(saved.initial_data(), &mut core.control);
+                .raise(saved.initial_data(), &mut core.protocol.control);
             core.streams.local_initiated.peer_max = [saved.bidi_count(), saved.uni_count()];
             core.peer.transport_params = Some(peer);
         }

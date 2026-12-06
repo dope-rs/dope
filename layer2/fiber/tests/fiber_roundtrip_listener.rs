@@ -168,13 +168,7 @@ fn fiber_listener_roundtrip() {
             },
             |native| native.expect("listener driver lifecycle"),
         );
-    assert!(
-        reports
-            .events()
-            .expect("reclamation observations")
-            .is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
@@ -301,9 +295,6 @@ fn cancellation_reuses_slot() {
                 },
             |native| native.expect("driver lifecycle"),
         );
-        assert!(
-            reports.events().expect("native reclamation").is_empty(),
-            "unexpected reclamation: {reports:?}"
-        );
+        reports.assert_empty();
     }
 }

@@ -37,8 +37,7 @@ impl<'a, 'd, Report: event::Report<Event = Reported>> Drain<'a, 'd, Report> {
             context: ctx,
             cursor: Cursor::Route,
         };
-        loop {
-            let Some(take) = budget.take() else { break };
+        while let Some(take) = budget.take() {
             let Some(record) = drain.select() else { break };
             take.commit();
             if drain.record(record).is_pending() {

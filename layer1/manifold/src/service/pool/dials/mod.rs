@@ -248,7 +248,6 @@ impl<'d, ID: Identity, T: dope_net::Transport> Dials<'d, ID, T> {
     }
 
     /// Retain the first permanent opening failure until every issued connection retires.
-
     /// Takes one ready terminal notification without changing ordinary dial readiness.
     pub(super) fn terminal<E>(&mut self) -> service::Opening<'d, E, ID> {
         if let Queue::Rejected(cause) = &mut self.ready {

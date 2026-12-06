@@ -118,13 +118,7 @@ fn submits_before_error() {
                     result.expect("driver lifecycle");
                 },
             );
-            assert!(
-                reports
-                    .events()
-                    .expect("reclamation observations")
-                    .is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
+            reports.assert_empty();
         },
     )
     .expect("the send-failure peer thread must start");

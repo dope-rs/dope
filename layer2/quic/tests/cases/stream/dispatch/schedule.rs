@@ -30,9 +30,13 @@ fn pending_share_packets() -> Result<(), peer::Setup> {
                 .sender()
                 .send(active, &[0x51; 4_096])
                 .expect("first stream bytes");
-            client.sender().send(waiting, &[0x52]).expect("second stream byte");
+            client
+                .sender()
+                .send(waiting, &[0x52])
+                .expect("second stream byte");
             let peer = server
-                .registry().resolve_recv(waiting.id())
+                .registry()
+                .resolve_recv(waiting.id())
                 .expect("receive direction");
             let mut bytes = Vec::new();
             let mut ranges = Vec::new();
@@ -40,19 +44,28 @@ fn pending_share_packets() -> Result<(), peer::Setup> {
             for _ in 0..2 {
                 let sent_at = client.view().send_at(now);
                 let (packets, result) =
-                    client.packets().send_into(&mut bytes, &mut ranges, sent_at, 1, 1_200);
+                    client
+                        .packets()
+                        .send_into(&mut bytes, &mut ranges, sent_at, 1, 1_200);
                 result.expect("one packet output");
                 for packet in packets {
                     server
-                        .packets().recv(&mut work, packet, sent_at)
+                        .packets()
+                        .recv(&mut work, packet, sent_at)
                         .expect("stream input");
                 }
                 now = sent_at + Duration::from_millis(1);
-                let (packets, result) = client.packets().send_into(&mut bytes, &mut ranges, now, 0, 1_200);
+                let (packets, result) =
+                    client
+                        .packets()
+                        .send_into(&mut bytes, &mut ranges, now, 0, 1_200);
                 result.expect("zero packet output");
                 assert_eq!(packets.len(), 0);
             }
-            assert_eq!(server.receiver().recv(peer, ()).as_deref(), Some(&[0x52][..]));
+            assert_eq!(
+                server.receiver().recv(peer, ()).as_deref(),
+                Some(&[0x52][..])
+            );
         });
     });
     Ok(())
@@ -83,7 +96,11 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
             let streams: [_; 17] = array::from_fn(|index| {
                 let stream = client.sender().open_uni().expect("stream");
                 if LOST {
-                    let parts = (send::Buffer::Owned(vec![index as u8]), None, send::Boundary::End);
+                    let parts = (
+                        send::Buffer::Owned(vec![index as u8]),
+                        None,
+                        send::Boundary::End,
+                    );
                     assert!(matches!(
                         client.sender().try_send(stream, parts),
                         SendOutcome::Accepted
@@ -100,43 +117,73 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
             let mut now = client.view().send_at(Instant::now());
             {
                 let (mut packets, result) =
-                    client.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                    client
+                        .packets()
+                        .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                 result.expect("one packet");
                 let first = packets.next().expect("sealed packet");
                 if !LOST {
-                    server.packets().recv(&mut work, first, now).expect("peer input");
+                    server
+                        .packets()
+                        .recv(&mut work, first, now)
+                        .expect("peer input");
                 }
             }
             if LOST {
                 assert_eq!((admitted.wire_bytes, admitted.segments), (17, 17));
                 assert!(admitted.resident_bytes >= 17);
                 for marker in 0..3 {
-                    client.packets().try_datagram(vec![marker]).expect("gap marker");
+                    client
+                        .packets()
+                        .try_datagram(vec![marker])
+                        .expect("gap marker");
                     now = client.view().send_at(now + Duration::from_millis(1));
                     let (mut packets, result) =
-                        client.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                        client
+                            .packets()
+                            .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                     result.expect("marker output");
                     let packet = packets.next().expect("sealed marker");
-                    server.packets().recv(&mut work, packet, now).expect("marker input");
-                    assert_eq!(server.packets().pop_datagram().as_deref(), Some(&[marker][..]));
+                    server
+                        .packets()
+                        .recv(&mut work, packet, now)
+                        .expect("marker input");
+                    assert_eq!(
+                        server.packets().pop_datagram().as_deref(),
+                        Some(&[marker][..])
+                    );
                 }
-                now = server.view().send_at(now + delay + Duration::from_millis(1));
+                now = server
+                    .view()
+                    .send_at(now + delay + Duration::from_millis(1));
                 let (packets, result) = server.packets().send(now);
                 result.expect("gap ACK output");
                 assert!(!packets.is_empty());
                 for mut packet in packets {
-                    client.packets().recv(&mut work, packet.as_mut(), now).expect("gap ACK");
+                    client
+                        .packets()
+                        .recv(&mut work, packet.as_mut(), now)
+                        .expect("gap ACK");
                 }
                 let journals = &client.view().output().recovery.packet_journals;
                 assert_eq!(journals.count(Epoch::Application), 0);
-                assert!(streams.iter().all(|&id| !server.view().try_fin(id).expect("peer FIN")));
+                assert!(
+                    streams
+                        .iter()
+                        .all(|&id| !server.view().try_fin(id).expect("peer FIN"))
+                );
                 for expected in [16, 17] {
                     now = client.view().send_at(now + Duration::from_millis(1));
                     let (mut packets, result) =
-                        client.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                        client
+                            .packets()
+                            .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                     result.expect("retransmission");
                     let packet = packets.next().expect("sealed retransmission");
-                    server.packets().recv(&mut work, packet, now).expect("peer retry input");
+                    server
+                        .packets()
+                        .recv(&mut work, packet, now)
+                        .expect("peer retry input");
                     let finished = streams
                         .iter()
                         .filter(|&&id| server.view().try_fin(id).expect("peer FIN"));
@@ -154,7 +201,9 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
                 assert_eq!(client.view().try_buffered(id).expect("awaiting ACK"), 1);
                 assert!(!client.view().try_done(id).expect("awaiting FIN ACK"));
             }
-            let ack_at = server.view().send_at(now + delay + Duration::from_millis(1));
+            let ack_at = server
+                .view()
+                .send_at(now + delay + Duration::from_millis(1));
             let (packets, result) = server.packets().send(ack_at);
             result.expect("ACK output");
             for mut packet in packets {
@@ -215,13 +264,16 @@ fn retained_prefix_ack() -> Result<(), peer::Setup> {
             let mut bytes = Vec::new();
             let mut ranges = Vec::new();
             let (mut packets, result) =
-                client.packets().send_into(&mut bytes, &mut ranges, sent_at, 2, 1_200);
+                client
+                    .packets()
+                    .send_into(&mut bytes, &mut ranges, sent_at, 2, 1_200);
             result.expect("retained stream output");
             assert_eq!(packets.len(), 2);
             let prefix = packets.next().expect("prefix packet");
             for packet in packets {
                 server
-                    .packets().recv(&mut work, packet, sent_at)
+                    .packets()
+                    .recv(&mut work, packet, sent_at)
                     .expect("suffix input");
             }
 
@@ -230,15 +282,20 @@ fn retained_prefix_ack() -> Result<(), peer::Setup> {
             result.expect("suffix acknowledgement output");
             for mut packet in packets {
                 client
-                    .packets().recv(&mut work, packet.as_mut(), ack_at)
+                    .packets()
+                    .recv(&mut work, packet.as_mut(), ack_at)
                     .expect("suffix acknowledgement input");
             }
             server
-                .packets().recv(&mut work, prefix, ack_at)
+                .packets()
+                .recv(&mut work, prefix, ack_at)
                 .expect("held prefix input");
             let mut expected = vec![0x71; 700];
             expected.resize(1_400, 0x72);
-            let receive = server.registry().resolve_recv(stream.id()).expect("receive direction");
+            let receive = server
+                .registry()
+                .resolve_recv(stream.id())
+                .expect("receive direction");
             let mut received = Vec::with_capacity(1_400);
             assert_eq!(server.receiver().recv(receive, &mut received), Ok(1_400));
             assert_eq!(received, expected);
@@ -249,7 +306,8 @@ fn retained_prefix_ack() -> Result<(), peer::Setup> {
             assert!(!packets.is_empty());
             for mut packet in packets {
                 client
-                    .packets().recv(&mut work, packet.as_mut(), ack_at)
+                    .packets()
+                    .recv(&mut work, packet.as_mut(), ack_at)
                     .expect("prefix acknowledgement input");
             }
             assert!(
@@ -460,17 +518,24 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                     if groups == 1 && ordinal != 0 {
                         now = client.view().send_at(now + Duration::from_millis(1));
                         let (packets, result) =
-                            client.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                            client
+                                .packets()
+                                .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                         result.map_err(peer::Setup::ClientOutput)?;
                         for packet in packets {
                             prefixes.push(packet.to_vec());
                         }
                     }
                     let owner = owners[ordinal % groups];
-                    client.sender().send(owner, b"x").map_err(peer::Setup::Stream)?;
+                    client
+                        .sender()
+                        .send(owner, b"x")
+                        .map_err(peer::Setup::Stream)?;
                     now = client.view().send_at(now + Duration::from_millis(1));
                     let (packets, result) =
-                        client.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                        client
+                            .packets()
+                            .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                     result.map_err(peer::Setup::ClientOutput)?;
                     assert_eq!(packets.len(), 1, "groups={groups}, ordinal={ordinal}");
                     if groups == 1 && ordinal == 0 {
@@ -483,11 +548,14 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                         drop(packets);
                         for step in 0..3 {
                             client
-                                .packets().try_datagram(vec![0])
+                                .packets()
+                                .try_datagram(vec![0])
                                 .map_err(peer::Setup::ClientDatagram)?;
                             now = client.view().send_at(now + Duration::from_millis(1));
                             let (packets, result) =
-                                client.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                                client
+                                    .packets()
+                                    .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                             result.map_err(peer::Setup::ClientOutput)?;
                             assert_eq!(
                                 packets.len(),
@@ -496,7 +564,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                             );
                             for packet in packets {
                                 server
-                                    .packets().recv(&mut work, packet, now)
+                                    .packets()
+                                    .recv(&mut work, packet, now)
                                     .map_err(peer::Setup::ServerInput)?;
                                 drop(server.packets().pop_datagram());
                             }
@@ -504,7 +573,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                     } else {
                         for packet in packets {
                             server
-                                .packets().recv(&mut work, packet, now)
+                                .packets()
+                                .recv(&mut work, packet, now)
                                 .map_err(peer::Setup::ServerInput)?;
                         }
                     }
@@ -513,21 +583,27 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                     }
                     now = server.view().send_at(now + delay);
                     let (packets, result) =
-                        server.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                        server
+                            .packets()
+                            .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                     result.map_err(peer::Setup::ServerOutput)?;
                     assert_ne!(packets.len(), 0, "groups={groups}, ordinal={ordinal}");
                     for packet in packets {
                         client
-                            .packets().recv(&mut work, packet, now)
+                            .packets()
+                            .recv(&mut work, packet, now)
                             .map_err(peer::Setup::ClientInput)?;
                     }
                     if groups == 32 {
                         client
-                            .sender().reset(owner, Code::from_u8(7), &mut ())
+                            .sender()
+                            .reset(owner, Code::from_u8(7), &mut ())
                             .map_err(peer::Setup::Stream)?;
                         now = client.view().send_at(now + Duration::from_millis(1));
                         let (packets, result) =
-                            client.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                            client
+                                .packets()
+                                .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                         result.map_err(peer::Setup::ClientOutput)?;
                         assert_eq!(
                             packets.len(),
@@ -536,12 +612,15 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                         );
                         for packet in packets {
                             server
-                                .packets().recv(&mut work, packet, now)
+                                .packets()
+                                .recv(&mut work, packet, now)
                                 .map_err(peer::Setup::ServerInput)?;
                         }
                         now = server.view().send_at(now + delay);
                         let (packets, result) =
-                            server.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                            server
+                                .packets()
+                                .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                         result.map_err(peer::Setup::ServerOutput)?;
                         assert_ne!(
                             packets.len(),
@@ -550,7 +629,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                         );
                         for packet in packets {
                             client
-                                .packets().recv(&mut work, packet, now)
+                                .packets()
+                                .recv(&mut work, packet, now)
                                 .map_err(peer::Setup::ClientInput)?;
                         }
                     }
@@ -558,12 +638,16 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                 if groups == 1 {
                     for mut packet in prefixes {
                         server
-                            .packets().recv(&mut work, &mut packet, now)
+                            .packets()
+                            .recv(&mut work, &mut packet, now)
                             .map_err(peer::Setup::ServerInput)?;
                     }
                 }
                 let old = owners[groups - 1];
-                let recv = server.registry().resolve_recv(old.id()).map_err(peer::Setup::Stream)?;
+                let recv = server
+                    .registry()
+                    .resolve_recv(old.id())
+                    .map_err(peer::Setup::Stream)?;
                 assert_eq!(
                     server.receiver().recv(recv, &mut received),
                     Ok(if groups == 1 { 32 } else { 1 }),
@@ -572,31 +656,47 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                 now = server.view().send_at(now + delay);
                 let mut held = Vec::new();
                 let mut spans = Vec::new();
-                let (late, result) = server.packets().send_into(&mut held, &mut spans, now, 1, 1_200);
+                let (late, result) = server
+                    .packets()
+                    .send_into(&mut held, &mut spans, now, 1, 1_200);
                 result.map_err(peer::Setup::ServerOutput)?;
                 assert_ne!(late.len(), 0, "groups={groups}");
                 client
-                    .sender().reset(old, Code::from_u8(7), &mut ())
+                    .sender()
+                    .reset(old, Code::from_u8(7), &mut ())
                     .map_err(peer::Setup::Stream)?;
                 let fresh = client.sender().open_uni().map_err(peer::Setup::Stream)?;
-                client.sender().send(fresh, b"new").map_err(peer::Setup::Stream)?;
+                client
+                    .sender()
+                    .send(fresh, b"new")
+                    .map_err(peer::Setup::Stream)?;
                 now = client.view().send_at(now + Duration::from_millis(1));
-                let (packets, result) = client.packets().send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                let (packets, result) =
+                    client
+                        .packets()
+                        .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                 result.map_err(peer::Setup::ClientOutput)?;
                 for packet in packets {
                     server
-                        .packets().recv(&mut work, packet, now)
+                        .packets()
+                        .recv(&mut work, packet, now)
                         .map_err(peer::Setup::ServerInput)?;
                 }
                 let recv = server
-                    .registry().resolve_recv(fresh.id())
+                    .registry()
+                    .resolve_recv(fresh.id())
                     .map_err(peer::Setup::Stream)?;
                 received.clear();
-                assert_eq!(server.receiver().recv(recv, &mut received), Ok(3), "groups={groups}");
+                assert_eq!(
+                    server.receiver().recv(recv, &mut received),
+                    Ok(3),
+                    "groups={groups}"
+                );
                 assert_eq!(received, b"new");
                 for packet in late {
                     client
-                        .packets().recv(&mut work, packet, now)
+                        .packets()
+                        .recv(&mut work, packet, now)
                         .map_err(peer::Setup::ClientInput)?;
                 }
                 assert_eq!(
@@ -609,7 +709,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                 result.map_err(peer::Setup::ServerOutput)?;
                 for mut packet in packets {
                     client
-                        .packets().recv(&mut work, packet.as_mut(), now)
+                        .packets()
+                        .recv(&mut work, packet.as_mut(), now)
                         .map_err(peer::Setup::ClientInput)?;
                 }
                 assert_eq!(

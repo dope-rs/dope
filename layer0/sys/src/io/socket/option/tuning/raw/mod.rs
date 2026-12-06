@@ -7,6 +7,17 @@ pub use chain::Chain;
 use crate::io::socket::option::tuning::Occupied;
 
 /// # Safety
+/// Quiescence requires every pinned chain to have released its target.
+/// `into_storage` must keep all kernel-reachable addresses valid and stationary
+/// until the returned owner is dropped, including during a failed shutdown.
+pub unsafe trait Quiesce {
+    type Storage;
+
+    fn is_quiescent(&self) -> bool;
+    fn into_storage(self) -> Self::Storage;
+}
+
+/// # Safety
 /// Pinned values retain their addresses until the exact chain terminates.
 pub unsafe trait State<E: Copy, const N: usize>: Default {
     type Occupied<'a>: Occupied<E>

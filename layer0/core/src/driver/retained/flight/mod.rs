@@ -8,11 +8,12 @@ use std::{marker, mem};
 
 pub use complete::Complete;
 use dope_sys::{
-    engine::admit::{self, Cancelled},
+    engine::admit::Cancelled,
     io::reactor::event::{
         self, Report, fault,
         kind::{self, Native, Witness},
     },
+    io::socket::Create,
     kernel,
     table::token::host,
 };
@@ -39,7 +40,6 @@ use crate::{
     io::{
         event::net::accept,
         fd::handles,
-        socket::Create,
         transfer::{Len, NonZero},
     },
 };
@@ -353,7 +353,7 @@ impl host::raw::Drain for Arena {
     type Reported = event::Reclaimed<
         Self::Fault,
         poll::Cause,
-        <Backend as admit::Native>::Error<(Echo, admit::Cause<poll::Cause>)>,
+        cancel::Failure,
         route::Token,
         handles::PhysicalSlot,
         accept::Failure,
@@ -391,7 +391,7 @@ impl<'d, C: Class> Flight<'d, C> {
     }
 
     pub fn matches(&self, target: route::Erased<'d, C, impl route::Selection>) -> bool {
-        self.target().is_flight(target)
+        target.flight == Some(self.key())
     }
 
     pub(in crate::driver) fn finish(
@@ -420,10 +420,7 @@ impl<'d, C: Class> Flight<'d, C> {
     pub fn try_cancel(
         &mut self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        Cancelled,
-        admit::Error<<Backend as admit::Native>::Error<(Echo, admit::Cause<poll::Cause>)>>,
-    > {
+    ) -> Result<Cancelled, cancel::Error> {
         driver.native().try_cancel(self)
     }
 }
@@ -433,8 +430,7 @@ impl<'d, C: Class> Flight<'d, C> {
     pub fn try_stop(
         &mut self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<cancel::Outcome, <Backend as admit::Native>::Error<(Echo, admit::Cause<poll::Cause>)>>
-    {
+    ) -> Result<cancel::Outcome, cancel::Failure> {
         cancel::Outcome::try_from(self.try_cancel(driver))
     }
 }

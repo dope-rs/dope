@@ -4,7 +4,6 @@ use dope_core::dope_sys::io::reactor::event::Report;
 
 use dope_core::driver::{
     life,
-    retained::flight,
     route::Identity,
     schedule::{self, clock, ready},
 };
@@ -30,25 +29,25 @@ use crate::{
     network::{
         conn::{
             event,
-            pool::{outbound::AddressTable, pending, recv::storage::queue::Ops as _},
+            pool::{outbound::AddressTable, recv::storage::queue::Ops as _},
         },
         wire,
     },
 };
 
+type Connected<'a, 'd, ID, T> = (
+    &'a AddressTable<'d, ID, <T as dope_net::Transport>::Prepared>,
+    &'a engine::Drive<'d, ID>,
+    attempt::Id<'d, ID>,
+    clock::Moment<'d>,
+);
+
 pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
     target: ready::Target<'d>,
-    mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
-    recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
-    addrs: &AddressTable<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-    cycle: &engine::Drive<'d, ID>,
-    owner: attempt::Id<'d, ID>,
-    now: clock::Moment<'d>,
-    flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut engine::Egress<'d, ID, N::Send>,
-    runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
-    pending: &pending::Queue<'d, ID>,
+    (mut resident, recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
+    (addrs, cycle, owner, now): Connected<'_, 'd, ID, E::Transport>,
+    io: engine::Io<'_, 'w, 'd, ID, N::Send, E::Wire>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
@@ -98,7 +97,13 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
             }
         };
         drop(close::close_entry::<true, _, _, _, _, _, _>(
-            state, target, resident, recv, reason, flights, egress, runtime, pending, turn, driver,
+            state,
+            target,
+            (resident, recv),
+            reason,
+            io,
+            turn,
+            driver,
         ));
         return;
     };
@@ -118,9 +123,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     let id = conn::Id::from_key(key);
     let ready = resident.get().control.io().wake_target();
     if resident.get().state.phase.is_some() {
-        submitted::<true, _, _, _, _, _, _>(
-            state, target, resident, recv, now, flights, egress, runtime, pending, turn, driver,
-        );
+        submitted::<true, _, _, _, _, _, _>(state, target, (resident, recv), now, io, turn, driver);
         return;
     }
     let conn = &mut **resident.get_mut();
@@ -142,13 +145,9 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
             drop(close::close_entry::<false, _, _, _, _, _, _>(
                 state,
                 target,
-                resident,
-                recv,
+                (resident, recv),
                 Reason::Transport,
-                flights,
-                egress,
-                runtime,
-                pending,
+                io,
                 turn,
                 driver,
             ));
@@ -168,16 +167,26 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
         app::Admission::Rejected(rule) => {
             drop(start);
             let (claimed, urgency) = gate::apply(&mut conn.control, &mut conn.state.closing, rule);
-            pending.bound(key).wake();
+            io.pending.bound(key).wake();
             drop(conn.state.phase.take());
             if claimed || !matches!(urgency, claim::Urgency::Immediate) {
                 submitted::<false, _, _, _, _, _, _>(
-                    state, target, resident, recv, now, flights, egress, runtime, pending, turn,
+                    state,
+                    target,
+                    (resident, recv),
+                    now,
+                    io,
+                    turn,
                     driver,
                 );
             } else if let Some(reason) = gate::ready(&state.app, conn, driver.context()) {
                 drop(close::close_entry::<true, _, _, _, _, _, _>(
-                    state, target, resident, recv, reason, flights, egress, runtime, pending, turn,
+                    state,
+                    target,
+                    (resident, recv),
+                    reason,
+                    io,
+                    turn,
                     driver,
                 ));
             }
@@ -191,11 +200,17 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
         ) {
             drop(start);
             submitted::<false, _, _, _, _, _, _>(
-                state, target, resident, recv, now, flights, egress, runtime, pending, turn, driver,
+                state,
+                target,
+                (resident, recv),
+                now,
+                io,
+                turn,
+                driver,
             );
             return;
         }
-        let (_, queue) = egress.lanes.bind_mut(key);
+        let (_, queue) = io.egress.lanes.bind_mut(key);
         state.app.connect(
             start,
             &mut active.conn.conn_state,
@@ -204,21 +219,15 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
             driver.context(),
         );
     }
-    observe(
-        state, target, resident, recv, now, flights, egress, runtime, pending, turn, driver,
-    );
+    observe(state, target, (resident, recv), now, io, turn, driver);
 }
 
 fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
     target: ready::Target<'d>,
-    mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
-    recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
+    (mut resident, recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
     now: clock::Moment<'d>,
-    flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut engine::Egress<'d, ID, N::Send>,
-    runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
-    pending: &pending::Queue<'d, ID>,
+    io: engine::Io<'_, 'w, 'd, ID, N::Send, E::Wire>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
@@ -241,32 +250,37 @@ fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     ) {
         if let Some(reason) = gate::ready(&state.app, conn, driver.context()) {
             drop(close::close_entry::<true, _, _, _, _, _, _>(
-                state, target, resident, recv, reason, flights, egress, runtime, pending, turn,
+                state,
+                target,
+                (resident, recv),
+                reason,
+                io,
+                turn,
                 driver,
             ));
         }
     } else if conn.state.closing.is_closing() {
-        pending.bound(key).wake();
+        io.pending.bound(key).wake();
         submitted::<false, _, _, _, _, _, _>(
-            state, target, resident, recv, now, flights, egress, runtime, pending, turn, driver,
+            state,
+            target,
+            (resident, recv),
+            now,
+            io,
+            turn,
+            driver,
         );
     } else {
-        submitted::<true, _, _, _, _, _, _>(
-            state, target, resident, recv, now, flights, egress, runtime, pending, turn, driver,
-        );
+        submitted::<true, _, _, _, _, _, _>(state, target, (resident, recv), now, io, turn, driver);
     }
 }
 
 fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
     target: ready::Target<'d>,
-    mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
-    mut recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
+    (mut resident, mut recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
     now: clock::Moment<'d>,
-    flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut engine::Egress<'d, ID, N::Send>,
-    runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
-    pending: &pending::Queue<'d, ID>,
+    mut io: engine::Io<'_, 'w, 'd, ID, N::Send, E::Wire>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
@@ -283,8 +297,8 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
 {
     let key = recv.rearm.key();
     let queued = recv.storage.has_queued();
-    let (lane, queue) = egress.lanes.bind_mut(key);
-    let handle = pending.bound(key);
+    let (lane, queue) = io.egress.lanes.bind_mut(key);
+    let handle = io.pending.bound(key);
     if DRAIN {
         state.drain(
             resident.get_mut(),
@@ -298,11 +312,7 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     send::submit(
         state,
         resident.get_mut(),
-        handle,
-        lane,
-        queue,
-        &egress.flights,
-        flights,
+        (handle, lane, queue, &io.egress.flights, io.flights),
         target,
         queued,
         turn.reborrow(),
@@ -310,7 +320,13 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     );
     if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
         let Some(pair) = close::close_entry::<true, _, _, _, _, _, _>(
-            state, target, resident, recv, reason, flights, egress, runtime, pending, turn, driver,
+            state,
+            target,
+            (resident, recv),
+            reason,
+            io.reborrow(),
+            turn,
+            driver,
         ) else {
             return;
         };
@@ -327,7 +343,12 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
         );
         if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
             drop(close::close_entry::<true, _, _, _, _, _, _>(
-                state, target, resident, recv, reason, flights, egress, runtime, pending, turn,
+                state,
+                target,
+                (resident, recv),
+                reason,
+                io,
+                turn,
                 driver,
             ));
         }

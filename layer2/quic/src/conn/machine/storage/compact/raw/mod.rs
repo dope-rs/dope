@@ -42,7 +42,7 @@ pub(in crate::conn) fn write<'a, T, Tag, const MAX: u32, P>(
 ) -> &'a mut T {
     let (core, key) = unsafe { live.as_mut() }.into_inner();
     let index = unsafe { depot::raw::Word::from_offset(key.index() as usize) };
-    unsafe { (&mut **core).slot_mut(index).value.assume_init_mut() }
+    unsafe { core.slot_mut(index).value.assume_init_mut() }
 }
 
 pub(in crate::conn) fn discard<T, Tag, const MAX: u32, P>(
@@ -59,10 +59,10 @@ pub(in crate::conn) fn discard<T, Tag, const MAX: u32, P>(
 
 /// # Safety
 /// This exact core retains the initialized member and its operation P.
-pub(in crate::conn) unsafe fn project<'a, T, Tag, const MAX: u32, P>(
-    core: &'a mut compact::raw::Core<T, key::Generation<MAX>>,
+pub(in crate::conn) unsafe fn project<T, Tag, const MAX: u32, P>(
+    core: &mut compact::raw::Core<T, key::Generation<MAX>>,
     index: links::Index,
-) -> Selected<&'a mut compact::raw::Core<T, key::Generation<MAX>>, key::Handle<Tag, MAX>, P> {
+) -> Selected<&mut compact::raw::Core<T, key::Generation<MAX>>, key::Handle<Tag, MAX>, P> {
     let epoch = unsafe { core.slot(index) }.generation;
     let key = key::Handle::from_parts(key::Parts::new(index.raw(), epoch));
     unsafe { depot::raw::Proof::new((core, key)) }
@@ -70,10 +70,10 @@ pub(in crate::conn) unsafe fn project<'a, T, Tag, const MAX: u32, P>(
 
 /// # Safety
 /// This exact core retains one admitted vacancy; context establishes P.
-pub(in crate::conn) unsafe fn insert<'a, T, Tag, C, P, const MAX: u32>(
-    core: &'a mut compact::raw::Core<T, key::Generation<MAX>>,
+pub(in crate::conn) unsafe fn insert<T, Tag, C, P, const MAX: u32>(
+    core: &mut compact::raw::Core<T, key::Generation<MAX>>,
     context: C,
-) -> Selected<&'a mut compact::raw::Core<T, key::Generation<MAX>>, key::Handle<Tag, MAX>, P>
+) -> Selected<&mut compact::raw::Core<T, key::Generation<MAX>>, key::Handle<Tag, MAX>, P>
 where
     T: From<(links::Index, C)>,
 {

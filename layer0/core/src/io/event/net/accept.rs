@@ -1,7 +1,6 @@
 use dope_sys::{
-    Cloexec, Nonblock,
     io::reactor::event::Report,
-    io::socket::{SetupOrigin, accept},
+    io::socket::{Setup, accept},
     table::registry,
 };
 
@@ -14,10 +13,7 @@ use crate::{
 pub enum Failure {
     Syscall(crate::Errno),
     Registration(registry::Failure),
-    DescriptorFlags(crate::Errno),
-    CloseOnExec(crate::Errno),
-    Nonblocking(crate::Errno),
-    Sigpipe(crate::Errno),
+    Setup(Setup),
     Capacity { close: Result<(), crate::Errno> },
     Retired(handles::PhysicalSlot),
     Quarantined(handles::PhysicalSlot),
@@ -44,17 +40,7 @@ impl Failure {
     }
 
     pub fn is_retryable(&self) -> bool {
-        match self {
-            Self::Syscall(error) => <crate::Backend as accept::Source>::is_retryable(*error),
-            Self::Registration(_)
-            | Self::DescriptorFlags(_)
-            | Self::CloseOnExec(_)
-            | Self::Nonblocking(_)
-            | Self::Sigpipe(_)
-            | Self::Capacity { .. }
-            | Self::Retired(_)
-            | Self::Quarantined(_) => false,
-        }
+        matches!(self, Self::Syscall(error) if <crate::Backend as accept::Source>::is_retryable(*error))
     }
 }
 
@@ -78,15 +64,7 @@ impl From<accept::Error> for Failure {
         match error {
             accept::Error::Syscall(error) => Self::Syscall(error),
             accept::Error::Registration(error) => Self::Registration(error),
-            accept::Error::Cloexec(Cloexec::Get(error)) => Self::DescriptorFlags(error),
-            accept::Error::Cloexec(Cloexec::Set(error)) => Self::CloseOnExec(error),
-            accept::Error::Setup(error) => match error.origin() {
-                SetupOrigin::Cloexec(Cloexec::Get(error)) => Self::DescriptorFlags(error),
-                SetupOrigin::Cloexec(Cloexec::Set(error)) => Self::CloseOnExec(error),
-                SetupOrigin::Nonblock(Nonblock::Get(error)) => Self::DescriptorFlags(error),
-                SetupOrigin::Nonblock(Nonblock::Set(error)) => Self::Nonblocking(error),
-                SetupOrigin::Sigpipe(error) => Self::Sigpipe(error),
-            },
+            accept::Error::Setup(error) => Self::Setup(error),
             accept::Error::Capacity { close } => Self::Capacity { close },
         }
     }

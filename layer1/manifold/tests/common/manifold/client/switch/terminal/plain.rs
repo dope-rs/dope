@@ -71,13 +71,7 @@ impl Codec for Decode {
 impl Decode {
     pub(crate) fn select<S>(
         source: &mut S,
-    ) -> Result<
-        Option<(
-            u8,
-            buffer::raw::Input<&mut S, scope::Prefix<{ transfer::MAX_BYTES as u32 }>>,
-        )>,
-        scope::Error,
-    >
+    ) -> Result<Option<super::super::Parsed<'_, S, u8>>, scope::Error>
     where
         S: buffer::raw::Consume,
     {
@@ -203,8 +197,6 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> app::Application<'w, 'd, W
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut Self::ConnState,
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         self.events.record(Event::Receive(cause));
@@ -262,12 +254,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
     fn decode<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
+        (_, ready, _): (
+            conn::Id<'d, KeyTag<0>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        ready: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !input.next(work, false)? {
@@ -327,12 +321,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
     fn decode_eof<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
+        _: (
+            conn::Id<'d, KeyTag<0>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if input.admit(work).is_pending() {

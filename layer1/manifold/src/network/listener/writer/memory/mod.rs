@@ -5,15 +5,13 @@ use std::{cell::UnsafeCell, mem, pin, ptr};
 
 use crate::network::{
     conn::{
-        egress::{self, credit, exec, reserve::demand},
+        egress::{credit, exec, reserve::demand},
         pool::{Key, Physical},
-        slot::types,
     },
     listener::{
         self,
         writer::{flow, state},
     },
-    wire,
 };
 use dope_core::{
     dope_sys::io::socket::msg,
@@ -116,17 +114,20 @@ impl<B, K, P: position::State> Flight<B, K, P> {
     }
 }
 
-pub(in crate::network::listener) enum Supply<T, G> {
+enum Supply<T, G> {
     Fixed(array::raw::Block<UnsafeCell<T>, capacity::Count>),
     Shared(G),
 }
 
+type DirectSupply<'d, ID, T> = Supply<T, listener::raw::Gate<'d, UnsafeCell<T>, ID>>;
+pub(in crate::network::listener) type Home<'d, B, K> =
+    ptr::NonNull<UnsafeCell<Flight<B, K, <B as data::raw::Payload<'d>>::Position>>>;
+pub(in crate::network::listener) type BodySlot<'a, B, K> =
+    o3::mem::slot::Occupied<'a, (B, mem::MaybeUninit<K>)>;
+
 pub(in crate::network::listener) struct Arena<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy>
 {
-    pub(in crate::network::listener) direct: Supply<
-        Flight<B, K, B::Position>,
-        listener::raw::Gate<'d, UnsafeCell<Flight<B, K, B::Position>>, ID>,
-    >,
+    direct: DirectSupply<'d, ID, Flight<B, K, B::Position>>,
     pub(in crate::network::listener) headers: listener::raw::Gate<'d, Header, ID>,
 }
 
@@ -166,23 +167,16 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
 }
 
 impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
-    pub(in crate::network::listener) fn try_claim<'w, W, M>(
+    pub(in crate::network::listener) fn try_claim(
         &self,
-        source: &types::Control<'w, 'd, ID, W>,
+        current: flow::Flow,
         send: &state::Send<'d, B, K>,
-        queue: listener::Queue<'_, 'd, B, K, M>,
-        queued: egress::Pending,
+        lane: credit::Lane<'_, 'd, credit::Ready<'d>>,
         physical: Physical<'d, ID>,
         target: ready::Target<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<DirectSlot<'d, B, K>, Deferred>
-    where
-        W: wire::Spec + 'w + 'd,
-        'd: 'w,
-        M: exec::Mode,
-    {
-        let sending = source.send_status();
-        if !matches!(flow::current(&sending, send, queued), flow::Flow::Clear,) {
+    ) -> Result<DirectSlot<'d, B, K>, Deferred> {
+        if !matches!(current, flow::Flow::Clear) {
             return Err(Deferred::Busy);
         }
         let home = if let Some(home) = send.home() {
@@ -201,7 +195,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
                 home: lease.into_raw().cast(),
             }
         };
-        credit::Lane::new(queue).cancel(token);
+        lane.cancel(token);
         Ok(home)
     }
 
@@ -210,7 +204,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
     pub(in crate::network::listener) unsafe fn home(
         &self,
         key: Key<'d, ID>,
-    ) -> Option<ptr::NonNull<UnsafeCell<Flight<B, K, B::Position>>>> {
+    ) -> Option<Home<'d, B, K>> {
         let Supply::Fixed(cells) = &self.direct else {
             return None;
         };
@@ -243,7 +237,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
     pub(in crate::network::listener) fn release(
         &self,
         slot: DirectSlot<'d, B, K>,
-    ) -> Option<ptr::NonNull<UnsafeCell<Flight<B, K, B::Position>>>> {
+    ) -> Option<Home<'d, B, K>> {
         match &self.direct {
             Supply::Fixed(_) => Some(slot.home),
             Supply::Shared(gate) => {
@@ -276,7 +270,7 @@ const _: () = {
 };
 
 pub(in crate::network::listener) struct DirectSlot<'d, B: data::raw::Payload<'d>, K: Copy> {
-    pub(in crate::network::listener) home: ptr::NonNull<UnsafeCell<Flight<B, K, B::Position>>>,
+    pub(in crate::network::listener) home: Home<'d, B, K>,
 }
 
 pub(in crate::network::listener) enum Deferred {

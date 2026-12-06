@@ -1,4 +1,4 @@
-use crate::{Errno, executor::session};
+use crate::executor::session;
 use std::{ops::ControlFlow, time};
 
 use dope_sys::{engine, engine::Mode, io::reactor::event};
@@ -66,16 +66,5 @@ where
             Some(time::Duration::ZERO)
         };
         core.wait_for(span, source)?;
-    }
-}
-
-pub(crate) fn reported<R, X>(output: R, disarm: Option<Errno>) -> Result<R, session::Error<R, X>> {
-    match disarm {
-        None => Ok(output),
-        Some(cause) => Err(session::Error::Quiesce {
-            output,
-            drive: drive::Error::TimerDisarm(cause),
-            disarm: None,
-        }),
     }
 }

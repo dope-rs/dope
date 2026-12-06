@@ -2,26 +2,6 @@ use crate::{
     conn::{self, output, wire::tls},
     proto::recovery::numbers,
 };
-#[derive(Clone, Copy, Default)]
-pub(in crate::conn) enum Discarded {
-    #[default]
-    Empty,
-    Handshake,
-}
-
-impl Discarded {
-    pub(in crate::conn) fn confirm(&mut self) {
-        *self = Self::Handshake;
-    }
-
-    pub(in crate::conn) fn apply(self, received: &mut numbers::Spaces) {
-        if matches!(self, Self::Handshake) {
-            received.discard(conn::Epoch::Initial);
-            received.discard(conn::Epoch::Handshake);
-        }
-    }
-}
-
 pub(in crate::conn) fn discard<const DOMAIN: u8>(
     egress: &mut output::Egress,
     tls: &mut tls::Handshake<DOMAIN>,

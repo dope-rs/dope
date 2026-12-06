@@ -19,7 +19,7 @@ use dope_core::{
 };
 use o3::base::cell::region;
 
-use crate::network::datagram::packet;
+use crate::network::datagram::{Delivery, Tag, packet};
 
 mod drain;
 pub mod raw;
@@ -31,12 +31,12 @@ pub use sender::Sender;
 pub use step::Step;
 
 /// Packet delivery begins only after the mutable receive-state loan has ended.
-type Received<'turn, 'd> =
-    Option<Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>>;
+pub(super) type Received<'turn, 'd> =
+    Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>;
 
 #[pin_project::pin_project]
 pub struct Receive<'d, ID: Identity> {
-    arm: arm::State<'d, <ID as route::Materialize<Recv>>::With>,
+    arm: arm::State<'d, Tag<ID, Recv>>,
     ready: ready::Handle<'d>,
     retry: Option<receive::Attempt<'d>>,
 }
@@ -46,12 +46,12 @@ pub trait Complete<'event, 'd, ID: Identity>: Sized {
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>>;
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>>;
 }
 
 impl<'d, ID: Identity> Receive<'d, ID> {
     pub(in crate::network::datagram) fn new(
-        target: route::Target<'d, <ID as route::Materialize<Recv>>::With>,
+        target: route::Target<'d, Tag<ID, Recv>>,
         fd: &handles::Datagram<'d>,
     ) -> Self {
         let ready = fd.ready_handle();
@@ -66,7 +66,7 @@ impl<'d, ID: Identity> Receive<'d, ID> {
     pub(in crate::network::datagram) fn arm<'turn>(
         self: pin::Pin<&mut Self>,
         fd: &handles::Datagram<'d>,
-        flights: &flight::raw::Slots<'d, <ID as route::Materialize<Recv>>::With>,
+        flights: &flight::raw::Slots<'d, Tag<ID, Recv>>,
         work: app::Work<'turn, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), result::SubmitError> {
@@ -81,22 +81,17 @@ impl<'d, ID: Identity> Receive<'d, ID> {
             arm.begin()
         };
         let Some(arming) = arming else { return Ok(()) };
-        let retry = this.retry.take();
-        let sent = arming.recv(driver, flights, fd);
-        let result = match sent {
+        let result = match arming.recv(driver, flights, fd) {
             arm::Submission::Armed => {
-                if let Some(retry) = retry {
+                if let Some(retry) = this.retry.take() {
                     retry.commit();
                 }
                 Ok(())
             }
-            arm::Submission::Deferred => {
-                *this.retry = retry;
-                Ok(())
-            }
+            arm::Submission::Deferred => Ok(()),
             arm::Submission::Failed(error) => {
                 receive::Registration::clear(this.ready.target());
-                drop(retry);
+                *this.retry = None;
                 Err(error)
             }
         };
@@ -114,7 +109,7 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         >,
         result: Result<transfer::Len, dope_core::Errno>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
         let this = self.project();
         let done = member.get();
         let target = done.token();
@@ -129,10 +124,7 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         ControlFlow::Continue(None)
     }
 
-    fn settle(
-        arm: &mut arm::State<'d, <ID as route::Materialize<Recv>>::With>,
-        target: ready::Target<'d>,
-    ) {
+    fn settle(arm: &mut arm::State<'d, Tag<ID, Recv>>, target: ready::Target<'d>) {
         receive::Registration::clear(target);
         arm.settle_probe();
     }
@@ -215,7 +207,7 @@ impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
         let this = receive.project();
         'delivery: {
             let done = self.get();
@@ -265,7 +257,7 @@ impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
         let this = receive.project();
         let pending = 'registration: {
             let done = self.get();
@@ -313,7 +305,7 @@ impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
         let this = receive.project();
         let done = self.get();
         match this.arm.complete(done.token(), done.flow()) {
@@ -341,7 +333,7 @@ impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
         let result = if EOF {
             Ok(transfer::Len::ZERO)
         } else {
@@ -363,7 +355,7 @@ impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Received<'event, 'd>> {
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
         let result = Err((*self.get().data()).into());
         receive.control(self, result, driver)
     }

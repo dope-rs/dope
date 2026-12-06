@@ -25,28 +25,31 @@ use common::harness::{CONFIG, E2E_DEADLINE, LateFailure, STARTUP_TIMEOUT};
 fn reports_creation_error() {
     use dope_core::driver::{
         life::creation::Cause,
-        result::CreateKind,
+        result::Refused,
         settings::{Schedule, demands::slots::Slots, errors::Config},
     };
-    use dope_core::executor::Kind;
+    use dope_core::executor::{Build as _, Kind};
 
     let config = CONFIG.set_schedule(Schedule::new(Slots::MAX, Slots::ZERO));
     let called = Cell::new(false);
     let mut reports = Events::default();
-    Executor((), config).run(
+    ().run(
+        config,
+        (),
+        (),
         &mut reports,
-        |_| called.set(true),
-        |native| {
+        |(), _, _| called.set(true),
+        |result| {
             assert!(matches!(
-                native,
-                Err(Cause::Create(Kind::Driver(CreateKind::Plan(
+                result,
+                Err(Cause::Create(Kind::Refused(Refused::Plan(
                     Config::ReadyCapacity {
                         files: 16,
                         ready: u32::MAX,
                         maximum: u32::MAX,
                     }
                 ))))
-            ))
+            ));
         },
     );
     assert!(!called.get());
@@ -69,16 +72,14 @@ fn startup_timeout_wins() {
                     return Err(LateFailure);
                 }
                 let mut reports = Events::default();
-                Executor(source, CONFIG).run(
-                    &mut reports,
-                    |core| {
+                Executor(source, CONFIG)
+                    .try_run(&mut reports, |core| {
                         Session::run_for(core, (), TIMEOUT, |app| {
                             let _request = app.run(()).expect("application shutdown");
                         })
                         .expect("application teardown");
-                    },
-                    |native| native.expect("server executor"),
-                );
+                    })
+                    .expect("server executor");
                 assert!(
                     reports.0.is_empty(),
                     "unexpected reclamation: {:?}",
@@ -111,16 +112,14 @@ fn watchdogs_are_isolated() {
                     Pair::bind().expect("parallel harness").run_unbound(
                         |source| {
                             let mut reports = Events::default();
-                            Executor(source, CONFIG).run(
-                                &mut reports,
-                                |core| {
+                            Executor(source, CONFIG)
+                                .try_run(&mut reports, |core| {
                                     Session::run_for(core, (), TIMEOUT, |app| {
                                         let _request = app.run(()).expect("application shutdown");
                                     })
                                     .expect("application teardown");
-                                },
-                                |native| native.expect("server executor"),
-                            );
+                                })
+                                .expect("server executor");
                             assert!(
                                 reports.0.is_empty(),
                                 "unexpected reclamation: {:?}",

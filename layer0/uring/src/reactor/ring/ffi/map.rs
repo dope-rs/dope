@@ -4,7 +4,7 @@ use dope_sys::ring::layout::{Layout, Region};
 use o3::base::num::bounded;
 
 use crate::{
-    Backend, Mapping,
+    Mapping,
     reactor::{ring::map, sq},
 };
 
@@ -16,7 +16,7 @@ pub(crate) struct Map {
 
 impl Map {
     pub(crate) fn new(region: Region, len: num::NonZero<usize>) -> Result<Self, map::Open> {
-        let address = Backend::try_map::<0>(len).map_err(|code| {
+        let address = crate::raw::try_map::<0>(len).map_err(|code| {
             map::Open::Failure(Mapping::Syscall {
                 region,
                 len,
@@ -26,7 +26,7 @@ impl Map {
         let Some(address) = ptr::NonNull::new(address) else {
             let failure = Mapping::Null { region, len };
             // SAFETY: mmap returned this live mapping with the exact length.
-            return match unsafe { Backend::try_unmap(address, len) } {
+            return match unsafe { crate::raw::try_unmap(address, len) } {
                 Ok(()) => Err(map::Open::Failure(failure)),
                 Err(code) => Err(map::Open::Cleanup {
                     failure,
@@ -110,7 +110,7 @@ impl Map {
 
     pub(crate) fn release(region: map::Region) -> Result<(), map::Unmap> {
         // SAFETY: Unmap owns this complete live mmap region until success.
-        match unsafe { Backend::try_unmap(region.address(), region.len()) } {
+        match unsafe { crate::raw::try_unmap(region.address(), region.len()) } {
             Ok(()) => Ok(()),
             Err(code) => Err(map::Unmap::new(region.address(), region.len(), code)),
         }

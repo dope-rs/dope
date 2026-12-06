@@ -87,7 +87,7 @@ fn reject_skips_callbacks() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+    reports.assert_empty();
     assert_eq!(scoped.get(), 0);
     assert!(matches!(audit.faults.values().as_deref(), Ok([])));
 }
@@ -124,18 +124,22 @@ fn fatal_opens_report_once() {
                     let engine =
                         engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::prepare(
                             Local::new(()),
-                            (),
-                            failures::Root,
-                            Probe {
-                                audit: &audit,
-                                gate,
-                                state: &counts,
-                            },
+                            (
+                                (),
+                                failures::Root,
+                                Probe {
+                                    audit: &audit,
+                                    gate,
+                                    state: &counts,
+                                },
+                            ),
                             source,
                             side::Disabled,
-                            side::Capacities::standard(Capacity::fixed::<1>()),
-                            Default::default(),
-                            None,
+                            (
+                                side::Capacities::standard(Capacity::fixed::<1>()),
+                                Default::default(),
+                                None,
+                            ),
                             session.driver(),
                         )
                         .expect("connector installation");
@@ -156,7 +160,7 @@ fn fatal_opens_report_once() {
             },
             |native| native.expect("native lifecycle"),
         );
-        assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+        reports.assert_empty();
         assert_eq!(gate.hits(), count, "each failed open reports once");
         assert_eq!(
             [
@@ -193,18 +197,22 @@ fn fresh_open_after_idle() {
             {
                 let engine = engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::prepare(
                     Local::new(()),
-                    (),
-                    failures::Root,
-                    Probe {
-                        audit: &audit,
-                        gate,
-                        state: &counts,
-                    },
+                    (
+                        (),
+                        failures::Root,
+                        Probe {
+                            audit: &audit,
+                            gate,
+                            state: &counts,
+                        },
+                    ),
                     source,
                     side::Disabled,
-                    side::Capacities::standard(Capacity::fixed::<1>()),
-                    Default::default(),
-                    None,
+                    (
+                        side::Capacities::standard(Capacity::fixed::<1>()),
+                        Default::default(),
+                        None,
+                    ),
                     session.driver(),
                 )
                 .expect("connector installation");
@@ -232,7 +240,7 @@ fn fresh_open_after_idle() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+    reports.assert_empty();
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
     ));
@@ -277,7 +285,7 @@ fn deferred_open_retries() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+    reports.assert_empty();
     assert_eq!(gate.hits(), 1);
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
@@ -336,7 +344,7 @@ fn rejected_credit_closes() {
                 },
                 |native| native.expect("native lifecycle"),
             );
-            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+            reports.assert_empty();
             let finish = server.finish();
             assert!(finish.is_ok(), "finish receive peer");
             assert_eq!(closed.hits(), 1);
@@ -386,9 +394,8 @@ fn owned_plan_reused() {
         .and_then(|needs| needs.resolve::<Throughput>())
         .expect("prepare service connector layout");
     let mut reclaim1 = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    let result = Executor((), runtime).run(
-        &mut reclaim1,
-        |session| {
+    let result = Executor((), runtime)
+        .try_run(&mut reclaim1, |session| {
             let wire = binding;
             let hash = random::HashState::new(session.driver(), health::Domain::for_id(0));
             let native = plan
@@ -405,11 +412,10 @@ fn owned_plan_reused() {
                 fibers::TEST.try_wait(app, &ready, 1)
             })
             .expect("service connector application teardown")
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     result.expect("service connector progress");
-    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
+    reclaim1.assert_empty();
 
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()

@@ -20,7 +20,7 @@ impl<'fd> Set<'fd> {
         for source in sources {
             alloc::VecExt::try_vacant(&mut entries)?.insert(poll::Entry::readable(source));
         }
-        if entries.len() > poll::MAX_ENTRIES {
+        if !poll::Entry::is_valid_len(entries.len()) {
             return Err(alloc::Error::Overflow);
         }
         Ok(Self { entries })
@@ -59,7 +59,6 @@ impl Ready<'_, '_> {
 // SAFETY: Set construction rejects any length exceeding nfds_t and its private
 // storage cannot grow after construction.
 unsafe impl<'fd> poll::raw::Entries<'fd> for Set<'fd> {
-    const MAX: usize = poll::MAX_ENTRIES;
     fn entries(&mut self) -> &mut [poll::Entry<'fd>] {
         &mut self.entries
     }

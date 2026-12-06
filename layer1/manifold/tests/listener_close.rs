@@ -23,12 +23,12 @@ use dope_core::{
 use dope_manifold::{app::env::Bundle, network::listener, timing::Throughput};
 use dope_net::tcp::Tcp;
 use dope_runtime::process;
+use dope_test::harness::Executor;
 use dope_test::harness::{
     observe::Trace,
     peer::{self, Peer},
     signals::{Gate, Progress as _},
 };
-use dope_test::harness::Executor;
 use dope_test::{fibers, reclaim::Reports};
 
 #[test]
@@ -223,22 +223,24 @@ fn quiesces_buffered_send() {
         process::STACK,
         |join| {
             let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-            let result = Executor((), config).run(&mut reports, |core| {
-                let watch = listener::Watch::new();
-                let native = spec
-                    .try_build::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _>(
-                        logic,
-                        wire,
-                        &watch,
-                        core.driver(),
-                    )
-                    .expect("native preparation");
-                Session::run_for(core, native, Duration::from_secs(2), |app| {
-                    fibers::TEST.try_wait(app, &chunk, 1)
+            let result = Executor((), config)
+                .try_run(&mut reports, |core| {
+                    let watch = listener::Watch::new();
+                    let native = spec
+                        .try_build::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _>(
+                            logic,
+                            wire,
+                            &watch,
+                            core.driver(),
+                        )
+                        .expect("native preparation");
+                    Session::run_for(core, native, Duration::from_secs(2), |app| {
+                        fibers::TEST.try_wait(app, &chunk, 1)
+                    })
+                    .expect("application lifecycle")
                 })
-                .expect("application lifecycle")
-            }, |native| native.expect("native lifecycle"));
-            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+                .expect("native lifecycle");
+            reports.assert_empty();
             (result, join.finish())
         },
     )

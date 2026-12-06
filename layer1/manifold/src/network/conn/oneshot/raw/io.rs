@@ -65,13 +65,11 @@ where
         };
         let driver = &mut *self.driver;
         let cell = entry.current.get_mut();
-        let phase = &raw mut cell.phase.kind;
         if !matches!(cell.phase.kind, oneshot::raw::Phase::Creating) {
             return Progress::Idle;
         }
         // SAFETY: Creating retains the original native field and unchanged Config.
         let socket = unsafe { &mut *cell.phase.native.creating };
-        let options = unsafe { &cell.phase.detail.connect.options };
         let (token, outcome) = event::Entry::<_, _, Result<_, _>>::consume(done);
         let socket = unsafe {
             slot::raw::Vacant::new(
@@ -83,13 +81,13 @@ where
             Ok(made) => match handles::CreatedSlot::join(made, socket, token) {
                 Ok(fd) => fd,
                 Err(socket) => {
-                    drop(socket.into_uninit());
+                    socket.into_uninit();
                     return Progress::Idle;
                 }
             },
             Err(cause) => {
                 if !socket.matches(token) {
-                    drop(socket.into_uninit());
+                    socket.into_uninit();
                     return Progress::Idle;
                 }
                 handles::Creation::detach(socket);
@@ -106,16 +104,14 @@ where
                 };
             }
         };
+        fd.into_uninit();
         if cell.authority.is_none() {
-            drop(fd.into_uninit());
             return entry.finish(Err(Error::Abandoned), driver);
         }
         // SAFETY: the exclusive Current retains both native payload and address.
         let result = unsafe {
             oneshot::raw::Entry::<ID, A, P, B>::dial(
-                phase,
-                fd,
-                options,
+                &mut cell.phase,
                 &cell.address,
                 entry.local.physical(),
                 entry.flights,
@@ -153,22 +149,22 @@ where
         let (fd, outcome) = match pending::raw::Owner::complete(pending, done.get()) {
             Ok(done) => done,
             Err(pending) => {
-                drop(pending.into_uninit());
+                pending.into_uninit();
                 return Err(done);
             }
         };
         if let Err(error) = outcome {
-            drop(fd.into_uninit());
+            fd.into_uninit();
             return Ok(entry.finish(Err(error.into()), driver));
         }
         if cell.authority.is_none() {
-            drop(fd.into_uninit());
+            fd.into_uninit();
             return Ok(entry.finish(Err(Error::Abandoned), driver));
         }
         let until = match now.try_add(window) {
             Ok(until) => until,
             Err(error) => {
-                drop(fd.into_uninit());
+                fd.into_uninit();
                 return Ok(entry.finish(Err(Error::SendDeadlineOverflow(error)), driver));
             }
         };
@@ -180,7 +176,7 @@ where
             entry.flights,
             driver.context(),
         );
-        drop(fd.into_uninit());
+        fd.into_uninit();
         unsafe { phase.write(oneshot::raw::Phase::SendRetry) };
         let epoch = entry.local.parts().epoch();
         // SAFETY: authority is still present, so this Current retains its original

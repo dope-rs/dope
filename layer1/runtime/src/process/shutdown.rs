@@ -1,11 +1,7 @@
 use dope_core::executor;
 use std::{mem, os::fd};
 
-use dope_core::driver::{
-    Driver,
-    life::domain,
-    settings,
-};
+use dope_core::driver::{life::domain, settings};
 
 use crate::process::{control, failure::bus, gate};
 
@@ -35,36 +31,26 @@ impl<'run> Shutdown<'run> {
             source: self.source,
         }
     }
-
-    pub(super) fn attach(
-        self,
-        next: Result<domain::Generation, executor::Error>,
-    ) -> Result<domain::Generation<Self>, executor::Error> {
-        let terminal = self.terminal();
-        next
-            .and_then(|next| {
-                next
-                    .poll(self, <Self as executor::Startup>::INTEREST)
-                    .map_err(executor::Error::from)
-            })
-            .inspect_err(|_| {
-                let _ = terminal.fail();
-            })
-    }
 }
 
 impl executor::Build for Shutdown<'_> {
     type Shutdown = Self;
 
-    fn try_build(
+    fn try_build<'p>(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self>, executor::Error> {
-        self.attach(
-            Driver::try_new(config)
-                .map(domain::Generation::new)
-                .map_err(executor::Error::from),
+        place: &'p mut domain::Place<Self::Shutdown>,
+    ) -> Result<domain::Generation<'p, Self>, executor::Error<'p>> {
+        let terminal = self.terminal();
+        domain::Generation::try_registered(
+            config,
+            self,
+            <Self as executor::Startup>::INTEREST,
+            place,
         )
+        .inspect_err(|_| {
+            let _ = terminal.fail();
+        })
     }
 }
 

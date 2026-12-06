@@ -58,9 +58,9 @@ enum Publication {
 }
 
 impl Publication {
-    fn publish<T>(self, ring: &mut Ring<T>) {
+    fn publish<T>(self, ring: &Ring<T>) {
         if let Self::Pending = self {
-            ring.completion().publish();
+            ring.publish_completions();
         }
     }
 }
@@ -93,18 +93,6 @@ impl<P, const GROUP: u16, T> Buffered<P, GROUP, Ring<T>> {
     }
 }
 
-impl<P: io::Close, const GROUP: u16, R: io::Close> io::Close for Buffered<P, GROUP, R> {
-    type State = Closing<P, GROUP, R::State>;
-
-    fn try_close(self) -> Result<(), Self::State> {
-        let Self { owner, storage } = self;
-        match owner.try_close() {
-            Ok(()) => storage.try_close().map_err(Closing::storage),
-            Err(owner) => Err(Closing::ring(Buffered { owner, storage })),
-        }
-    }
-}
-
 impl<T> Registered<T> {
     pub(crate) const fn new(ring: Ring<T>, auth: Authority) -> Self {
         Self {
@@ -119,8 +107,8 @@ impl<T> io::Close for Registered<T> {
     type State = Retained<T>;
 
     fn try_close(self) -> Result<(), Self::State> {
-        let (ring, auth) = self.into_parts();
-        ring.into_release(auth).try_close()
+        self.publication.publish(&self.ring);
+        self.ring.into_release(self.auth).try_close()
     }
 }
 
@@ -171,14 +159,6 @@ impl<T> map::Unmap for Retained<T> {
             State::Registered(failure) => (*failure.error()).into(),
             State::Mapping(failure) => map::Unmap::failure(failure),
         }
-    }
-}
-
-impl<T> Registered<T> {
-    /// Publishes every consumed CQE before transferring the live registry owner.
-    pub(crate) fn into_parts(mut self) -> (Ring<T>, Authority) {
-        self.publication.publish(&mut self.ring);
-        (self.ring, self.auth)
     }
 }
 
@@ -264,7 +244,7 @@ impl<T> register::Registered for Registered<T> {
         Some(entry)
     }
     fn publish(&mut self) {
-        mem::replace(&mut self.publication, Publication::Clean).publish(&mut self.ring);
+        mem::replace(&mut self.publication, Publication::Clean).publish(&self.ring);
     }
     fn refresh(&mut self) -> bounded::raw::U32<0, { u32::MAX }> {
         self.publish();

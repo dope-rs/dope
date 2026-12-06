@@ -1,10 +1,7 @@
 use std::net::IpAddr;
 use {
     crate::common::{Buffer, contract::Pair},
-    dope_core::{
-        driver::{self, Seed, route::Identity, schedule::clock},
-        io::transfer,
-    },
+    dope_core::driver::{self, Seed, route::Identity, schedule::clock},
     dope_manifold::{
         app::receive::{Borrowed, Outcome},
         network::{
@@ -16,7 +13,7 @@ use {
             wire::{
                 self, failure, open,
                 receive::{self, mode, publish},
-                send::{self, progress, reclaim},
+                send::{self, progress},
                 terminal,
             },
         },
@@ -74,7 +71,7 @@ impl receive::Policy<Control> for Recv {
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         wire: <Self::Reserve as reserve::Kind<Control>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
     ) -> Self::Batch<'input>
     where
         Control: 'w,
@@ -84,14 +81,13 @@ impl receive::Policy<Control> for Recv {
         wire.pending = Pending::Output;
         let bytes = &*bytes;
         let (left, right) = bytes.split_at(bytes.len() / 2);
-        drop(end);
         Pair::new([left, right])
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         wire: <Self::Reserve as reserve::Kind<Control>>::Transaction<'a, 'w, 'd, ID>,
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Control: 'w,
@@ -99,10 +95,7 @@ impl receive::Policy<Control> for Recv {
         'w: 'a,
     {
         wire.pending = Pending::Output;
-        {
-            drop(end);
-            Some(receive::Chunk::from_raw(bytes.into()))
-        }
+        Some(receive::Chunk::from_raw(bytes.into()))
     }
 }
 
@@ -140,7 +133,6 @@ impl wire::Spec for Control {
     type TerminalFailure = failure::Never;
     type Bootstrap = Control;
     type Receive = Recv;
-    type Reclaim = reclaim::OnSubmit;
 
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         _: &mut Self::Connection<'w, ID>,
@@ -152,31 +144,6 @@ impl wire::Spec for Control {
     {
         store.prepare(input);
         Poll::Ready(Ok(()))
-    }
-
-    fn after_send<'w, ID: Identity + 'w>(
-        _: &mut Self::Connection<'w, ID>,
-        store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
-    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
-    where
-        Self: 'w,
-    {
-        send::Consume::consume_max(store, sent);
-        (Ok(()), send::Availability::Unchanged)
-    }
-
-    fn settle_send<'w, ID: Identity + 'w>(
-        _: &mut Self::Connection<'w, ID>,
-        store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
-        _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (Poll<()>, send::Availability)
-    where
-        Self: 'w,
-    {
-        send::Consume::consume_max(store, sent);
-        (Poll::Ready(()), send::Availability::Unchanged)
     }
 
     fn flush_send<'w, ID: Identity + 'w>(

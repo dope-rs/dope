@@ -1,15 +1,15 @@
-use dope_quic::conn::Packets;
 use crate::common::{
     peer::{Config, Connections},
     suite::owners::Capture,
 };
+use dope_quic::conn::Packets;
 use dope_quic::conn::life::options::{self, Options};
 use dope_quic::{
     conn::{
         self,
         stream::{Error, abandon, event},
     },
-    errors::{Code, detail::Plan},
+    errors::{Code, detail::Access},
     stream::{release, send},
     wire::{packet::cid, stream::Id},
 };
@@ -36,14 +36,14 @@ fn abandons_late_data() {
             .expect("send direction");
         assert!(matches!(
             streams.sender().abandon_with(local, code, &mut Capture(&mut released)),
-            Err(abandon::Error::Plan(Plan::Access(conn::Error::StreamState))),
+            Err(abandon::Error::Access(Access::StreamState)),
         ));
         let beyond = streams
             .registry().resolve_send(Id::new(32).expect("beyond ID"))
             .expect("send direction");
         assert!(matches!(
             streams.sender().abandon_with(beyond, code, &mut Capture(&mut released)),
-            Err(abandon::Error::Plan(Plan::Access(conn::Error::StreamLimit))),
+            Err(abandon::Error::Access(Access::StreamLimit)),
         ));
         let send = streams.registry().resolve_send(id).expect("peer send direction");
         streams
@@ -57,19 +57,29 @@ fn abandons_late_data() {
         );
     });
     client.access(|mut streams| {
-        let send = streams.registry().resolve_send(id).expect("opened client stream");
-        streams.sender().send(send, b"late").expect("inflight request");
+        let send = streams
+            .registry()
+            .resolve_send(id)
+            .expect("opened client stream");
+        streams
+            .sender()
+            .send(send, b"late")
+            .expect("inflight request");
         streams.sender().finish(send).expect("request FIN");
     });
     let now = Instant::now() + Duration::from_secs(1);
     let (packets, result) = Packets::new(&mut client).send(now);
     result.expect("late request output");
     for mut packet in packets {
-        Packets::new(&mut server).recv(&mut work, packet.as_mut(), now)
+        Packets::new(&mut server)
+            .recv(&mut work, packet.as_mut(), now)
             .expect("late request arrival");
     }
     server.access(|mut streams| {
-        let stream = streams.registry().resolve_bidi(id).expect("same peer stream");
+        let stream = streams
+            .registry()
+            .resolve_bidi(id)
+            .expect("same peer stream");
         assert_eq!(
             streams.receiver().recv(stream.receive(), ()),
             Some(b"late".to_vec())
@@ -82,7 +92,8 @@ fn abandons_late_data() {
     let (packets, result) = Packets::new(&mut server).send(at);
     result.expect("reset output");
     for mut packet in packets {
-        Packets::new(&mut client).recv(&mut work, packet.as_mut(), at)
+        Packets::new(&mut client)
+            .recv(&mut work, packet.as_mut(), at)
             .expect("reset delivery");
     }
     client.access(|mut streams| {
@@ -96,24 +107,30 @@ fn abandons_late_data() {
         let (packets, result) = Packets::new(&mut client).send(at);
         result.expect("reset acknowledgement output");
         for mut packet in packets {
-            Packets::new(&mut server).recv(&mut work, packet.as_mut(), at)
+            Packets::new(&mut server)
+                .recv(&mut work, packet.as_mut(), at)
                 .expect("reset acknowledgement input");
         }
         let (packets, result) = Packets::new(&mut server).send(at);
         result.expect("server acknowledgement output");
         for mut packet in packets {
-            Packets::new(&mut client).recv(&mut work, packet.as_mut(), at)
+            Packets::new(&mut client)
+                .recv(&mut work, packet.as_mut(), at)
                 .expect("server acknowledgement input");
         }
     }
     let releases = released.len();
     server.access(|mut streams| {
         while streams.receiver().poll_event().is_some() {}
-        let send = streams.registry().resolve_send(id).expect("closed peer identity");
+        let send = streams
+            .registry()
+            .resolve_send(id)
+            .expect("closed peer identity");
         assert_eq!(streams.view().try_stopped(id), Ok(None));
         assert!(streams.registry().handle(id).is_none());
         streams
-            .sender().abandon_with(send, code, &mut Capture(&mut released))
+            .sender()
+            .abandon_with(send, code, &mut Capture(&mut released))
             .expect("closed abandonment is inert");
         assert_eq!(streams.view().try_open(id), Ok(false));
         assert!(streams.receiver().poll_event().is_none());

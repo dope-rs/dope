@@ -18,21 +18,30 @@ use record::{
 };
 use std::collections::VecDeque;
 
-pub(super) struct Build<'slots> {
+#[derive(Default)]
+pub(super) struct Payloads {
     pub(super) bytes: usize,
-    datagrams: usize,
-    pub(super) close: Option<capacity::Key<'slots, u8>>,
+    pub(super) datagrams: usize,
 }
 
-impl<'slots> Build<'slots> {
-    pub(super) fn new() -> Self {
-        Self {
-            bytes: 0,
-            datagrams: 0,
-            close: None,
-        }
-    }
+pub(super) struct Datagrams<'a, B> {
+    queue: &'a mut VecDeque<B>,
+    values: o3::base::Either<Option<B>, std::vec::IntoIter<B>>,
+}
 
+impl<B> Datagrams<'_, B> {
+    pub(super) fn publish(&mut self) -> bool {
+        let value = match &mut self.values {
+            o3::base::Either::Left(one) => one.take(),
+            o3::base::Either::Right(many) => many.next(),
+        };
+        let Some(value) = value else { return false };
+        self.queue.push_back(value);
+        true
+    }
+}
+
+impl Payloads {
     pub(super) fn add_bytes(&mut self, bytes: usize) -> Result<(), detail::Plan> {
         let limit = u16::MAX as usize;
         if bytes > limit - self.bytes {
@@ -73,62 +82,59 @@ impl<'slots> Build<'slots> {
         self.datagrams += 1;
         Ok(Some(record::PayloadPlan(u64::from(plan.bits()))))
     }
+}
 
-    pub(super) fn prepare<B: Recv>(
+impl<'slots, 'wire> record::Records<'_, '_, 'slots, 'wire, '_, '_, '_, '_> {
+    pub(super) fn prepare_datagrams<'q, B: Recv>(
         &self,
-        records: &record::Records<'_, '_, 'slots, '_, '_, '_, '_, '_>,
         backing: &impl sources::Backing<B>,
-        queue: &mut VecDeque<B>,
-    ) -> Result<(Option<B>, Vec<B>), detail::Unavailable> {
+        queue: &'q mut VecDeque<B>,
+    ) -> Result<Datagrams<'q, B>, detail::Unavailable> {
+        use o3::base::Either;
         use std::num::NonZero;
-        let prepared = match NonZero::new(self.datagrams) {
-            None => (None, Vec::new()),
+        let count = self.payloads.datagrams;
+        let values = match NonZero::new(count) {
+            None => Either::Left(None),
             Some(count) => {
-                let mut values = records
+                let mut values = self
                     .as_slice()
                     .iter()
                     .filter_map(FrameRecord::datagram)
                     .map(|(wire, plan)| {
-                        backing.datagram(Payload::try_new(
-                            records.body(),
-                            wire.clone(),
-                            plan.range(),
-                        )?)
+                        backing.datagram(Payload::try_new(self.body(), wire.clone(), plan.range())?)
                     });
                 if count == NonZero::<usize>::MIN {
-                    (
+                    Either::Left(
                         values
                             .next()
                             .transpose()
                             .map_err(detail::Unavailable::Backing)?,
-                        Vec::new(),
                     )
                 } else {
-                    // SAFETY: each admitted DATAGRAM in this frame scope increments
-                    // datagrams once. Preparing its backing changes only its byte offset.
-                    (None, unsafe { sources::raw::try_datagram(count, values) }?)
+                    // SAFETY: admission counted these rows before their backing was projected.
+                    let values = unsafe { sources::raw::try_datagram(count, values) }?;
+                    Either::Right(values.into_iter())
                 }
             }
         };
         queue
-            .try_reserve(self.datagrams)
+            .try_reserve(count)
             .map_err(|error| detail::Unavailable::Queue {
                 error,
-                requested: self.datagrams,
+                requested: count,
             })?;
-        Ok(prepared)
+        Ok(Datagrams { queue, values })
     }
 
-    pub(super) fn read<'wire>(
+    pub(super) fn read(
         &mut self,
-        records: &mut record::Records<'_, '_, 'slots, 'wire, '_, '_, '_, '_>,
         packet: frames::PacketKind,
         local: Initiator,
         slots: usize,
         max: Option<u64>,
         elicit: &mut bool,
     ) -> Result<Option<detail::Plan>, conn::Error> {
-        let body = records.body();
+        let body = self.body();
         if body.is_empty() {
             return Err(conn::Error::ProtocolViolation);
         }
@@ -141,7 +147,7 @@ impl<'slots> Build<'slots> {
                 continue;
             }
             let slot = if issue.is_none() {
-                let Some(slot) = records.frames.vacancy() else {
+                let Some(slot) = self.frames.vacancy() else {
                     return Err(conn::Error::FrameLimit {
                         actual: count + 1,
                         maximum: conn::MAX_FRAMES_PER_PACKET,
@@ -150,7 +156,7 @@ impl<'slots> Build<'slots> {
                 if packet.allows(kind, local) {
                     Some(slot)
                 } else {
-                    issue = Some(conn::Error::ProtocolViolation.into());
+                    issue = Some(detail::Plan::ProtocolViolation);
                     None
                 }
             } else {
@@ -182,8 +188,7 @@ impl<'slots> Build<'slots> {
                         id = cursor.id().map_err(conn::Error::Frame)?;
                         let code = cursor.varint().map_err(conn::Error::Frame)?.into();
                         Kind::Stop(record::StopRecord {
-                            code,
-                            key: None,
+                            action: conn::stream::state::Stop { code, key: None },
                             admitted: false,
                         })
                     }
@@ -267,7 +272,7 @@ impl<'slots> Build<'slots> {
                                 cursor.skip().map_err(conn::Error::Frame)?;
                             }
                         }
-                        Kind::Ack { delay, ranges }
+                        Kind::Ack(record::Ack { delay, ranges })
                     }
                     frame::TYPE_CRYPTO => {
                         let offset = cursor.varint().map_err(conn::Error::Frame)?;
@@ -276,7 +281,7 @@ impl<'slots> Build<'slots> {
                         Fault::check_span(offset, len).map_err(conn::Error::Frame)?;
                         Kind::Crypto(record::CryptoRecord {
                             offset,
-                            data: body::locate(body, bytes),
+                            data: bytes,
                             step: spaces::Kind::Ignore,
                         })
                     }
@@ -301,7 +306,7 @@ impl<'slots> Build<'slots> {
                             break 'row None;
                         }
                         let data = body::locate(body, bytes);
-                        let payload = match self.datagram(
+                        let payload = match self.payloads.datagram(
                             data.len(),
                             cursor.used().get(),
                             kind,
@@ -375,10 +380,10 @@ impl<'slots> Build<'slots> {
             if let Some(index) = index {
                 if packet.is_app() {
                     if kind == frame::TYPE_RESET_STREAM || kind & 0xf8 == frame::TYPE_STREAM_BASE {
-                        issue = push_index(records.receives, index, detail::Slot::Receive);
+                        issue = push_index(self.receives, index, detail::Slot::Receive);
                     } else if matches!(kind, frame::TYPE_STOP_SENDING | frame::TYPE_MAX_STREAM_DATA)
                     {
-                        issue = push_index(records.sends, index, detail::Slot::Send);
+                        issue = push_index(self.sends, index, detail::Slot::Send);
                     }
                 }
                 if matches!(
@@ -403,10 +408,10 @@ fn push_index<'slots>(
         vacancy.insert(index);
         None
     } else {
-        Some(detail::Plan::Capacity {
+        Some(detail::Plan::Capacity(detail::Capacity {
             slot,
             needed: conn::MAX_FRAMES_PER_PACKET + 1,
             available: conn::MAX_FRAMES_PER_PACKET,
-        })
+        }))
     }
 }

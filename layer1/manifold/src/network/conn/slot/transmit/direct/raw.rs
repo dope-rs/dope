@@ -1,8 +1,12 @@
 use crate::network::conn::{
-    Active, Source,
+    Source, Submission,
     slot::{transmit::outcome, types},
 };
-use crate::network::wire::{self, send, terminal};
+use crate::network::wire::{
+    self,
+    send::{self, reclaim::Proof},
+    terminal,
+};
 use dope_core::driver::{self, retained::flight, route::Identity};
 
 /// # Safety
@@ -19,7 +23,7 @@ pub(in crate::network) unsafe fn submit<
     plain: I,
     slots: &flight::raw::Slots<'d, ID>,
     driver: &mut driver::Local<'d>,
-) -> outcome::Handoff<W::Reclaim> {
+) -> outcome::Handoff<<W::SendStorage<'w> as Proof>::Credit> {
     if slot.engine.lifecycle.close.is_discarded() {
         return outcome::Handoff::blocked();
     }
@@ -34,17 +38,13 @@ pub(in crate::network) unsafe fn submit<
     let Some(active) = slot.engine.active.vacant() else {
         return outcome::Handoff::blocked();
     };
-    Active::input::<ID, W, I>(
+    Submission {
         active,
-        &mut slot.engine.lifecycle,
-        &mut slot.wire,
-        &mut slot.send,
-        end,
+        state: &mut slot.engine.lifecycle,
         fd,
         slots,
-        driver,
-        slot.key.target(),
-        Source::Direct,
-        plain,
-    )
+        target: slot.key.target(),
+        source: Source::Direct,
+    }
+    .input::<W, I>(&mut slot.wire, &mut slot.send, end, plain, driver)
 }

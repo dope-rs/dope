@@ -120,14 +120,12 @@ fn delayed_ack() {
                             ),
                         }
                     }
-                    if has_next && next_ack.is_some() {
-                        if let Some(packets) = &mut next_ack {
-                            if !packets.contains(&number) {
-                                packets.push(number);
-                            }
-                        }
-                    } else if !pending.contains(&number) {
-                        pending.push(number);
+                    let acknowledgements = match (has_next, &mut next_ack) {
+                        (true, Some(packets)) => packets,
+                        _ => &mut pending,
+                    };
+                    if !acknowledgements.contains(&number) {
+                        acknowledgements.push(number);
                     }
                     if victim2 {
                         let frames = bytes::ack(number).expect("probe PN");

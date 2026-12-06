@@ -1,6 +1,6 @@
 use std::num;
 
-use crate::{Cloexec, Errno, io::socket::Setup, table::registry};
+use crate::{Errno, io::socket::Setup, table::registry};
 
 /// Native accept failures retain the host's readiness-only terminal cases.
 pub trait Source {
@@ -22,7 +22,6 @@ pub trait Source {
 pub enum Error {
     Syscall(Errno),
     Registration(registry::Failure),
-    Cloexec(Cloexec),
     Setup(Setup),
     Capacity { close: Result<(), Errno> },
 }

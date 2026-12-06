@@ -80,11 +80,8 @@ impl<'d, const ID: u8, C: Default> handler::Handler<'d, ID, RecvBuffer<'d>, id::
         handle: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                *self.project().ready = Some(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            *self.project().ready = Some(handle);
         }
         Disposition::Accept
     }
@@ -101,17 +98,14 @@ impl<'event, 'd, const ID: u8, C: Default> Observe<SocketEvent<'event, id::Drive
     for Pin<&mut Events<'d, ID, C>>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.project().error.get_or_insert(Error::Receive(error));
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.project().error.get_or_insert(Error::Receive(error));
         }
     }
 }
 
-impl<'h, 'd, const ID: u8, C> release::Sink<id::Handle<id::Driver<'d>, ID>>
-    for Pin<&'h mut Events<'d, ID, C>>
+impl<'d, const ID: u8, C> release::Sink<id::Handle<id::Driver<'d>, ID>>
+    for Pin<&mut Events<'d, ID, C>>
 {
     type Mode = evidence::Off;
 }

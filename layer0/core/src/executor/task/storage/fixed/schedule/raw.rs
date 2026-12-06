@@ -43,14 +43,12 @@ impl<'d, F, T: Copy> Node<'d, F, T> {
     }
 
     // SAFETY: the task has been detached and its selected fiber has ended.
-    unsafe fn retire(mut slot: external::raw::Anchored<'_, Self, Epoch>) {
-        unsafe {
-            ptr::addr_of_mut!((*slot.as_mut_ptr()).binding).drop_in_place();
-            slot.release();
-        }
+    unsafe fn drop_binding(node: *mut Self) {
+        unsafe { ptr::addr_of_mut!((*node).binding).drop_in_place() };
     }
 }
 
+/// # Safety
 /// Value is this initialized F variant at the same base. Its discriminant and
 /// safe field mutations preserve F validity. It owns every selected destructor
 /// and preserves all structural pinning obligations.
@@ -96,10 +94,7 @@ impl<'a, 's, 'd, F, D, T: Copy, Source: 'a> Admission<'a, 's, 'd, F, D, T, Sourc
         mut self,
         value: P::Value,
         target: T,
-    ) -> (
-        Id<'s, 'd, D, external::Key<Epoch>>,
-        State<'a, 'd, F, T, Source, P>,
-    ) {
+    ) -> Installed<'a, 's, 'd, F, D, T, Source, P> {
         // SAFETY: this writes the complete selected value to this reservation.
         unsafe {
             Node::field::<P>(self.slot.uninit().as_mut_ptr()).write(value);
@@ -114,10 +109,7 @@ impl<'a, 's, 'd, F, D, T: Copy, Source: 'a> Admission<'a, 's, 'd, F, D, T, Sourc
         input: A,
         id: I,
         target: T,
-    ) -> (
-        Id<'s, 'd, D, external::Key<Epoch>>,
-        State<'a, 'd, F, T, Source, P>,
-    )
+    ) -> Installed<'a, 's, 'd, F, D, T, Source, P>
     where
         P: Variant<F, Value = Future<P, V, I>>,
         M: FnOnce(A) -> V,
@@ -138,10 +130,7 @@ impl<'a, 's, 'd, F, D, T: Copy, Source: 'a> Admission<'a, 's, 'd, F, D, T, Sourc
     unsafe fn finish<P: Variant<F>>(
         mut self,
         target: T,
-    ) -> (
-        Id<'s, 'd, D, external::Key<Epoch>>,
-        State<'a, 'd, F, T, Source, P>,
-    ) {
+    ) -> Installed<'a, 's, 'd, F, D, T, Source, P> {
         let entry = self.slot.uninit().as_mut_ptr();
         // SAFETY: binding and target complete this same unpublished Node.
         unsafe {
@@ -185,15 +174,25 @@ impl<'a, 'd, Source: 'a> Placement<'a, 'd> for Attached<'a, 'd, Source> {
 
 /// The same initialized task allocation with its actual queue custody.
 pub struct Record<'a, 'd, F, T: Copy, Q: Placement<'a, 'd>, P: Variant<F> = ()> {
-    occupied: external::raw::Anchored<'a, Node<'d, F, T>, Epoch>,
+    occupied: Occupied<'a, 'd, F, T>,
     place: Q,
     projection: PhantomData<fn() -> P>,
 }
+type Occupied<'a, 'd, F, T> = external::raw::Anchored<'a, Node<'d, F, T>, Epoch>;
+type Installed<'a, 's, 'd, F, D, T, Source, P> = (
+    Id<'s, 'd, D, external::Key<Epoch>>,
+    State<'a, 'd, F, T, Source, P>,
+);
+type PollParts<'call, 'turn, 'd, S> = (
+    Lease<S, lease::Open>,
+    context::Context<'call, 'd>,
+    app::Permit<'turn, 'd>,
+);
 type State<'a, 'd, F, T, Source, P = ()> = Record<'a, 'd, F, T, owned::Dequeued<'a, 'd, Source>, P>;
 type Entry<'a, 'd, F, T, Source, P = ()> = Record<'a, 'd, F, T, Attached<'a, 'd, Source>, P>;
 
 pub struct Vacant<'a, 'd, F, T: Copy, Q: Placement<'a, 'd>> {
-    parts: ManuallyDrop<(external::raw::Anchored<'a, Node<'d, F, T>, Epoch>, Q)>,
+    parts: ManuallyDrop<(Occupied<'a, 'd, F, T>, Q)>,
 }
 
 #[must_use = "dropping a selected task returns it to the ready set"]
@@ -241,11 +240,7 @@ impl<'plane, 'turn, 'd, F, T: Copy, Source: 'plane, P: Variant<F>>
     pub fn into_parts<'call>(
         self,
         driver: &'call mut driver::Local<'d>,
-    ) -> (
-        Lease<State<'plane, 'd, F, T, Source, P>, lease::Open>,
-        context::Context<'call, 'd>,
-        app::Permit<'turn, 'd>,
-    )
+    ) -> PollParts<'call, 'turn, 'd, State<'plane, 'd, F, T, Source, P>>
     where
         'turn: 'call,
     {
@@ -271,7 +266,7 @@ impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>, P: Variant<F>>
     /// # Safety
     /// The initialized allocation and place retain the same admitted task.
     pub(in crate::executor::task::storage) unsafe fn new(
-        occupied: external::raw::Anchored<'plane, Node<'d, F, T>, Epoch>,
+        occupied: Occupied<'plane, 'd, F, T>,
         place: Q,
     ) -> Self {
         Self {
@@ -342,8 +337,9 @@ impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>, P: Variant<F>>
         }
     }
 
-    pub fn discard(mut self) -> T {
-        let task = self.occupied.as_mut_ptr();
+    pub fn discard(self) -> T {
+        let mut slot = self.occupied.retire();
+        let task = slot.as_mut_ptr();
         // SAFETY: this occupied task retains P's complete initialized variant.
         let value = unsafe { Node::field::<P>(task) };
         // SAFETY: target is an initialized Copy field of this original task.
@@ -352,7 +348,8 @@ impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>, P: Variant<F>>
         // SAFETY: the caller's payload proof belongs to this same detached task.
         unsafe {
             value.drop_in_place();
-            Node::retire(self.occupied);
+            Node::drop_binding(task);
+            slot.release();
         }
         target
     }
@@ -371,7 +368,7 @@ impl<'a, 'd, F, T: Copy, Source: 'a, P: Variant<F>> State<'a, 'd, F, T, Source, 
 }
 
 impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>> Vacant<'plane, 'd, F, T, Q> {
-    fn into_parts(self) -> (external::raw::Anchored<'plane, Node<'d, F, T>, Epoch>, Q) {
+    fn into_parts(self) -> (Occupied<'plane, 'd, F, T>, Q) {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: consuming the vacancy transfers both owners and disarms its Drop.
         unsafe { ManuallyDrop::take(&mut this.parts) }
@@ -411,7 +408,9 @@ impl<'a, 'd, F, T: Copy, Q: Placement<'a, 'd>> Drop for Vacant<'a, 'd, F, T, Q> 
         unsafe {
             let (occupied, place) = ManuallyDrop::take(&mut self.parts);
             place.detach();
-            Node::retire(occupied);
+            let mut slot = occupied.retire();
+            Node::drop_binding(slot.as_mut_ptr());
+            slot.release();
         }
     }
 }
@@ -427,7 +426,7 @@ impl<'a, 'd, F, T: Copy, Source: 'a, P: Variant<F>> Return for State<'a, 'd, F, 
 impl<'a, 'd, F, T: Copy, Source: 'a, P: Variant<F>> Entry<'a, 'd, F, T, Source, P> {
     // SAFETY: the queue and the occupied slot belong to the same fixed pool.
     pub(in crate::executor::task::storage) unsafe fn attach(
-        occupied: external::raw::Anchored<'a, Node<'d, F, T>, Epoch>,
+        occupied: Occupied<'a, 'd, F, T>,
         queue: pin::Pin<&'a owned::Queue<'d, Source>>,
     ) -> Self {
         let place = Attached {

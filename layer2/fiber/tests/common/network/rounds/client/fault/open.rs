@@ -3,7 +3,6 @@ use std::{mem, pin::Pin, task::Poll};
 use dope::manifold::client::conn;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::mode;
-use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::{failure, open, receive};
 use dope::net::tcp::Tcp;
 use dope_core::{
@@ -51,7 +50,6 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Wire;
     type Receive = receive::Transparent<mode::Disabled>;
-    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Binding<'w> {

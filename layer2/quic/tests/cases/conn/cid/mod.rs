@@ -55,9 +55,8 @@ fn ack_recycles_cids() {
     active.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -144,9 +143,8 @@ fn ack_recycles_cids() {
             })
             .expect("session")
             .expect("retirement scenario");
-        },
-        |native| native.expect("retirement"),
-    );
+        })
+        .expect("retirement");
     teardown.verify().expect("native completion");
 }
 
@@ -167,7 +165,7 @@ fn challenge_owns_cid() {
     let other = third.local_addr().expect("third address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(&mut teardown, |core| {
+    Executor(source, settings).try_run(&mut teardown, |core| {
         let deadline = core
             .driver_ref()
             .clock()
@@ -228,7 +226,7 @@ fn challenge_owns_cid() {
             stop.fire().expect("shutdown");
             app.run(TIMEOUT).map(|_| ())
         }).expect("session").expect("candidate scenario");
-    }, |native| native.expect("retirement"));
+    }).expect("retirement");
     teardown.verify().expect("native completion");
 }
 
@@ -259,9 +257,8 @@ fn accepts_opaque_peer_cids() {
     active.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -313,8 +310,7 @@ fn accepts_opaque_peer_cids() {
             })
             .expect("session")
             .expect("opaque CID scenario");
-        },
-        |native| native.expect("retirement"),
-    );
+        })
+        .expect("retirement");
     teardown.verify().expect("native completion");
 }

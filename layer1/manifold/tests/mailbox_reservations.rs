@@ -1,227 +1,260 @@
 pub mod common;
 
-use o3::base::num::Epoch;
-use o3::depot::arena::slab::Vacancy;
+use std::{cell::Cell, pin::pin, task::Poll};
+
+use dope_core::{
+    driver::{
+        route::{KeyTag, indices::SlotIndex},
+        schedule::ready::wake::Waker,
+        settings::Config,
+    },
+    executor::{
+        Build as _,
+        session::Session,
+        task::{
+            Task,
+            context::{Context, PollResult},
+        },
+    },
+};
+use dope_manifold::{
+    client::attempt::queue::mailbox::{Cancellation, Conflict, Error},
+    timing::Throughput,
+};
+use dope_test::{
+    alloc::Tracker,
+    harness::{GUARD, observe::Trace},
+    reclaim::Events,
+};
+use o3::{
+    base::num::Epoch,
+    depot::{arena::slab::Vacancy, capacity::Count},
+};
+
+use crate::common::{
+    manifold::{
+        client::{Report, connect::dial::empty::Trace as Attempts},
+        root::Until,
+    },
+    scenario::{
+        case::attempt::{Mailbox, Observe},
+        ports::Loopback,
+    },
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use dope_core::driver::{
-    life::{creation::Attempt, domain},
-    route::{KeyTag, indices::SlotIndex},
-    schedule::ready::wake::Waker,
-    settings::claim::Needs,
-    storage::Create as _,
-};
-use dope_manifold::{app::creation, client::attempt::queue, timing::Throughput};
-use dope_runtime::executor::{Executor, session};
-use dope_test::{
-    alloc::Tracker,
-    harness::observe::Trace,
-    scope::{self, Driver},
-};
-use o3::depot::capacity::Count;
-use queue::mailbox::{Cancellation, Conflict, Error, Poll};
-
-use crate::common::scenario::{case::attempt::Mailbox, ports::Loopback};
-
 #[test]
 fn avoids_allocation() {
-    let mut reports = Vec::new();
-    let plan = Mailbox::<u64>::new(Count::new(1));
-    let config = (Needs::from_tree(&plan).and_then(|needs| needs.resolve::<Throughput>()))
-        .expect("mailbox requirements");
-    Driver::new(config).with_scope(
-        |scope| {
-            let mailbox = plan
-                .try_build(scope.context().storage)
-                .expect("mailbox source");
-            let driver = scope.driver_ref();
+    let mut reports = Events::default();
+    ().run(
+        Config::for_profile::<Throughput>(),
+        Mailbox::<u64>::new(Count::new(1)),
+        (),
+        &mut reports,
+        |(), storage, core| {
+            let mailbox = storage.pinned().get_ref();
+            let driver = core.driver_ref();
             let dispatch = driver
                 .targets::<KeyTag<0>>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL)
                 .dispatch();
-            let ready = (driver.ready().make_slot(dispatch)).expect("ready slot");
-            let ((), cost) = Tracker::usage(|| {
+            let ready = driver.ready().make_slot(dispatch).expect("ready slot");
+            let (_, lifecycle, work) = core.split();
+            let cost = Tracker::during(|| {
                 for value in 0..10_000 {
-                    let vacant =
-                        (mailbox.try_reserve()).expect("released generation must remain reusable");
-                    let lease = vacant.start(value, Loopback(0).target());
-                    let done = lease.receipt();
-                    let lease = match lease.poll(Waker::from(ready.target())) {
-                        Poll::Pending(lease) => Some(lease),
-                        _ => None,
-                    }
-                    .expect("pending attempt");
-                    let (context, waiter) = match (mailbox.try_settle(&done, value + 1))
-                        .expect("exact pending generation")
-                    {
-                        (context, Some(waiter)) => Some((context, waiter)),
-                        _ => None,
-                    }
-                    .expect("exact pending generation");
-                    assert_eq!(context, value);
-                    waiter.wake();
-                    let (outcome, lease) = match lease.poll(Waker::from(ready.target())) {
-                        Poll::Ready(outcome, lease) => Some((outcome, lease)),
-                        _ => None,
-                    }
-                    .expect("completed attempt");
-                    assert_eq!(outcome, value + 1);
-                    lease.cancel();
+                    let lease = mailbox
+                        .try_reserve()
+                        .expect("reusable generation")
+                        .start(value, Loopback(0).target());
+                    let task = pin!(Task::new(lease));
+                    let turn = work.begin();
+                    let mut cx =
+                        Context::new(ready.target(), turn.turn().app(), lifecycle.context());
+                    assert!(matches!(
+                        cx.try_poll(task),
+                        PollResult::Polled(Poll::Pending)
+                    ));
                 }
             });
             assert_eq!(cost, (0, 0));
+            assert!(mailbox.has_room());
         },
-        |event| reports.push(event),
-        |result| {
-            result
-                .as_ref()
-                .map_err(scope::Error::cause)
-                .expect("driver lifecycle");
-        },
+        |native| native.expect("native lifecycle"),
     );
-
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
 fn returns_reservations() {
-    let mut reports = Vec::new();
-    let plan = Mailbox::<u64>::new(Count::new(1));
-    let config = (Needs::from_tree(&plan).and_then(|needs| needs.resolve::<Throughput>()))
-        .expect("mailbox requirements");
-    Driver::new(config).with_scope(
-        |scope| {
-            let mailbox = plan
-                .try_build(scope.context().storage)
-                .expect("mailbox source");
-            let vacant = (mailbox.try_reserve()).expect("initial vacancy");
-            assert!(!mailbox.source().has_room());
+    let mut reports = Events::default();
+    ().run(
+        Config::for_profile::<Throughput>(),
+        Mailbox::<u64>::new(Count::new(1)),
+        (),
+        &mut reports,
+        |(), storage, core| {
+            let mailbox = storage.pinned().get_ref();
+            let vacant = mailbox.try_reserve().expect("initial vacancy");
+            assert!(!mailbox.has_room());
             assert!(matches!(
                 mailbox.try_reserve(),
                 Err(Error::Queue(Vacancy::Full))
             ));
             drop(vacant);
-            assert!(mailbox.source().has_room());
-            let vacant = (mailbox.try_reserve()).expect("returned vacancy");
-            let lease = vacant.start(7, Loopback(0).target());
-            let receipt = lease.receipt();
-            assert!(matches!(mailbox.try_settle(&receipt, 91), Ok((7, None))));
-            assert!(matches!(lease.cancel(), Cancellation::Settled(91)));
-            assert!(mailbox.source().has_room());
-            let vacant = (mailbox.try_reserve()).expect("cancelled vacancy");
-            let (cause, value) = mailbox
-                .try_settle(&receipt, 17)
-                .err()
-                .expect("unpublished generation rejects a stale receipt");
-            assert!(matches!(cause, Error::Slot(Conflict::Busy(key)) if key == receipt.id()));
-            assert_eq!(value, 17);
-            assert!(matches!(
-                mailbox.try_reserve(),
-                Err(Error::Queue(Vacancy::Full))
-            ));
-            drop(vacant);
-            let vacant = (mailbox.try_reserve()).expect("released busy reservation");
-            let lease = vacant.start(8, Loopback(0).target());
-            assert!(lease.id() != receipt.id());
-            assert!(matches!(
-                mailbox.try_settle(&lease.receipt(), value),
-                Ok((8, None))
-            ));
-            assert!(matches!(lease.cancel(), Cancellation::Settled(17)));
-            let vacant = (mailbox.try_reserve()).expect("settled generation released");
-            drop(vacant.start(8, Loopback(0).target()));
-            assert!(mailbox.source().has_room());
-        },
-        |event| reports.push(event),
-        |result| {
-            result
-                .as_ref()
-                .map_err(scope::Error::cause)
-                .expect("driver lifecycle");
-        },
-    );
+            assert!(mailbox.has_room());
 
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+            let first = Cell::new(Some(
+                mailbox
+                    .try_reserve()
+                    .expect("returned vacancy")
+                    .start(7, Loopback(0).target()),
+            ));
+            let second = Cell::new(None);
+            let audit = Report::default();
+            let attempts = Attempts::default();
+            let machine = Observe::prepare(
+                mailbox,
+                &audit,
+                &attempts,
+                |receipt| {
+                    if let Some(lease) = first.take() {
+                        assert!(matches!(receipt.try_settle(91), Ok((7, None))));
+                        assert!(matches!(lease.cancel(), Cancellation::Settled(91)));
+                        let vacant = mailbox.try_reserve().expect("cancelled vacancy");
+                        let value = match receipt.try_settle(17) {
+                            Err((Error::Slot(Conflict::Busy(key)), value))
+                                if key == receipt.id() =>
+                            {
+                                Some(value)
+                            }
+                            _ => None,
+                        }
+                        .expect("reserved generation rejects the stale receipt");
+                        assert_eq!(value, 17);
+                        assert!(matches!(
+                            mailbox.try_reserve(),
+                            Err(Error::Queue(Vacancy::Full))
+                        ));
+                        drop(vacant);
+                        let next = mailbox
+                            .try_reserve()
+                            .expect("released vacancy")
+                            .start(8, Loopback(0).target());
+                        second.set(Some((receipt.id(), value, next)));
+                    } else {
+                        let (previous, value, lease) = second.take().expect("second generation");
+                        assert_eq!(receipt.id().index(), previous.index());
+                        assert_ne!(receipt.id().generation(), previous.generation());
+                        assert!(matches!(receipt.try_settle(value), Ok((8, None))));
+                        assert!(matches!(lease.cancel(), Cancellation::Settled(17)));
+                    }
+                },
+                core.driver(),
+            )
+            .expect("attempt consumer");
+            Session::run_for(core, machine, GUARD, |app| {
+                app.drive_on(
+                    GUARD,
+                    Until(|| attempts.failed.values().expect("attempts").len() == 2),
+                )
+                .expect("two native reports");
+            })
+            .expect("machine retirement");
+            drop(
+                mailbox
+                    .try_reserve()
+                    .expect("settled vacancy")
+                    .start(8, Loopback(0).target()),
+            );
+            assert!(mailbox.has_room());
+        },
+        |native| native.expect("native lifecycle"),
     );
+    reports.assert_empty();
 }
 
 #[test]
 fn wakes_latest() {
-    let mut finish = session::Completion::new();
-    let mut reports = Vec::new();
-    let plan = Mailbox::<u64>::new(Count::new(1));
-    let config = (Needs::from_tree(&plan).and_then(|needs| needs.resolve::<Throughput>()))
-        .expect("mailbox requirements");
-    let mut create = Attempt::new();
-    let executor = {
-        let result = Executor::new(&mut create, config);
-        result
-            .as_ref()
-            .map_err(|error| error.kind())
-            .expect("native creation");
-        result.ok().expect("native creation")
-    };
-    executor.with_plan(plan).run(|executor| {
-        prepared(executor.try_create(
-            |mut scope| {
-                let mailbox = scope.storage();
-                let driver = scope.driver().driver_ref();
-                let first = driver
-                    .targets::<KeyTag<0>>()
-                    .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                    .dispatch();
-                let second = driver
-                    .targets::<KeyTag<0>>()
-                    .bind(SlotIndex::fixed::<1>(), Epoch::INITIAL)
-                    .dispatch();
-                let earlier = (driver.ready().make_slot(first)).expect("first ready slot");
-                let latest = (driver.ready().make_slot(second)).expect("second ready slot");
-                let vacant = (mailbox.try_reserve()).expect("attempt vacancy");
-                let lease = vacant.start(9, Loopback(0).target());
-                let done = lease.receipt();
-                let lease = match lease.poll(Waker::from(earlier.target())) {
-                    Poll::Pending(lease) => Some(lease),
-                    _ => None,
+    let mut reports = Events::default();
+    ().run(
+        Config::for_profile::<Throughput>(),
+        Mailbox::<u64>::new(Count::new(1)),
+        (),
+        &mut reports,
+        |(), storage, core| {
+            let mailbox = storage.pinned().get_ref();
+            let driver = core.driver_ref();
+            let targets = driver.targets::<KeyTag<0>>();
+            let first = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
+            let second = targets
+                .bind(SlotIndex::fixed::<1>(), Epoch::INITIAL)
+                .dispatch();
+            let earlier = driver.ready().make_slot(first).expect("first ready slot");
+            let latest = driver.ready().make_slot(second).expect("second ready slot");
+            let lease = mailbox
+                .try_reserve()
+                .expect("attempt vacancy")
+                .start(9, Loopback(0).target());
+            let mut task = pin!(Task::new(lease));
+            {
+                let (_, lifecycle, work) = core.split();
+                for slot in [&earlier, &latest] {
+                    let turn = work.begin();
+                    let mut cx =
+                        Context::new(slot.target(), turn.turn().app(), lifecycle.context());
+                    assert!(matches!(
+                        cx.try_poll(task.as_mut()),
+                        PollResult::Polled(Poll::Pending)
+                    ));
                 }
-                .expect("first pending registration");
-                let lease = match lease.poll(Waker::from(latest.target())) {
-                    Poll::Pending(lease) => Some(lease),
-                    _ => None,
-                }
-                .expect("replacement pending registration");
-                let waiter = match (mailbox.try_settle(&done, 91))
-                    .expect("settlement must retain the latest registration and context")
-                {
-                    (9, Some(waiter)) => Some(waiter),
-                    _ => None,
-                }
-                .expect("settlement must retain the latest registration and context");
-                waiter.wake();
-                let tokens =
-                    Trace::<_, 1>::try_drain(&mut finish, &mut scope).expect("ready dispatch");
-                assert!(tokens.matches(&[second]).expect("ready dispatch trace"));
-                assert!(matches!(lease.cancel(), Cancellation::Settled(91)));
-            },
-            |event| reports.push(event),
-        ));
-    });
+            }
 
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+            let settled = Cell::new(None);
+            let audit = Report::default();
+            let attempts = Attempts::default();
+            let machine = Observe::prepare(
+                mailbox,
+                &audit,
+                &attempts,
+                |receipt| {
+                    let (result, cost) = Tracker::usage(|| receipt.try_settle(91));
+                    assert_eq!(cost, (0, 0));
+                    let (context, waiter) = result.expect("settlement");
+                    assert_eq!(context, 9);
+                    settled.set(waiter);
+                },
+                core.driver(),
+            )
+            .expect("attempt consumer");
+            Session::run_for(core, machine, GUARD, |app| {
+                app.drive_on(GUARD, Until(|| settled.get().is_some()))
+                    .expect("native report");
+            })
+            .expect("machine retirement");
+            let waiter = settled.take().expect("registered waiter");
+            assert!(waiter == Waker::from(latest.target()));
+            assert_eq!(Tracker::during(|| waiter.wake()), (0, 0));
+            let trace = Trace::<_, 1>::try_drain(core).expect("ready dispatch");
+            assert!(trace.matches(&[second]).expect("exact dispatch"));
+
+            let (_, lifecycle, work) = core.split();
+            let turn = work.begin();
+            let mut cx = Context::new(latest.target(), turn.turn().app(), lifecycle.context());
+            let cost = Tracker::during(|| {
+                let done = match cx.try_poll(task.as_mut()) {
+                    PollResult::Polled(Poll::Ready(done)) => Some(done),
+                    _ => None,
+                }
+                .expect("settled generation");
+                assert_eq!(done.0, 91);
+                done.1.cancel();
+            });
+            assert_eq!(cost, (0, 0));
+            assert!(mailbox.has_room());
+        },
+        |native| native.expect("native lifecycle"),
     );
-}
-
-fn prepared<O>(result: Result<(), domain::Error<'_, domain::Rejected<creation::Error, O>, ()>>) {
-    result
-        .as_ref()
-        .map_err(|error| error.cause().map_storage(|rejected| &rejected.cause))
-        .expect("native storage");
+    reports.assert_empty();
 }

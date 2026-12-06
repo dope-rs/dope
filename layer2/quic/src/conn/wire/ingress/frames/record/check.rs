@@ -11,7 +11,7 @@ pub(super) fn validate<'d, B: stream::Recv>(
 ) -> Result<(), conn::Error> {
     for record in records {
         match &record.kind {
-            Kind::Ack { ranges, .. } if ranges.largest() >= next => {
+            Kind::Ack(ack) if ack.ranges.largest() >= next => {
                 return Err(conn::Error::ProtocolViolation);
             }
             Kind::RetireConnectionId { .. } if cid.is_none() => {

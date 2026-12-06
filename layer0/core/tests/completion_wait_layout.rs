@@ -28,9 +28,8 @@ fn registries_use_backing() {
     const LANE_BYTES: usize = 16;
 
     let mut reports = Events(Vec::new());
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let driver = driver.driver_ref();
             let (fanout, alloc) = Tracker::usage(|| Set::try_new(driver, CAPACITY));
@@ -76,8 +75,7 @@ fn registries_use_backing() {
             assert_eq!(alloc, (1, CAPACITY * HANDOFF_ENTRY_BYTES + 2 * LANE_BYTES));
             assert!(fixed.is_empty::<0>());
             assert!(fixed.is_empty::<1>());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }

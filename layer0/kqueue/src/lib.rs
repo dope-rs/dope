@@ -9,7 +9,7 @@ use dope_sys::{
     Cloexec, Errno, Nonblock, engine,
     engine::admit,
     io::{
-        fd::{self, Fd as _},
+        fd::Fd as _,
         file::File,
         pipe,
         reactor::{
@@ -44,7 +44,6 @@ use crate::{
     },
     sockets::Handle,
     store::{buffer::Pool, done, permit::Queue, registry::Registry, table::Files},
-    system::signal,
 };
 
 mod sockets;
@@ -54,8 +53,6 @@ pub mod file;
 pub mod reactor;
 
 mod output;
-
-mod system;
 
 mod store;
 
@@ -205,13 +202,8 @@ impl kernel::Source for Backend {
 
 impl Thread for Backend {
     type Timer = convert::Infallible;
-    type Receiver = signal::Receiver;
+    type Receiver = raw::Receiver;
     type Cpus = iter::Empty<affinity::raw::Cpu>;
-
-    fn is_main() -> bool {
-        // SAFETY: pthread_main_np only queries the caller's native thread.
-        unsafe { libc::pthread_main_np() != 0 }
-    }
 
     fn current() -> Result<Self::Cpus, affinity::Error> {
         Err(affinity::Error::DiscoveryUnsupported)
@@ -231,12 +223,7 @@ impl errno::Source for Backend {
 
 impl pipe::Pipe for Backend {
     fn open() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
-        let mut fds = [0; 2];
-        // SAFETY: `fds` is writable storage for exactly two descriptors.
-        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-        // SAFETY: pipe just returned on this thread and `fds` is its exact destination.
-        let (read, write) = unsafe { fd::raw::Pair::new(fds).try_adopt::<Self, Errno>(rc) }
-            .map_err(pipe::Error::Open)?;
+        let (read, write) = raw::pipe()?;
         for (file, end) in [(&read, pipe::End::Read), (&write, pipe::End::Write)] {
             Self::cloexec(AsFd::as_fd(file))
                 .map_err(|failure| pipe::Error::CloseOnExec { end, failure })?;
@@ -285,8 +272,7 @@ impl socket::Socket for Backend {
     }
 
     fn pair() -> Result<(OwnedFd, OwnedFd), record::Error> {
-        let (left, right) =
-            Self::try_pair::<Errno>(libc::SOCK_STREAM).map_err(record::Error::Open)?;
+        let (left, right) = <Self as socket::raw::Source>::try_pair(libc::SOCK_STREAM)?;
         for (file, end) in [
             (left.as_fd(), record::End::Left),
             (right.as_fd(), record::End::Right),

@@ -1,8 +1,8 @@
 use std::num;
 
 use dope_sys::{
-    Cloexec, Errno, Nonblock,
-    io::socket::{Origin, Setup, SetupOrigin, addr, option},
+    Errno,
+    io::socket::{Create, Origin, Setup, addr, option},
 };
 
 use crate::{
@@ -23,11 +23,7 @@ pub enum Error {
     FastOpen(num::NonZero<i32>),
     Address(socket::Error),
     LocalAddress(addr::Local<Errno>),
-    DescriptorFlags(crate::Errno),
-    CloseOnExec(crate::Errno),
-    StatusFlags(crate::Errno),
-    Nonblocking(crate::Errno),
-    Sigpipe(crate::Errno),
+    Setup(Setup),
     System {
         operation: Operation,
         fault: crate::Errno,
@@ -39,10 +35,10 @@ pub enum Error {
 }
 
 impl Error {
-    pub(crate) fn create(error: Origin) -> Self {
-        match error {
+    pub(crate) fn create(error: Create) -> Self {
+        match error.origin() {
             Origin::Socket(errno) => Self::syscall(Operation::Socket, errno),
-            Origin::Setup(error) => Self::setup(error),
+            Origin::Setup(error) => Self::Setup(error),
         }
     }
 
@@ -56,16 +52,6 @@ impl Error {
             socket::Reuse::Port => Operation::ReusePort,
         };
         Self::syscall(op, errno)
-    }
-
-    pub(crate) fn setup(error: Setup) -> Self {
-        match error.origin() {
-            SetupOrigin::Cloexec(Cloexec::Get(error)) => Self::DescriptorFlags(error),
-            SetupOrigin::Cloexec(Cloexec::Set(error)) => Self::CloseOnExec(error),
-            SetupOrigin::Nonblock(Nonblock::Get(error)) => Self::StatusFlags(error),
-            SetupOrigin::Nonblock(Nonblock::Set(error)) => Self::Nonblocking(error),
-            SetupOrigin::Sigpipe(error) => Self::Sigpipe(error),
-        }
     }
 
     pub(crate) const fn syscall(op: Operation, fault: dope_sys::Errno) -> Self {

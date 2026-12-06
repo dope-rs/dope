@@ -1,35 +1,39 @@
-use o3::base::cell::region::Identity;
-
-use dope::core::driver::schedule::clock;
-
 use crate::{
     client::{self, protocol::Failure},
     conn::{self, id},
 };
+use dope::core::driver::schedule::clock;
+use o3::{base::cell::region::Identity, depot::queue::links};
 use std::time;
 
 /// One configured slot and its current attempt.
 #[must_use]
 pub(in crate::client) struct Attempt {
-    pub(super) domain: id::Domain,
-    pub(in crate::client) slot: client::SlotId,
-    pub(super) attempt: client::AttemptState,
+    pub(in crate::client) domain: id::Domain,
+    pub(in crate::client) index: links::Index,
+    pub(in crate::client) attempt: client::AttemptState,
 }
 
 impl Attempt {
-    pub(super) fn retry<B: client::Backoff>(
+    pub(in crate::client) fn id(&self) -> client::AttemptId {
+        self.attempt
+            .id(self.domain, client::SlotId::from_index(self.index.raw()))
+    }
+
+    pub(in crate::client) fn retry(
         &self,
-        backoff: &B,
+        backoff: &impl client::Backoff,
         scope: Identity<'_>,
         restart: bool,
         seen: time::Instant,
     ) -> Result<(client::AttemptState, time::Instant), Failure> {
-        let attempt = self.attempt.id(self.domain, self.slot);
+        let attempt = self.id();
         let next = self
             .attempt
             .try_next(restart)
             .map_err(|cause| Failure::Exhausted { attempt, cause })?;
-        let delay = backoff.retry_after(next.retry_scope(scope.reborrow(), self.domain, self.slot));
+        let delay =
+            backoff.retry_after(next.retry_scope(scope.reborrow(), self.domain, attempt.slot()));
         let at = conn::Timing::try_deadline(seen, delay)
             .map_err(|cause| Failure::Timing { attempt, cause })?;
         Ok((next.state(), at))
@@ -40,6 +44,11 @@ impl Attempt {
         brand: Identity<'scope>,
         started: clock::Moment<'d>,
     ) -> client::AttemptScope<'scope, 'd> {
-        self.attempt.scope(brand, self.domain, self.slot, started)
+        self.attempt.scope(
+            brand,
+            self.domain,
+            client::SlotId::from_index(self.index.raw()),
+            started,
+        )
     }
 }

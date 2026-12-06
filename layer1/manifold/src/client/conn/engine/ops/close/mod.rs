@@ -1,6 +1,5 @@
 use crate::client::conn::open;
 use dope_core::dope_sys::io::reactor::event::Report;
-use dope_core::driver::retained::flight;
 use std::{
     cell::Cell,
     mem::{self, MaybeUninit},
@@ -38,7 +37,6 @@ use crate::{
             event,
             pool::{
                 change::{self, close},
-                pending,
                 recv::{
                     input,
                     storage::{self, queue::Ops as _, tail},
@@ -73,19 +71,12 @@ pub(in crate::client::conn::engine) fn close_entry<
 >(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
     target: ready::Target<'d>,
-    mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
-    mut recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
+    (mut resident, mut recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
     reason: Reason,
-    flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut engine::Egress<'d, ID, N::Send>,
-    runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
-    pending: &pending::Queue<'d, ID>,
+    io: engine::Io<'_, 'w, 'd, ID, N::Send, E::Wire>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) -> Option<(
-    engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
-    engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
-)>
+) -> Option<engine::Selected<'a, 'w, 'd, ID, N, E::Wire>>
 where
     ID: Identity + 'd,
     E: env::Spec,
@@ -97,6 +88,12 @@ where
     S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
+    let crate::network::conn::pool::Io {
+        flights,
+        egress,
+        runtime,
+        pending,
+    } = io;
     let key = recv.rearm.key();
     let id = conn::Id::from_key(key);
     let (entry, tail) = tail::Store::bind(&mut resident);
@@ -183,15 +180,11 @@ where
                             state.app.send_failed(id, failure, context.regions_mut());
                     }
                     let done = <N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::close(
-                        &mut state.app,
-                        &state.ingress,
-                        &mut active.conn,
+                        (&mut state.app, &state.ingress, &mut active.conn),
                         packed,
                         work,
                         pending,
-                        id,
-                        ready,
-                        queue,
+                        (id, ready, queue),
                         reason,
                         context,
                     );
@@ -262,8 +255,6 @@ where
                                 id,
                                 &mut active.conn.conn_state,
                                 Cell::from_mut(packed),
-                                ready,
-                                queue,
                                 driver.context(),
                             ),
                             None => {
@@ -358,12 +349,7 @@ where
                         pending.bound(key).wait_send(false);
                     }
                     close::release_send::<ID, E::Wire>(pending, runtime);
-                    let mut body = mem::ManuallyDrop::new(body);
-                    let (payload, _) = body.get_mut();
-                    let backing =
-                        unsafe { &mut *ptr::from_mut(payload).cast::<MaybeUninit<N::Send>>() };
-                    let payload = unsafe { slot::raw::Vacant::new(backing).assume_init() };
-                    app::cancel::<_, ID>(state.app.send_events(), payload, app_id);
+                    app::cancel::<_, ID>(state.app.send_events(), body.split().0, app_id);
                     control.io().wake_target().wake();
                     break 'retained;
                 }

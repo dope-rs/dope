@@ -1,6 +1,6 @@
-use crate::network::listener::handler::events;
 use crate::network::conn::event::ParkError;
 use crate::network::listener::conn::deadline::Kind;
+use crate::network::listener::handler::events;
 use crate::{
     app::{env, receive},
     network::{
@@ -185,20 +185,20 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
-    let mut this = root.project();
-    let listener::Owner {
-        pool,
-        deadlines: timers,
-        writes,
-    } = this.owner;
-    let Some((mut round, flights, egress, runtime, pending)) = pending::Round::new(&mut **pool)
-    else {
+    let this = root.project();
+    let keys = *this.owner.pool.keys;
+    let (slab, egress, mut call) = this.parts(turn);
+    let Some(mut round) = pending::Round::<ID, A::Wire, _, A::Input>::new(
+        call.writer.pending,
+        slab,
+        keys,
+        call.runtime,
+    ) else {
         return;
     };
     while let Some((mut resident, mut recv)) = round.next(turn.reborrow().maint()) {
-        let mut app = this.app.as_mut();
         let key = recv.rearm.key();
-        let handle = pending.bound(key);
+        let handle = call.writer.pending.bound(key);
         let (output, queue) = egress.lanes.bind_mut(key);
         let close = 'observe: {
             let observed = 'advance: {
@@ -208,17 +208,8 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
                     types::Demand::Barrier => {}
                     types::Demand::Terminal => {
                         let source = &mut resident.get_mut().control;
-                        let scope = conn::Ctx {
-                            schedule: source.io().has_owner().then_some(&mut *timers),
-                            source,
-                            state: &mut *output,
-                            writes: &mut *writes,
-                            slots: flights,
-                            pending: handle,
-                            queue,
-                            work: turn.reborrow().app(),
-                        };
-                        commit_end(app.as_mut(), scope, driver.context());
+                        let scope = call.writer.scope(source, output, key, queue);
+                        commit_end(call.app.as_mut(), scope, driver.context());
                     }
                     types::Demand::Continue => {
                         let sending = conn.send_status();
@@ -238,18 +229,9 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
                             control: source,
                             state,
                         } = &mut **resident.get_mut();
-                        let scope = conn::Ctx {
-                            schedule: source.io().has_owner().then_some(&mut *timers),
-                            source,
-                            state: &mut *output,
-                            writes: &mut *writes,
-                            slots: flights,
-                            pending: handle,
-                            queue,
-                            work: turn.reborrow().app(),
-                        };
+                        let scope = call.writer.scope(source, output, key, queue);
                         break 'advance Wake::Maintenance(flow).advance(
-                            app.as_mut(),
+                            call.app.as_mut(),
                             &mut state.conn,
                             scope,
                             &egress.flights,
@@ -262,7 +244,7 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
             current(
                 &mut resident,
                 &mut recv,
-                app.as_ref(),
+                call.app.as_ref(),
                 &output.send,
                 queue,
                 handle,
@@ -273,18 +255,10 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
             let _ = writer::finish::<false, ID, A>(
                 resident,
                 recv,
-                ControlFlow::Break(true),
-                false,
-                app,
-                this.accept.as_mut(),
-                timers,
-                writes,
-                flights,
+                (ControlFlow::Break(true), false),
+                &mut call,
                 output,
                 queue,
-                runtime,
-                pending,
-                turn.reborrow(),
                 driver,
             );
         }
@@ -307,7 +281,7 @@ pub(in crate::network::listener) fn commit_end<'scope, 'w, 'd: 'w, ID, A>(
     match finish {
         transmit::Finalize::Armed(()) => {
             if let Some(timer) = scope.schedule.as_deref_mut() {
-                timer.ensure_send(scope.source.key(), driver.driver_ref().clock().now());
+                timer.ensure_send(scope.source, driver.driver_ref().clock().now());
             }
         }
         transmit::Finalize::Rejected(failure) => {
@@ -316,13 +290,13 @@ pub(in crate::network::listener) fn commit_end<'scope, 'w, 'd: 'w, ID, A>(
                 .send
                 .retire(Some(conn::Transmit::Rejected(failure)), scope.writes);
             if let Some(schedule) = scope.schedule.as_deref_mut() {
-                schedule.roots.cancel(scope.source.key(), Kind::Send);
+                schedule.cancel(scope.source, Kind::Send);
             }
             writer::release(app, key, closed, handler::Disposition::Closed);
         }
         transmit::Finalize::Settled | transmit::Finalize::Abandoned => {
             if let Some(timer) = scope.schedule.as_deref_mut() {
-                timer.roots.cancel(scope.source.key(), Kind::Send);
+                timer.cancel(scope.source, Kind::Send);
             }
         }
     }

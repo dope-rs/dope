@@ -1,6 +1,5 @@
 use crate::assert_live;
 use crate::common::peer::udp::recv;
-use crate::common::runtime;
 use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::suite::peers::packet::bytes;
 use dope_quic::runtime::receive;
@@ -18,7 +17,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn accounts_flight() -> Result<(), runtime::Error> {
+fn accounts_flight() {
     relay::Events::try_run::<receive::Adaptive>(
         Options::try_datagram::<1200>().expect("transport options"),
         Duration::from_secs(5),
@@ -126,7 +125,7 @@ fn accounts_flight() -> Result<(), runtime::Error> {
                         );
                         let (_, _, view) = endpoint.inspect(handle).expect("server");
                         assert!(view.output().lifecycle.state.is_ready());
-                        if view.output().datagrams.len() == 0
+                        if view.output().datagrams.is_empty()
                             && view.output().recovery.packet_journals.count(Epoch::Initial) == 0
                             && view
                                 .output()
@@ -172,4 +171,5 @@ fn accounts_flight() -> Result<(), runtime::Error> {
             }
         },
     )
+    .expect("flight accounting");
 }

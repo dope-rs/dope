@@ -1,5 +1,4 @@
 use crate::errors::{self, detail};
-use events::Packet;
 use std::ops;
 
 use crate::conn::{
@@ -18,7 +17,7 @@ use plan::Record;
 mod apply;
 mod build;
 mod check;
-pub(in crate::conn::wire::ingress) mod commit;
+mod commit;
 pub(in crate::conn) mod sources;
 mod spaces;
 mod storage;
@@ -63,10 +62,7 @@ pub(in crate::conn) struct FrameRecord<'wire> {
 
 enum Kind<'wire> {
     Ping,
-    Ack {
-        delay: varint::VarInt,
-        ranges: ranges::Validated<'wire>,
-    },
+    Ack(Ack<'wire>),
     NewToken {
         token: ops::Range<usize>,
     },
@@ -103,7 +99,7 @@ enum Kind<'wire> {
     Stream(StreamRecord),
     Reset(ResetRecord),
     Stop(StopRecord),
-    Crypto(CryptoRecord),
+    Crypto(CryptoRecord<'wire>),
 }
 
 struct Datagram {
@@ -135,14 +131,18 @@ struct ResetRecord {
 }
 
 struct StopRecord {
-    code: errors::Code,
-    key: Option<resident::Key>,
+    action: crate::conn::stream::state::Stop,
     admitted: bool,
 }
 
-struct CryptoRecord {
+pub(in crate::conn) struct Ack<'wire> {
+    pub(in crate::conn) delay: varint::VarInt,
+    pub(in crate::conn) ranges: ranges::Validated<'wire>,
+}
+
+struct CryptoRecord<'wire> {
     offset: varint::VarInt,
-    data: ops::Range<usize>,
+    data: &'wire [u8],
     step: spaces::Kind,
 }
 
@@ -189,15 +189,11 @@ impl<'wire> FrameRecord<'wire> {
 
 const _: () = assert!(pmtud::MAX_PMTU <= u16::MAX as u64);
 
-fn reject<I, F: Copy, E: events::Sink<I, F>>(
+fn reject<I: Copy, F: Copy, E: events::Sink<I, F>>(
     error: detail::Plan,
-    hooks: &mut E,
-    from: F,
-    wire_len: usize,
+    observer: &mut events::Datagram<'_, I, F, E>,
 ) -> Result<frames::Disposition, conn::Error> {
     let code = error.close_code();
-    if let Some(sink) = hooks.packets() {
-        sink.packet(from, wire_len, &detail::Diagnostic::Plan(error));
-    }
+    observer.diagnostic(&detail::Diagnostic::Plan(error));
     code.map_or(Ok(frames::Disposition::Drop), Err)
 }

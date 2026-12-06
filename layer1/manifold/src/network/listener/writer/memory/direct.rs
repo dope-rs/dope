@@ -1,10 +1,5 @@
 use o3::buffer::storage;
-use std::cell::UnsafeCell;
-use std::{
-    mem::{self, MaybeUninit},
-    pin,
-    ptr::{self, NonNull},
-};
+use std::{mem, pin, ptr};
 
 use crate::network::{
     conn::{
@@ -146,14 +141,16 @@ pub(in crate::network::listener) struct Direct<'d, B: data::raw::Payload<'d>, K:
     pub(in crate::network::listener) progress: Progress,
 }
 
+type Retired<'a, 'd, B, K> = (
+    Option<memory::Home<'d, B, K>>,
+    Option<memory::BodySlot<'a, B, K>>,
+);
+
 impl<'d, B: data::raw::Payload<'d>, K: Copy> Direct<'d, B, K> {
     pub(in crate::network::listener::writer) fn retire<'a, ID: Identity>(
         &mut self,
         arena: &'a mut memory::Arena<'d, ID, B, K>,
-    ) -> (
-        Option<NonNull<UnsafeCell<memory::Flight<B, K, B::Position>>>>,
-        Option<slot::Occupied<'a, (B, MaybeUninit<K>)>>,
-    ) {
+    ) -> Retired<'a, 'd, B, K> {
         let body = match self.body.take() {
             Some(_) => {
                 let storage = unsafe { self.home.home.as_ref() }.get();

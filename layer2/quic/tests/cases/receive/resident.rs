@@ -12,7 +12,7 @@ use dope_quic::{
     conn::life::options::{self, Options},
     errors::{
         Code,
-        detail::{Diagnostic, Plan, Slot},
+        detail::{Capacity, Diagnostic, Plan, Slot},
     },
     proto::param,
     runtime::receive,
@@ -140,11 +140,11 @@ fn waits_for_event_release() {
                 let failure = endpoint.view().get_mut().diagnostics.take()?;
                 assert!(matches!(
                     failure,
-                    Diagnostic::Plan(Plan::Capacity {
+                    Diagnostic::Plan(Plan::Capacity(Capacity {
                         slot: Slot::Resident,
                         needed: 1,
                         available: 0
-                    })
+                    }))
                 ));
                 assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                     assert!(conn.registry().handle(id).is_none());

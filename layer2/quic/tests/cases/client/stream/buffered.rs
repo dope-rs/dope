@@ -66,9 +66,8 @@ fn resumes_buffered_owners() {
     let retry = Immediate::default();
     let mut received = StreamPush::default();
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let (client, bound) = {
                 let driver = core.driver();
                 let bound: Bound<Span> = Duration::from_secs(5).into();
@@ -289,9 +288,8 @@ fn resumes_buffered_owners() {
             outcome
                 .expect("session completion")
                 .expect("application completion");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     assert!(retry.0.get().is_none());
     teardown.verify().expect("receive retirement");
     assert!(received.connects.iter().all(Option::is_none));

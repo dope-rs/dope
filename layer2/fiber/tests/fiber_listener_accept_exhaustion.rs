@@ -3,11 +3,7 @@ use std::{cell::Cell, num::NonZero, pin::pin};
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{Id, KeyTag, indices::SlotIndex};
 use dope::core::driver::{schedule::ready::task::owner, settings::claim::Needs, storage::Value};
-use dope::core::executor::{
-    Build as _,
-    session::Session,
-    task::storage::{Scope, fixed::schedule::Pool},
-};
+use dope::core::executor::{Build as _, session::Session, task::storage::Scope};
 use dope::core::io::socket;
 use dope::core::io::socket::Backlog;
 use dope::core::io::socket::option::Switch;
@@ -26,8 +22,8 @@ use o3::{base::cell::region, depot::capacity::Count};
 pub mod common;
 
 use common::{
-    network::accept::{App, CancelFirst},
-    storage::policies::owner::{Stamp, Tasks},
+    network::accept::{AcceptPool, App, CancelFirst},
+    storage::policies::owner::Stamp,
 };
 
 #[test]
@@ -88,7 +84,7 @@ fn accept_exhaustion() {
                         |app| {
                             let (mut io, peer) = if cancel {
                                 let mut tasks = pin!(
-                                    Pool::<_, (), bool, Tasks>::try_owned(
+                                    AcceptPool::try_owned(
                                         Count::new(2),
                                         owner::Capacity::new(NonZero::<u32>::MIN),
                                     )
@@ -149,10 +145,7 @@ fn accept_exhaustion() {
             },
             |native| native.expect("driver lifecycle"),
         );
-        assert!(
-            reports.events().expect("native reclamation").is_empty(),
-            "unexpected reclamation: {reports:?}"
-        );
+        reports.assert_empty();
     }
 }
 
@@ -218,7 +211,7 @@ fn completion_failure() {
                 let shutdown = Backend::shutdown::<Errno>(fault.as_fd(), How::READ);
                 if let Err(error) = shutdown {
                     assert_eq!(std::env::consts::OS, "macos");
-                    assert!(error.is_not_connected(), "listener shutdown: {error:?}");
+                    assert!(error.is_not_conn(), "listener shutdown: {error:?}");
                 }
                 let handle = listener.handle();
                 Session::run_for(

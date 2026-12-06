@@ -18,9 +18,9 @@ pub(super) struct PacketCid<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PacketMeta {
+pub(in crate::conn) struct PacketMeta {
     identity: Identity,
-    pub(super) now: time::Instant,
+    pub(in crate::conn) now: time::Instant,
 }
 
 impl PacketMeta {
@@ -31,11 +31,11 @@ impl PacketMeta {
         }
     }
 
-    pub(super) fn epoch(self) -> conn::Epoch {
+    pub(in crate::conn) fn epoch(&self) -> conn::Epoch {
         self.kind().epoch()
     }
 
-    pub(super) fn kind(self) -> PacketKind {
+    pub(super) fn kind(&self) -> PacketKind {
         PacketKind((self.identity.0 >> Identity::KIND_SHIFT) as u8)
     }
 

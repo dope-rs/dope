@@ -16,18 +16,21 @@ pub(super) fn receive<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
 ) -> (Result<(), conn::Error>, bool) {
     let mut verified = false;
     let result = 'retry: {
-        if !matches!(input.peer.local, Initiator::Client) || input.control.probe.is_retry() {
+        if !matches!(input.peer.local, Initiator::Client) || input.protocol.control.probe.is_retry()
+        {
             break 'retry Ok(());
         }
-        if !input.handshake.keys.long.can_retry() || input.path.origin.peer_first_scid.is_some() {
+        if !input.protocol.handshake.keys.long.can_retry()
+            || input.protocol.path.origin.peer_first_scid.is_some()
+        {
             break 'retry Ok(());
         }
         let retry = match retry::Ref::decode(wire) {
             Ok(retry) => retry,
             Err(error) => break 'retry Err(conn::Error::Long(error)),
         };
-        let odcid = input.path.origin.original_dcid;
-        let local = input.path.local.id();
+        let odcid = input.protocol.path.origin.original_dcid;
+        let local = input.protocol.path.local.id();
         let buf = &mut input.scratch.header;
         let (peer, size) = {
             let check = match retry.verify_into(odcid.as_ref_id(), local.as_ref_id(), buf) {
@@ -43,17 +46,17 @@ pub(super) fn receive<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
             verified = true;
             let peer = valid.scid().into_owned();
             let size = valid.token().len();
-            if let Err(error) = input.path.peer.validate_id(peer.as_ref_id()) {
+            if let Err(error) = input.protocol.path.peer.validate_id(peer.as_ref_id()) {
                 buf.clear();
                 break 'retry Err(error);
             }
             (peer, size)
         };
-        *buf = input.path.origin.retry(mem::take(buf));
-        let pmtu = input.egress.cc.metrics().current_mtu() as usize;
-        let limit = input.egress.cc.metrics().ceiling().min(pmtu);
+        *buf = input.protocol.path.origin.retry(mem::take(buf));
+        let pmtu = input.protocol.egress.cc.metrics().current_mtu() as usize;
+        let limit = input.protocol.egress.cc.metrics().ceiling().min(pmtu);
         let Some(number) = conn::Epoch::Initial
-            .bind_mut(&mut input.egress.recovery.spaces)
+            .bind_mut(&mut input.protocol.egress.recovery.spaces)
             .next()
         else {
             input.close_now();
@@ -62,7 +65,12 @@ pub(super) fn receive<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
         };
         let plain =
             builder::initial_for(peer.len(), local.len(), size, limit, number.encoded_len());
-        let crypto = input.handshake.crypto.bytes(conn::Epoch::Initial).len();
+        let crypto = input
+            .protocol
+            .handshake
+            .crypto
+            .bytes(conn::Epoch::Initial)
+            .len();
         if limit < conn::MIN_INITIAL_LEN || crypto == 0 || plain <= 3 {
             input.close_now();
             input.mark(conn::Effects::LIFECYCLE);
@@ -72,9 +80,13 @@ pub(super) fn receive<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
             Ok(secret) => secret,
             Err(error) => break 'retry Err(error.into()),
         };
-        epochs::drain(&mut input.egress, &input.handshake, conn::Epoch::Initial);
-        input.handshake.crypto.retry();
-        let space = conn::Epoch::Initial.bind_mut(&mut input.egress.recovery.spaces);
+        epochs::drain(
+            &mut input.protocol.egress,
+            &input.protocol.handshake,
+            conn::Epoch::Initial,
+        );
+        input.protocol.handshake.crypto.retry();
+        let space = conn::Epoch::Initial.bind_mut(&mut input.protocol.egress.recovery.spaces);
         space.largest_acked = None;
         space.time_of_last_ack_eliciting = None;
         input.receive.packet_numbers.discard(conn::Epoch::Initial);
@@ -83,18 +95,24 @@ pub(super) fn receive<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
             Ok(keys) => keys,
             Err(error) => break 'retry Err(error.into()),
         };
-        input.handshake.keys.long.replace(keys.peer, keys.local);
-        input.path.origin.retry_source_cid = Some(peer);
-        if let Err(error) = input.path.peer.set_id(peer) {
+        input
+            .protocol
+            .handshake
+            .keys
+            .long
+            .replace(keys.peer, keys.local);
+        input.protocol.path.origin.retry_source_cid = Some(peer);
+        if let Err(error) = input.protocol.path.peer.set_id(peer) {
             break 'retry Err(error);
         };
-        input.control.probe.record_retry();
-        input.egress.lifecycle.sent_initial = false;
+        input.protocol.control.probe.record_retry();
+        input.protocol.egress.lifecycle.sent_initial = false;
         input.mark(conn::Effects::SCHEDULER);
-        match input
-            .egress
-            .try_update(&input.handshake.keys, input.peer.local, now)
-        {
+        match input.protocol.egress.try_update(
+            &input.protocol.handshake.keys,
+            input.peer.local,
+            now,
+        ) {
             Ok(()) => Ok(()),
             Err(error) => Err(input.fail_timing(error).into()),
         }

@@ -119,13 +119,8 @@ impl<'d, const READY: bool> handler::Handler<'d, SERVER_ROUTE, Vec<u8>, id::Driv
         _: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                if READY {
-                    conn.close(Code::ZERO, Vec::new());
-                }
-            }
-            _ => {}
+        if READY && matches!(change, Change::Established(_)) {
+            conn.close(Code::ZERO, Vec::new());
         }
         Disposition::Accept
     }
@@ -156,11 +151,8 @@ impl<'event, 'd, const READY: bool> Observe<SocketEvent<'event, id::Driver<'d>, 
     for Pin<&mut Close<'_, READY>>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, SERVER_ROUTE>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.0.packet.set(Some(error));
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.0.packet.set(Some(error));
         }
     }
 }

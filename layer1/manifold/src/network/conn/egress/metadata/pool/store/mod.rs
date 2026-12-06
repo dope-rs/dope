@@ -1,57 +1,33 @@
 use dope_core::io::transfer;
 use std::{mem::MaybeUninit, num};
 
-use o3::{alloc, base::cell::region, depot, depot::arena::linked::head, mem::slot};
+use o3::{
+    alloc,
+    base::cell::region,
+    depot,
+    depot::arena::linked::{fifo::ends, head},
+    mem::slot,
+};
 
 use crate::network::conn::egress::metadata::pool::store::index::Index;
 use crate::network::conn::egress::reserve::demand;
 use crate::network::conn::egress::{credit, metadata};
 use dope_net::link::egress::{
-    Entries, Geometry,
+    Entries,
     data::{self, position},
-    lane::Lane,
 };
 
 pub(crate) mod index;
-
-#[repr(C)]
-pub(crate) struct Cell<'d, T, K: Copy, P: position::State> {
-    pub(crate) value: MaybeUninit<(T, MaybeUninit<K>)>,
-    pub(crate) entry: MaybeUninit<credit::Stored>,
-    pub(crate) position: MaybeUninit<P>,
-    pub(crate) next: Option<Index<'d>>,
-    pub(crate) occupied: bool,
-}
-
-impl<T, K: Copy, P: position::State> Unpin for Cell<'_, T, K, P> {}
-
-impl<'d, T, K: Copy, P: position::State> Cell<'d, T, K, P> {
-    pub(crate) unsafe fn initialize(&mut self, geometry: Geometry, lane: Lane) {
-        self.position.write(P::default());
-        self.entry.write(credit::Stored {
-            total: geometry.wire(),
-            bytes: geometry.wire(),
-            resident: geometry.resident(),
-            lane,
-        });
-        self.next = None;
-    }
-}
+pub(crate) mod raw;
 
 pub(crate) struct Node<'d, T, K: Copy, P: position::State> {
-    pub(crate) cell: region::Value<region::Identity<'d>, Cell<'d, T, K, P>>,
+    pub(crate) cell: region::Value<region::Identity<'d>, raw::Cell<'d, T, K, P>>,
 }
 
 impl<'d, T, K: Copy, P: position::State> Node<'d, T, K, P> {
     const fn vacant(token: &region::Token<region::Identity<'d>>, next: Option<Index<'d>>) -> Self {
         Self {
-            cell: token.bind(Cell {
-                value: MaybeUninit::uninit(),
-                entry: MaybeUninit::uninit(),
-                position: MaybeUninit::uninit(),
-                next,
-                occupied: false,
-            }),
+            cell: token.bind(raw::Cell::vacant(next)),
         }
     }
 
@@ -66,7 +42,7 @@ impl<'d, T, K: Copy, P: position::State> Node<'d, T, K, P> {
         D: demand::Mode,
     {
         let cell = token.borrow_mut(&self.cell);
-        let resident = unsafe { cell.entry.assume_init_ref() }.resident;
+        let resident = unsafe { cell.geometry() }.resident();
         queue.pool.store.recycle_cell(cell, index);
         M::refund(
             token,
@@ -76,9 +52,9 @@ impl<'d, T, K: Copy, P: position::State> Node<'d, T, K, P> {
         );
     }
 
-    pub(crate) unsafe fn retire<'body, 'queue: 'body, D: demand::Mode>(
+    pub(crate) unsafe fn retire<'body, 'queue: 'body, M: credit::Access<'d>, D: demand::Mode>(
         &'body self,
-        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+        queue: metadata::Queue<'queue, 'd, T, K, M, D, P>,
         account: credit::Account<'_, 'd>,
         index: Index<'d>,
         token: &'body mut region::Token<region::Identity<'d>>,
@@ -88,7 +64,7 @@ impl<'d, T, K: Copy, P: position::State> Node<'d, T, K, P> {
     ) {
         let cell = token.borrow_mut(&self.cell);
         let next = cell.next;
-        cell.occupied = false;
+        cell.remaining = transfer::Len::ZERO;
         unsafe { depot::raw::EndsPop::advance(&account.state().links, next) };
         self.release(queue, index, account, token);
         let cell = token.borrow_mut(&self.cell);
@@ -103,7 +79,7 @@ pub(crate) struct Slab<'d, T, K: Copy, P: position::State> {
 }
 
 struct Free<'a, 'd, T, K: Copy, P: position::State> {
-    cell: &'a mut Cell<'d, T, K, P>,
+    cell: &'a mut raw::Cell<'d, T, K, P>,
     index: Index<'d>,
 }
 
@@ -199,11 +175,10 @@ impl<'d, T, K: Copy, P: position::State> Slab<'d, T, K, P> {
     {
         let cell = token.borrow_mut(&self.node(index).cell);
         let source = &unsafe { cell.value.assume_init_ref() }.0;
-        let stored = unsafe { cell.entry.assume_init_ref() };
+        let geometry = unsafe { cell.geometry() };
         let position = unsafe { cell.position.assume_init_mut() };
-        let total = transfer::Len::from_nonzero(stored.total);
-        let count = transfer::Len::from_nonzero(stored.bytes);
-        let offset = data::Offset::from_len(total.abs_diff(count));
+        let total = transfer::Len::from_nonzero(geometry.wire());
+        let offset = data::Offset::from_len(total.abs_diff(cell.remaining));
         // SAFETY: this published cell retains the same owner, positive suffix
         // and checkpoint until its exclusive token loan ends.
         unsafe { source.resume(position, offset) }
@@ -226,6 +201,19 @@ impl<'d, T, K: Copy, P: position::State> Slab<'d, T, K, P> {
         token.borrow_mut(&self.node(index).cell).next = next;
     }
 
+    pub(crate) fn link(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        links: &ends::Cell<Option<Index<'d>>>,
+        index: Index<'d>,
+    ) {
+        let previous = links.back();
+        if let Some(previous) = previous {
+            self.set_next(token, previous, Some(index));
+        }
+        unsafe { ends::Cell::push_back(depot::raw::Proof::new((links, index, previous))) };
+    }
+
     pub(crate) fn recycle(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
@@ -234,7 +222,7 @@ impl<'d, T, K: Copy, P: position::State> Slab<'d, T, K, P> {
         self.recycle_cell(token.borrow_mut(&self.node(index).cell), index);
     }
 
-    pub(crate) fn recycle_cell(&self, cell: &mut Cell<'d, T, K, P>, index: Index<'d>) {
+    pub(crate) fn recycle_cell(&self, cell: &mut raw::Cell<'d, T, K, P>, index: Index<'d>) {
         unsafe { depot::raw::HeadPush::apply(Free { cell, index }, &self.free, ()) }
     }
 }

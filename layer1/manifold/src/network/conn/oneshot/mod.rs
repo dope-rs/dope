@@ -65,6 +65,12 @@ pub enum Busy {
 pub mod raw;
 mod routes;
 
+type Deadlines<'d> = alloc::raw::Block<
+    heap::raw::Capacity<(routes::Index, routes::Due<'d>), u32, (), capacity::Count, true>,
+    u32,
+>;
+type Submission<'a, R> = Result<(), (slot::Occupied<'a, R>, Rejection)>;
+
 pub struct Pool<'d, ID: Identity, A: 'd, Address: socket::Prepared, B: 'd>
 where
     B: data::raw::StableOwner<'d>,
@@ -73,10 +79,7 @@ where
     flights: flight::raw::Slots<'d, ID>,
     slots: table::CellSlab<raw::Cell<'d, A, Address, B>, ID>,
     retries: fifo::List<routes::Local<'d, ID>, indices::SlotIndex>,
-    deadlines: alloc::raw::Block<
-        heap::raw::Capacity<(routes::Index, routes::Due<'d>), u32, (), capacity::Count, true>,
-        u32,
-    >,
+    deadlines: Deadlines<'d>,
 }
 
 impl<'d, ID: Identity, A: 'd, Address, B: 'd> Pool<'d, ID, A, Address, B>
@@ -142,30 +145,21 @@ where
         local: indices::SlotIndex,
         request: slot::Occupied<'request, Request<'d, A, Address, B>>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        (),
-        (
-            slot::Occupied<'request, Request<'d, A, Address, B>>,
-            Rejection,
-        ),
-    > {
+    ) -> Submission<'request, Request<'d, A, Address, B>> {
         let mut source = request.into_uninit();
-        let (address, options, until, window, owner, payload) = unsafe {
-            let request = source.get_mut().assume_init_mut();
-            (
-                request.address,
-                request.options,
-                request.connect_deadline,
-                request.send_window,
-                ptr::NonNull::from(&mut request.authority),
-                ptr::NonNull::from(&mut request.payload),
-            )
+        // SAFETY: the original request is still initialized and exclusively owned.
+        let request = unsafe { source.get_mut().assume_init_mut() };
+        let fields = Request {
+            address: &request.address,
+            options: request.options,
+            authority: ptr::NonNull::from(&mut request.authority),
+            payload: ptr::NonNull::from(&mut request.payload),
+            connect_deadline: request.connect_deadline,
+            send_window: request.send_window,
         };
-        let outcome = unsafe {
-            raw::submit(
-                self, fds, local, address, options, owner, payload, until, window, driver,
-            )
-        };
+        // SAFETY: successful submission consumes only these two fields. Every
+        // refusal returns the same initialized request and its destruction right.
+        let outcome = unsafe { raw::submit(self, fds, local, fields, driver) };
         match outcome {
             Ok(()) => Ok(()),
             Err(cause) => Err((unsafe { source.assume_init() }, cause)),

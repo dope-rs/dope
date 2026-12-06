@@ -1,6 +1,9 @@
 use crate::common::suite::peers::packet::Error;
 use dope_quic::wire::frame::decode::error::Fault;
-use dope_quic::wire::{frame, varint::{self, VarInt}};
+use dope_quic::wire::{
+    frame,
+    varint::{self, VarInt},
+};
 use o3::buffer::write::Sink;
 
 /// RFC 9001 Appendix A vectors. RFC code components are provided under the

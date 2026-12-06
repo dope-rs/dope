@@ -104,8 +104,7 @@ fn keeps_accepted_prefix() {
         let (second, mut spare) = try_pair().expect("socket pair");
         let second = files
             .establish(second)
-            .err()
-            .expect("outbound rows must stay reserved");
+            .expect_err("outbound rows must stay reserved");
         assert_eq!(files.raw(Physical::at::<1>()), None);
         assert_eq!(
             peer.try_exchange(&files, slot).expect("connected peer"),
@@ -160,14 +159,14 @@ fn rejects_stale_identity() {
         0
     );
     assert_eq!(
-        files.try_socket(id).err().expect("vacant identity"),
+        files.try_socket(id).expect_err("vacant identity"),
         Missing::Vacant {
             index: slot.index()
         }
     );
     files.install(slot, second).expect("replacement socket");
     assert_eq!(
-        files.try_socket(id).err().expect("replaced identity"),
+        files.try_socket(id).expect_err("replaced identity"),
         Missing::Replaced {
             index: slot.index(),
             expected,

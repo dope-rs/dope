@@ -26,16 +26,18 @@ pub(in crate::conn) struct Demand {
 #[repr(transparent)]
 pub(in crate::conn::output) struct Transmission(u8);
 
-pub(in crate::conn) struct Packet {
+pub(in crate::conn) struct Packet<C = Carriers, K = Option<stores::Key>> {
     pub(in crate::conn::output) transmission: Transmission,
-    pub(in crate::conn::output::journals) carriers: Carriers,
+    pub(in crate::conn::output::journals) carriers: C,
     pub(in crate::conn::output) pn: header::Number,
     pub(in crate::conn::output) sent_time: time::Instant,
     pub(in crate::conn::output) bytes_sent: NonZero<u16>,
-    pub(in crate::conn::output) crypto: Option<stores::Key>,
+    pub(in crate::conn::output) crypto: K,
 }
 
-pub(in crate::conn::output::journals) struct Carriers {
+pub(in crate::conn::output) type Sent = Packet<(), ()>;
+
+pub(in crate::conn) struct Carriers {
     controls: stack::Head<controls::Tag>,
     streams: stack::Head<streams::Tag>,
 }
@@ -48,23 +50,36 @@ impl Packet {
             0
         }
     }
+}
 
-    pub(in crate::conn::output) fn new(
-        tx: Transmission,
-        pn: header::Number,
-        sent: time::Instant,
-        bytes: NonZero<u16>,
+impl Sent {
+    pub(in crate::conn::output) fn sealed(
+        number: crate::security::crypto::op::Protected<crate::proto::recovery::numbers::Sealing>,
+        transmission: Transmission,
+        bytes_sent: NonZero<u16>,
+        sent_time: time::Instant,
     ) -> Self {
         Self {
-            transmission: tx,
+            transmission,
+            pn: number.auth().protected(),
+            bytes_sent,
+            sent_time,
+            carriers: (),
+            crypto: (),
+        }
+    }
+
+    fn tracked(&self, crypto: Option<stores::Key>) -> Packet {
+        Packet {
+            transmission: self.transmission,
+            pn: self.pn,
+            bytes_sent: self.bytes_sent,
+            sent_time: self.sent_time,
             carriers: Carriers {
                 controls: stack::Head::new(),
                 streams: stack::Head::new(),
             },
-            pn,
-            sent_time: sent,
-            bytes_sent: bytes,
-            crypto: None,
+            crypto,
         }
     }
 }

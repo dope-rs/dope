@@ -22,6 +22,8 @@ use crate::{
     store::change::{Changes, Id, Interest},
 };
 
+pub(crate) type Output<'a, S> = (fd::BorrowedFd<'a>, Interest<'a, S, { libc::EVFILT_WRITE }>);
+
 pub struct Files<S: table::raw::Slots> {
     table: Box<[Option<Handle>]>,
     accepted: S::Capacity,
@@ -193,10 +195,7 @@ impl<S: table::raw::Slots> Files<S> {
     pub(crate) fn output(
         &mut self,
         slot: S::Physical,
-    ) -> Result<
-        (fd::BorrowedFd<'_>, Interest<'_, S, { libc::EVFILT_WRITE }>),
-        Error<S::Index, S::Missing>,
-    > {
+    ) -> Result<Output<'_, S>, Error<S::Index, S::Missing>> {
         let index = slot.into();
         let socket = Self::handle(&self.table, self.capacity, index)
             .map_err(Error::Missing)?

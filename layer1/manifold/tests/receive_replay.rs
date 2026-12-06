@@ -70,40 +70,42 @@ fn replay_preserves_wake() {
     let config = One::driver().expect("listener layout");
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(&mut reports, |scope| {
-        let hash = random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
-        let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Control, Throughput>, _>::new(
-            One::config(),
-            domain::Local::new(()),
-        );
-        let logic = App(Rc::clone(&state));
-        let watch = listener::Watch::new();
-        let prepared = install
-            .prepare::<_, _, _>(hash, scope.driver())
-            .expect("install listener");
-        let listener = prepared
-            .build(logic, &watch, scope.driver())
-            .expect("install listener");
-        let addr = listener.local_addr();
-        let result = Session::run_for(
-            scope,
-            Observed {
-                listener,
-                state: Rc::clone(&state),
-                pending: None,
-            },
-            Duration::from_secs(2),
-            |app| {
-                let mut peer = TcpStream::connect(addr).expect("connect peer");
-                peer.write_all(b"A").expect("write parked receive");
-                fibers::TEST
-                    .try_wait(app, &state.received, 2)
-                    .expect("drive progress");
-                assert_eq!(state.bytes.get(), 1);
-            },
-        );
-        assert!(result.is_ok(), "finish replay application");
-    }, |native| native.expect("native lifecycle"));
+    Executor((), config)
+        .try_run(&mut reports, |scope| {
+            let hash = random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
+            let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Control, Throughput>, _>::new(
+                One::config(),
+                domain::Local::new(()),
+            );
+            let logic = App(Rc::clone(&state));
+            let watch = listener::Watch::new();
+            let prepared = install
+                .prepare::<_, _, _>(hash, scope.driver())
+                .expect("install listener");
+            let listener = prepared
+                .build(logic, &watch, scope.driver())
+                .expect("install listener");
+            let addr = listener.local_addr();
+            let result = Session::run_for(
+                scope,
+                Observed {
+                    listener,
+                    state: Rc::clone(&state),
+                    pending: None,
+                },
+                Duration::from_secs(2),
+                |app| {
+                    let mut peer = TcpStream::connect(addr).expect("connect peer");
+                    peer.write_all(b"A").expect("write parked receive");
+                    fibers::TEST
+                        .try_wait(app, &state.received, 2)
+                        .expect("drive progress");
+                    assert_eq!(state.bytes.get(), 1);
+                },
+            );
+            assert!(result.is_ok(), "finish replay application");
+        })
+        .expect("native lifecycle");
 
     reports.closed().expect("reclaimed close operations");
     assert_eq!(

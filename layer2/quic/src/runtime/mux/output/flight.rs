@@ -79,7 +79,8 @@ impl Flight {
     }
 
     pub(in crate::runtime) fn segment_len(&self) -> num::NonZero<usize> {
-        self.segment_size().map_or(num::NonZero::<usize>::MAX, num::NonZero::<usize>::from)
+        self.segment_size()
+            .map_or(num::NonZero::<usize>::MAX, num::NonZero::<usize>::from)
     }
 
     pub(in crate::runtime) fn resident(&self) -> usize {

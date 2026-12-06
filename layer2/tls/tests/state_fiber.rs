@@ -10,6 +10,7 @@ use std::iter;
 pub mod common;
 
 use dope::core::driver::route::{FrameworkTag, Tag, kind};
+use dope::core::io::transfer::Length as _;
 use dope::core::{
     driver::{route::table::conn::Capacity, storage},
     io::socket,
@@ -22,7 +23,6 @@ use dope::runtime::random::HashState;
 use dope_fiber::net::server::{Config, Listener, Plan};
 use dope_test::harness::peer;
 use dope_test::reclaim::Reports;
-use o3::buffer::Source as _;
 
 use crate::common::state;
 use o3::buffer::write::consume::Consume as _;
@@ -120,12 +120,6 @@ fn records_share_cursors() {
                     }
                 assert!(rejected.is_empty(), "TLS open failed");
             }, |native| native.expect("listener port storage"));
-        assert!(
-            reports
-                .events()
-                .expect("reclamation observations")
-                .is_empty(),
-            "unexpected reclaimed completions: {reports:?}"
-        );
+        reports.assert_empty();
     }
 }

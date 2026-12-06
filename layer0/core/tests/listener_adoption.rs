@@ -24,22 +24,17 @@ fn adopts_known_listener() {
     let local = listener.local_addr();
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::new::<route::Route>(config, []);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.split().1;
             let (listener, address) =
                 Install::adopt_bound(driver.context(), listener).expect("install listener");
             assert_eq!(address, local);
             let _peer = TcpStream::connect(address).expect("installed listener");
             driver.release(listener);
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -56,9 +51,8 @@ fn connected_admission() {
         let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<0, 1>());
         let mut reports = Reports::new::<route::Route>(config, []);
-        Executor((), config).run(
-            &mut reports,
-            |core| {
+        Executor((), config)
+            .try_run(&mut reports, |core| {
                 let driver = core.driver();
                 let datagram = UdpSocket::bind(common::LOCALHOST).expect("wrong kind");
                 assert!(matches!(
@@ -98,13 +92,9 @@ fn connected_admission() {
                     Err(error) if error.is_block()
                 ));
                 core.split().1.release(socket);
-            },
-            |native| native.expect("native retirement"),
-        );
-        assert!(
-            reports.events().expect("valid reclamation").is_empty(),
-            "unexpected reclamation: {reports:?}"
-        );
+            })
+            .expect("native retirement");
+        reports.assert_empty();
     };
     assert_eq!(peer.read(&mut [0]).expect("retired connection"), 0);
 }

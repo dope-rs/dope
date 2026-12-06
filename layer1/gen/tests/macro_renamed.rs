@@ -36,6 +36,7 @@ fn compile_alone() {
                 app.drive(fibers::fiber!('_, crate = ::fibers => async move {}))?;
                 app.drive(renames::attributed())
             })
+            .map_err(|cause| format!("{cause:?}"))
         },
         |result| {
             result

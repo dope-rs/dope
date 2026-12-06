@@ -1,27 +1,19 @@
-use crate::network::conn::egress::storage::Storage;
 use crate::network::conn::pool;
-use crate::network::conn::pool::recv::{self, input, storage::tail};
-use crate::network::conn::{egress::reserve::demand, slot::types};
+use crate::network::conn::pool::recv::{input, storage::tail};
 use crate::network::wire;
-use crate::network::wire::receive::{Policy, reserve};
 use dope_core::driver::{
-    retained::flight,
     route::{
         Identity, KeyTag,
         table::{self, conn, entries::vacant},
     },
     schedule::maint,
 };
-use dope_net::link::egress::data;
 use node::{Next, Node, State};
 use o3::{
     alloc,
     depot::{self, arena::slab, index::Initialized, queue::indexed::fifo::store},
 };
-use std::{
-    cell,
-    mem::{self, ManuallyDrop},
-};
+use std::{cell, mem};
 
 mod node;
 
@@ -246,43 +238,29 @@ where
     W: wire::Spec + 'w + 'd,
     M: input::Mode<W>,
 {
-    pub(crate) fn new<B, K, const IOV: usize, D, O>(
-        pool: &'a mut pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>,
-    ) -> Option<(
-        Self,
-        &'a flight::raw::Slots<'d, ID>,
-        &'a mut Storage<'d, ID, B, K, IOV, D, O>,
-        &'a mut W::Runtime<'w, 'd, ID>,
-        &'a Queue<'d, ID>,
-    )>
-    where
-        B: data::raw::Payload<'d>,
-        K: Copy,
-        D: demand::Mode,
-    {
-        if matches!(pool.pending.status.get(), Status::Draining) {
+    pub(crate) fn new(
+        queue: &'a Queue<'d, ID>,
+        slab: &'a mut pool::Resident<'w, 'd, ID, W, S, M, C>,
+        keys: pool::Keyspace<'d, ID>,
+        runtime: &W::Runtime<'w, 'd, ID>,
+    ) -> Option<Self> {
+        if matches!(queue.status.get(), Status::Draining) {
             return None;
         }
-        if pool.pending.has_waiting() && W::has_capacity(&pool.runtime) {
-            pool.pending.release_send();
+        if queue.has_waiting() && W::has_capacity(runtime) {
+            queue.release_send();
         }
-        let topology @ Topology::Occupied(_) = pool.pending.topology.get() else {
+        let topology @ Topology::Occupied(_) = queue.topology.get() else {
             return None;
         };
-        pool.pending.status.set(Status::Draining);
-        pool.pending.topology.set(Topology::Empty);
-        Some((
-            Round {
-                queue: &pool.pending,
-                topology,
-                slab: &mut pool.slab,
-                keys: *pool.keys,
-            },
-            &pool.flights,
-            &mut pool.egress,
-            &mut pool.runtime,
-            &pool.pending,
-        ))
+        queue.status.set(Status::Draining);
+        queue.topology.set(Topology::Empty);
+        Some(Self {
+            queue,
+            topology,
+            slab,
+            keys,
+        })
     }
     fn finish_claim(&mut self) {
         let Lock::Held(index) = self.queue.claimed.replace(Lock::Free) else {
@@ -298,23 +276,7 @@ where
     pub(crate) fn next(
         &mut self,
         work: maint::Work<'_, 'd>,
-    ) -> Option<(
-        tail::Slot<
-            '_,
-            ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
-            ID,
-            <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
-        >,
-        recv::Borrow<
-            '_,
-            'd,
-            ID,
-            <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
-                <M as input::Mode<W>>::Storage,
-            >,
-            C,
-        >,
-    )> {
+    ) -> Option<pool::Selected<'_, 'w, 'd, ID, W, S, M, C>> {
         self.finish_claim();
         let key = loop {
             let Topology::Occupied(Chain { head, tail }) = self.topology else {

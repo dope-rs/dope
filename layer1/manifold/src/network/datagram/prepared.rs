@@ -18,11 +18,13 @@ use o3::buffer::{self, pool, resident::Budget};
 use crate::{
     app::creation,
     network::datagram::{
-        self, Source, packet,
+        self, Source, Tag, packet,
         send::{self, flights, pending},
         socket,
     },
 };
+
+type Routes<ID> = (Tag<ID, Recv>, Tag<ID, Send>);
 
 /// Driver-bound resources awaiting their one socket binding.
 #[must_use = "prepared datagram resources must be consumed by one socket"]
@@ -35,16 +37,9 @@ pub struct Prepared<
     pub(in crate::network::datagram) pending: pending::Pending<'d, ID, B, M>,
     pub(in crate::network::datagram) capacity: table::Capacity,
     pub(in crate::network::datagram) bytes: NonZero<usize>,
-    pub(in crate::network::datagram) space:
-        route::Space<'d, <ID as route::Materialize<Send>>::With>,
-    pub(in crate::network::datagram) flights: flight::Need<
-        (
-            <ID as route::Materialize<Recv>>::With,
-            <ID as route::Materialize<Send>>::With,
-        ),
-        2,
-        flights::Backing<'d, B, M>,
-    >,
+    pub(in crate::network::datagram) space: route::Space<'d, Tag<ID, Send>>,
+    pub(in crate::network::datagram) flights:
+        flight::Need<Routes<ID>, 2, flights::Backing<'d, B, M>>,
     pub(in crate::network::datagram) retention: packet::Retainer<'d>,
 }
 

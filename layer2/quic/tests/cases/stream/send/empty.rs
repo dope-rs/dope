@@ -81,9 +81,8 @@ fn empty_owners() {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -197,9 +196,8 @@ fn empty_owners() {
             })
             .expect("native retirement")
             .expect("admission application");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown
         .verify()
         .expect("native completion and cancellation");

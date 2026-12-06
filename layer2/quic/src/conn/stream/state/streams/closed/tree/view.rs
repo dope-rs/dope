@@ -1,6 +1,6 @@
 use crate::conn::stream::state::streams::closed;
 use crate::conn::stream::state::streams::closed::half::Number;
-use crate::conn::stream::state::streams::closed::storage::{Pool, index::Index};
+use crate::conn::stream::state::streams::closed::storage::{Pool, sealed::index::Index};
 
 pub(in crate::conn::stream::state::streams::closed) fn contains<'owner, L>(
     storage: &'owner Pool,

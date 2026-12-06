@@ -21,12 +21,11 @@ impl<'d> Query<'d> {
     pub fn complete<'slot>(
         owner: slot::Occupied<'slot, pending::raw::Owner<'d, kind::Tuning>>,
         done: &Entry<flight::Complete<'d>, kind::Tuning, Result<u32, Errno>>,
-    ) -> Result<
-        (
-            slot::Occupied<'slot, Descriptor<'d>>,
-            Result<Option<u32>, Errno>,
-        ),
-        slot::Occupied<'slot, pending::raw::Owner<'d, kind::Tuning>>,
+    ) -> pending::raw::Completion<
+        'slot,
+        'd,
+        pending::raw::Owner<'d, kind::Tuning>,
+        Result<Option<u32>, Errno>,
     > {
         let (fd, result) = pending::raw::Owner::complete(owner, done)?;
         Ok((fd, result.map(Self::uid)))

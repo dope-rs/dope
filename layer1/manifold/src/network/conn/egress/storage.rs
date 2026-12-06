@@ -9,7 +9,7 @@ use std::{
     marker,
     mem::{ManuallyDrop, MaybeUninit, size_of},
     pin,
-    ptr::{self, NonNull},
+    ptr::NonNull,
 };
 
 use dope_core::{driver, driver::route::Identity, io::socket::msg};
@@ -37,25 +37,6 @@ pub(crate) struct Storage<
 impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: demand::Mode, O>
     Storage<'d, ID, B, K, IOV, D, O>
 {
-    /// # Safety
-    /// Native readers and payloads are retired. This consumes the fields; the caller
-    /// must not use or automatically drop this storage afterward.
-    pub(crate) unsafe fn drop_backing(&mut self) {
-        let storage = ptr::from_mut(self);
-        let pool = unsafe { ptr::addr_of_mut!((*storage).lanes.pool) };
-        unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*pool).store)) };
-        let credit = unsafe { &mut *ptr::addr_of_mut!((*pool).credit) };
-        unsafe {
-            ptr::drop_in_place(credit);
-            ptr::drop_in_place(ptr::addr_of_mut!((*pool).mode));
-        }
-        let slots = unsafe { &mut *ptr::addr_of_mut!((*storage).lanes.slots) };
-        unsafe {
-            ptr::drop_in_place(slots);
-            ptr::drop_in_place(ptr::addr_of_mut!((*storage).flights));
-        }
-    }
-
     pub(crate) fn try_new(
         setup: demand::Setup<D>,
         driver: &mut driver::Local<'d>,

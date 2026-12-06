@@ -3,9 +3,9 @@ use std::num::NonZero;
 use dope_core::dope_sys::thread;
 
 mod context;
+pub mod control;
 pub mod failure;
 pub mod gate;
-pub mod control;
 mod runtime;
 mod shutdown;
 mod terminal;

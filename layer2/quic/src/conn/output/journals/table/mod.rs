@@ -7,14 +7,10 @@ use o3::depot::capacity::Reason;
 
 use crate::conn::life::options::capacity;
 use crate::conn::output::{self, cc, journals, recovery};
-use crate::conn::stream::{
-    event::queue,
-    state::{State, transmit::log::acks},
-};
+use crate::conn::stream::state::State;
 use crate::conn::wire::tls;
 use crate::proto::recovery::{INITIAL_RTT, PACKET_THRESHOLD};
-use crate::stream::release;
-use crate::wire::{frame::ack::ranges, packet::header};
+use crate::wire::packet::header;
 use crate::{conn, stream};
 
 pub struct Table {
@@ -193,153 +189,6 @@ fn removed(step: usize, edge: &mut usize, holes: &mut usize) {
     }
 }
 
-pub(in crate::conn) fn try_ack<'d, const DOMAIN: u8, B, J, E, const TRACKED: usize>(
-    egress: &mut output::Egress,
-    control: &mut control::State,
-    session: &mut tls::Handshake<DOMAIN>,
-    streams: &mut State<'d, B>,
-    events: &mut queue::Pending,
-    effects: &mut conn::Effects<TRACKED>,
-    epoch: conn::Epoch,
-    delay: time::Duration,
-    ranges: &ranges::Validated<'_>,
-    now: time::Instant,
-    mut changed: bool,
-    evidence: &mut E,
-    identity: J,
-) -> Result<(), conn::Error>
-where
-    B: stream::Recv,
-    J: Copy,
-    E: release::Sink<J>,
-{
-    let largest = ranges.largest();
-    let local = streams.local();
-    let valid = egress.is_validated(local);
-    let mut sample = None;
-    let mut elicits = false;
-    let (result, boundary) = {
-        let Table {
-            rings,
-            pools,
-            len: total,
-            flight,
-        } = &mut egress.recovery.packet_journals;
-        let ring = epoch.bind_mut(rings);
-        if ring.first().is_none_or(|packet| packet.pn.get() > largest) {
-            (Ok(()), Some(largest))
-        } else {
-            let len = ring.len();
-            let (first, mut rest) = ranges.spans();
-            let mut current = Some(first);
-            let mut boundary = None;
-            let mut edge = 0;
-            let mut holes = 0;
-            let mut steps = 0..len;
-            let result = 'packets: loop {
-                let Some(step) = steps.next() else {
-                    break Ok(());
-                };
-                let offset = len - step - 1;
-                // SAFETY: descending original rows stay initialized until their sole consumption.
-                let packet = unsafe { ring.packet_at(offset) };
-                let selected = loop {
-                    let Some(span) = current else { break false };
-                    if packet.pn.get() > span.largest() {
-                        break false;
-                    }
-                    boundary.get_or_insert(span.largest());
-                    if packet.pn.get() >= span.smallest() {
-                        break true;
-                    }
-                    current = rest.next();
-                };
-                if selected {
-                    removed(step, &mut edge, &mut holes);
-                    *flight -= packet.flight();
-                    let crypto = packet.crypto;
-                    let (controls, sends) = pools.drain(packet);
-                    changed = true;
-                    elicits |= packet.transmission.is_eliciting();
-                    if packet.pn.get() == largest {
-                        sample = Some(now.saturating_duration_since(packet.sent_time));
-                    }
-                    egress.cc.packet_acked(
-                        u64::from(packet.bytes_sent.get()),
-                        packet.sent_time,
-                        packet.transmission.is_flight(),
-                        cc::Packet::from_epoch(epoch, packet.pn),
-                    );
-                    if let Some(handle) = crypto {
-                        session.crypto.acknowledge(handle);
-                    }
-                    for handle in controls {
-                        if let Err(error) =
-                            storage::raw::ack(control, handle, streams, events, evidence, identity)
-                        {
-                            break 'packets Err(error);
-                        }
-                    }
-                    for handle in sends {
-                        acks::acknowledge(
-                            streams, events, effects, handle, control, evidence, identity,
-                        );
-                    }
-                } else {
-                    if boundary.take().is_some() {
-                        packet.transmission.mark_after();
-                    }
-                    // SAFETY: holes are removals above this survivor in the same descending pass.
-                    unsafe { ring.retain::<true>(offset, holes) };
-                }
-            };
-            for step in steps {
-                let offset = len - step - 1;
-                // SAFETY: first-error cleanup visits every untouched original row without selecting it.
-                let packet = unsafe { ring.packet_at(offset) };
-                if boundary.take().is_some() {
-                    packet.transmission.mark_after();
-                }
-                // SAFETY: only previously visited holes are filled.
-                unsafe { ring.retain::<true>(offset, holes) };
-            }
-            // SAFETY: selection has ended and every survivor is in its final retained position.
-            unsafe { ring.finish::<true>(len, edge, holes, total) };
-            if result.is_ok()
-                && let Some(span) = current
-            {
-                boundary.get_or_insert(span.largest());
-            }
-            (result, boundary)
-        }
-    };
-    if valid && elicits {
-        egress.recovery.probe.count.reset();
-    }
-    if let Some(boundary) = boundary {
-        epoch
-            .bind_mut(&mut egress.recovery.streaks)
-            .acknowledged(boundary);
-    }
-    result?;
-    if elicits && let Some(sample) = sample {
-        let recovery = &mut egress.recovery;
-        if recovery.rtt.update(sample, delay).is_break() {
-            for (streak, space) in recovery.streaks.iter_mut().zip(&recovery.spaces) {
-                *streak = recovery::Streak {
-                    first: None,
-                    next_pn: space.next_pn,
-                };
-            }
-        }
-    }
-    let lost = try_loss(egress, control, session, streams, now, changed)?;
-    if changed || lost {
-        egress.try_update(&session.keys, local, now)?;
-    }
-    Ok(())
-}
-
 pub(in crate::conn) fn try_loss<'d, const DOMAIN: u8, B: stream::Recv>(
     egress: &mut output::Egress,
     control: &mut control::State,
@@ -465,4 +314,5 @@ const _: () = {
     assert!(std::mem::size_of::<Table>() == 15 * std::mem::size_of::<usize>());
 };
 
+mod ack;
 pub(in crate::conn::output) mod raw;

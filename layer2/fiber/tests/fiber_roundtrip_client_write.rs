@@ -82,13 +82,7 @@ fn keeps_following_writes() {
                 },
                 |native| native.expect("driver lifecycle"),
             );
-            assert!(
-                reports
-                    .events()
-                    .expect("reclamation observations")
-                    .is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
+            reports.assert_empty();
         },
     )
     .expect("write server must start");
@@ -154,9 +148,6 @@ fn writes_after_receive_eof() {
             },
             |native| native.expect("driver lifecycle"),
         );
-        assert!(
-            reports.events().expect("reclamation observations").is_empty(),
-            "unexpected reclaimed operations: {reports:?}"
-        );
+        reports.assert_empty();
     }).expect("half-close server must start");
 }

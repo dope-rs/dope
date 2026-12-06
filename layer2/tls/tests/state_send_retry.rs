@@ -1,7 +1,8 @@
 pub mod common;
 
 use common::retry::{Case, Error};
-use std::mem;
+use dope::core::executor::session::Shutdown;
+use std::{convert::Infallible, mem};
 
 #[test]
 fn partial_owner_cancel() {
@@ -22,25 +23,13 @@ fn negotiation_on_failure() {
 fn release_and_close_retry() -> Result<(), (Case, String)> {
     for case in [Case::Released, Case::Close, Case::Full] {
         if let Err(failure) = case.run() {
-            let leaf = match &failure {
-                Error::Session { result, events } => {
-                    let body = match result.as_ref() {
-                        Ok(output) => Some(output),
-                        Err(error) => error.output(),
-                    };
-                    events
-                        .first()
-                        .or_else(|| body?.as_ref().err())
-                        .unwrap_or(&failure)
-                }
-                error => error,
-            };
-            let cause = match leaf {
+            let cause = match &failure {
                 Error::Drive(cause) => format!("driver {cause:?}"),
                 Error::Wait(stage, cause) => format!("{stage:?} {cause:?}"),
-                Error::Session { result, .. } => format!(
+                Error::Session(error) => format!("session {:?}", Some(error.cause())),
+                Error::Shutdown(shutdown) => format!(
                     "session {:?}",
-                    result.as_ref().as_ref().err().map(|e| e.cause())
+                    shutdown.as_ref().map(Shutdown::cause::<Infallible>)
                 ),
                 error => format!("{:?}", mem::discriminant(error)),
             };

@@ -14,11 +14,7 @@ use crate::{
         context::wake,
         storage::fixed::{
             Id, Slab, direct, local,
-            schedule::{
-                self, Pool, queue,
-                ready::owned,
-                result::Selection,
-            },
+            schedule::{self, Pool, queue, ready::owned, result::Selection},
         },
     },
 };
@@ -39,7 +35,7 @@ impl<'s, S> Scope<'s, S> {
         }
     }
 
-    pub fn scope(self: pin::Pin<&mut Self>) -> Scope<'s, pin::Pin<&mut S>> {
+    pub fn reborrow(self: pin::Pin<&mut Self>) -> Scope<'s, pin::Pin<&mut S>> {
         let this = self.project();
         Scope {
             source: this.source,

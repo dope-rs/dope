@@ -144,8 +144,8 @@ impl<'d, const ID: u8, B: stream::Recv> handler::Handler<'d, ID, B, id::Driver<'
             Change::Established(_) => {
                 self.get_mut().ready = Some(handle);
             }
-            Change::Closing => {
-                if self.get_mut().errors.iter().any(|error| {
+            Change::Closing
+                if self.errors.iter().any(|error| {
                     matches!(
                         error,
                         errors::Receive::Packet(conn::Error::Handshake(wire::Handshake {
@@ -155,12 +155,12 @@ impl<'d, const ID: u8, B: stream::Recv> handler::Handler<'d, ID, B, id::Driver<'
                             ..
                         }))
                     )
-                }) {
-                    assert!(matches!(
-                        conn.view().output().lifecycle.state,
-                        conn::State::Closing | conn::State::Draining | conn::State::Closed
-                    ));
-                }
+                }) =>
+            {
+                assert!(matches!(
+                    conn.view().output().lifecycle.state,
+                    conn::State::Closing | conn::State::Draining | conn::State::Closed
+                ));
             }
             _ => {}
         }
@@ -179,11 +179,8 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
     for Pin<&mut Auth<'d, ID>>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.get_mut().errors.push(error);
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.get_mut().errors.push(error);
         }
     }
 }

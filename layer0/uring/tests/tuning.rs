@@ -3,6 +3,7 @@ pub mod common;
 
 use std::{
     cell::Cell,
+    mem::MaybeUninit,
     num::{self, NonZero},
     time::Duration,
 };
@@ -45,7 +46,7 @@ type Timeout<'a> = <<Backend as Source>::Enter<'a, Token> as Enter>::Timeout;
 #[test]
 fn retire_waits_terminal() {
     assert!(matches!(
-        &Inputs::with(|backend| {
+        &Inputs::with(&mut MaybeUninit::uninit(), |backend| {
             let mut observed = Vec::new();
             backend
                 .occupy(num::NonZero::<u64>::MIN)
@@ -140,9 +141,9 @@ fn retire_waits_terminal() {
 #[test]
 fn cancellation_keeps_owner() {
     assert!(matches!(
-        &Inputs::with(|first| {
+        &Inputs::with(&mut MaybeUninit::uninit(), |first| {
             assert!(matches!(
-                &Inputs::with(|second| {
+                &Inputs::with(&mut MaybeUninit::uninit(), |second| {
                     let mut observed = Vec::new();
                     first.occupy(num::NonZero::<u64>::MIN).expect("gate state");
                     second.occupy(num::NonZero::<u64>::MIN).expect("gate state");
@@ -192,7 +193,7 @@ fn full_cancel_can_retry() {
     use token::Codec as _;
 
     assert!(matches!(
-        &Inputs::with(|backend| {
+        &Inputs::with(&mut MaybeUninit::uninit(), |backend| {
             let mut observed = Vec::new();
             backend
                 .occupy(num::NonZero::<u64>::MIN)
@@ -432,8 +433,7 @@ fn split_options_complete() {
                         .outcome
                         .bytes()
                         .expect("native outcome")
-                        .err()
-                        .expect("empty fixed slot");
+                        .expect_err("empty fixed slot");
                     if code == Errno::CANCELED {
                         canceled += 1;
                     } else {

@@ -1,10 +1,14 @@
+use dope_core::io::transfer;
 use dope_manifold::client::close::Reason;
+use o3::buffer::{raw::Input, write::consume::scope::Prefix};
 
 pub mod barrier;
 pub mod decode;
 pub mod eof;
 pub mod retry;
 pub mod terminal;
+
+type Parsed<'a, S, H> = (H, Input<&'a mut S, Prefix<{ transfer::MAX_BYTES as u32 }>>);
 
 #[derive(Debug)]
 pub enum Error {

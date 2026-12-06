@@ -1,14 +1,10 @@
-use crate::conn::output::transmit::packet::{
-    records::{self, Record},
-    seals,
-};
+use crate::conn::output::transmit::packet::{records, seals};
 use crate::conn::output::{
     control::encode::{self, Transaction as _},
-    journals::Transmission,
+    journals::{self, Transmission},
     transmit::{
         Admission,
         builder::{ack, app::terminal},
-        effects,
         permit::fit,
     },
 };
@@ -51,8 +47,6 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
     const S: usize,
 >(
     conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
-    controls: &mut array::Vec<encode::Written, C>,
-    streams: &mut array::Vec<journal::Entry, S>,
     reserved: &mut O::Packet<'_>,
     outer: u32,
     target: &O::Destination,
@@ -61,7 +55,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
     // SAFETY: emit passes the native reservation together with its original extent.
     let mut out = unsafe { O::out(reserved, outer) };
     let close = if CLOSE {
-        let Some(close) = conn.egress.lifecycle.close() else {
+        let Some(close) = conn.protocol.egress.lifecycle.close() else {
             return Ok(None);
         };
         Some(close)
@@ -77,7 +71,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
         return Ok(None);
     }
     let close = if let Some(close) = close {
-        let Some((code, fixed)) = terminal::admit(close, K::SPACE, limit) else {
+        let Some((code, fixed)) = terminal::admit(close, K::EPOCH, limit) else {
             return Ok(None);
         };
         Some((close, code, fixed))
@@ -90,10 +84,10 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
     let start = prefix.len();
     let fields = long::raw::Fields {
         version: QUIC_V1,
-        dcid: conn.path.peer.id().as_ref_id(),
-        scid: conn.path.local.cid(),
+        dcid: conn.protocol.path.peer.id().as_ref_id(),
+        scid: conn.protocol.path.local.cid(),
         token: if K::TYPE == LONG_INITIAL {
-            Some(conn.path.origin.initial())
+            Some(conn.protocol.path.origin.initial())
         } else {
             None
         },
@@ -101,9 +95,8 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
     };
     let head_max = fields.header_len::<K>(limit as u16);
     let body = start + head_max;
-    *controls = array::Vec::new();
-    *streams = array::Vec::new();
     conn.scratch.frames.clear();
+    let mut packet = records::Frames::<C, S>::new(&mut conn.scratch.frames);
     let mut ack = numbers::AckCommit::NONE;
     let mut selected = None;
     let mut fresh = 0;
@@ -125,7 +118,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
                     room,
                     fixed,
                     code,
-                    K::SPACE,
+                    K::EPOCH,
                 )
             }?;
             flight = false;
@@ -134,7 +127,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
                 if !unsafe {
                     self::probe(
                         &mut conn.streams.state.transmit,
-                        streams,
+                        &mut packet.streams,
                         &mut frames,
                         limit,
                         false,
@@ -142,27 +135,22 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
                 }? {
                     return Ok(None);
                 }
-                elicit = true;
             } else {
                 fresh = unsafe {
-                    conn.streams.state.transmit.write::<true, _, C>(
-                        &mut conn.control,
-                        &conn.path,
+                    conn.streams.state.transmit.write::<true, _, C, S>(
+                        &mut conn.protocol.control,
                         conn.peer.transport_params.is_none(),
-                        controls,
+                        &mut packet,
                         0,
-                        0,
-                        &mut conn.scratch.frames,
-                        conn.egress.recovery.packet_journals.pools.budget(),
+                        conn.protocol.egress.recovery.packet_journals.pools.budget(),
                         &mut frames,
-                        limit,
-                        &mut elicit,
                     )
                 }?;
             }
             if frames.as_ref().is_empty() {
                 return Ok(None);
             }
+            elicit = true;
             flight = true;
         } else {
             let end = if PTO { limit - 1 } else { limit };
@@ -188,9 +176,10 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
             let room = limit.saturating_sub(frames.as_ref().len());
             if PTO {
                 selected = unsafe {
-                    conn.handshake
+                    conn.protocol
+                        .handshake
                         .crypto
-                        .write::<true, _>(K::SPACE, room, &mut frames)
+                        .write::<true, _>(K::EPOCH, room, &mut frames)
                 }?;
                 if selected.is_none() {
                     unsafe {
@@ -199,16 +188,17 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
                 }
             } else if !ACK
                 && elicits
-                && conn
-                    .egress
-                    .recovery
-                    .packet_journals
-                    .has_room_for(K::SPACE, number.full(), 2)
+                && conn.protocol.egress.recovery.packet_journals.has_room_for(
+                    K::EPOCH,
+                    number.full(),
+                    2,
+                )
             {
                 selected = unsafe {
-                    conn.handshake
+                    conn.protocol
+                        .handshake
                         .crypto
-                        .write::<false, _>(K::SPACE, room, &mut frames)
+                        .write::<false, _>(K::EPOCH, room, &mut frames)
                 }?;
             }
             if !PTO && frames.as_ref().is_empty() {
@@ -229,18 +219,14 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
     let tracked = !CLOSE
         && (flight
             || K::TYPE == LONG_ZERO_RTT
-            || !controls.is_empty()
-            || !streams.is_empty()
+            || !packet.controls.is_empty()
+            || !packet.streams.is_empty()
             || selected.is_some());
     let admitted = if tracked {
-        Some(Record::reserve(
+        Some(packet.reserve::<K>(
             &mut conn.streams.state.transmit,
-            &mut conn.egress.recovery.packet_journals,
-            K::SPACE,
+            &mut conn.protocol.egress.recovery.packet_journals,
             number.protected(),
-            controls,
-            streams,
-            conn.scratch.frames.as_chunks::<4>().0,
             fresh,
         )?)
     } else {
@@ -260,17 +246,16 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
     let head = layout.pn_offset() + width.get();
     let offset = if RANGE == 0 { 0 } else { head_max - head };
     let at = start + offset;
-    let bytes = NonZero::<usize>::MIN.saturating_add(head + payload + conn::TAG_LEN - 1);
-    let amp = target.admit(&conn.egress.activity, bytes)?;
-    let pn = number.protected();
-    let number = match K::SPACE
-        .bind_mut(&mut conn.egress.recovery.spaces)
+    let bytes = NonZero::<u16>::MIN.saturating_add((head + payload + conn::TAG_LEN - 1) as u16);
+    let amp = target.admit(&conn.protocol.egress.activity, bytes.into())?;
+    let number = match K::EPOCH
+        .bind_mut(&mut conn.protocol.egress.recovery.spaces)
         .bind(number)
     {
         Ok(number) => number,
         Err(_) => return Ok(None),
     };
-    let Some(key) = K::write_key(&conn.handshake.keys) else {
+    let Some(key) = K::write_key(&conn.protocol.handshake.keys) else {
         drop(number.release());
         return Ok(None);
     };
@@ -312,40 +297,36 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
         .map_err(Admission::Protection)?;
     Commit::commit(out);
     let crypto = prepared.map(Prepared::commit);
-    let tx = Transmission::new(K::TYPE == LONG_ZERO_RTT, elicit, flight);
+    let sent = journals::Sent::sealed(
+        number,
+        Transmission::new(K::TYPE == LONG_ZERO_RTT, elicit, flight),
+        bytes,
+        now,
+    );
     if let Some(record) = admitted {
         // SAFETY: the same owner retains every frozen selection and all three admissions.
         unsafe {
             record.commit(
-                conn,
-                controls,
-                streams,
-                K::SPACE,
-                pn,
-                tx,
-                now,
-                bytes.get() as u16,
+                &mut conn.protocol,
+                &mut conn.streams.state,
+                &mut packet,
+                &sent,
                 crypto,
             )
         };
     }
-    effects::commit::<DOMAIN, B, TRACKED, CLOSE, PTO, false>(
+    sent.commit::<K, DOMAIN, B, TRACKED, CLOSE, PTO, false>(
         conn,
-        K::SPACE,
         ack,
-        tx,
-        bytes.get(),
         OutputRoute::ACTIVE,
         None,
-        number,
         amp,
-        now,
     );
     if !CLOSE
-        && K::SPACE == conn::Epoch::Handshake
-        && !conn.egress.lifecycle.state.is_closing()
+        && K::EPOCH == conn::Epoch::Handshake
+        && !conn.protocol.egress.lifecycle.state.is_closing()
         && matches!(conn.peer.local, Initiator::Client)
-        && conn.handshake.keys.long.initial().is_some()
+        && conn.protocol.handshake.keys.long.initial().is_some()
     {
         conn.discard(conn::Epoch::Initial);
         conn.peer.reconcile.insert(conn::Effects::RECOVERY);

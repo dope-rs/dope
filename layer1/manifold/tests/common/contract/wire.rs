@@ -1,10 +1,7 @@
 use std::net::IpAddr;
 use {
     crate::common::Buffer,
-    dope_core::{
-        driver::{self, Seed, route::Identity},
-        io::transfer,
-    },
+    dope_core::driver::{self, Seed, route::Identity},
     dope_manifold::{
         app::receive::{Borrowed, Outcome},
         network::{
@@ -16,7 +13,7 @@ use {
             wire::{
                 self, failure, open,
                 receive::{Transparent, mode::Disabled},
-                send::{self, progress, reclaim},
+                send::{self, progress},
                 terminal,
             },
         },
@@ -84,7 +81,6 @@ impl<const N: usize, const COPY: bool, const REJECT: bool> wire::Spec
     type TerminalFailure = failure::Possible;
     type Bootstrap = ();
     type Receive = Transparent<Disabled>;
-    type Reclaim = reclaim::OnSubmit;
 
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         _: &mut (),
@@ -109,31 +105,6 @@ impl<const N: usize, const COPY: bool, const REJECT: bool> wire::Spec
         let activity = measured.finish();
         assert_eq!((activity.allocations, activity.deallocations), (0, 0));
         Poll::Ready(result)
-    }
-
-    fn after_send<'w, ID: Identity + 'w>(
-        _: &mut (),
-        store: &mut Buffer<8>,
-        sent: transfer::Len,
-    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
-    where
-        Self: 'w,
-    {
-        send::Consume::consume_max(store, sent);
-        (Ok(()), send::Availability::Unchanged)
-    }
-
-    fn settle_send<'w, ID: Identity + 'w>(
-        _: &mut (),
-        store: &mut Buffer<8>,
-        sent: transfer::Len,
-        _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (Poll<()>, send::Availability)
-    where
-        Self: 'w,
-    {
-        send::Consume::consume_max(store, sent);
-        (Poll::Ready(()), send::Availability::Unchanged)
     }
 }
 
@@ -201,7 +172,6 @@ impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, cons
         );
         self.returned.hit();
     }
-
 }
 
 impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, const REJECT: bool>

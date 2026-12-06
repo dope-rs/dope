@@ -1,7 +1,10 @@
 use std::mem;
 
 use dope::{
-    core::driver::{route::Identity, schedule::{app, clock}},
+    core::driver::{
+        route::Identity,
+        schedule::{app, clock},
+    },
     manifold::client::app::request,
 };
 use o3::base::cell::region;
@@ -31,7 +34,8 @@ impl<'a, 's, 'd, const LANES: usize, const N: usize> Peer<'a, 's, 'd, LANES, N> 
         requests: &mut request::Requests<'_, '_, 'd, Frame, ID>,
         blocked: &mut bool,
     ) -> Submission {
-        self.owner.submit(token, now.into_raw(), self.index, id, requests, blocked)
+        self.owner
+            .submit(token, now.into_raw(), self.index, id, requests, blocked)
     }
 
     pub(crate) fn status(
@@ -48,7 +52,13 @@ impl<'a, 's, 'd, const LANES: usize, const N: usize> Peer<'a, 's, 'd, LANES, N> 
         now: clock::Moment<'d>,
     ) -> Result<queries::StreamStatus, error::Packet> {
         let msg = response::Decoder::try_new(frame)?;
-        Ok(receive::stream(self.owner, token, self.index, msg, now.into_raw()))
+        Ok(receive::stream(
+            self.owner,
+            token,
+            self.index,
+            msg,
+            now.into_raw(),
+        ))
     }
 
     pub(crate) fn retire(
@@ -59,7 +69,8 @@ impl<'a, 's, 'd, const LANES: usize, const N: usize> Peer<'a, 's, 'd, LANES, N> 
         work: app::Work<'_, 'd>,
         branches: &mut index::Retirement<LANES>,
     ) -> queries::RetireStream {
-        self.owner.retire(token, self.index, end, now.into_raw(), work, branches)
+        self.owner
+            .retire(token, self.index, end, now.into_raw(), work, branches)
     }
 }
 

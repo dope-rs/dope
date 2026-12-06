@@ -35,9 +35,12 @@ impl Configured {
 
     pub(crate) fn endpoints(
         &self,
-    ) -> array::Vec<service::Endpoint<index::Server, net::SocketAddr>, { config::MAX_SERVERS }> {
+    ) -> array::Vec<service::Endpoint<index::Server, net::SocketAddr>, { config::MAX_SERVERS }>
+    {
         let mut values = array::Vec::new();
-        values.map_from(&self.rows, |_, row| service::Endpoint::new(row.index, row.address));
+        values.map_from(&self.rows, |_, row| {
+            service::Endpoint::new(row.index, row.address)
+        });
         values
     }
 

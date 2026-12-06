@@ -32,17 +32,15 @@ fn reports_send_failure() {
     let native = net::UdpSocket::bind(BIND)
         .expect("IPv4 error oracle")
         .send_to(b"family", dest)
-        .err()
-        .expect("IPv4 socket cannot send to IPv6");
+        .expect_err("IPv4 socket cannot send to IPv6");
     let expected = Errno::try_from(native.raw_os_error().expect("native error code"))
         .expect("native address-family error");
     let plan = Plan::<1>::new(BIND, ENDPOINT).expect("IPv4 client endpoint");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(8, plan.as_ref()).expect("driver claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut events = failure::Events::new(
                 writable::On,
                 [failure::Send {
@@ -99,8 +97,7 @@ fn reports_send_failure() {
             outcome
                 .expect("session completion")
                 .expect("application completion");
-        },
-        |native| native.expect("native driver retirement"),
-    );
+        })
+        .expect("native driver retirement");
     teardown.verify().expect("exact receive retirement");
 }

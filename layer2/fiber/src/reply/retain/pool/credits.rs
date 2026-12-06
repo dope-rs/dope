@@ -226,7 +226,7 @@ struct Slot<'region> {
 /// Usable acquisitions exclude reuse; forgotten acquisitions stay charged until
 /// their entire private accounting domain ends.
 pub(in crate::reply) struct Slots<'region>(
-    tail::Block<retain::raw::Pools, Slot<'region>, NonZero<u32>>,
+    tail::raw::Block<retain::raw::Pools, Slot<'region>, NonZero<u32>>,
 );
 
 impl<'region> Slots<'region> {
@@ -272,7 +272,7 @@ unsafe impl pool::raw::Domain<reply::raw::LaneIndex> for Links<'_, '_> {
         // SAFETY: Domain admits only layout-validated or already-stored lanes,
         // and Axis proves the exact link part.
         unsafe {
-            tail::View::new(&self.waiters.slots.0)
+            tail::raw::View::new(&self.waiters.slots.0)
                 .as_slice()
                 .get_unchecked(index.get())
                 .wake
@@ -310,7 +310,7 @@ impl<'region> Waiters<'region> {
         // SAFETY: reply::raw::LaneIndex is created only from a Lane validated against the same
         // layout that created this slot slice.
         unsafe {
-            tail::View::new(&self.slots.0)
+            tail::raw::View::new(&self.slots.0)
                 .as_slice()
                 .get_unchecked(lane.get())
         }
@@ -329,7 +329,9 @@ impl<'region> Accounts<'region> {
     }
 
     pub(super) fn shared_slots(&self) -> [usize; 1] {
-        tail::View::new(&self.waiters.slots.0).header().shared()
+        tail::raw::View::new(&self.waiters.slots.0)
+            .header()
+            .shared()
     }
 
     pub(super) fn used_entries(&self) -> Length {

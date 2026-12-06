@@ -55,9 +55,8 @@ fn wait_keeps_deadlines() {
             .expect("listener settings");
         let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        Executor((), settings).run(
-            &mut reports,
-            |core| {
+        Executor((), settings)
+            .try_run(&mut reports, |core| {
                 let config = config::Prepared {
                     connections: Capacity::fixed::<1>(),
                     per_ip: None,
@@ -152,10 +151,9 @@ fn wait_keeps_deadlines() {
                         .expect("listener teardown");
                     assert!(bounded, "close wait lost its deadline; draining={draining}");
                 }
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(reports.events().expect("reclaimed events").is_empty());
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
         let observed = faults.values().expect("listener observations");
         assert!(observed.is_empty(), "{observed:?}");
     }
@@ -185,9 +183,8 @@ fn shutdown_keeps_deadline() {
         .expect("listener layout");
     let (result, _reports) = {
         let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let result = Executor((), config).run(
-            &mut reports,
-            |session| {
+        let result = Executor((), config)
+            .try_run(&mut reports, |session| {
                 let watch = listener::Watch::new();
                 let native = setup
                     .try_build::<KeyTag<0>, _, Bundle<Tcp, Wire, Profile>, _>(
@@ -208,9 +205,8 @@ fn shutdown_keeps_deadline() {
                     peer
                 })
                 .map_err(Failure::Application)
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         (result, reports)
     };
     assert_ne!(entered.hits(), 0, "shutdown reaches the held wire");

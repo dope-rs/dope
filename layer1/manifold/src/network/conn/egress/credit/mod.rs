@@ -21,14 +21,12 @@ pub(crate) use amount::Amount;
 use demand::Demand;
 pub(crate) use lane::Lane;
 use store::{Core, Granted, Idle, Kind, Nodes, Records, State, Waiting};
-pub(crate) use stored::{Prefix, Stored};
 
 mod account;
 mod amount;
 mod demand;
 mod lane;
 mod store;
-mod stored;
 mod tree;
 
 pub trait Access<'d>: Sized {

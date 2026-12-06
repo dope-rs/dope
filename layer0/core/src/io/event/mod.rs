@@ -22,9 +22,9 @@ use dope_sys::io::reactor::{
 
 pub mod net;
 
-use crate::io::event::net::{Owned, accept, socket};
+use crate::io::event::net::{Owned, socket};
 
-type Output<'d> = event::raw::Completion<'d, Complete<'d>>;
+pub(crate) type Output<'d> = event::raw::Completion<'d, Complete<'d>>;
 type Received<'d> = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
 
 #[must_use]
@@ -48,18 +48,7 @@ pub struct Member<'event, 'd, T, S: route::Selection = route::Route> {
 
 #[repr(u8)]
 pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
-    Accept(
-        Member<
-            'event,
-            'd,
-            Entry<
-                Complete<'d>,
-                kind::Accept,
-                Item<Result<handles::Descriptor<'d>, accept::Failure>>,
-            >,
-            S,
-        >,
-    ),
+    Accept(Member<'event, 'd, event::Accepted<Complete<'d>>, S>),
     RecvData(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<Received<'d>>>, S>),
     RecvEof(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<()>>, S>),
     RecvCancelled(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<()>>, S>),
@@ -222,16 +211,13 @@ impl<'event, 'd, S: route::Selection>
     pub fn take_routed(
         self,
     ) -> (
-        (
-            route::Erased<'d, kind::Send, S>,
-            Result<transfer::Len, Errno>,
-        ),
-        slot::raw::Vacant<'event, Output<'d>>,
+        route::Erased<'d, kind::Send, S>,
+        Result<transfer::Len, Errno>,
     ) {
         let scope = self.dispatch.route;
-        let (done, vacant) = self.take();
+        let (done, _) = self.take();
         let (target, result) = done.into_parts();
-        ((target.with_marker(scope), result), vacant)
+        (target.with_marker(scope), result)
     }
 }
 
@@ -297,11 +283,15 @@ impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
     }
 
     pub fn into_slot(self) -> slot::Occupied<'event, T> {
-        let mut vacant = self.dispatch.event.into_uninit();
-        let payload = vacant.get_mut().as_mut_ptr().cast::<Payload<T>>();
+        let payload = self
+            .dispatch
+            .event
+            .into_uninit()
+            .get_mut()
+            .as_mut_ptr()
+            .cast::<Payload<T>>();
         // SAFETY: selection proves this complete initialized payload.
         let value = unsafe { &raw mut (*payload).value };
-        drop(vacant);
         unsafe { slot::raw::Vacant::new(&mut *value.cast::<mem::MaybeUninit<T>>()).assume_init() }
     }
 
@@ -338,7 +328,7 @@ impl<'event, 'd, S: route::Selection>
         match register.exhausted(proof) {
             Ok(attempt) => Ok(attempt),
             Err((proof, cause)) => {
-                drop(field.insert(proof).into_uninit());
+                field.insert(proof).into_uninit();
                 // SAFETY: the only moved field is initialized again; headers are unchanged.
                 let event = unsafe { vacant.assume_init() };
                 Err((Self::new(Dispatch { event, route }), cause))

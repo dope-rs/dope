@@ -1,8 +1,8 @@
 use dope::core::driver::settings::Config;
 use dope::manifold::timing::Throughput;
 use dope_fiber::reply::{self, recv::attach::Error, usage};
-use dope_test::reclaim::Events;
 use dope_test::harness::Executor;
+use dope_test::reclaim::Events;
 
 pub mod common;
 
@@ -33,9 +33,8 @@ fn deferral_holds_credit() {
         let lane = arena
             .try_lane(reply::raw::LaneIndex::ZERO)
             .expect("reply lane");
-        let source =
-            reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::Payload], ())
-                .expect("reply");
+        let source = reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::Payload], ())
+            .expect("reply");
         let mut failure = Counted::from(&Cause::new(7, &failures));
         failure.bytes = 1;
         assert!(
@@ -43,9 +42,8 @@ fn deferral_holds_credit() {
                 .try_fail(failure)
                 .is_ok()
         );
-        let next =
-            reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::Payload], ())
-                .expect("reply");
+        let next = reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::Payload], ())
+            .expect("reply");
         assert_eq!(failures.count(), 0);
         let (value, cause) =
             match reply::raw::Push::new(lane, &mut token).try_push(Counted::mixed(&values)) {
@@ -53,10 +51,7 @@ fn deferral_holds_credit() {
                 _ => panic!("failure credit"),
             };
         let (resource, required, avail) = cause.into_parts();
-        assert_eq!(
-            (resource, required, avail),
-            (usage::Resource::Bytes, 1, 0)
-        );
+        assert_eq!((resource, required, avail), (usage::Resource::Bytes, 1, 0));
         let Poll::Ready(Err(failure)) = source.poll_unit(&mut token, None) else {
             panic!("deferred failure")
         };
@@ -115,7 +110,8 @@ fn terminal_follows_values() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout =
                 support::layout(1, 1, [[4, 2 * SCALAR.len() + 1, 4]; 2]).expect("reply layout");
@@ -202,7 +198,8 @@ fn terminal_follows_values() {
                 .expect("reply registration");
                 next.retire();
             };
-        }, |native| native.expect("driver lifecycle"));
+        })
+        .expect("driver lifecycle");
     reports.assert_stop();
 
     assert_eq!(drops.count(), 3);
@@ -213,7 +210,8 @@ fn reuse_waits_for_owner() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(1, 1, [[4, 1, 4]; 2]).expect("reply layout");
             {
@@ -294,7 +292,8 @@ fn reuse_waits_for_owner() {
                 );
                 next.retire();
             };
-        }, |native| native.expect("driver lifecycle"));
+        })
+        .expect("driver lifecycle");
     reports.assert_stop();
 
     assert_eq!(drops.count(), 2);
@@ -305,7 +304,8 @@ fn releases_stay_distinct() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
@@ -345,6 +345,7 @@ fn releases_stay_distinct() {
                 let released = drain.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0, 1]));
             };
-        }, |native| native.expect("driver lifecycle"));
+        })
+        .expect("driver lifecycle");
     reports.assert_stop();
 }

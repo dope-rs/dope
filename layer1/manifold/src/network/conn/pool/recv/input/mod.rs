@@ -14,6 +14,13 @@ pub struct Borrowed;
 pub struct Scoped;
 pub struct Retained;
 
+pub(crate) type Store<W, M> =
+    <<<W as wire::Spec>::Receive as receive::Policy<W>>::Reserve as receive::reserve::Kind<W>>::Store<
+        <M as Mode<W>>::Storage,
+    >;
+
+pub(crate) type Tail<'w, 'd, W, M> = <<M as Mode<W>>::Kind as Kind<W>>::Tail<'w, 'd>;
+
 pub trait Mode<W: wire::Spec> {
     type Kind: Kind<W>;
     type Storage: storage::raw::Mode;

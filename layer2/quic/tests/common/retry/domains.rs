@@ -26,7 +26,8 @@ pub struct App<'d, 'a> {
     pub first: client::Dialer<'d, 'd, 1, &'a mut Events, Immediate, clients::Authority, Config<'a>>,
     #[pin]
     #[app(control)]
-    pub second: client::Dialer<'d, 'd, 2, &'a mut Events, Immediate, clients::Authority, Config<'a>>,
+    pub second:
+        client::Dialer<'d, 'd, 2, &'a mut Events, Immediate, clients::Authority, Config<'a>>,
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(2);

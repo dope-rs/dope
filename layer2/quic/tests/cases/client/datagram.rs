@@ -61,9 +61,8 @@ fn retains_datagram_sources() {
     let retry = Immediate::default();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
     let mut received = Vec::<(client::AttemptId, Vec<u8>)>::new();
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut srv_obs = Server::default();
             let mut protocol = Pull::<usize>::default();
 
@@ -234,9 +233,8 @@ fn retains_datagram_sources() {
             outcome
                 .expect("session completion")
                 .expect("application completion");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     assert_eq!(received.len(), 5);
     assert!(retry.0.get().is_none());
     teardown.verify().expect("receive retirement");

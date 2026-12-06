@@ -56,6 +56,11 @@ pub use native::{Native, idle::Idle, run::Run};
 type Interest<'d, H, const ID: u8, B> =
     <H as handler::Handler<'d, ID, B, id::Driver<'d>>>::Writable;
 
+type Wire<Q, U> = Payload<Q, <U as udp::Protocol>::Buffer, <U as udp::Protocol>::Receipt>;
+
+type Host<'d, const ID: u8, H, B, A, M, Q, U> =
+    Endpoint<'d, ID, H, B, A, M, Native<'d, ID, H, B, Q, U>>;
+
 /// QUIC send storage carried through the driver's generic datagram owner.
 #[derive(Debug)]
 pub enum Payload<Q, B = udp::NoBuffer, R = convert::Infallible> {
@@ -93,18 +98,10 @@ const _: () = {
 
 /// Binding retains the selected receive storage, packet residency, and exact failure.
 type Bound<'d, const ID: u8, H, R, A = Idle, M = owner::Owned, Q = Sealed<'d>, U = udp::Off> =
-    Result<
-        Endpoint<
-            'd,
-            ID,
-            H,
-            <R as receive::Policy>::Buffer<'d>,
-            A,
-            M,
-            Native<'d, ID, H, <R as receive::Policy>::Buffer<'d>, Q, U>,
-        >,
-        BindError,
-    >;
+    Result<Host<'d, ID, H, <R as receive::Policy>::Buffer<'d>, A, M, Q, U>, BindError>;
+
+type Prepared<'d, const ID: u8, H, R, M, Q, U> =
+    Result<owner::Socket<'d, ID, H, <R as receive::Policy>::Buffer<'d>, M, Q, U>, BindError>;
 
 /// Failure while validating an owned endpoint plan.
 #[derive(Debug)]
@@ -382,7 +379,7 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         driver: &mut driver::Local<'d>,
         route: <M::Mode as auth::Mode<'d, ID>>::LocalRoute,
         server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
-    ) -> Result<owner::Socket<'d, ID, H, R::Buffer<'d>, M, Q, U>, BindError>
+    ) -> Prepared<'d, ID, H, R, M, Q, U>
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         M: owner::Binding<'d, ID>,

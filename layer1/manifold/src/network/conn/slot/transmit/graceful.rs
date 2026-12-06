@@ -1,13 +1,11 @@
 use crate::network::conn::slot::transmit::outcome::Progress;
-use crate::network::conn::{Active, Source, slot::types, state};
-use crate::network::wire::{self, send, terminal};
+use crate::network::conn::{Source, Submission, slot::types, state};
+use crate::network::wire::{self, terminal};
 use dope_core::driver::{
     self,
     retained::flight,
     route::{self, Identity},
 };
-use dope_core::io::transfer;
-use send::{Store as _, reclaim::Policy as _};
 use std::task;
 
 pub(in crate::network::conn) fn submit_pending<'w, 'd: 'w, ID, W>(
@@ -39,45 +37,27 @@ where
         state::Seal::Ready => {}
         state::Seal::Missing | state::Seal::Duplicate => return Progress::Idle,
     }
+    let submit = Submission {
+        active,
+        state: &mut slot.engine.lifecycle,
+        fd,
+        slots,
+        target,
+        source,
+    };
     match W::close_send::<ID>(&mut slot.wire, &mut slot.send) {
         task::Poll::Pending => {
-            slot.engine.lifecycle.wait_send(true);
+            submit.state.wait_send(true);
             Progress::Idle
         }
         task::Poll::Ready(Ok(())) => {
-            slot.engine.lifecycle.close.seal();
-            if W::Reclaim::RETAINS_DIRECT_INPUT {
-                slot.engine.lifecycle.idle::<false>()
-            } else {
-                Active::publish::<_, _, false>(
-                    active,
-                    &mut slot.engine.lifecycle,
-                    source,
-                    fd,
-                    slots,
-                    driver,
-                    target,
-                    transfer::View::prefix(slot.send.as_slice()),
-                )
-            }
+            submit.state.close.seal();
+            submit.buffered::<W, false>(&slot.send, driver)
         }
         task::Poll::Ready(Err(cause)) => {
             end.terminal(terminal::Terminal::Failed(cause));
-            slot.engine.lifecycle.close.seal();
-            if W::Reclaim::RETAINS_DIRECT_INPUT {
-                slot.engine.lifecycle.idle::<true>()
-            } else {
-                Active::publish::<_, _, true>(
-                    active,
-                    &mut slot.engine.lifecycle,
-                    source,
-                    fd,
-                    slots,
-                    driver,
-                    target,
-                    transfer::View::prefix(slot.send.as_slice()),
-                )
-            }
+            submit.state.close.seal();
+            submit.buffered::<W, true>(&slot.send, driver)
         }
     }
 }
@@ -104,63 +84,34 @@ where
     let Some(active) = slot.engine.active.vacant() else {
         return Progress::Idle;
     };
+    let submit = Submission {
+        active,
+        state: &mut slot.engine.lifecycle,
+        fd,
+        slots,
+        target,
+        source,
+    };
     match end {
         terminal::Admission::Open(end) => match W::flush_send::<ID>(&mut slot.wire, &mut slot.send)
         {
             task::Poll::Pending => {
-                slot.engine.lifecycle.wait_send(true);
+                submit.state.wait_send(true);
                 Progress::Idle
             }
-            task::Poll::Ready(Ok(())) if W::Reclaim::RETAINS_DIRECT_INPUT => {
-                slot.engine.lifecycle.idle::<false>()
-            }
-            task::Poll::Ready(Ok(())) => Active::publish::<_, _, false>(
-                active,
-                &mut slot.engine.lifecycle,
-                source,
-                fd,
-                slots,
-                driver,
-                target,
-                transfer::View::prefix(slot.send.as_slice()),
-            ),
+            task::Poll::Ready(Ok(())) => submit.buffered::<W, false>(&slot.send, driver),
             task::Poll::Ready(Err(cause)) => {
                 end.terminal(terminal::Terminal::Failed(cause));
-                if W::Reclaim::RETAINS_DIRECT_INPUT {
-                    slot.engine.lifecycle.idle::<true>()
-                } else {
-                    Active::publish::<_, _, true>(
-                        active,
-                        &mut slot.engine.lifecycle,
-                        source,
-                        fd,
-                        slots,
-                        driver,
-                        target,
-                        transfer::View::prefix(slot.send.as_slice()),
-                    )
-                }
+                submit.buffered::<W, true>(&slot.send, driver)
             }
         },
         terminal::Admission::Closed => {
             match W::drain_send::<ID>(&mut slot.wire, &mut slot.send, slot.terminal.drain()) {
                 task::Poll::Pending => {
-                    slot.engine.lifecycle.wait_send(true);
+                    submit.state.wait_send(true);
                     Progress::Idle
                 }
-                task::Poll::Ready(()) if W::Reclaim::RETAINS_DIRECT_INPUT => {
-                    slot.engine.lifecycle.idle::<true>()
-                }
-                task::Poll::Ready(()) => Active::publish::<_, _, true>(
-                    active,
-                    &mut slot.engine.lifecycle,
-                    source,
-                    fd,
-                    slots,
-                    driver,
-                    target,
-                    transfer::View::prefix(slot.send.as_slice()),
-                ),
+                task::Poll::Ready(()) => submit.buffered::<W, true>(&slot.send, driver),
             }
         }
     }

@@ -55,7 +55,9 @@ fn retry_keeps_measurement() {
             let charge = second.charge();
             let mut sink = batch::Draft::try_new(queue, &mut token, plan).expect("batch admission");
             sink.try_push(first).ok().expect("first payload");
-            let rejected = sink.try_push(second).err().expect("batch capacity");
+            let Err(rejected) = sink.try_push(second) else {
+                panic!("batch accepted excess payload");
+            };
             drop(sink);
             assert!(queue.is_empty());
             assert!(matches!(
@@ -125,10 +127,9 @@ fn insert_keeps_measurement() {
             .ok()
             .expect("nonempty payload");
             assert!(queue.try_insert(&mut token, first).is_ok());
-            let rejected = queue
-                .try_insert(&mut token, second)
-                .err()
-                .expect("full queue");
+            let Err(rejected) = queue.try_insert(&mut token, second) else {
+                panic!("full queue accepted payload");
+            };
             assert!(matches!(rejected.cause, egress::Admission::Storage { .. }));
             let load = rejected.load;
             assert_eq!(load.as_inner().bytes.as_ptr(), bytes.as_ptr());

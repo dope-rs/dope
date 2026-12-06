@@ -1,6 +1,5 @@
 use dope_core::dope_sys::engine::admit;
-use dope_core::{Backend, driver::result::poll};
-use std::{convert, mem::MaybeUninit, ptr};
+use std::{convert, ptr};
 use {
     dope_core::{dope_sys::io::reactor::event::Report, driver::route::kind::Class},
     o3::base::num::Epoch,
@@ -11,27 +10,23 @@ use dope_core::{
         self, life, result,
         retained::flight,
         route::{self, Identity, indices, table},
-        schedule::clock,
     },
     io::{
         fd::{handles, outbound},
-        socket::{self, option, pending},
+        socket::{self, pending},
         transfer,
     },
 };
-use o3::{
-    alloc,
-    base::time::Positive,
-    depot,
-    depot::{
-        arena::slab::{self, entries, external::errors, lookup},
-        capacity, heap, index,
-        queue::indexed::{exact, fifo},
-    },
-    mem::slot,
+use o3::depot::{
+    self,
+    arena::slab::{self, entries, external::errors, lookup},
+    heap, index,
+    queue::indexed::{exact, fifo},
 };
 
-use crate::network::conn::oneshot::{Busy, Cancellation, Error, Pool, Progress, Rejection, routes};
+use crate::network::conn::oneshot::{
+    Busy, Cancellation, Deadlines, Error, Pool, Progress, Rejection, Request, routes,
+};
 use crate::network::wire::send;
 use dope_net::link::egress::data;
 mod cell;
@@ -41,20 +36,18 @@ pub use io::Io;
 pub(in crate::network::conn::oneshot) use cell::Cell;
 use cell::Phase;
 
-pub(crate) unsafe fn submit<'d, ID: Identity, A: 'd, P: socket::Prepared, B: 'd>(
+/// # Safety
+/// The two owner pointers must address initialized, disjoint fields. Success
+/// moves both fields once into this pool; on error both remain owned by the caller.
+pub(crate) unsafe fn submit<'d, ID: Identity, A: 'd, P: socket::Prepared, B>(
     pool: &mut Pool<'d, ID, A, P, B>,
     fds: &outbound::Reserved<'d, ID>,
     index: indices::SlotIndex,
-    address: P,
-    options: option::Set,
-    owner: ptr::NonNull<A>,
-    payload: ptr::NonNull<B>,
-    until: clock::Deadline<'d>,
-    window: Positive,
+    request: Request<'d, ptr::NonNull<A>, &P, ptr::NonNull<B>>,
     driver: &mut driver::Local<'d>,
 ) -> Result<(), Rejection>
 where
-    B: data::raw::StableOwner<'d>,
+    B: data::raw::StableOwner<'d> + 'd,
 {
     let Access { slot, position } = pool.try_access(index).map_err(Rejection::Outside)?;
     let vacant = match slot.vacancy() {
@@ -74,8 +67,12 @@ where
             return Err(Rejection::Exhausted(errors::Exhausted));
         }
     };
-    let open = match handles::Creation::try_new(driver, position.flights, fd, address.stream_spec())
-    {
+    let open = match handles::Creation::try_new(
+        driver,
+        position.flights,
+        fd,
+        request.address.stream_spec(),
+    ) {
         Ok(open) => open,
         Err(error) => {
             return Err(match error.cause() {
@@ -93,17 +90,17 @@ where
                 position.index,
                 routes::Due::Connect {
                     epoch: local.parts().epoch(),
-                    at: until,
+                    at: request.connect_deadline,
                 },
             ),
         );
     }
     vacant
         .stage(Cell {
-            authority: Some(unsafe { owner.as_ptr().read() }),
-            address,
-            phase: cell::State::new(open, window, options),
-            payload: unsafe { payload.as_ptr().read() },
+            authority: Some(unsafe { request.authority.as_ptr().read() }),
+            address: *request.address,
+            phase: cell::State::new(open, request.send_window, request.options),
+            payload: unsafe { request.payload.as_ptr().read() },
             offset: 0,
         })
         .publish();
@@ -120,10 +117,7 @@ struct Position<'a, 'd, ID: Identity> {
     routes: &'a routes::Routes<'d, ID>,
     retry: &'a mut fifo::List<routes::Local<'d, ID>, indices::SlotIndex>,
     flights: &'a flight::raw::Slots<'d, ID>,
-    deadlines: &'a mut alloc::raw::Block<
-        heap::raw::Capacity<(routes::Index, routes::Due<'d>), u32, (), capacity::Count, true>,
-        u32,
-    >,
+    deadlines: &'a mut Deadlines<'d>,
 }
 
 impl<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd> Access<'a, 'd, ID, A, P, B>
@@ -184,10 +178,7 @@ pub(super) struct Entry<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd>
     local: routes::Local<'d, ID>,
     retry: exact::Entry<'a, routes::Local<'d, ID>, indices::SlotIndex>,
     flights: &'a flight::raw::Slots<'d, ID>,
-    deadlines: &'a mut alloc::raw::Block<
-        heap::raw::Capacity<(routes::Index, routes::Due<'d>), u32, (), capacity::Count, true>,
-        u32,
-    >,
+    deadlines: &'a mut Deadlines<'d>,
 }
 
 impl<'a, 'd, ID: Identity, A: 'd, P, B: 'd> Entry<'a, 'd, ID, A, P, B>
@@ -214,29 +205,37 @@ where
     }
 
     /// # Safety
-    /// Retain Creation's complete native extent and unchanged Config tail.
-    /// The phase byte and native field must be disjoint.
+    /// The state owns just its initialized descriptor and connect configuration.
+    /// The address remains fixed until native completion.
     unsafe fn dial(
-        phase: *mut Phase,
-        fd: slot::Occupied<'_, handles::Descriptor<'d>>,
-        options: &option::Set,
+        state: &mut cell::State<'d>,
         address: &P,
         target: route::Target<'d, ID>,
         flights: &flight::raw::Slots<'d, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), pending::Cause> {
-        // SAFETY: the original Cell retains the address until terminal completion.
-        let result = unsafe { flights.try_connect(driver, target, &fd, options, address) };
+        // SAFETY: these are the active fields in the original cell.
+        let result = unsafe {
+            flights.try_connect(
+                driver,
+                target,
+                &state.native.descriptor,
+                &state.detail.connect.options,
+                address,
+            )
+        };
         match result {
             Ok(flight) => {
-                // SAFETY: the original native extent is size/alignment checked.
-                drop(unsafe { pending::raw::Owner::install(fd, flight) }.into_uninit());
-                unsafe { phase.write(Phase::Connecting) };
+                // SAFETY: the full union owns the same descriptor and vacant flight tail.
+                unsafe {
+                    pending::raw::Owner::install(&mut *(&raw mut state.native).cast(), flight)
+                }
+                .into_uninit();
+                state.kind = Phase::Connecting;
                 Ok(())
             }
             Err(cause) => {
-                drop(fd.into_uninit());
-                unsafe { phase.write(Phase::ConnectRetry) };
+                state.kind = Phase::ConnectRetry;
                 Err(cause)
             }
         }
@@ -337,25 +336,18 @@ where
     fn stop(
         mut self,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<
-        (),
-        admit::Error<<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>>,
-    > {
+    ) -> Result<(), flight::cancel::Error> {
         let phase = &mut self.current.get_mut().phase;
         let result = match phase.kind {
             // SAFETY: each phase names its initialized native cancellation owner.
-            Phase::Creating => unsafe {
-                (&mut *phase.native.creating).try_cancel(driver.context())
-            },
-            Phase::Connecting => unsafe {
-                (&mut *phase.native.connecting).try_cancel(driver.context())
-            },
-            Phase::Sending => unsafe {
-                (&mut *phase.native.sending)
-                    .flight
-                    .try_cancel(driver.context())
-                    .map(|_| ())
-            },
+            Phase::Creating => unsafe { &mut phase.native.creating }.try_cancel(driver.context()),
+            Phase::Connecting => {
+                unsafe { &mut phase.native.connecting }.try_cancel(driver.context())
+            }
+            Phase::Sending => unsafe { &mut phase.native.sending }
+                .flight
+                .try_cancel(driver.context())
+                .map(|_| ()),
             Phase::ConnectRetry | Phase::SendRetry => {
                 self.close(Err(Error::Abandoned), driver);
                 return Ok(());
@@ -431,24 +423,12 @@ where
                 Ok(()) | Err(admit::Error::Rejected(_)) => Ok(Progress::Pending),
             };
         }
-        let phase = &raw mut cell.phase.kind;
         match cell.phase.kind {
             Phase::ConnectRetry => {
-                // SAFETY: ConnectRetry retains the original descriptor prefix
-                // and unchanged Config, within the same complete native extent.
-                let options = unsafe { &cell.phase.detail.connect.options };
-                let fd = unsafe {
-                    slot::raw::Vacant::new(
-                        &mut *(&raw mut cell.phase.native.descriptor)
-                            .cast::<MaybeUninit<handles::Descriptor<'d>>>(),
-                    )
-                    .assume_init()
-                };
+                // SAFETY: ConnectRetry retains the descriptor, config and original address.
                 let result = unsafe {
                     Self::dial(
-                        phase,
-                        fd,
-                        options,
+                        &mut cell.phase,
                         &cell.address,
                         self.local.physical(),
                         self.flights,

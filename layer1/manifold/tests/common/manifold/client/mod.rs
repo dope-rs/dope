@@ -103,8 +103,6 @@ where
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(Error::Receive(error));
@@ -169,12 +167,14 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
+        _: (
+            conn::Id<'d, KeyTag<0>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         self.state.decode(input, work)
@@ -183,12 +183,14 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
+        _: (
+            conn::Id<'d, KeyTag<0>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if input.admit(work).is_pending() {
@@ -270,6 +272,8 @@ impl Default for Report {
     }
 }
 
+type Values<'a> = (cell::Ref<'a, [Error]>, [Option<usize>; 2]);
+
 impl Report {
     pub fn case<S>(self: &Rc<Self>, state: S) -> Case<S> {
         Case {
@@ -283,7 +287,7 @@ impl Report {
         SendCounts(self)
     }
 
-    pub fn values(&self) -> Result<(cell::Ref<'_, [Error]>, [Option<usize>; 2]), observe::Error> {
+    pub fn values(&self) -> Result<Values<'_>, observe::Error> {
         let faults = self.faults.values()?;
         Ok((faults, [self.sent.get(), self.cancelled.get()]))
     }

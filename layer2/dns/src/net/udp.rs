@@ -119,8 +119,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: us
                 work,
                 buf,
                 this.rng,
-                socket.as_mut(),
-                this.sources,
+                (socket.as_mut(), this.sources),
             );
             match next {
                 quota::Admission::Item(queries::Submission::Committed) => {}
@@ -381,7 +380,7 @@ unsafe impl<
         if proof.is_forced() || !this.socket.sender().is_empty() {
             let mut sends = this.socket.as_mut().sender_mut().finish(proof);
             let now = proof.clock().now();
-            while let Some((_, outcome, done)) = sends.next() {
+            while let Some((_, outcome, done)) = sends.pop() {
                 Self::settle(this.db, outcome, done, now, proof.state_token());
             }
         }

@@ -1,8 +1,10 @@
 use std::marker;
 
+use o3::depot::arena::linked;
+
 use crate::conn::stream::state::streams::closed::storage;
-use crate::conn::stream::state::streams::closed::storage::index::{Index, RawIndex};
-use crate::conn::stream::state::streams::closed::storage::node::Node;
+use crate::conn::stream::state::streams::closed::storage::sealed::index::{Index, RawIndex};
+use crate::conn::stream::state::streams::closed::storage::sealed::node;
 
 pub(in crate::conn::stream::state::streams::closed) struct Edit<'owner, L> {
     pub(super) prefix: &'owner mut u64,
@@ -25,15 +27,15 @@ impl<'owner, L> Edit<'owner, L> {
         }
     }
 
-    pub(super) fn node(&self, index: Index<'owner, L>) -> Option<&Node> {
+    pub(super) fn node(&self, index: Index<'owner, L>) -> Option<&node::Node> {
         self.storage.get(index.raw())
     }
 
-    pub(super) fn node_mut(&mut self, index: Index<'owner, L>) -> Option<&mut Node> {
+    pub(super) fn node_mut(&mut self, index: Index<'owner, L>) -> Option<&mut node::Node> {
         self.storage.get_mut(index.raw())
     }
 
-    pub(super) fn release(&mut self, index: Index<'owner, L>) -> Option<storage::Released> {
+    pub(super) fn release(&mut self, index: Index<'owner, L>) -> Option<linked::raw::Released> {
         self.storage.remove(index.raw())
     }
 }

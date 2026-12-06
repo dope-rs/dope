@@ -59,14 +59,14 @@ fn copy<'d, R: AsRef<[u8]>>(source: &Value<R>, budget: &resident::Budget<'d>) {
         .try_charge(budget.available() - 2)
         .expect("reserve remaining credit");
     let result = storage::Owned::try_copy(&plan, budget, &mut place);
-    let error = result.err().expect("two bytes cannot admit three");
+    let error = result.expect_err("two bytes cannot admit three");
     assert!(matches!(error, Error::Budget(error)
         if error.into_parts() == (num::NonZero::<usize>::MIN.saturating_add(2), 2)));
     assert_eq!(plan.len(), 3);
     drop(charge);
 
     let result = Tracker::fail_after(0, || storage::Owned::try_copy(&plan, budget, &mut place));
-    let error = result.err().expect("copy allocation fails");
+    let error = result.expect_err("copy allocation fails");
     assert!(matches!(error, Error::Allocation(alloc::Exhausted)));
     assert_eq!(budget.resident(), 0);
     {
@@ -90,9 +90,8 @@ fn receive_binds_lease() {
 
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -140,9 +139,8 @@ fn receive_binds_lease() {
                 },
             )
             .expect("receive owner retirement");
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reclaimed(&reports);
 }
 
@@ -155,9 +153,8 @@ fn account_recycles_owner() {
 
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let sockets: [_; 3] = array::from_fn(|index| {
                 let (socket, address) =
@@ -272,9 +269,8 @@ fn account_recycles_owner() {
                 },
             )
             .expect("receive owner retirement");
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reclaimed(&reports);
 }
 
@@ -293,9 +289,8 @@ fn accept_with_held_receive() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 2>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -379,9 +374,8 @@ fn accept_with_held_receive() {
                 },
             )
             .expect("receive and accept owner retirement");
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     for event in reports.events().expect("valid reclamation") {
         assert!(matches!(event,
             Reclaimed::Recv { result: Err(error), flow: Flow::Last, .. }
@@ -400,9 +394,8 @@ fn dispatch_retains_blocker() {
 
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -446,9 +439,8 @@ fn dispatch_retains_blocker() {
                 },
             )
             .expect("receive owner retirement");
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reclaimed(&reports);
 }
 

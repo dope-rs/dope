@@ -61,6 +61,7 @@ pub struct Read<R: Return, F = fs::File, O = fs::Offset> {
 }
 
 type Watch<R> = Read<R, <Backend as file::raw::Directory>::Watch, ()>;
+type Parts<F, R, O> = (F, Lease<R, Open>, O);
 pub struct Batch<R: Return>(Watch<R>);
 
 type Meta = (file::Kind, fs::Len, Option<metadata::Identity>);
@@ -211,6 +212,7 @@ impl<'d, R: Return<Item: buffer::raw::Target>> Port<'d, R> {
     pub fn try_request<O: Request<R>>(
         &self,
         request: O,
+        waiter: Option<wake::Waker<'d>>,
     ) -> Result<Ticket<'_, 'd, O, R>, Rejected<O, Admission>> {
         if !self.accepting.get() {
             return Err(Rejected::new(request, Admission::Closed));
@@ -218,7 +220,7 @@ impl<'d, R: Return<Item: buffer::raw::Target>> Port<'d, R> {
         let Some((slot, ())) = self.slots.queue::<FREE>().next() else {
             return Err(Rejected::new(request, Admission::Full));
         };
-        slot.state().insert(request);
+        slot.state().insert(request, waiter);
         self.pending.set(self.pending.get() + 1);
         slot.push::<WORK>(());
         Ok(Ticket {
@@ -236,7 +238,7 @@ impl<'d, R: Return<Item: buffer::raw::Target>> Port<'d, R> {
             ops::ControlFlow::Continue(())
         } else {
             entry.phase.set(Phase::Done);
-            if let Some(waiter) = entry.waiter.take() {
+            if let Some(waiter) = entry.waiter.get() {
                 waiter.wake();
                 ops::ControlFlow::Continue(())
             } else {
@@ -263,7 +265,6 @@ impl<O: Request<R>, R: Return> Drop for Ticket<'_, '_, O, R> {
     fn drop(&mut self) {
         let slot = &self.slot;
         let entry = slot.state();
-        entry.waiter.take();
         entry.reply.set(Reply::Detached);
         if entry.is_done() {
             entry::discard::<false, _>(slot, true);
@@ -323,7 +324,7 @@ impl<R: Return<Item: buffer::raw::Target>, F, O> Read<R, F, O> {
         file: F,
         output: Lease<R, Open>,
         offset: O,
-    ) -> Result<Self, Rejected<(F, Lease<R, Open>, O), SizeError>> {
+    ) -> Result<Self, Rejected<Parts<F, R, O>, SizeError>> {
         let length = transfer::Len::try_new(buffer::raw::Target::capacity(output.item()))
             .map_err(SizeError::Overflow)
             .and_then(|length| length.nonzero().ok_or(SizeError::Empty));
@@ -339,7 +340,7 @@ impl<R: Return<Item: buffer::raw::Target>, F, O> Read<R, F, O> {
         })
     }
 
-    pub fn into_parts(self) -> (F, Lease<R, Open>, O) {
+    pub fn into_parts(self) -> Parts<F, R, O> {
         (self.file, self.output, self.offset)
     }
 
@@ -454,20 +455,17 @@ impl<'d, O: Request<R>, R: Return<Item: buffer::raw::Target>> Fiber<'d>
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, context) = call.into_parts();
         let this = this.get_mut();
-        if let Stage::Ticket(ticket) = &this.stage {
-            if ticket.is_pending::<false>(Some(context.completion())) {
-                return task::Poll::Pending;
-            }
+        if let Stage::Ticket(ticket) = &this.stage
+            && ticket.is_pending::<false>(Some(context.completion()))
+        {
+            return task::Poll::Pending;
         }
         match mem::replace(&mut this.stage, Stage::Done) {
-            Stage::Request { port, request } => match port.try_request(request) {
-                Ok(ticket) => {
-                    ticket.slot.state().waiter.set(Some(context.completion()));
-                    this.stage = Stage::Ticket(ticket);
-                    task::Poll::Pending
-                }
-                Err(cause) => task::Poll::Ready(Err(cause)),
-            },
+            Stage::Request { port, request } => {
+                let ticket = port.try_request(request, Some(context.completion()))?;
+                this.stage = Stage::Ticket(ticket);
+                task::Poll::Pending
+            }
             Stage::Ticket(ticket) => {
                 // SAFETY: this same ticket observed Done above; consuming its
                 // containing stage neither reenters the driver nor exposes it.

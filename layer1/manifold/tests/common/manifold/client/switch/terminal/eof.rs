@@ -67,8 +67,6 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for &Terminal<Eof> {
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(cause));
@@ -116,12 +114,14 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
     fn decode<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
-        _: conn::Id<'d, KeyTag<0>>,
+        _: (
+            conn::Id<'d, KeyTag<0>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &conn::Closing,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !input.next(work, false)? {
@@ -140,12 +140,14 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
     fn decode_eof<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
-        _: conn::Id<'d, KeyTag<0>>,
+        _: (
+            conn::Id<'d, KeyTag<0>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if input.admit(work).is_pending() {

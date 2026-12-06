@@ -80,9 +80,8 @@ fn retain_cid_path_owners() {
         let target = probe.local_addr().expect("candidate address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
         let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let deadline = core
                     .driver_ref()
                     .clock()
@@ -522,9 +521,8 @@ fn retain_cid_path_owners() {
                 })
                 .expect("session")
                 .expect("path scenario");
-            },
-            |native| native.expect("retirement"),
-        );
+            })
+            .expect("retirement");
         teardown.verify().expect("native completion");
     }
 }

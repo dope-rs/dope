@@ -16,44 +16,45 @@ fn blocked_receive_progress() {
 
     use dope_core::{
         driver::{
+            life::domain::{Generation, Place},
             retained::flight,
             route::{KeyTag, indices::SlotIndex},
             settings,
         },
-        executor::{Build as _, drive::clock},
+        executor::{Startup, drive::clock},
         io::{
             fd::handles::Descriptor,
             socket::{self, install::Install},
         },
     };
-    use dope_test::reclaim::Events;
     use dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
+    use dope_test::reclaim::Events;
 
     use common::reactor::{Receiving, Source};
 
     let (reader, mut signal) = UnixStream::pair().expect("control source");
     let read = Cell::new(None);
     let local = SocketAddr::from(([127, 0, 0, 1], 0));
-    let native = ().try_build(settings::Config::new(
+    let config = settings::Config::new(
         settings::QueueLayout::fixed::<256, 1024>(),
         settings::Schedule::DEFAULT,
         settings::FileSlots::fixed::<0, 16>(),
         settings::Datagram::fixed::<2, 8>().receive(),
         settings::Domain::fixed::<2>(),
         settings::Progress::Prompt,
-    ));
-    native
-        .as_ref()
-        .map_err(|error| error.kind())
-        .expect("driver");
-    let native = native
-        .ok()
-        .expect("created driver")
-        .fd(Source {
+    );
+    let mut place = Place::default();
+    let native = Generation::try_registered(
+        config,
+        Source {
             reader,
             read: &read,
-        })
-        .expect("control registration");
+        },
+        Source::INTEREST,
+        &mut place,
+    )
+    .map_err(|error| format!("{:?}", error.kind()))
+    .expect("driver and control registration");
     let mut reports = Events::default();
     let mut observed = 0;
     {
@@ -72,7 +73,9 @@ fn blocked_receive_progress() {
                         .bind(SlotIndex::from(index as u16), Epoch::INITIAL);
                     let slots = driver
                         .storage()
-                        .try_flights(flight::Need::<KeyTag<1>>::new(flight::Capacity::fixed::<1>()))
+                        .try_flights(flight::Need::<KeyTag<1>>::new(
+                            flight::Capacity::fixed::<1>(),
+                        ))
                         .expect("receive allocation")
                         .slots();
                     drop(

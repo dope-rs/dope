@@ -61,65 +61,64 @@ fn shutdown_keeps_close() {
         .expect("listener layout");
 
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), config).run(&mut reports, |session| {
-        let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
-        let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
-            server,
-            domain::Local::new(Rc::clone(&wire)),
-        );
-        let logic = Probe::<_> {
-            close: close.clone(),
-            retired: done.clone(),
-            events: Rc::clone(&events),
-            ingress: Ingress::Held,
-            observe: |event: Observation<'_>| {
-                assert!(matches!(event, Observation::Deadline(Ok(()))))
-            },
-        };
-        let watch = listener::Watch::new();
-        let prepared = install
-            .prepare::<_, _, _>(hash, session.driver())
-            .expect("install listener");
-        let listener = prepared
-            .build(logic, &watch, session.driver())
-            .expect("install listener");
-        let addr = listener.local_addr();
-        let result = Session::run_for(
-            session,
-            Cancel {
-                listener,
-                at: CancelAt::Send,
-                trace: Rc::clone(&trace),
-                gate: cancel.clone(),
-            },
-            Duration::from_secs(2),
-            |app| {
-                Peer::at(addr)
-                    .with(
-                        |stream| Half::try_run(stream, b"x"),
-                        |peer| {
-                            fibers::TEST
-                                .try_wait(app, &close, 1)
-                                .expect("drive progress");
-                            fibers::TEST
-                                .try_wait(app, &done, 1)
-                                .expect("drive progress");
-                            assert_eq!(
-                                peer.finish().expect("peer finish").expect("peer I/O"),
-                                b"!"
-                            );
-                        },
-                    )
-                    .expect("peer spawn");
-            },
-        );
-        assert!(result.is_ok(), "finish clean control application");
-    }, |native| native.expect("native lifecycle"));
+    Executor((), config)
+        .try_run(&mut reports, |session| {
+            let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
+            let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
+                server,
+                domain::Local::new(Rc::clone(&wire)),
+            );
+            let logic = Probe::<_> {
+                close: close.clone(),
+                retired: done.clone(),
+                events: Rc::clone(&events),
+                ingress: Ingress::Held,
+                observe: |event: Observation<'_>| {
+                    assert!(matches!(event, Observation::Deadline(Ok(()))))
+                },
+            };
+            let watch = listener::Watch::new();
+            let prepared = install
+                .prepare::<_, _, _>(hash, session.driver())
+                .expect("install listener");
+            let listener = prepared
+                .build(logic, &watch, session.driver())
+                .expect("install listener");
+            let addr = listener.local_addr();
+            let result = Session::run_for(
+                session,
+                Cancel {
+                    listener,
+                    at: CancelAt::Send,
+                    trace: Rc::clone(&trace),
+                    gate: cancel.clone(),
+                },
+                Duration::from_secs(2),
+                |app| {
+                    Peer::at(addr)
+                        .with(
+                            |stream| Half::try_run(stream, b"x"),
+                            |peer| {
+                                fibers::TEST
+                                    .try_wait(app, &close, 1)
+                                    .expect("drive progress");
+                                fibers::TEST
+                                    .try_wait(app, &done, 1)
+                                    .expect("drive progress");
+                                assert_eq!(
+                                    peer.finish().expect("peer finish").expect("peer I/O"),
+                                    b"!"
+                                );
+                            },
+                        )
+                        .expect("peer spawn");
+                },
+            );
+            assert!(result.is_ok(), "finish clean control application");
+        })
+        .expect("native lifecycle");
 
-    assert!(
-        reports.events().expect("reclaimed events").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
     assert_eq!(cancel.hits(), 1);
     wire.check();
     assert!(

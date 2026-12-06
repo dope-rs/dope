@@ -22,6 +22,13 @@ use o3::{
 };
 use std::{mem::MaybeUninit, pin, ptr};
 
+type Queued<'a, 'd, B, K, M, Slots> = (
+    listener::raw::Lease<memory::Header>,
+    Slots,
+    Queue<'a, 'd, B, K, M>,
+    egress::Pending,
+);
+
 pub(super) enum Claim<
     'a,
     'd: 'a,
@@ -32,28 +39,13 @@ pub(super) enum Claim<
     Q: reserve::Geometry,
     G: bound::Bound,
 > where
-    (
-        listener::raw::Lease<memory::Header>,
-        Q::Slots<'d>,
-        Queue<'a, 'd, B, K, M>,
-        egress::Pending,
-    ): 'a,
+    Queued<'a, 'd, B, K, M, Q::Slots<'d>>: 'a,
 {
     Direct {
         home: memory::DirectSlot<'d, B, K>,
         slots: &'a flight::raw::Slots<'d, ID>,
     },
-    Queued(
-        G::Stored<
-            'a,
-            (
-                listener::raw::Lease<memory::Header>,
-                Q::Slots<'d>,
-                Queue<'a, 'd, B, K, M>,
-                egress::Pending,
-            ),
-        >,
-    ),
+    Queued(G::Stored<'a, Queued<'a, 'd, B, K, M, Q::Slots<'d>>>),
 }
 
 impl<
@@ -115,7 +107,7 @@ impl<
         match self {
             Self::Direct { home, .. } => {
                 writer.writes.release(unsafe { ptr::read(home) });
-                writer.schedule.roots.cancel(writer.source.key(), Kind::Send);
+                writer.schedule.cancel(writer.source, Kind::Send);
             }
             Self::Queued(queued) => {
                 let (header, slots, queue, pending) = G::into_inner(unsafe { ptr::read(queued) });
@@ -171,7 +163,7 @@ impl<
                     Some(total) => writer.begin_direct(home, slots, total, None, work, end),
                     None => {
                         writer.writes.release(home);
-                        writer.schedule.roots.cancel(writer.source.key(), Kind::Send);
+                        writer.schedule.cancel(writer.source, Kind::Send);
                         writer.end(end);
                     }
                 }
@@ -224,22 +216,35 @@ impl<'a, 'd: 'a, ID: Identity, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode
             }
         }
     }
+}
 
-    /// # Safety
-    /// Consume the reservation once with the admitted geometry and total for its staged body.
-    pub(super) unsafe fn publish<'w, W: wire::Spec + 'w + 'd>(
-        &mut self,
-        writer: &mut write::raw::Writer<'a, 'w, 'd, ID, W, B, K>,
-        work: app::Lease<'a, 'd>,
+impl<
+    'a,
+    'w,
+    'd: 'a + 'w,
+    ID: Identity,
+    W: wire::Spec + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    M: exec::Mode,
+    G: bound::Bound,
+    const MEASURED: bool,
+> super::Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true, MEASURED>
+{
+    pub(super) fn publish(
+        output: mem::slot::Occupied<'_, Self>,
         written: memory::Len,
         geometry: Geometry,
         total: transfer::NonZero,
         tag: K,
         end: End,
-    ) where
-        'd: 'w,
-    {
-        match self {
+    ) {
+        let mut backing = output.into_uninit();
+        // SAFETY: this occupied output owns the staged body, reservation and work lease.
+        let this = unsafe { backing.get_mut().assume_init_mut() };
+        let work = unsafe { ptr::read(&this.work) };
+        let writer = &mut this.writer;
+        match &mut *this.reservation {
             Claim::Direct { home, slots } => {
                 let home = unsafe { ptr::read(home) };
                 let slots = *slots;
@@ -256,7 +261,11 @@ impl<'a, 'd: 'a, ID: Identity, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode
                 let rest = Resident::new(bounds.body() - geometry.resident().raw());
                 match written.nonempty() {
                     Some(len) => {
-                        unsafe { Self::prefix(token, queue, first, header, len) };
+                        unsafe {
+                            Claim::<ID, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G>::prefix(
+                                token, queue, first, header, len,
+                            )
+                        };
                     }
                     None => {
                         writer.writes.headers.wake(header);

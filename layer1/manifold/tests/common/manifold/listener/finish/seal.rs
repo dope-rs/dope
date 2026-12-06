@@ -1,8 +1,8 @@
-use std::net::IpAddr;
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::storage;
 use o3::buffer::write::Sink as _;
+use std::net::IpAddr;
 use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin};
 
 use dope_core::executor;
@@ -68,7 +68,8 @@ fn write<'w, 'd: 'w>(
     byte: u8,
 ) -> Result<(), Either<Admission, consume::Error>> {
     let mut slot = MaybeUninit::uninit();
-    let mut output = write::raw::Output::try_prefix(conn, driver, &mut slot).map_err(Either::Left)?;
+    let mut output =
+        write::raw::Output::try_prefix(conn, driver, &mut slot).map_err(Either::Left)?;
     output
         .get_mut()
         .header()

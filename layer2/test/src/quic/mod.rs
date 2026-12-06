@@ -397,7 +397,7 @@ impl FlowOracle {
         Completion::try_new(
             self.scenario.per_flow(),
             self.delivered,
-            self.scenario.payload_total.get() / self.scenario.flows.get(),
+            self.scenario.payload_total.get() / self.scenario.flows,
         )
     }
 }

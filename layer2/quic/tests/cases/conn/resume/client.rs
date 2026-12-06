@@ -417,7 +417,7 @@ fn early_credit_and_output() {
                 let peer = socket.local_addr().expect("server address");
                 let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
                 let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-                Executor(source, settings).run(&mut teardown, |core| {
+                Executor(source, settings).try_run(&mut teardown, |core| {
                     let (endpoint, bound) = {
                         let driver = core.driver();
                         let bound: Bound<Span> = Duration::from_secs(2).into();
@@ -695,7 +695,7 @@ fn early_credit_and_output() {
                             stop.fire().expect("shutdown");
                             app.run(TIMEOUT).map(|_| ())
                     }).expect("native retirement").expect("application");
-                }, |native| native.expect("driver retirement"));
+                }).expect("driver retirement");
                 teardown.verify().expect("endpoint retirement");
                 if !resumed {
                     let ticket = cache

@@ -19,7 +19,7 @@ use dope_quic::{
 };
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use o3::mem::Rejected;
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 fn observed(output: &Egress, credited: u64) -> u64 {
     assert!(!output.activity.peer_address_validated);
@@ -38,13 +38,13 @@ pub(super) fn exhaust<'d>(
         shutdown::Source,
     >,
     socket: &Socket<'_>,
-    remote: SocketAddr,
     initial: &[u8],
     input: &mut [u8],
     mut rxbytes: u64,
     close: Option<&Session>,
     bound: Bound<Span>,
 ) {
+    let remote = app.inspect().get_ref().local_addr();
     let mut raw = [0; 1200];
     let mut sent = 0u64;
     let mut blocked = None;

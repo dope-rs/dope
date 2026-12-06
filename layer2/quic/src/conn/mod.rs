@@ -21,8 +21,9 @@ pub mod scope;
 pub mod stream;
 pub mod wire;
 
-pub use machine::{Machine, packets::Packets};
+pub(in crate::conn) use machine::Protocol;
 pub(crate) use machine::Reset;
+pub use machine::{Machine, packets::Packets};
 use wire::{ingress::frames::record, scratch};
 
 /// The retained owner and exact key prove initialization in one operation plane.

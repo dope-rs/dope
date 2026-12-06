@@ -8,7 +8,7 @@ use crate::{
 };
 use o3::{
     alloc,
-    base::{cell::region, marker::ThreadBound, num::bounded},
+    base::{cell::region, num::bounded},
     depot::{self, capacity, queue::pool},
 };
 use resident::slot::{self, plane, store, store::recv::map};
@@ -229,7 +229,7 @@ impl<'d, W: send::raw::Batch<'d>, const TRACKED: usize> Admission<'_, 'd, W, TRA
 pub struct Discard<'a, 'd, W, const TRACKED: usize = 1> {
     owner: W,
     cause: admit::Cause,
-    domain: PhantomData<(fn(&'d ()) -> &'d (), ThreadBound)>,
+    domain: PhantomData<region::Identity<'d>>,
     effects: conn::Effects<TRACKED, &'a mut u8>,
 }
 

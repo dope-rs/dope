@@ -61,14 +61,13 @@ fn shares_one_credit() {
     let rejected = Gate::new();
     let runtime = Runtime::quic::<64, 2048>();
     let mut reports = Reports::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), runtime.config()).run(
-        &mut reports,
-        |scope| {
+    Executor((), runtime.config())
+        .try_run(&mut reports, |scope| {
             let config = Config::new(1, 3, 1).expect("single send slot");
-            let mut driver = scope.driver();
+            let driver = scope.driver();
             let endpoint = handler::Handler::bind(
                 Plan::<KeyTag<0>>::new(config)
-                    .prepare(&mut driver)
+                    .prepare(driver)
                     .expect("endpoint preparation"),
                 (net::Ipv4Addr::LOCALHOST, 0).into(),
                 handler::State::Busy(Busy {
@@ -81,7 +80,7 @@ fn shares_one_credit() {
                     rejected: rejected.clone(),
                 }),
                 &errors,
-                &mut driver,
+                driver,
             )
             .expect("endpoint bind");
             let address = endpoint.local_addr();
@@ -116,9 +115,8 @@ fn shares_one_credit() {
             });
             assert_eq!(errors.take(), []);
             assert!(result.is_ok(), "endpoint quiescence");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert_eq!(settled.hits(), 3);
     assert!(
         reports

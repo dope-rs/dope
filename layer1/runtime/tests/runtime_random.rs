@@ -14,7 +14,7 @@ use dope_runtime::random;
 
 use crate::common::{
     random::{HASH_DOMAIN, HASH_INPUT, Purpose},
-    scenario::rt::Configured,
+    scenario::rt::QUIC,
 };
 
 #[test]
@@ -69,22 +69,15 @@ fn preserves_hash_namespace() {
 #[test]
 fn separates_roots() {
     let mut reports = Events::default();
-    Executor(
-        (),
-        Configured::quic::<2, 8>()
-            .config()
-            .with_domains(settings::Domain::ONE),
-    )
-    .run(
-        &mut reports,
-        |core| {
+    Executor((), QUIC.with_domains(settings::Domain::ONE))
+        .try_run(&mut reports, |core| {
             let local = core.driver();
             let domain = HASH_DOMAIN.instance(0);
-            let hash = random::HashState::new(&local, domain);
+            let hash = random::HashState::new(local, domain);
             let seed = random::HashSeed::from_seed(local.driver_ref().random_seed(), domain);
             assert_eq!(hash.hash_one(HASH_INPUT), seed.hash_one(HASH_INPUT));
-            let driver = random::Root::<Purpose>::try_acquire(&local).expect("root identity");
-            let root = random::Root::<Purpose>::try_acquire(&local).expect("root identity");
+            let driver = random::Root::<Purpose>::try_acquire(local).expect("root identity");
+            let root = random::Root::<Purpose>::try_acquire(local).expect("root identity");
             assert_eq!(
                 root.word::<0x7061_7468>(17).into_bytes(),
                 root.word::<0x7061_7468>(17).into_bytes()
@@ -101,12 +94,7 @@ fn separates_roots() {
             assert_eq!(hash, root.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
             assert_ne!(hash, root.hash_seed::<0x7061_7469>().hash(&HASH_INPUT));
             assert_ne!(hash, driver.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
-        },
-        |native| native.expect("random scope"),
-    );
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
-    );
+        })
+        .expect("random scope");
+    reports.assert_empty();
 }

@@ -1,9 +1,6 @@
 use std::{cell::Cell, convert::Infallible, mem, pin::Pin, ptr, ptr::NonNull, rc::Rc, task::Poll};
 
-use dope::core::executor::task::{
-    Fiber, Stream,
-    context::PollCall,
-};
+use dope::core::executor::task::{Fiber, Stream, context::PollCall};
 
 pub struct Domain;
 

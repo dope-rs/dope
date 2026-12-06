@@ -14,7 +14,7 @@ use dope_core::executor::{InstallError, drive};
 use dope_runtime::process::{control, failure::bus};
 use dope_test::alloc::Tracker;
 
-use crate::common::{runtime::executor::client::*, scenario::rt::Configured};
+use crate::common::{runtime::executor::client::*, scenario::rt::THROUGHPUT};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -24,8 +24,8 @@ fn manual_clock_alloc() {
     let mut polls = Some(0);
     let mut reports = Events::default();
 
-    ().try_run(
-        Configured::throughput().config(),
+    ().run(
+        THROUGHPUT,
         (),
         (),
         &mut reports,
@@ -71,15 +71,9 @@ fn manual_clock_alloc() {
                 .is_ok()
             );
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
+        |result| result.expect("executor completion"),
     );
+    reports.assert_empty();
     assert_eq!(polls, Some(ITERATIONS + 2));
 }
 
@@ -87,8 +81,8 @@ fn manual_clock_alloc() {
 fn rejects_wall_regression() {
     let mut reports = Events::default();
 
-    ().try_run(
-        Configured::throughput().config(),
+    ().run(
+        THROUGHPUT,
         (),
         (),
         &mut reports,
@@ -110,15 +104,9 @@ fn rejects_wall_regression() {
             assert!(!called);
             assert!(Session::run_at(session, App { value: 0 }, future, TIMEOUT, |_| {}).is_ok());
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
+        |result| result.expect("executor completion"),
     );
+    reports.assert_empty();
 }
 
 #[test]
@@ -127,87 +115,84 @@ fn reject_keeps_clock() {
 
     let (main, worker) = control::Main::try_pair().expect("installation lifecycle");
     let outcome = worker.run(|source| {
-        source
-            .try_run(
-                Configured::throughput().config(),
-                (),
-                (),
-                &mut reports,
-                |_, _, session| {
-                    let future = session
-                        .driver()
-                        .driver_ref()
-                        .clock()
-                        .now()
-                        .try_add(Duration::from_secs(3600))
-                        .expect("manual future");
-                    let events = RefCell::new(Vec::new());
-                    let mut called = false;
-                    assert!(matches!(
-                        Session::run_at(session,
-                            Rejected::<true>(&events, Some(&main)),
-                            future,
-                            TIMEOUT,
-                            |_| called = true,
+        source.run(
+            THROUGHPUT,
+            (),
+            (),
+            &mut reports,
+            |_, _, session| {
+                let future = session
+                    .driver()
+                    .driver_ref()
+                    .clock()
+                    .now()
+                    .try_add(Duration::from_secs(3600))
+                    .expect("manual future");
+                let events = RefCell::new(Vec::new());
+                let mut called = false;
+                assert!(matches!(
+                    Session::run_at(session,
+                        Rejected::<true>(&events, Some(&main)),
+                        future,
+                        TIMEOUT,
+                        |_| called = true,
+                    ),
+                    Err(session::Error::Install {
+                        cause: InstallError::Coordinators { count, limit },
+                        disarm: None,
+                    })
+                        if count.get() == schedule::LIMIT + 1 && limit == schedule::LIMIT
+                ));
+                assert!(
+                    matches!(
+                        events.borrow().as_slice(),
+                        [
+                            Lifecycle::Installed,
+                            Lifecycle::Stopped(Some(Ok(()))),
+                            Lifecycle::Finished,
+                            Lifecycle::Dropped,
+                        ]
+                    ),
+                    "failure precedes cleanup: {:?}",
+                    events.borrow()
+                );
+                events.borrow_mut().clear();
+                assert!(matches!(
+                    Session::run_at(session,
+                        Rejected::<false>(&events, None),
+                        future,
+                        TIMEOUT,
+                        |_| called = true,
+                    ),
+                    Err(session::Error::Install {
+                        cause: InstallError::Claim(
+                            Claim::DuplicateRoute(id)
                         ),
-                        Err(session::Error::Install {
-                            cause: InstallError::Coordinators { count, limit },
-                            disarm: None,
-                        })
-                            if count.get() == schedule::LIMIT + 1 && limit == schedule::LIMIT
-                    ));
-                    assert!(
-                        matches!(
-                            events.borrow().as_slice(),
-                            [
-                                Lifecycle::Installed,
-                                Lifecycle::Stopped(Some(Ok(()))),
-                                Lifecycle::Finished,
-                                Lifecycle::Dropped,
-                            ]
-                        ),
-                        "failure precedes cleanup: {:?}",
-                        events.borrow()
-                    );
-                    events.borrow_mut().clear();
-                    assert!(matches!(
-                        Session::run_at(session,
-                            Rejected::<false>(&events, None),
-                            future,
-                            TIMEOUT,
-                            |_| called = true,
-                        ),
-                        Err(session::Error::Install {
-                            cause: InstallError::Claim(
-                                Claim::DuplicateRoute(id)
-                            ),
-                            disarm: None,
-                        }) if id == Id::fixed::<3>()
-                    ));
-                    assert!(
-                        matches!(
-                            events.borrow().as_slice(),
-                            [
-                                Lifecycle::Installed,
-                                Lifecycle::Stopped(None),
-                                Lifecycle::Finished,
-                                Lifecycle::Dropped,
-                            ]
-                        ),
-                        "claim rejection lifecycle: {:?}",
-                        events.borrow()
-                    );
-                    assert!(matches!(
-                        Session::run(session, App { value: 0 }, |_| called = true),
-                        Err(session::Error::Drive(drive::Error::ClockMovedBackwards(error)))
-                            if error.current() == future.into_raw()
-                    ));
-                    assert!(!called);
-                },
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("executor completion");
+                        disarm: None,
+                    }) if id == Id::fixed::<3>()
+                ));
+                assert!(
+                    matches!(
+                        events.borrow().as_slice(),
+                        [
+                            Lifecycle::Installed,
+                            Lifecycle::Stopped(None),
+                            Lifecycle::Finished,
+                            Lifecycle::Dropped,
+                        ]
+                    ),
+                    "claim rejection lifecycle: {:?}",
+                    events.borrow()
+                );
+                assert!(matches!(
+                    Session::run(session, App { value: 0 }, |_| called = true),
+                    Err(session::Error::Drive(drive::Error::ClockMovedBackwards(error)))
+                        if error.current() == future.into_raw()
+                ));
+                assert!(!called);
+            },
+            |result| result.expect("executor completion"),
+        );
         Ok::<_, Infallible>(())
     });
     assert!(matches!(
@@ -217,11 +202,7 @@ fn reject_keeps_clock() {
             report: bus::Report::Clean,
         }
     ));
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
-    );
+    reports.assert_empty();
 }
 
 #[test]
@@ -229,8 +210,8 @@ fn issued_is_owned() {
     let mut polls = Some(0);
     let mut reports = Events::default();
 
-    ().try_run(
-        Configured::throughput().config(),
+    ().run(
+        THROUGHPUT,
         (),
         (),
         &mut reports,
@@ -247,15 +228,9 @@ fn issued_is_owned() {
                 .is_ok()
             );
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
+        |result| result.expect("executor completion"),
     );
+    reports.assert_empty();
     assert_eq!(polls, Some(2));
 }
 
@@ -264,8 +239,8 @@ fn issues_client() {
     let mut polls = Some(0);
     let mut reports = Events::default();
 
-    ().try_run(
-        Configured::throughput().config(),
+    ().run(
+        THROUGHPUT,
         (),
         (),
         &mut reports,
@@ -290,15 +265,9 @@ fn issues_client() {
                 .is_ok()
             );
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
+        |result| result.expect("executor completion"),
     );
+    reports.assert_empty();
     assert_eq!(polls, Some(2));
 }
 
@@ -307,8 +276,8 @@ fn immediate_no_alloc() {
     let mut polls = Some(0);
     let mut reports = Events::default();
 
-    ().try_run(
-        Configured::throughput().config(),
+    ().run(
+        THROUGHPUT,
         (),
         (),
         &mut reports,
@@ -329,14 +298,8 @@ fn immediate_no_alloc() {
                 .is_ok()
             );
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
+        |result| result.expect("executor completion"),
     );
+    reports.assert_empty();
     assert_eq!(polls, Some(ITERATIONS + 1));
 }

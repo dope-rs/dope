@@ -1,7 +1,6 @@
 use crate::network::wire::receive::Transparent;
 use crate::network::wire::send::{progress, reclaim};
 use dope_core::driver::route;
-use dope_core::io::transfer;
 use std::task::Poll;
 pub mod domain;
 pub mod failure;
@@ -24,7 +23,7 @@ pub trait Spec: Sized {
     where
         Self: 'w,
         'd: 'w;
-    type SendStorage<'d>: send::Store + 'd
+    type SendStorage<'d>: reclaim::Proof + 'd
     where
         Self: 'd;
     /// Selector that structurally determines the exact open-error family.
@@ -34,7 +33,6 @@ pub trait Spec: Sized {
 
     type Bootstrap;
     type Receive: receive::Policy<Self>;
-    type Reclaim: reclaim::Policy;
 
     fn has_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(_: &Self::Runtime<'w, 'd, ID>) -> bool
     where
@@ -57,7 +55,6 @@ pub trait Spec: Sized {
     fn after_send<'w, ID: route::Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-        _: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
@@ -68,7 +65,6 @@ pub trait Spec: Sized {
     fn settle_send<'w, ID: route::Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
         _: &mut Self::SendStorage<'w>,
-        _: transfer::Len,
         _: Option<terminal::Drain<'_, 'w, Self>>,
     ) -> (Poll<()>, send::Availability)
     where
@@ -147,7 +143,6 @@ impl Spec for Identity {
 
     type Bootstrap = Identity;
     type Receive = Transparent;
-    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: route::Identity + 'w> open::Runtime<'w, 'd, Identity, ID> for Identity {

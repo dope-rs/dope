@@ -2,7 +2,7 @@ use dope_test::harness::Executor;
 use {
     crate::common::{manifold::root::Until, oneshot::Failure},
     dope_core::{
-        dope_sys::io::reactor::event::Reclaimed,
+        dope_sys::io::{reactor::event::Reclaimed, socket::Create},
         driver::{
             route::{KeyTag, Tag, table::conn},
             settings,
@@ -45,9 +45,8 @@ fn retries_creation_cancel() {
     let base = Edge::from(conn::Capacity::fixed::<1>());
     let mut reports = Reports::new(config, [Route::ROUTE]);
     let mut count = 0;
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (_, driver, _) = core.split();
             let cap = conn::Capacity::fixed::<128>().into();
             let held = Reserved::<Route>::try_new(
@@ -124,9 +123,8 @@ fn retries_creation_cancel() {
                 count - 1,
                 "cancelled authority returned exactly once"
             );
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     let events = reports.into_events().expect("reclaimed creations");
     assert_eq!(events.len(), count);
     for event in events {
@@ -141,9 +139,7 @@ fn retries_creation_cancel() {
                     && base.offset(SlotIndex::from(*slot))
                         .is_some_and(|local| (local.index().get() as usize) < count)
                     && (result.is_ok()
-                        || result.is_err_and(|error| {
-                            error.step() == socket::CreationStep::Socket && error.errno().is_canceled()
-                        }))
+                        || result == &Err(Create::socket(dope_core::Errno::CANCELED)))
             ),
             "unexpected reclaimed operation: {event:?}"
         );
@@ -168,9 +164,8 @@ fn oneshot_option_failure() {
         .with_files(settings::FileSlots::fixed::<0, 2>());
     let mut reports = Reports::new(config, [Route::ROUTE]);
     let observed = Cell::new(None);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (_held, mut pool) = {
                 let driver = core.driver();
                 let cap = settings::FileSlots::fixed::<0, 1>().outbound();
@@ -217,9 +212,8 @@ fn oneshot_option_failure() {
                 matches!(result, Ok(Ok(()))),
                 "socket establishment completed"
             );
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     let events = reports.events().expect("reclaimed operations");
     assert!(events.is_empty(), "unexpected reclamation: {events:?}");
     match observed.get().expect("terminal option rejection") {
@@ -243,9 +237,8 @@ fn oneshot_rejects_outside() {
 
     {
         let mut reports = Events(Vec::new());
-        Executor((), settings::Config::for_profile::<Profile>()).run(
-            &mut reports,
-            |core| {
+        Executor((), settings::Config::for_profile::<Profile>())
+            .try_run(&mut reports, |core| {
                 let (_, driver, _) = core.split();
                 let cap = settings::FileSlots::fixed::<0, 1>().outbound();
                 let held = Reserved::<Route>::try_new(driver.context(), cap)
@@ -304,9 +297,8 @@ fn oneshot_rejects_outside() {
                 assert_eq!(request.send_window, window);
                 assert!(!pool.has_io());
                 assert!(pool.earliest().is_none());
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",

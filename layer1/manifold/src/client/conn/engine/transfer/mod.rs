@@ -15,11 +15,7 @@ use crate::{
         deadline,
     },
     network::{
-        conn::{
-            egress,
-            event::SendOutcome,
-            pool::{self, recv::storage::queue::Ops as _},
-        },
+        conn::{egress, event::SendOutcome, pool::recv::storage::queue::Ops as _},
         wire::{
             self,
             receive::{Policy, reserve::Kind},
@@ -62,23 +58,16 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
 {
     use crate::network::conn::pool::send::raw;
     let Peers { links, state } = peers;
-    let pool::Connections {
-        keys,
-        flights,
-        slab,
-        egress,
-        runtime,
-        pending,
-    } = &mut *links.pool;
-    let Ok(parsed) = keys.parse(token) else {
+    let Ok(parsed) = links.pool.keys.parse(token) else {
         return;
     };
+    let (slab, io) = links.pool.parts();
     let key = parsed.connection();
     let Ok((mut resident, recv)) = slab.try_entry(key) else {
         return;
     };
     let reason = {
-        let (lane, queue) = egress.lanes.bind_mut(key);
+        let (lane, queue) = io.egress.lanes.bind_mut(key);
         let (outcome, space) = {
             let conn = &mut **resident.get_mut();
             let control = &mut conn.control;
@@ -96,7 +85,7 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
             unsafe {
                 raw::complete(
                     control,
-                    flights,
+                    io.flights,
                     lane,
                     active.retire(),
                     result,
@@ -111,14 +100,14 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
             let (head, bytes) = unsafe { lease.release() };
             send::release(queue, head, bytes, driver.context());
         }
-        pending
+        io.pending
             .bound(key)
             .wait_send(resident.get().send_status().is_waiting());
         <<<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Reserve as Kind<E::Wire>>::release::<
             ID,
-        >(space, runtime);
+        >(space, io.runtime);
         if space == Availability::Released {
-            pending.release_send();
+            io.pending.release_send();
         }
         match outcome {
             SendOutcome::Terminal | SendOutcome::Queued | SendOutcome::WriteShutdown => {
@@ -148,10 +137,16 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
                     }
                 }
                 if terminal {
-                    state.finish_send(slot, flights, pending.bound(key), target, driver.context());
+                    state.finish_send(
+                        slot,
+                        io.flights,
+                        io.pending.bound(key),
+                        target,
+                        driver.context(),
+                    );
                 } else {
                     let queued = recv.storage.has_queued();
-                    let handle = pending.bound(key);
+                    let handle = io.pending.bound(key);
                     if let Some(active) = &mut slot.state.phase {
                         if let Some(observer) = state.app.send_events() {
                             let pending =
@@ -189,11 +184,7 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
                     send::submit(
                         state,
                         slot,
-                        handle,
-                        lane,
-                        queue,
-                        &egress.flights,
-                        flights,
+                        (handle, lane, queue, &io.egress.flights, io.flights),
                         target,
                         queued,
                         turn.reborrow(),
@@ -240,7 +231,7 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
             }
             SendOutcome::Close => Some(Reason::Transport),
             SendOutcome::Deferred => {
-                pending.bound(key).wake();
+                io.pending.bound(key).wake();
                 return;
             }
             SendOutcome::Pending => return,
@@ -248,7 +239,13 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
     };
     if let Some(reason) = reason {
         drop(close::close_entry::<true, _, _, _, _, _, _>(
-            state, target, resident, recv, reason, flights, egress, runtime, pending, turn, driver,
+            state,
+            target,
+            (resident, recv),
+            reason,
+            io,
+            turn,
+            driver,
         ));
     }
 }

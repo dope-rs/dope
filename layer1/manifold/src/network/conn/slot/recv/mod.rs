@@ -108,19 +108,19 @@ impl<'d> Receive<'d> {
 
     pub(crate) fn is_paused(&self) -> bool {
         self.app_held
-            || match self.arm.state {
+            || matches!(
+                self.arm.state,
                 Arm::ResourcePending
-                | Arm::ApplicationPending
-                | Arm::BothPending
-                | Arm::ResourceInflight
-                | Arm::ApplicationInflight
-                | Arm::BothInflight
-                | Arm::ResourceExhausted
-                | Arm::ApplicationExhausted
-                | Arm::BothExhausted
-                | Arm::CancelRejected => true,
-                _ => false,
-            }
+                    | Arm::ApplicationPending
+                    | Arm::BothPending
+                    | Arm::ResourceInflight
+                    | Arm::ApplicationInflight
+                    | Arm::BothInflight
+                    | Arm::ResourceExhausted
+                    | Arm::ApplicationExhausted
+                    | Arm::BothExhausted
+                    | Arm::CancelRejected
+            )
     }
 
     pub(in crate::network::conn) const fn is_app_held(&self) -> bool {

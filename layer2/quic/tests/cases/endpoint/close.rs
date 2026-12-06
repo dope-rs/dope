@@ -73,9 +73,8 @@ fn releases_queued_payloads() {
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
     let mut events = QueuedClose(Ok(()));
     let mut driven = Ok(());
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let server = plan
                 .bind(&mut events, core.driver())
                 .expect("installed queue receiver");
@@ -90,20 +89,18 @@ fn releases_queued_payloads() {
                     );
                     loop {
                         let mut turn = app.turn(bound)?;
-                        if let Some((endpoint, _)) = turn.step() {
-                            if endpoint.handler().0.is_err() {
-                                break 'input;
-                            }
+                        if let Some((endpoint, _)) = turn.step()
+                            && endpoint.handler().0.is_err()
+                        {
+                            break 'input;
                         }
                         if let Some(wire) =
                             recv(&socket, remote, &mut buffer).expect("server TLS output")
-                        {
-                            if let Some(wire) = peer
+                            && let Some(wire) = peer
                                 .receive(wire, &socket, remote, None)
                                 .expect("native TLS flight")
-                            {
-                                peer.open(wire).expect("authenticated native output");
-                            }
+                        {
+                            peer.open(wire).expect("authenticated native output");
                         }
                         if !peer.tls.is_handshaking() {
                             let _ = turn.finish()?;
@@ -145,10 +142,10 @@ fn releases_queued_payloads() {
                     );
                     loop {
                         let mut turn = app.turn(bound)?;
-                        if let Some((endpoint, _)) = turn.step() {
-                            if endpoint.handler().0.is_err() {
-                                break 'input;
-                            }
+                        if let Some((endpoint, _)) = turn.step()
+                            && endpoint.handler().0.is_err()
+                        {
+                            break 'input;
                         }
                         let mut acked = None;
                         if let Some(opened) = recv_open(&mut peer, &socket, remote, &mut buffer)
@@ -214,10 +211,10 @@ fn releases_queued_payloads() {
                     );
                     loop {
                         let mut turn = app.turn(bound)?;
-                        if let Some((endpoint, _)) = turn.step() {
-                            if endpoint.handler().0.is_err() {
-                                break 'input;
-                            }
+                        if let Some((endpoint, _)) = turn.step()
+                            && endpoint.handler().0.is_err()
+                        {
+                            break 'input;
                         }
                         let mut acked = None;
                         if let Some(opened) = recv_open(&mut peer, &socket, remote, &mut buffer)
@@ -261,9 +258,8 @@ fn releases_queued_payloads() {
                 Ok::<(), drive::Error>(())
             })
             .expect("native session retirement");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     teardown
         .verify()
         .expect("native receive cancellation and output reclamation");
@@ -295,7 +291,7 @@ fn initial_close_floor() {
     config.journals.control = Capacity::constant::<8192>();
     let config = Options::try_from(config).expect("original control capacity");
     let tls = tls::client(key).expect("original client authority");
-    let mut open = qkdf::Initial::try_new(&[0x44; 8])
+    let open = qkdf::Initial::try_new(&[0x44; 8])
         .expect("original Initial keys")
         .try_client()
         .expect("native client Initial reader");
@@ -305,9 +301,8 @@ fn initial_close_floor() {
     let plan = client::Plan::<0>::new(retry::BIND, retry::ENDPOINT).expect("native client plan");
     let settings = retry::Events::settings(32, plan.as_ref()).expect("client claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let client = plan
                 .bind::<_, owner::Owned>(Initial, core.driver())
                 .expect("native client");
@@ -340,7 +335,7 @@ fn initial_close_floor() {
                             else {
                                 panic!("Initial packet")
                             };
-                            let packet = packet.decrypt(&mut open, 0).expect("Initial protection");
+                            let packet = packet.decrypt(&open, 0).expect("Initial protection");
                             let (&tag, tail) =
                                 packet.body().split_first().expect("native close frame");
                             assert_eq!(tag, frame::TYPE_CONNECTION_CLOSE);
@@ -358,9 +353,8 @@ fn initial_close_floor() {
                 }
             })
             .expect("native session retirement");
-        },
-        |native| native.expect("native driver retirement"),
-    );
+        })
+        .expect("native driver retirement");
     teardown
         .verify()
         .expect("native receive cancellation and output reclamation");
@@ -425,9 +419,8 @@ fn retains_first_cause() {
         let socket = Socket::bind(retry::BIND).expect("original wire peer");
         socket.nonblock(true);
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor((), settings).run(
-            &mut teardown,
-            |core| {
+        Executor((), settings)
+            .try_run(&mut teardown, |core| {
                 let server = plan
                     .bind(
                         PeerClosing {
@@ -450,13 +443,11 @@ fn retains_first_cause() {
                         let turn = app.turn(bound).expect("peer close handshake turn");
                         if let Some(wire) =
                             recv(&socket, remote, &mut buffer).expect("native TLS output")
-                        {
-                            if let Some(packet) = peer
+                            && let Some(packet) = peer
                                 .receive(wire, &socket, remote, None)
                                 .expect("native TLS flight")
-                            {
-                                peer.open(packet).expect("authenticated native output");
-                            }
+                        {
+                            peer.open(packet).expect("authenticated native output");
                         }
                         if !peer.tls.is_handshaking() {
                             let _ = turn.finish().expect("peer close handshake settlement");
@@ -516,9 +507,8 @@ fn retains_first_cause() {
                     }
                 })
                 .expect("native session retirement");
-            },
-            |native| native.expect("native driver retirement"),
-        );
+            })
+            .expect("native driver retirement");
         teardown
             .verify()
             .expect("native receive cancellation and output reclamation");

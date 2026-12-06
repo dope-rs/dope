@@ -1,7 +1,7 @@
 use crate::security::crypto::error;
 pub mod detail;
 
-use std::{convert::Infallible, mem};
+use std::{convert::Infallible, mem, net};
 
 use conn::{id, output::transmit};
 use dope::{core::Errno, core::driver::schedule::sequence, runtime::civil};
@@ -120,9 +120,40 @@ pub enum Receive {
     Civil(civil::Error),
     Expiry(time::Add),
     Framing(selector::PrefixError),
+    Migration {
+        active: ReportedPeer,
+        source: ReportedPeer,
+    },
     Packet(conn::Error),
     Relay(relay::Reject),
     Retry(retry::Crypto),
+}
+
+/// Complete peer route retained in a rejected migration.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum ReportedPeer {
+    Direct(net::SocketAddr),
+    RelayedV4(relay::Ticket, net::SocketAddrV4),
+    RelayedV6(relay::Ticket, net::SocketAddrV6),
+}
+
+impl ReportedPeer {
+    pub(crate) fn new(peer: crate::proto::path::Peer) -> Self {
+        match (peer.ticket(), peer.addr()) {
+            (None, addr) => Self::Direct(addr),
+            (Some(ticket), net::SocketAddr::V4(addr)) => Self::RelayedV4(*ticket, addr),
+            (Some(ticket), net::SocketAddr::V6(addr)) => Self::RelayedV6(*ticket, addr),
+        }
+    }
+
+    pub const fn addr(self) -> net::SocketAddr {
+        match self {
+            Self::Direct(addr) => addr,
+            Self::RelayedV4(_, addr) => net::SocketAddr::V4(addr),
+            Self::RelayedV6(_, addr) => net::SocketAddr::V6(addr),
+        }
+    }
 }
 
 impl From<Infallible> for Connect {

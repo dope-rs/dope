@@ -21,7 +21,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn buffered_returns_owners() {
     let expected = [b"ab".as_slice(), b"cdef".as_slice()];
-    let inputs = expected.map(|bytes| NonEmpty::try_new(bytes).ok().expect("nonempty input"));
+    let inputs = expected.map(|bytes| NonEmpty::try_new(bytes).expect("nonempty input"));
     let returned = Gate::new();
     let retired = Gate::new();
     let cause = Rc::new(Cell::new(None));
@@ -59,7 +59,7 @@ fn buffered_returns_owners() {
 #[test]
 fn returns_consumed() {
     let expected = [b"ab".as_slice(), b"cdef".as_slice()];
-    let inputs = expected.map(|bytes| NonEmpty::try_new(bytes).ok().expect("nonempty input"));
+    let inputs = expected.map(|bytes| NonEmpty::try_new(bytes).expect("nonempty input"));
     let returned = Gate::new();
     let retired = Gate::new();
     let cause = Rc::new(Cell::new(None));

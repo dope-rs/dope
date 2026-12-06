@@ -4,7 +4,7 @@ use crate::conn::stream::state::streams::closed;
 use crate::conn::stream::state::streams::closed::half::{Kind, Number};
 use crate::conn::stream::state::streams::closed::lane;
 use crate::conn::stream::state::streams::closed::storage::Pool;
-use crate::conn::stream::state::streams::closed::storage::index::RawIndex;
+use crate::conn::stream::state::streams::closed::storage::sealed::index::RawIndex;
 use crate::conn::stream::state::streams::closed::tree::edit::Edit;
 use crate::conn::stream::state::streams::closed::tree::entry::Entry;
 use crate::conn::stream::state::streams::closed::tree::view;
@@ -62,4 +62,4 @@ impl Set {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Set>() == 9 * std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::size_of::<Set>() == 7 * std::mem::size_of::<usize>());

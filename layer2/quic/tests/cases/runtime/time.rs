@@ -40,9 +40,8 @@ fn bad_domain_drops() {
         .expect("malformed token domain");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut events = relay::Events::default();
             let timeout = core
                 .driver_ref()
@@ -94,8 +93,7 @@ fn bad_domain_drops() {
                 "{:?}",
                 events.socket_failures
             );
-        },
-        |native| native.expect("native driver retirement"),
-    );
+        })
+        .expect("native driver retirement");
     teardown.verify().expect("exact receive retirement");
 }

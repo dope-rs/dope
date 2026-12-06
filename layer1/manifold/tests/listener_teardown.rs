@@ -85,9 +85,8 @@ fn forced_releases_owner() {
     let returned = Gate::new();
     let events = Rc::new(Trace::new());
     let mut reports = Reports::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), driver).run(
-        &mut reports,
-        |session| {
+    Executor((), driver)
+        .try_run(&mut reports, |session| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
                 let install =
@@ -132,9 +131,8 @@ fn forced_releases_owner() {
                 ));
                 drop(peer);
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports
             .events()
@@ -188,9 +186,8 @@ fn forced_detaches_credit() {
     let retained = LocalGate::new();
     let retained = retained.handle();
     let mut reports = Reports::<_>::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), driver).run(
-        &mut reports,
-        |session| {
+    Executor((), driver)
+        .try_run(&mut reports, |session| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
                 let install =
@@ -223,8 +220,7 @@ fn forced_detaches_credit() {
                     Ok::<(), drive::Error>(())
                 });
                 let failure = result
-                    .err()
-                    .expect("zero-duration quiescence must time out after forced cleanup");
+                    .expect_err("zero-duration quiescence must time out after forced cleanup");
                 assert!(
                     matches!(
                         &failure,
@@ -240,9 +236,8 @@ fn forced_detaches_credit() {
                     .expect("drain retained-credit executor");
                 drop(peer);
             }
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     let mut accepts = 0;
     for report in reports.into_events().expect("reclaimed events") {
         let error = match report {
@@ -322,9 +317,8 @@ fn reply_drains_first() {
 fn control_closes_idle() {
     let config = One::driver().expect("settings");
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |session| {
+    Executor((), config)
+        .try_run(&mut reports, |session| {
             let closed = Gate::new();
             let id = Rc::new(Cell::new(None));
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
@@ -367,22 +361,17 @@ fn control_closes_idle() {
                 )
                 .expect("close idle peer");
             }
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(
-        reports.events().expect("reclaimed events").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
 }
 
 #[test]
 fn reinstall_rejects_stale() {
     let config = One::driver().expect("settings");
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |session| {
+    Executor((), config)
+        .try_run(&mut reports, |session| {
             let mut previous = None;
             for _ in 0..2 {
                 let accepted = Gate::new();
@@ -454,10 +443,9 @@ fn reinstall_rejects_stale() {
                     .expect("retire listener");
                 };
             }
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(reports.events().expect("reclaimed events").is_empty());
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
 }
 
 #[test]
@@ -480,9 +468,8 @@ fn buffers_resume_peer() {
     let accepted = accepted.handle();
     let received = received.handle();
     let mut reports = Reports::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), driver).run(
-        &mut reports,
-        |session| {
+    Executor((), driver)
+        .try_run(&mut reports, |session| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                 cfg, Identity,
@@ -546,9 +533,8 @@ fn buffers_resume_peer() {
                 drop((holder, idle, waiting));
             })
             .expect("retire every native receive");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports
             .events()

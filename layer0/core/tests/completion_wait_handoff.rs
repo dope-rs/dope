@@ -24,9 +24,8 @@ use dope_test::{alloc::Tracker, reclaim::Events};
 fn fifo_cancel_and_alloc() {
     let mut reports = Events(Vec::new());
 
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -77,9 +76,8 @@ fn fifo_cancel_and_alloc() {
             assert!(matches!(slot_b.take(), Readiness::Idle));
             assert!(matches!(slot_c.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -87,9 +85,8 @@ fn fifo_cancel_and_alloc() {
 fn foreign_keeps_owner() {
     let mut reports = Events(Vec::new());
 
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -139,9 +136,8 @@ fn foreign_keeps_owner() {
             assert!(matches!(busy.take(), Readiness::Idle));
             assert!(matches!(new_slot.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -149,9 +145,8 @@ fn foreign_keeps_owner() {
 fn drain_keeps_grants() {
     let mut reports = Events(Vec::new());
 
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();
@@ -191,8 +186,7 @@ fn drain_keeps_grants() {
             assert!(matches!(slot_a.take(), Readiness::Ready));
             assert!(matches!(slot_b.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }

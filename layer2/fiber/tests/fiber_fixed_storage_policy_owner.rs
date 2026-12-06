@@ -41,9 +41,8 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn scope_keeps_foreign() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<profile::Tasks>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<profile::Tasks>())
+            .try_run(&mut reports, |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -144,9 +143,8 @@ fn scope_keeps_foreign() {
 
                     assert_eq!(alloc, (0, 0));
                 });
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -159,9 +157,8 @@ fn scope_keeps_foreign() {
 fn phase_defers_self_wakes() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<profile::Tasks>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<profile::Tasks>())
+            .try_run(&mut reports, |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -220,9 +217,8 @@ fn phase_defers_self_wakes() {
 
                     assert_eq!(alloc, (0, 0));
                 });
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -237,9 +233,8 @@ fn ingress_uses_work() {
 
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<profile::Tasks>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<profile::Tasks>())
+            .try_run(&mut reports, |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -352,9 +347,8 @@ fn ingress_uses_work() {
                         );
                     }
                 });
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",

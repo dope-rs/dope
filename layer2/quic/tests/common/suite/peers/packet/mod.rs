@@ -120,12 +120,14 @@ impl Session {
         )
         .map_err(dope_tls::Error::Tls)
         .map_err(Error::Tls)?;
-        let mut wire = Wire::default();
-        wire.early = tls
-            .zero_rtt_keys()
-            .map(|keys| Raw::from_keys(keys, 0))
-            .transpose()
-            .map_err(Error::Key)?;
+        let wire = Wire {
+            early: tls
+                .zero_rtt_keys()
+                .map(|keys| Raw::from_keys(keys, 0))
+                .transpose()
+                .map_err(Error::Key)?,
+            ..Wire::default()
+        };
         let keys = sealer::INITIAL.map_err(Error::Key)?.keys(
             original.as_slice(),
             Side::Client,

@@ -1,6 +1,6 @@
-use std::net::IpAddr;
 use o3::buffer::write::Sink as _;
 use rustls::ServerConnection;
+use std::net::IpAddr;
 use std::{
     cell::Cell,
     convert,
@@ -128,7 +128,7 @@ impl Reply<'_> {
         bytes: storage::Shared<resident::State<'d>>,
     ) -> Event {
         let mut place = MaybeUninit::uninit();
-        let event = match write::raw::Output::try_new(conn, driver, &mut place) {
+        match write::raw::Output::try_new(conn, driver, &mut place) {
             Ok(mut output) => {
                 let head = output.get_mut().header().write_slice(PREFIX);
                 match head {
@@ -144,8 +144,7 @@ impl Reply<'_> {
                 }
             }
             Err(cause) => Event::Write(Err(cause)),
-        };
-        event
+        }
     }
 }
 

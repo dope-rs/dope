@@ -73,9 +73,8 @@ fn eof_retries_finish() {
 
             {
                 let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-                let output = Executor((), config).run(
-                    &mut reports,
-                    |session| {
+                Executor((), config)
+                    .try_run(&mut reports, |session| {
                         let app = audit.case(eof::Eof {
                             target: Cell::new(None),
                             decode: decode::Decode {
@@ -105,12 +104,10 @@ fn eof_retries_finish() {
                             fibers::TEST.try_wait(case, &closed, 1).expect("progress");
                         })
                         .expect("application lifecycle")
-                    },
-                    |native| native.expect("native lifecycle"),
-                );
-                assert!(matches!(reports.events(), Ok([])), "{reports:?}");
-                output
-            };
+                    })
+                    .expect("native lifecycle");
+                reports.assert_empty();
+            }
 
             assert!(matches!(audit.values(),
                 Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
@@ -166,9 +163,8 @@ fn eof_waits_and_cancels() {
                     .expect("prepare blocked EOF client");
                 {
                     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-                    let output = Executor((), config).run(
-                        &mut reports,
-                        |session| {
+                    Executor((), config)
+                        .try_run(&mut reports, |session| {
                             let app = audit.case(eof::Eof {
                                 target: Cell::new(None),
                                 decode: decode::Decode {
@@ -225,12 +221,10 @@ fn eof_waits_and_cancels() {
                                 },
                             )
                             .expect("application lifecycle")
-                        },
-                        |native| native.expect("native lifecycle"),
-                    );
-                    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
-                    output
-                };
+                        })
+                        .expect("native lifecycle");
+                    reports.assert_empty();
+                }
                 assert!(matches!(audit.values(),
                     Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
                 ));
@@ -279,9 +273,8 @@ fn eof_commits_then_settles() {
 
         let stream = {
             let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-            let output = Executor((), config).run(
-                &mut reports,
-                |session| {
+            let output = Executor((), config)
+                .try_run(&mut reports, |session| {
                     let host = Connector::build::<
                         KeyTag<0>,
                         _,
@@ -323,10 +316,9 @@ fn eof_commits_then_settles() {
                         stream
                     })
                     .expect("application lifecycle")
-                },
-                |native| native.expect("native lifecycle"),
-            );
-            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+                })
+                .expect("native lifecycle");
+            reports.assert_empty();
             output
         };
 

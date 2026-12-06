@@ -103,7 +103,7 @@ fn held_eof_stays_done() -> Result<(), runtime::Error> {
                     "{:?}",
                     endpoint.handler().socket_failures,
                 );
-                let held = assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                     let recv = conn.registry().resolve_recv(id).expect("receive half");
                     let held = conn.receiver().hold(recv)?;
                     assert_eq!(held.as_ref(), b"held!");
@@ -111,8 +111,7 @@ fn held_eof_stays_done() -> Result<(), runtime::Error> {
                     let send = conn.registry().resolve_send(id).expect("send half");
                     conn.sender().finish(send).expect("reply FIN");
                     Some(held.detach(&mut conn))
-                });
-                held
+                })
             })
             .expect("held payload");
             loop {

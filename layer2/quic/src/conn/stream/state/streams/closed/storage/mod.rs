@@ -1,49 +1,36 @@
-use crate::conn::stream::state::streams::closed::{self, storage::node::Node};
-use index::{Index, RawIndex};
+use crate::conn::stream::state::streams::closed;
+use crate::conn::stream::state::streams::closed::storage::sealed::index::{Index, RawIndex};
+use crate::conn::stream::state::streams::closed::storage::sealed::node;
 use o3::{
     alloc,
-    depot::{arena::linked::fixed, array::copy},
+    depot::{arena::linked, array::copy},
 };
 use std::mem;
 
-pub(super) mod index;
-pub(super) mod node;
+pub(super) mod sealed;
 
-pub(super) struct Reserved<'pool>(fixed::Batch<'pool, Node, { closed::MAX_LEVELS + 1 }>);
-
-pub(super) struct Released;
+pub(super) struct Reserved<'pool>(
+    linked::raw::Batch<'pool, node::Node, { closed::MAX_LEVELS + 1 }>,
+);
 
 impl Reserved<'_> {
-    pub(super) fn take<'owner, L>(&mut self) -> Option<Index<'owner, L>> {
-        Some(RawIndex::new(Some(self.0.take()?)).brand())
+    pub(super) fn take<'owner, L>(&mut self) -> Option<(Index<'owner, L>, &mut node::Node)> {
+        let (index, node) = self.0.take()?;
+        Some((RawIndex::new(Some(index)).brand(), node))
     }
 
-    pub(super) fn node<L>(&self, index: Index<'_, L>) -> Option<&Node> {
-        self.0.get(index.raw().get()?)
-    }
-
-    pub(super) fn node_mut<L>(&mut self, index: Index<'_, L>) -> Option<&mut Node> {
+    pub(super) fn node_mut<L>(&mut self, index: Index<'_, L>) -> Option<&mut node::Node> {
         self.0.get_mut(index.raw().get()?)
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Released>() == 0);
-};
-
-pub(super) struct Pool(fixed::Fixed<Node>);
+pub(super) struct Pool(linked::raw::Fixed<node::Node>);
 
 impl Pool {
     pub(in crate::conn::stream::state::streams::closed) fn try_new(
         plan: closed::Plan,
     ) -> Result<Self, alloc::Error> {
-        const {
-            assert!(
-                closed::LANES * (1 + (closed::MAX_INTERVALS - 1) / closed::MIN_KEYS)
-                    <= u16::MAX as usize
-            );
-        }
-        Ok(Self(fixed::Fixed::try_new(plan.capacity())?))
+        Ok(Self(linked::raw::Fixed::try_new(plan.capacity())?))
     }
 
     pub(in crate::conn::stream::state::streams::closed) fn reserve(
@@ -56,27 +43,36 @@ impl Pool {
     pub(in crate::conn::stream::state::streams::closed) fn get(
         &self,
         index: RawIndex,
-    ) -> Option<&Node> {
+    ) -> Option<&node::Node> {
         self.0.get(index.get()?)
     }
 
     pub(in crate::conn::stream::state::streams::closed) fn get_mut(
         &mut self,
         index: RawIndex,
-    ) -> Option<&mut Node> {
+    ) -> Option<&mut node::Node> {
         self.0.get_mut(index.get()?)
+    }
+
+    pub(in crate::conn::stream::state::streams::closed) fn merge(
+        &mut self,
+        left: RawIndex,
+        right: RawIndex,
+        pivot: node::Interval,
+    ) -> Option<node::Set> {
+        let [dst, src] = self.0.pair_mut([left.get()?, right.get()?])?;
+        dst.append(pivot, src)
     }
 
     pub(in crate::conn::stream::state::streams::closed) fn remove(
         &mut self,
         index: RawIndex,
-    ) -> Option<Released> {
-        self.0.entry(index.get()?)?.remove();
-        Some(Released)
+    ) -> Option<linked::raw::Released> {
+        self.0.remove(index.get()?)
     }
 }
 
 const _: () = {
-    assert!(!mem::needs_drop::<Node>());
-    assert!(mem::size_of::<Pool>() == 3 * mem::size_of::<usize>());
+    assert!(!mem::needs_drop::<node::Node>());
+    assert!(mem::size_of::<Pool>() == mem::size_of::<usize>() + 8);
 };

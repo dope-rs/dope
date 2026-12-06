@@ -1,10 +1,10 @@
 use crate::{
-    app::{env, receive::Resources},
+    app::env,
     network::{
         conn::{
             event,
             pool::{
-                self, pending,
+                self,
                 recv::{
                     controls, reserve,
                     storage::{queue::Ops as _, tail},
@@ -12,15 +12,13 @@ use crate::{
             },
         },
         listener::{
-            self, Listener, Owner, handler,
+            self, Listener, handler,
             runtime::{
-                accept::Accept,
                 control::{admit_deadline, due},
                 policies,
             },
-            writer::{self, memory, timers},
+            writer,
         },
-        wire,
     },
 };
 use dope_core::{
@@ -93,39 +91,18 @@ where
     };
     let (token, flow, bytes) = member.consume();
     let this = listener.project();
-    let Owner {
-        pool,
-        deadlines: timers,
-        writes,
-    } = this.owner;
-    let pool::Connections {
-        slab,
-        flights,
-        egress,
-        runtime,
-        pending,
-        ..
-    } = &mut **pool;
+    let (slab, egress, mut call) = this.parts(turn);
     if let Ok(key) = key
         && let Ok((mut resident, recv)) = slab.try_entry(key.connection())
     {
         match reserve::observe(&mut resident.get_mut().control, token.erase_route(), flow) {
             Ok(arm) => deliver::<true, ID, A>(
-                resident,
-                recv,
+                (resident, recv),
                 bytes,
                 arm,
                 &mut work,
-                this.receive_authority,
-                this.app,
-                this.accept,
-                timers,
-                writes,
-                flights,
+                &mut call,
                 egress,
-                runtime,
-                pending,
-                turn,
                 driver,
             ),
             Err(cause) => {
@@ -134,15 +111,8 @@ where
                     resident,
                     recv,
                     Err(cause),
-                    this.app,
-                    this.accept,
-                    timers,
-                    writes,
-                    flights,
+                    &mut call,
                     egress,
-                    runtime,
-                    pending,
-                    turn,
                     driver,
                 );
             }
@@ -183,19 +153,7 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
             break;
         }
         let this = listener.as_mut().project();
-        let Owner {
-            pool,
-            deadlines: timers,
-            writes,
-        } = this.owner;
-        let pool::Connections {
-            slab,
-            flights,
-            egress,
-            runtime,
-            pending,
-            ..
-        } = &mut **pool;
+        let (slab, egress, mut call) = this.parts(turn);
         let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
             break;
         };
@@ -207,23 +165,7 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
                 driver.driver_ref().ready().activate(ready);
                 break;
             }
-            if A::Input::replay(
-                resident,
-                recv,
-                this.receive_authority,
-                this.app,
-                this.accept,
-                timers,
-                writes,
-                flights,
-                egress,
-                runtime,
-                pending,
-                turn,
-                driver,
-            )
-            .is_break()
-            {
+            if A::Input::replay((resident, recv), &mut call, egress, driver).is_break() {
                 break;
             }
             first = false;
@@ -251,21 +193,12 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
                         let mut backing = MaybeUninit::uninit();
                         let bytes = slot::raw::Vacant::new(&mut backing).insert(bytes);
                         deliver::<false, ID, A>(
-                            resident,
-                            recv,
+                            (resident, recv),
                             bytes,
                             arm,
                             &mut work,
-                            this.receive_authority,
-                            this.app,
-                            this.accept,
-                            timers,
-                            writes,
-                            flights,
+                            &mut call,
                             egress,
-                            runtime,
-                            pending,
-                            turn,
                             driver,
                         );
                         continue;
@@ -277,66 +210,66 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
                 },
                 event::Completion::Eof(value) => {
                     controls::replay::<true, ID, A::Wire, A::Input, (), _>(
-                        source, &mut recv, pending, value, driver,
+                        source,
+                        &mut recv,
+                        call.writer.pending,
+                        value,
+                        driver,
                     )
                 }
                 event::Completion::Cancelled(value) => {
                     controls::replay::<false, ID, A::Wire, A::Input, (), _>(
-                        source, &mut recv, pending, value, driver,
+                        source,
+                        &mut recv,
+                        call.writer.pending,
+                        value,
+                        driver,
                     )
                 }
                 event::Completion::Exhausted(value) => {
                     controls::replay::<false, ID, A::Wire, A::Input, (), _>(
-                        source, &mut recv, pending, value, driver,
+                        source,
+                        &mut recv,
+                        call.writer.pending,
+                        value,
+                        driver,
                     )
                 }
                 event::Completion::Starved(value) => {
                     controls::replay::<false, ID, A::Wire, A::Input, (), _>(
-                        source, &mut recv, pending, value, driver,
+                        source,
+                        &mut recv,
+                        call.writer.pending,
+                        value,
+                        driver,
                     )
                 }
                 event::Completion::Failed(value) => {
                     controls::replay::<false, ID, A::Wire, A::Input, (), _>(
-                        source, &mut recv, pending, value, driver,
+                        source,
+                        &mut recv,
+                        call.writer.pending,
+                        value,
+                        driver,
                     )
                 }
             };
             if let Some(next) = next {
-                let _ = writer::received::<ID, A>(
-                    resident,
-                    recv,
-                    Err(next),
-                    this.app,
-                    this.accept,
-                    timers,
-                    writes,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                );
+                let _ =
+                    writer::received::<ID, A>(resident, recv, Err(next), &mut call, egress, driver);
             }
             continue;
         }
         if resident.get().control.terminal.is_pending() {
             if resident.get().control.terminal.has_send() {
-                pending.bound(key).wake();
+                call.writer.pending.bound(key).wake();
             }
             if writer::received::<ID, A>(
                 resident,
                 recv,
                 Err(event::Disposition::Control(event::ControlRecv::NoChunk)),
-                this.app,
-                this.accept,
-                timers,
-                writes,
-                flights,
+                &mut call,
                 egress,
-                runtime,
-                pending,
-                turn,
                 driver,
             )
             .is_continue()
@@ -373,19 +306,8 @@ pub(in crate::network::listener) fn done<
 {
     let value = member.into_slot();
     let this = listener.project();
-    let Owner {
-        pool,
-        deadlines: timers,
-        writes,
-    } = this.owner;
-    let pool::Connections {
-        slab,
-        keys,
-        flights,
-        egress,
-        runtime,
-        pending,
-    } = &mut **pool;
+    let keys = *this.owner.pool.keys;
+    let (slab, egress, mut call) = this.parts(turn);
     let token = value.token();
     let flow = value.flow();
     if let Ok(key) = keys.parse(token)
@@ -394,25 +316,11 @@ pub(in crate::network::listener) fn done<
         if let Some(next) = controls::control::<true, EOF, ID, A::Wire, A::Input, (), T>(
             &mut resident.get_mut().control,
             &mut recv,
-            pending,
+            call.writer.pending,
             value,
             driver,
         ) {
-            let _ = writer::received::<ID, A>(
-                resident,
-                recv,
-                Err(next),
-                this.app,
-                this.accept,
-                timers,
-                writes,
-                flights,
-                egress,
-                runtime,
-                pending,
-                turn,
-                driver,
-            );
+            let _ = writer::received::<ID, A>(resident, recv, Err(next), &mut call, egress, driver);
         }
         return;
     }
@@ -430,21 +338,12 @@ fn deliver<
     ID: Identity + 'd,
     A,
 >(
-    resident: listener::Resident<'a, 'w, 'd, ID, A>,
-    mut recv: listener::Receive<'a, 'w, 'd, ID, A>,
+    (resident, mut recv): listener::Selected<'a, 'w, 'd, ID, A>,
     bytes: slot::Occupied<'bytes, crate::Received<'d>>,
     arm: bool,
     work: &mut <A::Input as policies::Input<A::Wire>>::Work<'turn, 'd>,
-    auth: &<A::Input as Resources>::Authority<'d>,
-    app: pin::Pin<&mut A>,
-    accept: pin::Pin<&mut Accept<'watch, 'd, ID>>,
-    timers: &mut timers::Schedule<'d, ID>,
-    writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-    flights: &flight::raw::Slots<'d, ID>,
+    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
     egress: &mut listener::Egress<'w, 'd, ID, A>,
-    runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
-    pending: &pending::Queue<'d, ID>,
-    turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     A: handler::Application<'w, 'd, ID>,
@@ -472,25 +371,15 @@ fn deliver<
             }
         };
     } else {
-        A::Input::read(
-            resident, recv, bytes, arm, work, auth, app, accept, timers, writes, flights, egress,
-            runtime, pending, turn, driver,
-        );
+        A::Input::read((resident, recv), bytes, arm, work, call, egress, driver);
         return;
     }
     let _ = writer::received::<ID, A>(
         resident,
         recv,
         Err(event::Disposition::Parked(parked)),
-        app,
-        accept,
-        timers,
-        writes,
-        flights,
+        call,
         egress,
-        runtime,
-        pending,
-        turn,
         driver,
     );
 }

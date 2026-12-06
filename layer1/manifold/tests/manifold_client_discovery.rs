@@ -94,7 +94,7 @@ fn deferred_epochs() {
         .expect("one connection");
         let config = plan.configured().expect("deferred connector resources");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        Executor((), config).run(&mut reports, |core| {
+        Executor((), config).try_run(&mut reports, |core| {
             let state = audit.case(State {
                 ready: ready.handle(),
                 peers: &peers,
@@ -154,15 +154,12 @@ fn deferred_epochs() {
                 },
             );
             result.expect("deferred application teardown");
-        }, |native| native.expect("native lifecycle"));
+        }).expect("native lifecycle");
         assert!(matches!(audit.values(),
             Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
         ));
         assert_eq!(ready.handle().hits(), 1);
-        assert!(
-            matches!(reports.events(), Ok(events) if events.is_empty()),
-            "deferred attempt is finalized"
-        );
+        reports.assert_empty();
         assert!(
             peers
                 .values()
@@ -203,9 +200,8 @@ fn replacement_retires_all() {
         .expect("two connections");
         let config = plan.configured().expect("discovery resources");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        Executor((), config).run(
-            &mut reports,
-            |runtime| {
+        Executor((), config)
+            .try_run(&mut reports, |runtime| {
                 let target = Session::<codec::Outbound> {
                     wait_reply: Some(Gate::new()),
                     ..Session::default()
@@ -317,10 +313,9 @@ fn replacement_retires_all() {
                     }
                 }
                 assert!(errors.values().expect("codec observations").is_empty());
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
     }
 }
 
@@ -343,9 +338,8 @@ fn withdrawal_releases_slot() {
         let plan = Plan::<KeyTag<0>, 1>::new(1, spec).expect("one connection");
         let config = plan.configured().expect("watched connector resources");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        Executor((), config).run(
-            &mut reports,
-            |runtime| {
+        Executor((), config)
+            .try_run(&mut reports, |runtime| {
                 let mut target = Session::<_, scope::Error>::new(Decode);
                 let removed = Gate::new();
                 target.wait_reply = waiting.then(|| removed.clone());
@@ -455,10 +449,9 @@ fn withdrawal_releases_slot() {
                     Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
                 ));
                 assert!(errors.values().expect("codec observations").is_empty());
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
     }
 }
 
@@ -476,9 +469,8 @@ fn renewal_keeps_epochs() {
     .expect("one connection");
     let config = plan.configured().expect("watched connector resources");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    Executor((), config).run(
-        &mut reports,
-        |runtime| {
+    Executor((), config)
+        .try_run(&mut reports, |runtime| {
             let target = Session::<codec::Outbound>::default();
             let events = target.events.clone();
             let audit = target.audit.clone();
@@ -559,10 +551,9 @@ fn renewal_keeps_epochs() {
                 Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
             ));
             assert!(errors.values().expect("codec observations").is_empty());
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
 }
 
 /// A fresh retention observation cannot hide the next withdrawal of either demand bit.
@@ -579,9 +570,8 @@ fn renewal_sees_withdrawal() {
         .expect("one connection");
         let config = plan.configured().expect("watched connector resources");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        Executor((), config).run(
-            &mut reports,
-            |runtime| {
+        Executor((), config)
+            .try_run(&mut reports, |runtime| {
                 let target = Session::<codec::Outbound>::default();
                 let events = target.events.clone();
                 let audit = target.audit.clone();
@@ -648,10 +638,9 @@ fn renewal_sees_withdrawal() {
                     Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
                 ));
                 assert!(errors.values().expect("codec observations").is_empty());
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
     }
 }
 
@@ -670,9 +659,8 @@ fn renewal_resumes_dial() {
     .expect("two connections");
     let config = plan.configured().expect("watched connector resources");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    Executor((), config).run(
-        &mut reports,
-        |runtime| {
+    Executor((), config)
+        .try_run(&mut reports, |runtime| {
             let target = Session::<codec::Outbound>::default();
             let events = target.events.clone();
             let audit = target.audit.clone();
@@ -746,10 +734,9 @@ fn renewal_resumes_dial() {
                 Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
             ));
             assert!(errors.values().expect("codec observations").is_empty());
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
 }
 
 /// Replacement and withdrawal remove pending retries before the same slot is reused.
@@ -776,9 +763,8 @@ fn retired_retries() {
     let config = plan.configured().expect("discovery resources");
     let mut reclaim2 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    Executor((), config).run(
-        &mut reclaim2,
-        |runtime| {
+    Executor((), config)
+        .try_run(&mut reclaim2, |runtime| {
             let target = Session::<codec::Outbound>::default();
             let events = target.events.clone();
             let errors = target.errors.clone();
@@ -917,10 +903,9 @@ fn retired_retries() {
                 "{:?}",
                 (&observed.conn, &observed.closed, &observed.quarantined)
             );
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(matches!(reclaim2.events(), Ok([])), "{reclaim2:?}");
+        })
+        .expect("native lifecycle");
+    reclaim2.assert_empty();
 
     let changes = changes.values().expect("discovery observations");
     assert_eq!(changes.len(), 14);

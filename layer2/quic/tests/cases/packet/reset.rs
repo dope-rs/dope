@@ -52,9 +52,8 @@ fn reset_identity_and_reuse() {
         short[1..1 + id.len()].copy_from_slice(id);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -167,9 +166,8 @@ fn reset_identity_and_reuse() {
                     "{:?}",
                     events.socket_failures
                 );
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("endpoint retirement");
     }
 }

@@ -1,14 +1,14 @@
 use crate::stream::retain;
+use dope::core::driver::schedule::clock;
 use o3::buffer;
 use o3::buffer::storage::provided::Mutable;
 use std::net;
-use dope::core::driver::schedule::clock;
 
 use dope::manifold::network::datagram::packet;
 
 use crate::conn::{id, wire::ingress::events};
 use crate::runtime::mux::{auth, handler, router};
-use crate::{errors, proto::epoch, stream};
+use crate::{errors, stream};
 use std::pin::Pin;
 
 pub trait Input<'d>: stream::Recv {
@@ -76,16 +76,6 @@ impl<'d, const ADAPTIVE: bool> Input<'d> for stream::RecvBuffer<'d, ADAPTIVE> {
             events::Sink<id::Handle<M::Identity, ID>, &'peer net::SocketAddr>,
         M: auth::Mode<'d, ID>,
     {
-        let mux = router.project();
-        mux.state.recv_input(
-            mux.handler,
-            mux.server.as_ref(),
-            mux.retry.as_ref(),
-            addr,
-            packet,
-            keep,
-            now.into_raw(),
-            epoch::WALL_CLOCK,
-        )
+        router.recv_input(addr, packet, keep, now.into_raw())
     }
 }

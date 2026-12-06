@@ -57,7 +57,7 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
     pub(in crate::network::listener) fn demand(&self, slots: capacity::Count) -> usize {
         slots
             .get()
-            .min(self.entries.len())
+            .min(self.entries.capacity())
             .saturating_sub(self.entries.active())
     }
 
@@ -87,7 +87,7 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
     }
 
     fn contains(&self, ordinal: LaneId) -> bool {
-        ordinal.index().into_usize() < self.entries.len()
+        ordinal.index().into_usize() < self.entries.capacity()
     }
 }
 

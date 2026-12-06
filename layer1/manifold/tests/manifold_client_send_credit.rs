@@ -29,7 +29,7 @@ pub mod common;
 
 #[test]
 fn credit_grants_source() {
-    use dope_core::driver::{life::creation, route::table::conn::Capacity, settings};
+    use dope_core::driver::{route::table::conn::Capacity, settings};
     use dope_manifold::{
         client::{attempt, conn::engine, side},
         network::wire::Identity,
@@ -57,7 +57,7 @@ fn credit_grants_source() {
     let config = settings::Config::for_profile::<Profile<2000>>();
     let mut reports = Reports::new(config, [Id::fixed::<0>()]);
 
-    ().try_run(
+    ().run(
         config,
         Mailbox::<()>::new(capacity::Count::new(4)),
         (),
@@ -93,14 +93,14 @@ fn credit_grants_source() {
             let native =
                 engine::Machine::<_, _, _, Bundle<Tcp, Identity, Profile<2000>>, _, _>::prepare(
                     Identity,
-                    (),
-                    failures::Root,
-                    app,
+                    ((), failures::Root, app),
                     source,
                     side::Disabled,
-                    side::Capacities::standard(Capacity::fixed::<4>()),
-                    egress::Config::shared(egress::Credit::fixed::<3, 10>()),
-                    None,
+                    (
+                        side::Capacities::standard(Capacity::fixed::<4>()),
+                        egress::Config::shared(egress::Credit::fixed::<3, 10>()),
+                        None,
+                    ),
                     core.driver(),
                 )
                 .expect("install client");
@@ -143,11 +143,9 @@ fn credit_grants_source() {
                 let _ = attempt.cancel();
             }
         },
-    )
-    .as_ref()
-    .map_err(creation::Error::cause)
-    .expect("native storage and retirement");
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+        |result| result.expect("native storage and retirement"),
+    );
+    reports.assert_empty();
     assert!(matches!(audit.faults.values().as_deref(), Ok([])));
     assert_eq!(audit.cancelled.get(), Some(0));
     assert_eq!(next.get(), 4);

@@ -1,7 +1,7 @@
 use crate::{
     conn::{id, wire::ingress::events},
     runtime::{
-        endpoint::{Endpoint, Native, Schedule, owner, udp},
+        endpoint::{Host, Schedule, owner, udp},
         mux::{handler, output::quantum::Quantum},
         receive::Storage,
     },
@@ -30,7 +30,7 @@ unsafe impl<
     M,
     Q: buffer::Residency + buffer::raw::Source,
     U: udp::Protocol,
-> executor::raw::App<'d> for Endpoint<'d, ID, H, B, A, M, Native<'d, ID, H, B, Q, U>>
+> executor::raw::App<'d> for Host<'d, ID, H, B, A, M, Q, U>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
@@ -199,7 +199,7 @@ where
         if proof.is_forced() || !this.input.sender().is_empty() {
             let mut sends = this.input.as_mut().sender_mut().finish(proof);
             let at = proof.clock().now();
-            while let Some((owner, outcome, done)) = sends.next() {
+            while let Some((owner, outcome, done)) = sends.pop() {
                 this.transport
                     .settle(this.mux.as_mut(), owner, outcome, done, at);
             }

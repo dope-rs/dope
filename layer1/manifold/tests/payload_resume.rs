@@ -9,7 +9,7 @@ use {
         buffer::{
             raw::Scatter as _,
             resident,
-            segments::{self, scatter},
+            segments::{raw::Data, scatter},
             storage,
         },
     },
@@ -18,7 +18,7 @@ use {
 #[test]
 fn resume_keeps_owner() {
     for left in [true, false] {
-        let mut source = segments::Source::new();
+        let mut source: Option<Data<'_>> = None;
         for owner in [
             storage::Shared::<resident::State<'_>>::from(b"ab".as_slice()),
             storage::Shared::<resident::State<'_>>::from(
@@ -26,8 +26,10 @@ fn resume_keeps_owner() {
             ),
             storage::Shared::<resident::State<'_>>::from(b"fghi".as_slice()),
         ] {
-            assert!(source.try_append(segments::Source::from(owner)).is_ok());
+            let part = Data::new(owner).expect("nonempty fixture segment");
+            assert!(Data::try_extend(&mut source, part).is_ok());
         }
+        let source = source.expect("three fixture segments");
         let payload: Either<_, Either<&[u8], _>> = if left {
             Either::Left(source)
         } else {
@@ -36,7 +38,7 @@ fn resume_keeps_owner() {
         let expected = b"abcdefghi";
         let mut position = (scatter::raw::Position::default(), ());
         let charge = payload.charge();
-        assert_eq!(Charge::of(&payload).resident().get(), charge.retained);
+        assert_eq!(Charge::of(&payload).resident().get(), charge.resident_bytes);
         for start in [4, 7] {
             let offset = Offset::from_len(transfer::Len::try_new(start).expect("offset"));
             // SAFETY: each offset lies within the same retained payload.

@@ -14,17 +14,11 @@ use crate::{
     app::env,
     client::{
         app, attempt,
-        conn::{
-            engine::{liveness, ops::opens},
-            open,
-        },
+        conn::{engine::liveness, open},
         deadline,
         side::mode::Mode,
     },
-    network::{
-        conn::pool::Connections,
-        wire::{self, open::Error},
-    },
+    network::wire::{self, open::Error},
     service::{
         self, discover, health,
         pool::{dials, members},
@@ -102,33 +96,7 @@ impl<'d, ID: Identity, T: dope_net::Transport, R: sync::Policy, I> Dialer<'d, ID
         };
         let dial = unsafe { held.chain.front.0.as_ref() };
         let key = attempt::Id::from_epoch(dial.slot, dial.generation.get());
-        let liveness::Links {
-            pool,
-            outbound,
-            addresses: addrs,
-            primary,
-        } = links;
-        let Connections {
-            keys,
-            flights,
-            slab,
-            runtime,
-            pending,
-            ..
-        } = &mut **pool;
-        match opens::stage::<ID, A, T, E::Wire>(
-            &mut slab.slab,
-            **keys,
-            flights,
-            runtime,
-            pending,
-            outbound,
-            addrs,
-            *primary,
-            key,
-            &held.plan,
-            driver,
-        ) {
+        match links.stage(key, &held.plan, driver) {
             open::Attempt::Submitted(mut staged) => {
                 liveness.arm_after(
                     &staged.get_mut().control,

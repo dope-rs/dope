@@ -135,11 +135,8 @@ impl<'d, B: stream::Recv> handler::Handler<'d, 0, B, id::Driver<'d>> for &mut Ev
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<<id::Driver<'d> as id::Temporal>::Observation>,
     ) -> Disposition {
-        match change {
-            Change::Established(_at) => {
-                self.get_mut().established.push(handle);
-            }
-            _ => {}
+        if let Change::Established(_at) = change {
+            self.get_mut().established.push(handle);
         }
         Disposition::Accept
     }
@@ -189,7 +186,7 @@ impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &m
     }
 }
 
-impl<'h, 'd> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&'h mut &mut Events<'d>> {
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Events<'d>> {
     type Mode = evidence::Off;
 }
 
@@ -254,11 +251,8 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
     for Pin<&mut &mut Client>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        match event {
-            SocketEvent::Packet(_from, error, _len) => {
-                self.get_mut().received.get_or_insert(error);
-            }
-            _ => {}
+        if let SocketEvent::Packet(_from, error, _len) = event {
+            self.get_mut().received.get_or_insert(error);
         }
     }
 }
@@ -269,7 +263,7 @@ impl<'h, 'd, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
     type Mode = evidence::Off;
 }
 
-impl<'h, I, P> events::Certificate<I, P> for Pin<&'h mut &mut Client> {
+impl<I, P> events::Certificate<I, P> for Pin<&mut &mut Client> {
     fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.as_mut().get_mut().certificates += 1;
     }

@@ -122,8 +122,7 @@ impl<'d> Receiver<'d> {
                         let capacity = payload.capacity();
                         let failed =
                             Tracker::fail_after(0, || conn.packets().try_datagram(payload))
-                                .err()
-                                .expect("first pending allocation");
+                                .expect_err("first pending allocation");
                         let payload = match failed {
                             SendFailure::Admission(payload, Admission::Datagrams(_)) => payload,
                             error => panic!("pending allocation failure: {error:?}"),
@@ -291,9 +290,8 @@ fn retains_receive_owners() {
         .expect("native resources");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let (server, client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -340,9 +338,8 @@ fn retains_receive_owners() {
             )
             .expect("native session retirement")
             .expect("receive application");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown
         .verify()
         .expect("both endpoint receives retire once");
@@ -456,9 +453,8 @@ fn reuses_pooled_tls() {
             .expect("native resources");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let (server, client, timeout) = {
                     let driver = core.driver();
                     let timeout = driver
@@ -505,9 +501,8 @@ fn reuses_pooled_tls() {
                 )
                 .expect("pooled session retirement")
                 .expect("pooled native application");
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown
             .verify()
             .expect("both pooled endpoint receives retire once");

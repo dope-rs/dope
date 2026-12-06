@@ -5,17 +5,13 @@ use std::{
     ptr,
 };
 
-use dope_sys::{
-    engine::{
-        Buffer, register,
-        shutdown::{self, Cleanup as _, Shutdown},
-    },
-    io::{Close, Retry as _},
-};
+use dope_sys::engine::{Buffer, register, shutdown::Shutdown};
+use o3::mem::slot::{Occupied, raw::Vacant};
 
 use crate::{
     Engine,
-    driver::{self, life::domain, result::Kernel, retained::flight, storage::resident::Arena},
+    driver::{self, retained::flight, storage::resident::Arena},
+    executor,
 };
 
 /// Receipt whose owner keeps this exact descriptor open until it is dropped.
@@ -43,72 +39,105 @@ impl Descriptor {
     }
 }
 
-pub(in crate::driver) struct Runtime {
-    pub(in crate::driver) backend: Engine,
-    pub(in crate::driver) resident: Arena,
-    pub(in crate::driver) flights: flight::Arena,
-    pub(in crate::driver) shared: driver::ReceiveArena,
+pub(super) type Parts<Q> = (
+    Engine,
+    (
+        (Arena, flight::Arena),
+        (driver::ReceiveArena, super::Source<Q>),
+    ),
+);
+
+/// Uninitialized storage for one generation or its unfinished native recovery.
+pub union Place<Q = ()> {
+    ready: mem::ManuallyDrop<mem::MaybeUninit<Parts<Q>>>,
+    #[cfg(target_os = "linux")]
+    cleanup: mem::ManuallyDrop<mem::MaybeUninit<crate::Resources>>,
+    #[cfg(target_os = "linux")]
+    release: mem::ManuallyDrop<mem::MaybeUninit<crate::Released>>,
 }
 
-pub(in crate::driver) struct Closing<B: Shutdown = Engine>(Option<B::State>);
-
-impl Runtime {
-    pub(in crate::driver) fn new(
-        backend: Engine,
-        resident: Arena,
-        shared: driver::ReceiveArena,
-    ) -> Self {
+impl<Q> Default for Place<Q> {
+    fn default() -> Self {
         Self {
-            backend,
-            flights: flight::Arena::new(),
-            resident,
-            shared,
+            ready: mem::ManuallyDrop::new(mem::MaybeUninit::uninit()),
         }
-    }
-
-    pub(in crate::driver) fn close(self) -> Closing {
-        let Self {
-            backend, shared, ..
-        } = self;
-        const { assert!(!mem::needs_drop::<<Engine as Buffer>::Context>()) };
-        // SAFETY: native retirement ended every loan from this consumed arena.
-        // Its concrete buffer has no destructor, and Shared's other fields
-        // neither access it nor issue native work. No projection survives
-        // the arena's destruction; only this owner reaches native shutdown.
-        let buffer = unsafe { ptr::read(shared.context().buffer()) };
-        drop(shared);
-        Closing(backend.try_shutdown(buffer).err())
     }
 }
 
-impl<B: Shutdown> Closing<B>
-where
-    Kernel: From<<B::State as shutdown::Cleanup>::Error>,
-{
-    pub(super) fn failure(&self) -> Option<domain::Unmap> {
-        self.0
-            .as_ref()
-            .map(|state| domain::Unmap::native(state.failure()))
+impl<Q> Place<Q> {
+    pub(super) fn ready(&mut self, value: Parts<Q>) -> Occupied<'_, Parts<Q>> {
+        // SAFETY: every arm is uninitialized storage. The exclusive loan transfers its only destructor.
+        Vacant::new(unsafe { &mut *self.ready }).insert(value)
+    }
+}
+
+type NativeFailure = <crate::Backend as dope_sys::engine::raw::Create<
+    driver::life::native::host::Host<crate::Backend>,
+    driver::settings::Config,
+>>::Error;
+
+impl<Q> Place<Q> {
+    #[cfg(target_os = "linux")]
+    pub(super) fn refuse(&mut self, error: NativeFailure) -> executor::Error<'_> {
+        use dope_sys::engine::ring::create::Failure;
+        use driver::{
+            result::{IoOperation, Refused},
+            storage,
+        };
+
+        executor::Error::Refused(match error {
+            Failure::Allocation(error) => Refused::Allocation(error),
+            Failure::Setup(error) => Refused::kernel(IoOperation::ReactorCreate, error.into()),
+            Failure::Layout(error) => Refused::Native(storage::Failure::RingLayout(error)),
+            Failure::Mapping(error) => Refused::Native(storage::Failure::Mapping(error.into())),
+            Failure::Primary(error) => Refused::Native(error),
+            Failure::Cleanup(state) => {
+                // SAFETY: this exclusive loan initializes only the named recovery arm.
+                return executor::Error::Cleanup(
+                    Vacant::new(unsafe { &mut *self.cleanup }).insert(state),
+                );
+            }
+            Failure::Release(Ok(primary)) => Refused::Removal(primary.into()),
+            Failure::Release(Err(state)) => {
+                // SAFETY: this exclusive loan initializes only the named release arm.
+                return executor::Error::Release(
+                    Vacant::new(unsafe { &mut *self.release }).insert(state),
+                );
+            }
+        })
     }
 
-    /// Retries the retained owner, returning the exact failure of the attempt it rejects.
-    pub(super) fn try_close(
-        &mut self,
-        mut report: impl FnMut(domain::Unmap),
-    ) -> Result<(), (&mut Self, domain::Unmap)> {
-        let Some(state) = self.0.take() else {
-            return Ok(());
-        };
-        let (owner, error) = state.recover().into_parts();
-        let error: shutdown::Failure<<B::State as shutdown::Cleanup>::Error> = error.into();
-        report(domain::Unmap::native(error));
-        match owner.try_close() {
-            Ok(()) => Ok(()),
-            Err(state) => {
-                let failure = domain::Unmap::native(state.failure());
-                self.0 = Some(state);
-                Err((self, failure))
+    #[cfg(target_os = "macos")]
+    pub(super) fn refuse(&mut self, error: NativeFailure) -> executor::Error<'_> {
+        use dope_sys::io::reactor::{self, ready::store};
+        use driver::result::{Cloexec, IoOperation, Refused};
+
+        executor::Error::Refused(match error {
+            store::Create::Buffer(error) => Refused::Buffer(error),
+            store::Create::Allocation(error) => Refused::Allocation(error),
+            store::Create::Queue(error) => Refused::Queue(error),
+            store::Create::Reactor(reactor::Create::Open(error)) => {
+                Refused::kernel(IoOperation::ReactorCreate, error.into())
             }
-        }
+            store::Create::Reactor(reactor::Create::Cloexec(error)) => {
+                Refused::ReactorCloexec(Cloexec::Set(error))
+            }
+        })
     }
+}
+
+pub(in crate::driver) type Closing<B = Engine> = <B as Shutdown>::State;
+
+pub(super) fn close(
+    backend: Occupied<'_, Engine>,
+    shared: Occupied<'_, driver::ReceiveArena>,
+) -> Result<(), Closing> {
+    const { assert!(!mem::needs_drop::<<Engine as Buffer>::Context>()) };
+    // SAFETY: native retirement ended every loan from this consumed arena.
+    // Its concrete buffer has no destructor, and Shared's other fields
+    // neither access it nor issue native work. No projection survives
+    // the arena's destruction; only this owner reaches native shutdown.
+    let buffer = unsafe { ptr::read(shared.context().buffer()) };
+    drop(shared);
+    backend.into_inner().try_shutdown(buffer)
 }

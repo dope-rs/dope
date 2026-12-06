@@ -76,7 +76,7 @@ impl State {
         }
     }
 
-    pub(crate) fn publish(&mut self) {
+    pub(crate) fn publish(&self) {
         // SAFETY: construction binds both atomics to this live ring mapping.
         unsafe { self.head.as_ref() }.store(self.local_head, atomic::Ordering::Release);
     }

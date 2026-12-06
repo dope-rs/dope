@@ -15,6 +15,9 @@ mod receive;
 
 pub use receive::Receive;
 
+type Retained<'d> =
+    <crate::common::Shared<'d> as o3::buffer::storage::provided::Frozen<'d>>::Account;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Receive(datagram::ReceiveError),

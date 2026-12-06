@@ -19,37 +19,6 @@ pub trait Adopt: fd::FromRawFd + Sized {
 
 impl<T: fd::FromRawFd> Adopt for T {}
 
-/// The exact two descriptors one native pair call writes.
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub struct Pair([fd::RawFd; 2]);
-
-impl Pair {
-    /// Retains one native pair call's exact writable destination.
-    pub const fn new(raw: [fd::RawFd; 2]) -> Self {
-        Self(raw)
-    }
-
-    /// # Safety
-    /// `raw` is the native pair call's unchanged return and this is its destination.
-    /// Success owns both fresh descriptors; failure leaves positive errno unchanged for `S`.
-    pub unsafe fn try_adopt<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
-        self,
-        raw: libc::c_int,
-    ) -> Result<(fd::OwnedFd, fd::OwnedFd), E> {
-        // SAFETY: the native producer returns zero or -1 and retains its failure errno.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<S, E>() }?;
-        let [left, right] = self.0;
-        // SAFETY: that success transferred two distinct live descriptors to this caller once.
-        Ok(unsafe {
-            (
-                <fd::OwnedFd as fd::FromRawFd>::from_raw_fd(left),
-                <fd::OwnedFd as fd::FromRawFd>::from_raw_fd(right),
-            )
-        })
-    }
-}
-
 pub(crate) fn write(file: fd::BorrowedFd<'_>, input: &[u8]) -> libc::ssize_t {
     // SAFETY: the borrowed descriptor and input remain live through this write.
     unsafe { libc::write(file.as_raw_fd(), input.as_ptr().cast(), input.len()) }

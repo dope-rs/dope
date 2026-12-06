@@ -70,9 +70,8 @@ fn connects_before_stream() {
     let settings = Events::settings(16, plan.as_ref()).expect("driver claims");
     let mut protocol: Pull = Default::default();
     let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let (client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -222,9 +221,8 @@ fn connects_before_stream() {
             })
             .expect("session completion")
             .expect("application completion");
-        },
-        |native| native.expect("native driver retirement"),
-    );
+        })
+        .expect("native driver retirement");
     assert_eq!(protocol.connected, 3);
     assert_eq!(protocol.closed, protocol.connected.count_ones());
     assert!(protocol.error.is_none(), "{:?}", protocol.error);

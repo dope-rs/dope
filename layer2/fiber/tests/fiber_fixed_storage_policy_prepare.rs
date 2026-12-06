@@ -39,9 +39,8 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn keeps_vacancy() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Tasks>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<Tasks>())
+            .try_run(&mut reports, |core| {
                 let view = core.driver().driver_ref();
                 let targets = view.targets::<KeyTag<0>>();
                 let ready = view
@@ -91,9 +90,8 @@ fn keeps_vacancy() {
 
                     assert_eq!(alloc, (0, 0));
                 });
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -106,9 +104,8 @@ fn keeps_vacancy() {
 fn abandoned_admission() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Tasks>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<Tasks>())
+            .try_run(&mut reports, |core| {
                 let view = core.driver().driver_ref();
                 let targets = view.targets::<KeyTag<0>>();
                 let ready = view
@@ -158,9 +155,8 @@ fn abandoned_admission() {
                         "retirement"
                     );
                 });
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",

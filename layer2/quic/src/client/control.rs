@@ -85,6 +85,12 @@ type Pooled<'a, 'pool, 'd, const ID: u8, P, B, M> = Sender<
     >,
 >;
 
+type Split<'view, 'd, const ID: u8, P, M> = (
+    <P as client::raw::Control<'d>>::View<'view>,
+    &'view Table<'d, ID>,
+    &'view mut router::State<'d, M, (), ID, <P as protocol::Protocol<'d>>::Receive>,
+);
+
 impl<'pool, 'd, const ID: u8, P, B, M> Pooled<'_, 'pool, 'd, ID, P, B, M>
 where
     P: protocol::Protocol<'d>,
@@ -101,7 +107,7 @@ where
         slot: client::SlotId,
         packet: datagram::Packet<'pool>,
     ) -> Result<(), Rejected<Self, errors::SendFailure<datagram::Packet<'pool>>>> {
-        let Some(handle) = self.0.handler().lifecycle().endpoints.handle(slot) else {
+        let Some(handle) = self.0.handler().table.handle(slot) else {
             return Err(Rejected::new(self, errors::SendFailure::Closed(packet)));
         };
         match self.0.try_send(handle, packet) {
@@ -147,7 +153,7 @@ where
             .mux
             .project();
         let (bridge, state) = (mux.handler, mux.state);
-        (&bridge.into_ref().get_ref().lifecycle().endpoints, state)
+        (&bridge.into_ref().get_ref().table, state)
     }
 
     /// Consumes the coalesced retry hint without granting send capacity.
@@ -185,14 +191,7 @@ where
             .project()
             .mux
             .project();
-        let Some(handle) = mux
-            .handler
-            .as_ref()
-            .get_ref()
-            .lifecycle()
-            .endpoints
-            .handle(slot)
-        else {
+        let Some(handle) = mux.handler.as_ref().get_ref().table.handle(slot) else {
             return Err(errors::SendFailure::Closed(data));
         };
         router::Set::new(mux.state, now).try_datagram(handle, data)
@@ -207,14 +206,7 @@ where
         ) -> T,
     ) -> T {
         let endpoint = self.inner.as_mut().project().endpoint;
-        let Some(handle) = endpoint
-            .as_ref()
-            .get_ref()
-            .handler()
-            .lifecycle()
-            .endpoints
-            .handle(slot)
-        else {
+        let Some(handle) = endpoint.as_ref().get_ref().handler().table.handle(slot) else {
             return op(Err(errors::Access::Closed));
         };
         let state = endpoint.project().mux.project().state;
@@ -224,10 +216,7 @@ where
     /// Consumes at most one datagram; Push, empty, or closing returns `Ok(None)`.
     /// Stale sources yield `InvalidHandle`, lose readiness, and retain payloads for native cleanup.
     /// Live sources with more payloads rejoin the ready tail under the same generation.
-    pub fn datagram(
-        &mut self,
-        now: clock::Moment<'d>,
-    ) -> Result<Option<(client::AttemptId, P::Receive)>, errors::Access> {
+    pub fn datagram(&mut self, now: clock::Moment<'d>) -> protocol::Pulled<P::Receive> {
         if P::DATAGRAMS == Delivery::Push {
             return Ok(None);
         }
@@ -251,7 +240,7 @@ where
     pub fn recv_stream(
         &mut self,
         now: clock::Moment<'d>,
-    ) -> Result<Option<(client::AttemptId, protocol::Stream<P::Receive>)>, errors::Access> {
+    ) -> protocol::Pulled<protocol::Stream<P::Receive>> {
         if P::STREAMS == Delivery::Push {
             return Ok(None);
         }
@@ -287,14 +276,7 @@ where
     ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>> {
         let now = now.into_raw();
         let mut endpoint = self.inner.as_mut().project().endpoint;
-        let Some(handle) = endpoint
-            .as_ref()
-            .get_ref()
-            .handler()
-            .lifecycle()
-            .endpoints
-            .handle(slot)
-        else {
+        let Some(handle) = endpoint.as_ref().get_ref().handler().table.handle(slot) else {
             return Err(errors::SendFailure::Closed(packet));
         };
         let sender = match endpoint::Sender::try_new(endpoint.as_mut(), now) {
@@ -321,13 +303,7 @@ where
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
-    pub fn split<'view>(
-        &'view mut self,
-    ) -> (
-        <P as client::raw::Control<'d>>::View<'view>,
-        &'view Table<'d, ID>,
-        &'view mut router::State<'d, A::Mode, (), ID, P::Receive>,
-    ) {
+    pub fn split(&mut self) -> Split<'_, 'd, ID, P, A::Mode> {
         let mux = self
             .inner
             .as_mut()

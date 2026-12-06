@@ -94,9 +94,8 @@ fn protection_failures() {
         let address = socket.local_addr().expect("peer address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut faults = sealer::Faults::default();
                 let endpoint = plan
                     .bind(&mut faults, core.driver())
@@ -293,9 +292,8 @@ fn protection_failures() {
                 assert!(faults.transmit.is_none(), "{:?}", faults.transmit);
                 assert!(faults.receive_error.is_none(), "{:?}", faults.receive_error);
                 assert!(faults.rejected.is_none(), "{:?}", faults.rejected);
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("native retirement");
     }
 }

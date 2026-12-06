@@ -16,43 +16,40 @@ fn is_atomic() {
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
     )
-    .run(
-        &mut reports,
-        |core| {
+    .try_run(&mut reports, |core| {
+        {
+            let (_, _, schedule) = core.split();
             {
-                let (_, _, schedule) = core.split();
-                {
-                    let active = schedule.begin();
-                    let work = active.turn().app();
+                let active = schedule.begin();
+                let work = active.turn().app();
+                let lease = work.lease().expect("application lease");
+                assert_eq!(work.remaining(), schedule::LIMIT - 1);
+                drop(lease);
+                assert_eq!(work.remaining(), schedule::LIMIT);
+
+                for _ in 0..schedule::LIMIT {
                     let lease = work.lease().expect("application lease");
-                    assert_eq!(work.remaining(), schedule::LIMIT - 1);
-                    drop(lease);
-                    assert_eq!(work.remaining(), schedule::LIMIT);
-
-                    for _ in 0..schedule::LIMIT {
-                        let lease = work.lease().expect("application lease");
-                        let direct = step::Receipt::direct(lease.commit());
-                        assert!((direct.settle(step::Flow::Batch)) == (step::Flow::Batch));
-                    }
-                    assert_eq!(work.remaining(), 0);
-                    assert!(work.permit().is_none());
-                    assert!(work.lease().is_none());
+                    let direct = step::Receipt::direct(lease.commit());
+                    assert!((direct.settle(step::Flow::Batch)) == (step::Flow::Batch));
                 }
+                assert_eq!(work.remaining(), 0);
+                assert!(work.permit().is_none());
+                assert!(work.lease().is_none());
+            }
 
-                {
-                    let active = schedule.begin();
-                    let work = active.turn().app();
-                    assert_eq!(work.remaining(), schedule::LIMIT);
+            {
+                let active = schedule.begin();
+                let work = active.turn().app();
+                assert_eq!(work.remaining(), schedule::LIMIT);
 
-                    let permit = work.permit().expect("application permit");
-                    let receipt = step::Receipt::direct(permit);
-                    let yielded = receipt.settle(step::Flow::Yield);
-                    assert!((yielded) == (step::Flow::Yield));
-                    assert_eq!(work.remaining(), schedule::LIMIT - 1);
-                }
-            };
-        },
-        |native| native.expect("native retirement"),
-    );
+                let permit = work.permit().expect("application permit");
+                let receipt = step::Receipt::direct(permit);
+                let yielded = receipt.settle(step::Flow::Yield);
+                assert!((yielded) == (step::Flow::Yield));
+                assert_eq!(work.remaining(), schedule::LIMIT - 1);
+            }
+        };
+    })
+    .expect("native retirement");
     reports.assert_empty();
 }

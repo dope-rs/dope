@@ -16,11 +16,14 @@ use common::{
     },
     scenario::case::Listener,
 };
+use dope_core::io::socket::option;
 use dope_manifold::network::conn::egress::Pending;
 use dope_manifold::network::wire::Identity;
 use dope_manifold::{app::env::Bundle, network::listener::conn::write, timing::Throughput};
-use dope_core::io::socket::option;
-use dope_net::{link::egress, tcp::{self, Tcp}};
+use dope_net::{
+    link::egress,
+    tcp::{self, Tcp},
+};
 use dope_test::{
     alloc::Tracker,
     fibers,

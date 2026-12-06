@@ -11,7 +11,6 @@ use dope_manifold::network::{
         domain::Limits,
         failure, open,
         receive::{Chunk, Policy, eof, mode, publish, reserve},
-        send::reclaim,
         terminal,
     },
 };
@@ -195,7 +194,6 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = Receive;
-    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> change::Prepare<'w, 'd, ID, Wire> for Wire {

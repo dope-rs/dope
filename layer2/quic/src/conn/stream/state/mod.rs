@@ -2,11 +2,7 @@ use crate::conn::stream::{
     Count, Error,
     event::queue::{Pending, Permit, Push},
     resident::{Key, slot::store::recv::map},
-    state::{
-        resident::{events, table},
-        streams::closed,
-        transmit::queue,
-    },
+    state::{resident::table, streams::closed, transmit::queue},
 };
 use crate::conn::{
     self,
@@ -17,7 +13,7 @@ use crate::conn::{
     },
 };
 use crate::{
-    errors,
+    errors::{self, detail},
     proto::param,
     stream::{self, release},
     wire::{
@@ -32,6 +28,64 @@ pub(crate) mod receive;
 pub(in crate::conn) mod resident;
 pub(in crate::conn) mod streams;
 pub(in crate::conn) mod transmit;
+
+pub(in crate::conn) struct Stop {
+    pub(in crate::conn) code: errors::Code,
+    pub(in crate::conn) key: Option<Key>,
+}
+
+impl Stop {
+    pub(in crate::conn) fn apply<
+        B: stream::Recv,
+        I: Copy,
+        E: release::Sink<I>,
+        const TRACKED: usize,
+    >(
+        &self,
+        id: Id,
+        state: &mut State<'_, B>,
+        control: &mut control::State,
+        events: &mut Permit<'_>,
+        peer: &mut conn::PeerState<TRACKED>,
+        observer: &mut release::Bound<'_, I, E>,
+    ) -> Result<(), Error> {
+        // An ACK can retire the stream after its STOP was admitted.
+        if state.is_send_done(id) {
+            return Ok(());
+        }
+        let relative = streams::Relative::new(id, state.local());
+        let transmit = &mut state.transmit;
+        let Some((token, mut occupied)) = transmit.map.prepare(
+            id,
+            self.key,
+            relative,
+            peer.transport_params.as_ref(),
+            &mut state.resident,
+        )?
+        else {
+            return Ok(());
+        };
+        occupied.stop_reset(
+            &mut transmit.deliveries,
+            control,
+            self.code,
+            events.events(),
+            &mut peer.reconcile,
+            observer,
+        );
+        if let Some((hold, event)) =
+            resident::events::State::<true>::new(&mut state.resident).hold(token, id)
+            && matches!(
+                events.push_stopped(hold, token, id, self.code),
+                Push::Rollback
+            )
+        {
+            event.release();
+        }
+        state.open_peer(id);
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::conn) enum Access {
@@ -130,24 +184,18 @@ impl<'d, B: stream::Recv> State<'d, B> {
         }
     }
 
-    pub(in crate::conn) fn validate(&self, id: Id, access: Access) -> Result<(), conn::Error> {
-        if !self.can_access(id, access) {
-            return Err(conn::Error::StreamState);
-        }
-        Ok(())
-    }
-
-    pub(in crate::conn) fn try_peer(&self, id: Id, access: Access) -> Result<(), conn::Error> {
+    pub(in crate::conn) fn try_peer(&self, id: Id, access: Access) -> Result<(), detail::Access> {
         let stream = streams::Relative::new(id, self.local());
-        if stream.is_local() {
-            return self.validate(id, access);
-        }
         let dir = stream.direction();
         if !access.allows(stream) {
-            return Err(conn::Error::StreamState);
+            return Err(detail::Access::StreamState);
         }
-        if stream.number() >= dir.bind(&self.peer_initiated.published).get() {
-            return Err(conn::Error::StreamLimit);
+        if stream.is_local() {
+            if stream.number() >= *dir.bind(&self.local_initiated.opened) {
+                return Err(detail::Access::StreamState);
+            }
+        } else if stream.number() >= dir.bind(&self.peer_initiated.published).get() {
+            return Err(detail::Access::StreamLimit);
         }
         Ok(())
     }
@@ -165,7 +213,7 @@ impl<'d, B: stream::Recv> State<'d, B> {
     pub(in crate::conn) fn is_recv_eof(&self, id: Id) -> bool {
         self.resident
             .find::<false>(id)
-            .and_then(|(_, slot)| self.receive.map.current(slot))
+            .and_then(|(_key, slot)| self.receive.map.current(slot))
             .is_some_and(|resolved| resolved.state().is_eof())
             || self.is_recv_done(id)
     }
@@ -299,7 +347,7 @@ impl<'d, B: stream::Recv> State<'d, B> {
         Ok(())
     }
 
-    pub(in crate::conn) fn plan_stop(&self, id: Id) -> Result<queue::StopImpact, conn::Error> {
+    pub(in crate::conn) fn plan_stop(&self, id: Id) -> Result<queue::StopImpact, detail::Access> {
         self.try_peer(id, Access::Send)?;
         if self.is_send_done(id) {
             return Ok(queue::StopImpact::NONE);
@@ -328,7 +376,7 @@ impl<'d, B: stream::Recv> State<'d, B> {
         })
     }
 
-    pub(in crate::conn) fn plan_credit(&self, id: Id) -> Result<usize, conn::Error> {
+    pub(in crate::conn) fn plan_credit(&self, id: Id) -> Result<usize, detail::Access> {
         self.try_peer(id, Access::Send)?;
         if self.is_send_done(id) {
             return Ok(0);
@@ -336,47 +384,6 @@ impl<'d, B: stream::Recv> State<'d, B> {
         let create = !streams::Relative::new(id, self.local()).is_local();
         let active = self.transmit.map.find(id, &self.resident).is_some();
         Ok(usize::from(create && !active))
-    }
-
-    /// ACK processing may retire the sender after STOP admission.
-    pub(in crate::conn) fn try_stop<I: Copy, E: release::Sink<I>, const TRACKED: usize>(
-        &mut self,
-        key: Option<Key>,
-        id: Id,
-        error: errors::Code,
-        params: Option<&param::Set>,
-        ctrl: &mut control::State,
-        events: &mut Permit<'_>,
-        effects: &mut conn::Effects<TRACKED>,
-        proof: &mut E,
-        identity: I,
-    ) -> Result<(), Error> {
-        if self.is_send_done(id) {
-            return Ok(());
-        }
-        let stream = streams::Relative::new(id, self.local());
-        let map = &mut self.transmit.map;
-        let Some((token, mut occupied)) =
-            map.prepare(id, key, stream, params, &mut self.resident)?
-        else {
-            return Ok(());
-        };
-        occupied.stop_reset(
-            &mut self.transmit.deliveries,
-            ctrl,
-            error,
-            events.events(),
-            effects,
-            proof,
-            identity,
-        );
-        if let Some((hold, event)) = events::State::<true>::new(&mut self.resident).hold(token, id)
-            && matches!(events.push_stopped(hold, token, id, error), Push::Rollback)
-        {
-            event.release();
-        }
-        self.open_peer(id);
-        Ok(())
     }
 
     fn release_peer(&mut self, dir: Direction, ctrl: &mut control::State) {
@@ -408,4 +415,4 @@ impl<'d, B: stream::Recv> State<'d, B> {
 
 const _: () = assert!(mem::size_of::<Peer>() == 10 * mem::size_of::<u64>());
 
-const _: () = assert!(mem::size_of::<State<'static, Vec<u8>>>() == 100 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<State<'static, Vec<u8>>>() == 98 * mem::size_of::<usize>());

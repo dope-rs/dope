@@ -82,7 +82,6 @@ impl<'turn, 'd> Work<'turn, 'd> {
         }
     }
 
-    #[must_use]
     pub fn share<const N: usize>(self) -> Reservation<'turn, 'd> {
         let ledger = &self.state.lanes.app;
         Reservation {

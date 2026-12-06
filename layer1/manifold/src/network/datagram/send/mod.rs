@@ -19,7 +19,7 @@ use o3::{
     mem::slot,
 };
 
-use crate::network::datagram::RejectCause;
+use crate::network::datagram::{RejectCause, Tag};
 
 pub(super) mod flights;
 pub mod owners;
@@ -47,13 +47,13 @@ impl From<Result<transfer::Len, dope_core::Errno>> for Outcome {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub enum Owner<'d, ID: Identity> {
     Queued(owners::Queued<'d, ID>),
-    Flight(route::Operation<'d, <ID as route::Materialize<Send>>::With, Send>),
+    Flight(route::Operation<'d, Tag<ID, Send>, Send>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Transfer<'d, ID: Identity> {
     pub(super) queued: owners::Queued<'d, ID>,
-    pub(super) flight: route::Operation<'d, <ID as route::Materialize<Send>>::With, Send>,
+    pub(super) flight: route::Operation<'d, Tag<ID, Send>, Send>,
 }
 
 impl<'d, ID: Identity> Transfer<'d, ID> {
@@ -61,9 +61,7 @@ impl<'d, ID: Identity> Transfer<'d, ID> {
         self.queued
     }
 
-    pub const fn flight(
-        self,
-    ) -> route::Operation<'d, <ID as route::Materialize<Send>>::With, Send> {
+    pub const fn flight(self) -> route::Operation<'d, Tag<ID, Send>, Send> {
         self.flight
     }
 }

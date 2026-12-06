@@ -38,9 +38,8 @@ fn charges_complete_slot() {
     let bytes = config.receive().buffer_len();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(
-        &mut reports,
-        |session| {
+    Executor((), config)
+        .try_run(&mut reports, |session| {
             let config = Config::new(1, bytes.into_nonzero().get() as usize - 1, 1)
                 .expect("valid send bounds rejected");
             let sender =
@@ -52,8 +51,6 @@ fn charges_complete_slot() {
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN).expect("one socket");
                 group::Handler::bind(
                     plan,
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
                     group::State {
                         client,
                         upstream: client,
@@ -79,9 +76,8 @@ fn charges_complete_slot() {
             });
             assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert_eq!(sent.hits(), 0);
     assert!(
         reports
@@ -113,9 +109,8 @@ fn completion_releases() {
     let config = scenario::Runtime::quic::<4096, 2048>().config();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(
-        &mut reports,
-        |session| {
+    Executor((), config)
+        .try_run(&mut reports, |session| {
             let config = Config::new(2, bytes, 2).expect("send bounds must be valid");
             let endpoint = {
                 let driver = session.driver();
@@ -144,9 +139,8 @@ fn completion_releases() {
             });
             assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports
             .matches_one(&Receive::<KeyTag<0>>(Parts::new(

@@ -17,6 +17,20 @@ use crate::{
     service::{self, discover, health, sync},
 };
 
+pub(crate) type Pooled<'w, 'd, ID, N, E, R, I, const ENDPOINTS: usize, F, X, H> = Machine<
+    'w,
+    'd,
+    ID,
+    N,
+    service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, F>,
+    E,
+    X,
+    H,
+>;
+
+pub(super) type Preparation<'w, 'd, ID, N, E, R, I, const ENDPOINTS: usize, F, X, H> =
+    Result<Pooled<'w, 'd, ID, N, E, R, I, ENDPOINTS, F, X, H>, creation::Error>;
+
 pub(super) struct Seed<F, I, A, const N: usize> {
     pub(super) feedback: F,
     pub(super) snapshot: Option<service::Snapshot<service::Endpoint<I, A>, N>>,
@@ -45,19 +59,7 @@ impl<'d, W> Config<'d, W> {
         >,
         aux: X,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        Machine<
-            'w,
-            'd,
-            ID,
-            N,
-            service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, F>,
-            E,
-            X,
-            H,
-        >,
-        creation::Error,
-    >
+    ) -> Preparation<'w, 'd, ID, N, E, R, I, ENDPOINTS, F, X, H>
     where
         'd: 'w,
         N: session::Parser<'w, 'd, E::Wire, ID>,
@@ -97,7 +99,12 @@ impl<'d, W> Config<'d, W> {
             }
         };
         Machine::prepare(
-            wire, ingress, failure, app, ctl, aux, caps, egress, ttl, driver,
+            wire,
+            (ingress, failure, app),
+            ctl,
+            aux,
+            (caps, egress, ttl),
+            driver,
         )
     }
 }

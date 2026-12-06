@@ -3,22 +3,25 @@ pub mod poll;
 use std::{convert, mem};
 
 use dope_sys::{
-    engine::ring::create,
-    io::reactor::{self, Full, complete, ready::store},
-    kernel, probe,
-    ring::{layout, map::Map, prepare::Feature},
+    io::reactor::{Full, complete},
+    kernel,
+    memory::Cleanup,
+    probe,
+    ring::prepare::Feature,
 };
 use o3::{alloc, buffer::pool, depot::arena::slab::Vacancy};
 
 use crate::{
     Engine,
     driver::{
+        life::domain,
         receive,
         result::poll::fault,
         route::{indices, table::bounds},
         settings::errors,
-        storage::{self, Mapping},
+        storage,
     },
+    executor,
     io::{socket, transfer},
 };
 
@@ -229,7 +232,7 @@ where
 {
     fn from(cause: kernel::Errno<O>) -> Self {
         let cause: <crate::Backend as kernel::Source>::Failure<indices::SlotIndex> = cause.into();
-        Self(cause.into())
+        Self::native(cause)
     }
 }
 
@@ -256,174 +259,69 @@ const _: () = {
     );
 };
 
-pub enum CreateError {
+type ReleasePrimary = ((IoOperation, Kernel), crate::RemoveSlot);
+
+/// Construction failures without an outstanding native retirement.
+#[derive(Debug)]
+pub enum Refused {
     Plan(errors::Config),
     Allocation(alloc::Error),
     Queue(alloc::Error),
     Buffer(pool::CreateError),
-    RingLayout(layout::Layout),
     ReactorCloexec(Cloexec),
-    Kernel {
-        operation: IoOperation,
-        cause: Kernel,
-    },
-    Mapping(storage::Mapping),
-    Cleanup(storage::Cleanup<crate::Resources, storage::Failure>),
+    Native(storage::Failure),
     Removal(storage::Removal),
-    Release(storage::Cleanup<crate::Released, ((IoOperation, Kernel), crate::RemoveSlot)>),
-    Capability(Capability),
-    Probe(ProbeError),
+    Register(domain::Register),
 }
 
-/// Exact construction diagnostics borrowed without consuming cleanup authority.
-#[derive(Debug)]
-pub enum CreateKind<'a> {
-    Plan(&'a errors::Config),
-    Allocation(&'a alloc::Error),
-    Queue(&'a alloc::Error),
-    Buffer(&'a pool::CreateError),
-    RingLayout(&'a layout::Layout),
-    ReactorCloexec(&'a Cloexec),
-    Kernel {
-        operation: &'a IoOperation,
-        cause: &'a Kernel,
-    },
-    Mapping(&'a storage::Mapping),
-    Cleanup {
-        primary: storage::Failure,
-        cleanup: Option<storage::Failure>,
-    },
-    Removal(&'a storage::Removal),
-    Release {
-        primary: storage::Removal,
-        cleanup: Option<storage::Mapping>,
-    },
-    Capability(&'a Capability),
-    Probe(&'a ProbeError),
+impl Refused {
+    pub(crate) fn kernel(operation: IoOperation, cause: Kernel) -> Self {
+        Self::Native(storage::Failure::Kernel { operation, cause })
+    }
 }
 
-impl CreateError {
-    pub fn kind(&self) -> CreateKind<'_> {
+impl<E> executor::Error<'_>
+where
+    crate::Resources: Cleanup<storage::Failure, Error = E>,
+    storage::Failure: From<E>,
+{
+    pub fn kind(&self) -> executor::Kind<'_> {
         match self {
-            Self::Plan(error) => CreateKind::Plan(error),
-            Self::Allocation(error) => CreateKind::Allocation(error),
-            Self::Queue(error) => CreateKind::Queue(error),
-            Self::Buffer(error) => CreateKind::Buffer(error),
-            Self::RingLayout(error) => CreateKind::RingLayout(error),
-            Self::ReactorCloexec(error) => CreateKind::ReactorCloexec(error),
-            Self::Kernel {
-                operation: op,
-                cause,
-            } => CreateKind::Kernel {
-                operation: op,
-                cause,
-            },
-            Self::Mapping(error) => CreateKind::Mapping(error),
-            Self::Cleanup(state) => CreateKind::Cleanup {
+            Self::Refused(error) => executor::Kind::Refused(error),
+            Self::Cleanup(state) => executor::Kind::Cleanup {
                 primary: state.primary(),
-                cleanup: state.cleanup(),
+                cleanup: storage::Failure::from(Cleanup::<storage::Failure>::failure(&**state)),
             },
-            Self::Removal(error) => CreateKind::Removal(error),
-            Self::Release(state) => CreateKind::Release {
-                primary: state.primary(),
-                cleanup: state.cleanup(),
-            },
-            Self::Capability(error) => CreateKind::Capability(error),
-            Self::Probe(error) => CreateKind::Probe(error),
-        }
-    }
-
-    pub(crate) const fn kernel(op: IoOperation, cause: Kernel) -> Self {
-        Self::Kernel {
-            operation: op,
-            cause,
+            Self::Release(state) => release_kind::<ReleasePrimary, _>(&**state),
         }
     }
 }
 
-impl From<alloc::Error> for CreateError {
+fn release_kind<P, R: Cleanup<P>>(state: &R) -> executor::Kind<'_>
+where
+    storage::Removal: From<P>,
+    storage::Mapping: From<R::Error>,
+{
+    executor::Kind::Release {
+        primary: state.primary().into(),
+        cleanup: state.failure().into(),
+    }
+}
+
+impl From<alloc::Error> for Refused {
     fn from(cause: alloc::Error) -> Self {
         Self::Allocation(cause)
     }
 }
 
-impl From<alloc::Overflow> for CreateError {
+impl From<alloc::Overflow> for Refused {
     fn from(cause: alloc::Overflow) -> Self {
         Self::Allocation(cause.into())
     }
 }
 
-impl From<alloc::Exhausted> for CreateError {
+impl From<alloc::Exhausted> for Refused {
     fn from(cause: alloc::Exhausted) -> Self {
         Self::Allocation(cause.into())
-    }
-}
-
-impl From<storage::Failure> for CreateError {
-    fn from(error: storage::Failure) -> Self {
-        match error {
-            storage::Failure::Kernel {
-                operation: op,
-                cause,
-            } => Self::Kernel {
-                operation: op,
-                cause,
-            },
-            storage::Failure::Mapping(error) => Self::Mapping(error),
-            storage::Failure::RingLayout(error) => Self::RingLayout(error),
-            storage::Failure::Capability(error) => Self::Capability(error),
-            storage::Failure::Probe(error) => Self::Probe(error),
-        }
-    }
-}
-
-impl From<store::Create> for CreateError {
-    fn from(error: store::Create) -> Self {
-        match error {
-            store::Create::Buffer(error) => CreateError::Buffer(error),
-            store::Create::Allocation(error) => CreateError::Allocation(error),
-            store::Create::Queue(error) => CreateError::Queue(error),
-            store::Create::Reactor(reactor::Create::Open(error)) => {
-                CreateError::kernel(IoOperation::ReactorCreate, Kernel::from(error))
-            }
-            store::Create::Reactor(reactor::Create::Cloexec(error)) => {
-                CreateError::ReactorCloexec(Cloexec::Set(error))
-            }
-        }
-    }
-}
-
-impl<S, M, P, C, R> From<create::Failure<S, M, P, C, R>> for CreateError
-where
-    Kernel: From<S>,
-    Mapping: From<Map<M>>,
-    Self: From<P> + From<R>,
-    crate::Resources: From<C>,
-{
-    fn from(error: create::Failure<S, M, P, C, R>) -> Self {
-        match error {
-            create::Failure::Allocation(error) => CreateError::Allocation(error),
-            create::Failure::Setup(error) => {
-                CreateError::kernel(IoOperation::ReactorCreate, Kernel::from(error))
-            }
-            create::Failure::Layout(error) => CreateError::RingLayout(error),
-            create::Failure::Mapping(error) => CreateError::Mapping(Mapping::from(error)),
-            create::Failure::Primary(error) => Self::from(error),
-            create::Failure::Cleanup(state) => CreateError::Cleanup(storage::Cleanup::new(state)),
-            create::Failure::Release(state) => Self::from(state),
-        }
-    }
-}
-
-impl<R, S, C> From<Result<(R, S), C>> for CreateError
-where
-    storage::Removal: From<(R, S)>,
-    crate::Released: From<C>,
-{
-    fn from(error: Result<(R, S), C>) -> Self {
-        match error {
-            Ok(primary) => CreateError::Removal(storage::Removal::from(primary)),
-            Err(state) => CreateError::Release(storage::Cleanup::new(state)),
-        }
     }
 }

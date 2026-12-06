@@ -1,7 +1,6 @@
 use crate::conn::output::control;
 pub mod journal;
 pub mod phase;
-pub(crate) mod schedule;
 
 use std::{mem, time};
 
@@ -46,10 +45,12 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
             return None;
         }
         let by_peer = usize::try_from(peer).ok()?.saturating_sub(1);
-        let bytes = usize::try_from(self.conn.egress.cc.metrics().current_mtu())
+        let bytes = usize::try_from(self.conn.protocol.egress.cc.metrics().current_mtu())
             .ok()?
-            .min(usize::from(self.conn.path.address.max_payload().get()));
-        let by_pmtu = datagram::Arena::payload_max(bytes, self.conn.path.peer.id().len())?;
+            .min(usize::from(
+                self.conn.protocol.path.address.max_payload().get(),
+            ));
+        let by_pmtu = datagram::Arena::payload_max(bytes, self.conn.protocol.path.peer.id().len())?;
         Some(by_peer.min(by_pmtu))
     }
 
@@ -131,15 +132,15 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
     }
 
     pub fn output(&self) -> &'conn output::Egress {
-        &self.conn.egress
+        &self.conn.protocol.egress
     }
 
     pub fn path(&self) -> &'conn path::State {
-        &self.conn.path
+        &self.conn.protocol.path
     }
 
     pub fn tls(&self) -> &'conn tls::Handshake<DOMAIN> {
-        &self.conn.handshake
+        &self.conn.protocol.handshake
     }
 
     pub fn peer(&self) -> &'conn conn::PeerState<TRACKED> {
@@ -147,7 +148,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
     }
 
     pub fn control(&self) -> &'conn control::State {
-        &self.conn.control
+        &self.conn.protocol.control
     }
 
     pub fn next_timer(&self) -> Option<time::Instant> {
@@ -155,12 +156,12 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
     }
 
     pub fn send_at(&self, ready_at: time::Instant) -> time::Instant {
-        match self
+        match self.conn.protocol.egress.cc.release().or(self
             .conn
+            .protocol
             .egress
-            .cc
-            .release()
-            .or(self.conn.egress.activity.last_activity)
+            .activity
+            .last_activity)
         {
             Some(at) => at.max(ready_at),
             None => ready_at,

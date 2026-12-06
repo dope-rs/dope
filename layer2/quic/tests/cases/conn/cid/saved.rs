@@ -53,9 +53,8 @@ fn reuses_opaque_peer_cid() {
         let settings = Events::settings(32, plan.as_ref()).expect("claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
         let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let deadline = core
                     .driver_ref()
                     .clock()
@@ -69,7 +68,7 @@ fn reuses_opaque_peer_cid() {
                 session::Session::run_for(core, endpoint, TIMEOUT, |app| {
                     let handle = once(app, (), WAIT, |Step(mut end, step)| {
                         let now = step.now();
-                        let handle = if resumed {
+                        if resumed {
                             let saved = again.take().expect("saved connection");
                             let failure = end
                                 .reconnect(
@@ -78,8 +77,7 @@ fn reuses_opaque_peer_cid() {
                                     saved,
                                     routing::Shard::from_index(0x64),
                                 )
-                                .err()
-                                .expect("wrong shard");
+                                .expect_err("wrong shard");
                             assert!(matches!(failure.error(), errors::Connect::InvalidConfig));
                             let saved = failure.into_parts().1.expect("same owner");
                             let handle = end
@@ -99,8 +97,7 @@ fn reuses_opaque_peer_cid() {
                         } else {
                             end.connect(now, addr, &auth, options, packet::CID.to_vec())
                                 .expect("plain connection")
-                        };
-                        handle
+                        }
                     })
                     .expect("connect");
                     let mut buf = [0; 2048];
@@ -179,8 +176,7 @@ fn reuses_opaque_peer_cid() {
                                             saved,
                                             routing::Plain,
                                         )
-                                        .err()
-                                        .expect("occupied client");
+                                        .expect_err("occupied client");
                                     assert!(matches!(failure.error(), errors::Connect::Capacity));
                                     again = Some(failure.into_parts().1.expect("retained owner"));
                                 }
@@ -194,9 +190,8 @@ fn reuses_opaque_peer_cid() {
                 })
                 .expect("session")
                 .expect("reconnect scenario");
-            },
-            |native| native.expect("retirement"),
-        );
+            })
+            .expect("retirement");
         teardown.verify().expect("native completion");
         if !resumed {
             let mut buf = [0; 2048];

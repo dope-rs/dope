@@ -23,8 +23,8 @@ pub struct Context<L: memory::raw::Receive> {
 }
 
 impl<L: memory::raw::Receive> provided::Context for Context<L> {
-    type Error = Create<L>;
-    type Cleanup = Cleanup<L>;
+    type Error = Create;
+    type Cleanup = Cleanup;
     type Complete = Selected<L::Extent, <L::Extent as memory::raw::Extent>::Length>;
 
     fn new(layout: L) -> Result<Self, Self::Error> {
@@ -35,12 +35,8 @@ impl<L: memory::raw::Receive> provided::Context for Context<L> {
 }
 
 impl<L: memory::raw::Receive> Context<L> {
-    /// # Safety
-    /// The caller owns this admitted BID and prefix exclusively until the borrow ends.
-    pub unsafe fn project(&self, bid: u16, len: usize) -> &mut [u8] {
-        let address = Buffer(bid).address(self.as_ptr(), self.layout.capacity());
-        // SAFETY: the caller retains the unique admitted slot in this live mapping.
-        unsafe { &mut *ptr::slice_from_raw_parts_mut(address.cast_mut(), len) }
+    pub(crate) fn into_region(self) -> mappings::Region {
+        self.buffers.into_region()
     }
 
     pub(in crate::reactor::buffers) fn as_ptr(&self) -> *const u8 {
@@ -49,8 +45,8 @@ impl<L: memory::raw::Receive> Context<L> {
 
     pub(super) fn prefix(&self, buffer: &<Self as provided::Context>::Complete) -> *mut [u8] {
         let len: bounded::raw::U32<0, { MAX as u32 }> = buffer.len.into();
-        let address = buffer.index.address(self.as_ptr(), self.layout.capacity());
-        ptr::slice_from_raw_parts_mut(address.cast_mut(), len.get() as usize)
+        let address = native::raw::Context::buffer_ptr(self, buffer.index.0);
+        ptr::slice_from_raw_parts_mut(address, len.get() as usize)
     }
 }
 
@@ -68,9 +64,10 @@ unsafe impl<L: memory::raw::Receive> native::raw::Context for Context<L> {
         self.layout.capacity()
     }
 
-    unsafe fn project(&self, bid: u16, len: usize) -> &mut [u8] {
-        // SAFETY: the native arena retains this context and admits the unique BID and prefix.
-        unsafe { Context::project(self, bid, len) }
+    fn buffer_ptr(&self, bid: u16) -> *mut u8 {
+        Buffer(bid)
+            .address(self.as_ptr(), self.layout.capacity())
+            .cast_mut()
     }
 }
 

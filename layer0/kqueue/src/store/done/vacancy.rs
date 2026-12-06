@@ -4,7 +4,7 @@ use o3::depot::queue::ring;
 use crate::store::done::Entry;
 
 /// Exclusive reservation of one already allocated completion slot.
-pub struct Vacancy<'a, E: Event>(pub(in crate::store::done) ring::Vacant<'a, ring::Fifo<Entry<E>>>);
+pub struct Vacancy<'a, E: Event>(pub(in crate::store::done) ring::raw::Vacant<'a, Entry<E>>);
 
 impl<E: Event> complete::Vacancy for Vacancy<'_, E> {
     type Event = E;

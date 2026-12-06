@@ -3,8 +3,8 @@ use std::mem;
 use o3::base::marker::ThreadBound;
 
 use crate::process::{
-    failure::bus::{Event, Fault},
     control,
+    failure::bus::{Event, Fault},
 };
 
 /// Single-use proof that one worker still holds its application gate closed.

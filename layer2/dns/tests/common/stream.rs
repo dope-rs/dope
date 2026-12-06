@@ -1,22 +1,20 @@
-use dope::core::dope_sys::io::reactor::event;
-use std::{cell::Cell, mem, net::SocketAddr, task::Poll};
+use std::{mem, net::SocketAddr, task::Poll};
 
-use dope::{
-    core::{
-        driver::{life, route::KeyTag, schedule::clock::Deadline},
-        executor::{root, session::Session},
-    },
-    manifold::service::discover::{self, RefreshAt as _},
+use dope::core::{
+    driver::schedule::clock::Deadline,
+    executor::{self, root, session},
 };
-use dope_dns::{Report, Resolver, Target, lookup::refresh};
-use dope_test::harness::{
-    peer::{self, Stream, TcpAcceptor, udp},
-    scenario::TIMEOUT,
+use dope_test::{
+    harness::{
+        peer::{self, Stream, TcpAcceptor, udp},
+        scenario::TIMEOUT,
+    },
+    reclaim::Events,
 };
 
 use crate::common::{
     refresh::{
-        ADDRESSES, Advance, DATAGRAM_ROUTE, Failure, LANES, Resolution, Run, STREAM_ROUTE,
+        Advance, Run,
         server::{self, Stub},
     },
     socket,
@@ -137,24 +135,24 @@ struct Until<'a, 'peer> {
 }
 
 impl<'d> root::Root<'d> for Until<'_, '_> {
-    type Output = Result<bool, Advance>;
+    type Output = Result<bool, server::Failure>;
 
     fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
         let (this, wake, _, _) = context.into_parts();
         let this = this.get_mut();
-        if let Some(error) = this.run.fault.take() {
-            return Poll::Ready(Err(error));
+        if this.run.fault.get().is_some() {
+            return Poll::Ready(Ok(false));
         }
         if this.run.changes.get() != 0 {
             return Poll::Ready(if matches!(this.server.stage, Stage::Done) {
                 Ok(true)
             } else {
-                Err(Advance::Signal(server::Failure::Phase))
+                Err(server::Failure::Phase)
             });
         }
         match this.server.poll() {
             Ok(true) => Poll::Ready(Ok(false)),
-            Err(error) => Poll::Ready(Err(Advance::Signal(error))),
+            Err(error) => Poll::Ready(Err(error)),
             Ok(false) => {
                 wake.wake();
                 Poll::Pending
@@ -163,96 +161,46 @@ impl<'d> root::Root<'d> for Until<'_, '_> {
     }
 }
 
-impl<'peer> Server<'peer> {
-    pub fn run<
-        'env: 'd,
-        'life,
-        's: 'life,
-        'd: 's,
-        R: Report,
-        N: event::Report<Event = crate::common::Reported>,
-    >(
-        self,
-        owner: Resolver<
-            'life,
-            's,
-            'd,
-            KeyTag<DATAGRAM_ROUTE>,
-            KeyTag<STREAM_ROUTE>,
-            LANES,
-            ADDRESSES,
-            R,
-        >,
-        core: &mut life::Core<'env, 'd, (), N>,
-    ) -> Result<(), Failure> {
-        let target = Target::parse("service.example:443").map_err(Failure::Target)?;
-        let run = Run::new(false, 1);
-        let now = core.driver().driver_ref().clock().now();
-        let (result, ()) = Session::lend(core, owner, |core, head| {
-            let resolver = head.root_client();
-            let mut session = match Session::admit(core, head, Some(now.into())) {
-                Ok(session) => session,
-                Err(done) => return (done, ()),
+impl Server<'_> {
+    pub fn drive<'run, 'd>(
+        mut self,
+        app: &mut session::App<'_, '_, 'd, impl executor::raw::App<'d>, Events>,
+        now: Deadline<'d>,
+        run: &'run Run,
+    ) -> Result<(), Advance<'run>> {
+        loop {
+            let done = app
+                .drive_on(
+                    (now, TIMEOUT),
+                    Until {
+                        server: &mut self,
+                        run,
+                    },
+                )
+                .map_err(Advance::Drive)?
+                .map_err(Advance::Signal)?;
+            if let Some(error) = run.fault.get() {
+                return Err(Advance::Observed(error));
+            }
+            if done {
+                break;
+            }
+            let Some(stream) = &mut self.stream else {
+                unreachable!("stream")
             };
-            let mut query = match resolver
-                .discovery::<refresh::Transport>(session.driver().state_token(), target)
-            {
-                Ok(query) => query,
-                Err(error) => return (session.reject(error), ()),
-            };
-            query.refresh_at(now, discover::Reason::Startup);
-            let next = Cell::new(Some(now.into()));
-            let app = Resolution {
-                discovery: query,
-                run: &run,
-                next: &next,
-            };
-            let done = session.with_at_for(app, TIMEOUT, |app| {
-                let mut server = self;
-                let now = Deadline::from(now);
-                loop {
-                    let done = app
-                        .drive_on(
-                            (now, TIMEOUT),
-                            Until {
-                                server: &mut server,
-                                run: &run,
-                            },
-                        )
-                        .map_err(Advance::Drive)??;
-                    if let Some(error) = run.fault.take() {
-                        return Err(error);
-                    }
-                    if done {
-                        break;
-                    }
-                    let Some(stream) = &mut server.stream else {
-                        unreachable!("stream")
-                    };
-                    stream
-                        .reply(mem::take(&mut server.queries[0]))
-                        .map_err(Advance::Signal)?;
-                    server.stage = Stage::Replies(false);
-                }
-                match server
-                    .fallback
-                    .try_accept()
-                    .map_err(server::Failure::Io)
-                    .map_err(Advance::Signal)?
-                {
-                    None => Ok(()),
-                    Some(_) => Err(Advance::Signal(server::Failure::Peer)),
-                }
-            });
-            (done, ())
-        });
-        match result {
-            Ok(Ok(())) => match run.fault.take() {
-                Some(error) => Err(Failure::Advance(error)),
-                None => Ok(()),
-            },
-            Ok(Err(error)) => Err(Failure::Advance(error)),
-            Err(error) => Err(Failure::from(error)),
+            stream
+                .reply(mem::take(&mut self.queries[0]))
+                .map_err(Advance::Signal)?;
+            self.stage = Stage::Replies(false);
+        }
+        match self
+            .fallback
+            .try_accept()
+            .map_err(server::Failure::Io)
+            .map_err(Advance::Signal)?
+        {
+            None => Ok(()),
+            Some(_) => Err(Advance::Signal(server::Failure::Peer)),
         }
     }
 }

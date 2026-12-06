@@ -11,7 +11,7 @@ use std::{
 use dope_core::{
     driver::{
         retained::flight,
-        route::{KeyTag, Tag, indices::SlotIndex, kind},
+        route::{KeyTag, Tag, indices::SlotIndex},
         settings::FileSlots,
     },
     executor::{Build as _, session::Session},
@@ -81,7 +81,7 @@ fn routes_packets() {
                             SlotIndex::try_from(index.into_raw() as u32).expect("route slot"),
                             Epoch::INITIAL,
                         )
-                        .operation::<kind::Recv>();
+                        .operation();
                     drop(
                         slots
                             .recv_dgram(context.context(), &socket, target)
@@ -260,7 +260,7 @@ fn routes_packets() {
         let count = count::Count::try_from(width).expect("dense route count");
         let outside = [width as u8; 9];
         for framing in [None, Some(prefix)] {
-            let mut plan = Plan::new(count, SELECTOR).with_bootstrap(boot);
+            let mut plan = Plan::new(count, SELECTOR).with_boot(boot);
             if let Some(prefix) = framing {
                 plan = plan.with_prefix(prefix);
             }

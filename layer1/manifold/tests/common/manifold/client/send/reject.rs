@@ -2,7 +2,7 @@ use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use {
     crate::common::manifold::client::{self, Case, Error::Send, send::Error},
-    dope_core::driver::{self, route::KeyTag, schedule::ready},
+    dope_core::driver::{self, route::KeyTag},
     dope_manifold::{
         client::{
             app::{self, connect::Full, failure::Observed, request, resume},
@@ -62,8 +62,6 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Case<Reject
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));

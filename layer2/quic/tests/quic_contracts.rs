@@ -26,8 +26,10 @@ fn assert_live<'d, A: auth::Mode<'d, ID>, C, const ID: u8, B: Recv, T>(
         .expect("live QUIC connection")
 }
 
+type EndpointSession<T> = Result<session::Outcome<T, Infallible, ()>, Error>;
+
 fn assert_session<'a, T: Debug>(
-    native: Result<Result<Result<T, session::Error<T>>, Error>, Cause<'a, &'a Infallible>>,
+    native: Result<EndpointSession<T>, Cause<'a, &'a Infallible>>,
 ) -> T {
     native
         .expect("QUIC driver creation and retirement")
@@ -98,9 +100,8 @@ fn probes_while_streaming() {
         route::Id::fixed::<1>(),
         route::Id::fixed::<2>(),
     ]);
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let driver = core.driver();
             let deadline = driver
                 .driver_ref()
@@ -305,8 +306,7 @@ fn probes_while_streaming() {
                 },
             )
             .expect("native endpoint retirement");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("all three native routes retired");
 }

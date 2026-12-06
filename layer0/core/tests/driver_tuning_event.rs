@@ -38,28 +38,22 @@ fn keeps_unrelated_event() {
         },
         config,
     )
-    .run(
-        &mut reports,
-        |core| {
-            notify.write_all(&[1]).expect("shutdown signal");
-            let (socket, _) = match Session::run(core, (), |app| {
-                app.drive_on(Duration::from_secs(1), Bind(&observed))
-                    .expect("shutdown observation")
-            }) {
-                Ok(result) => result,
-                Err(error) => panic!("observer retirement: {:?}", error.cause()),
-            }
-            .expect("bind after queued shutdown");
-            assert_eq!(observed.get(), 1);
-            core.split().1.release(Descriptor::from(socket));
-        },
-        |native| native.expect("native retirement"),
-    );
+    .try_run(&mut reports, |core| {
+        notify.write_all(&[1]).expect("shutdown signal");
+        let (socket, _) = match Session::run(core, (), |app| {
+            app.drive_on(Duration::from_secs(1), Bind(&observed))
+                .expect("shutdown observation")
+        }) {
+            Ok(result) => result,
+            Err(error) => panic!("observer retirement: {:?}", error.cause()),
+        }
+        .expect("bind after queued shutdown");
+        assert_eq!(observed.get(), 1);
+        core.split().1.release(Descriptor::from(socket));
+    })
+    .expect("native retirement");
     assert_eq!(observed.get(), 1);
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclamation: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
@@ -78,9 +72,8 @@ fn dropped_tuning_reuses() {
     let config =
         Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -140,9 +133,8 @@ fn dropped_tuning_reuses() {
                 Tuned::try_settle(core, target, tuning).expect("matching fresh tuning completion");
             assert_eq!(outcome, Ok(()));
             core.split().1.release(socket);
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     for event in reports.events().expect("valid reclamation") {
         assert!(matches!(event, Reclaimed::Shutdown));
     }

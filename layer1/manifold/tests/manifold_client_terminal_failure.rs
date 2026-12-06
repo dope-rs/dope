@@ -100,7 +100,7 @@ fn wire_failure_wins() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+    reports.assert_empty();
     let events = events.values().expect("terminal observations");
     assert!(
         matches!(
@@ -170,7 +170,7 @@ fn outgoing<const LATE: bool>() {
                 },
                 |native| native.expect("native lifecycle"),
             );
-            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+            reports.assert_empty();
             let events = events.values().expect("terminal observations");
             let expected = if LATE {
                 Cause::Completion

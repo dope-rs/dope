@@ -1,8 +1,8 @@
 pub mod forced;
 pub mod gso;
+pub mod ice;
 pub mod loopback;
 pub mod pooled;
-pub mod ice;
 pub mod reap;
 pub mod relay;
 
@@ -17,12 +17,8 @@ use dope::core::{
 use dope::manifold::network::datagram::RejectCause;
 use dope::runtime::shutdown;
 use dope_quic::conn::life::options::Invalid;
-use dope_quic::conn::wire::path::probe;
 use dope_quic::proto::param;
-use dope_quic::runtime::{
-    endpoint::{self, config},
-    mux::builder,
-};
+use dope_quic::runtime::endpoint::{self, config};
 use dope_quic::{
     client,
     conn::{
@@ -52,11 +48,6 @@ pub enum Error {
     Identity(dope_tls::Error),
     Tls(dope_tls::Error),
     Receive(errors::Receive),
-    Packet {
-        from: SocketAddr,
-        error: errors::Receive,
-        len: usize,
-    },
     Peer(packet::Error),
     Output(transmit::Error),
     NativeReceive(ReceiveError),
@@ -76,23 +67,13 @@ pub enum Error {
     PushStream,
     Access(errors::Access),
     Stream(stream::Error),
-    Send(errors::SendFailure<Vec<u8>>),
-    Limits(builder::Error),
-    Storage(builder::Failure),
     Options(Invalid),
     Parameters(param::Error),
-    Probe(probe::Error),
     Deadline(Instant),
     EmptyReply,
     TerminalClose,
     Release(hold::ErrorKind),
-    RotationUnavailable,
     Certificates(usize),
-    CertificateOverflow,
-    Established {
-        client: usize,
-        server: usize,
-    },
     Route {
         actual: SocketAddr,
         expected: SocketAddr,

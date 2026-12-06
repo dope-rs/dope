@@ -1,12 +1,12 @@
-use crate::conn::output::control::probe::storage::{Split, Vec};
-use o3::{alloc::array, depot::capacity};
-use std::{mem, num::NonZero, ptr};
+use crate::conn::output::control::probe::storage::{Block, Split, Vec};
+use o3::depot::capacity;
+use std::{mem, ptr};
 
 /// # Safety
 /// next is this unchanged inline owner's admitted spill with its original length.
 pub(in crate::conn::output::control) unsafe fn replace<T, const MAX: usize>(
     values: &mut Vec<T, MAX>,
-    mut next: array::raw::Block<mem::MaybeUninit<T>, NonZero<u32>, capacity::Count>,
+    mut next: Block<T>,
 ) {
     let source = &values[..];
     if !source.is_empty() && mem::size_of::<T>() != 0 {

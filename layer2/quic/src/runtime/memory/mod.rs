@@ -152,10 +152,9 @@ where
         auth: &clients::Authority,
         mut options: options::Options,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect> {
-        let mux = self.endpoint.as_mut().project().mux.project();
+        let mux = self.endpoint.as_mut().project().mux;
         Identity::scope(|brand| {
-            mux.state.route_in(
-                mux.handler,
+            mux.route_in(
                 brand,
                 peer,
                 auth,
@@ -198,11 +197,7 @@ where
         source
             .transport
             .recycle(&mut source.mux.as_mut().project().state.outgoing.cache);
-        source
-            .mux
-            .as_mut()
-            .try_output(now)
-            .map_err(Error::Source)?;
+        source.mux.as_mut().try_output(now).map_err(Error::Source)?;
         let mut quantum = Quantum::new();
         loop {
             if source.mux.state.outgoing.pending.is_empty() {

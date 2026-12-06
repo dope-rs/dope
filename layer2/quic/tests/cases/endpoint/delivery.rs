@@ -65,9 +65,8 @@ fn deferred_reset() {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -202,8 +201,7 @@ fn deferred_reset() {
             .expect("native retirement")
             .expect("application");
             assert!(state.error.borrow().is_none(), "{:?}", state.error.borrow());
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("receive reclaimed");
 }

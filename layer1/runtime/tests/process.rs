@@ -7,7 +7,7 @@ use dope_core::{
     dope_sys::io::fd::Fd,
     driver::{
         life::{creation, domain},
-        result::CreateError,
+        result::Refused,
     },
     platform::affinity::Cpu,
 };
@@ -21,7 +21,7 @@ use crate::common::{
     fork::{Owner, Rejected},
     process::{Cancellation, ClosedWatch, Cpus as _, Input, Report, Resources, Watch},
     runtime::{executor::storage::Collision, topology},
-    scenario::{app::Empty, rt::Configured},
+    scenario::{app::Empty, rt::QUIC},
 };
 
 #[global_allocator]
@@ -54,12 +54,8 @@ fn rejects_partial_workers() {
     );
     assert!(matches!(
         result.err().and_then(|error| error.faults().next()),
-        Some(execute::Fault::Control(execute::Cause::Config(
-            config::Error::ResourceCount {
-                actual: 1,
-                required: 2,
-            }
-        )))
+        Some(execute::Fault::Control(execute::Cause::ResourceCount { actual: 1, required }))
+            if required.get() == 2
     ));
     assert_eq!(mapped.get(), 0);
 }
@@ -99,10 +95,9 @@ fn reports_alloc_failure() {
     let mapped = cell::Cell::new(0);
     let result = Tracker::fail_after(0, || {
         process.run(
-            [1_u64, 2].into_iter().map(|input| {
-                mapped.set(mapped.get() + 1);
-                input
-            }),
+            [1_u64, 2]
+                .into_iter()
+                .inspect(|_| mapped.set(mapped.get() + 1)),
             |_, _| Err(()),
         )
     });
@@ -119,13 +114,15 @@ fn reports_startup_failure() {
         let (main, worker) = control::Main::try_pair().expect("lifecycle pair");
         let outcome = worker.run(|source| {
             if reserve {
-                let result = Tracker::fail_after(0, || source.try_build(topology::PROFILE_CONFIG));
-                assert!(matches!(
-                    result,
-                    Err(executor::Error::Driver(CreateError::Allocation(
-                        alloc::Error::Exhausted
-                    )))
-                ));
+                Tracker::fail_after(0, || {
+                    let mut place = domain::Place::default();
+                    assert!(matches!(
+                        source.try_build(topology::PROFILE_CONFIG, &mut place),
+                        Err(executor::Error::Refused(Refused::Allocation(
+                            alloc::Error::Exhausted
+                        )))
+                    ));
+                });
             } else {
                 let borrowed = cell::Cell::new(7);
                 let plan = Collision {
@@ -134,17 +131,19 @@ fn reports_startup_failure() {
                     local: Rc::new(()),
                 };
                 let mut reported = Report(None);
-                let result = source.try_run(
+                source.run(
                     topology::PROFILE_CONFIG,
                     plan,
                     (),
                     &mut reported,
                     |_, _, _| (),
+                    |result| {
+                        assert!(matches!(
+                            result,
+                            Err(creation::Cause::Domain(domain::Cause::Storage(_)))
+                        ))
+                    },
                 );
-                assert!(matches!(
-                    result,
-                    Err(creation::Error::Domain(domain::Error::Storage(_)))
-                ));
                 assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
             }
             assert!(matches!(
@@ -191,9 +190,8 @@ fn rejects_invalid_iterator() {
         );
         assert!(matches!(
             result.err().and_then(|error| error.faults().next()),
-            Some(execute::Fault::Control(execute::Cause::Config(
-                config::Error::ResourceIterator { yielded, required: 2 }
-            ))) if yielded == actual.min(3)
+            Some(execute::Fault::Control(execute::Cause::ResourceIterator { yielded, required }))
+                if yielded == actual.min(3) && required.get() == 2
         ));
         assert_eq!(mapped.get(), actual.min(3));
         assert_eq!(
@@ -341,9 +339,8 @@ fn workers_shutdown() {
             iter::repeat_n((), count),
             |(), context, gate| {
                 let mut reported = Report(None);
-                let request = Executor(context, Configured::quic::<2, 8>().config()).run(
-                    &mut reported,
-                    |core| {
+                let request = Executor(context, QUIC)
+                    .try_run(&mut reported, |core| {
                         for _ in 0..installs {
                             Session::run(core, Empty {}, |_| ()).expect("repeated installation");
                         }
@@ -358,9 +355,8 @@ fn workers_shutdown() {
                             .map_err(|error| error.cause())
                             .expect("worker session");
                         result.ok().expect("validated session")
-                    },
-                    |native| native.expect("worker teardown"),
-                );
+                    })
+                    .expect("worker teardown");
                 assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
                 Ok::<_, Infallible>(request)
             },
@@ -386,9 +382,8 @@ fn terminal_failure() {
                     Watch::try_term().expect("pre-install termination");
                 }
                 let mut reported = Report(None);
-                let request = Executor(context, Configured::quic::<2, 8>().config()).run(
-                    &mut reported,
-                    |core| {
+                let request = Executor(context, QUIC)
+                    .try_run(&mut reported, |core| {
                         let result = Session::run(core, Empty {}, |app| {
                             if cpu == failed {
                                 let error = terminal.fail();
@@ -408,14 +403,12 @@ fn terminal_failure() {
                             .map_err(|error| error.cause())
                             .expect("worker session");
                         result.ok().expect("validated session")
-                    },
-                    |native| native.expect("worker teardown"),
-                );
+                    })
+                    .expect("worker teardown");
                 assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
                 request
             })
-            .err()
-            .expect("reported entry failure");
+            .expect_err("reported entry failure");
         let faults: Vec<_> = error.faults().collect();
         if signal {
             assert!(matches!(
@@ -458,9 +451,8 @@ fn cancel_gated_startup() {
                         Watch::try_term().expect("pre-install termination");
                     }
                     let mut reported = Report(None);
-                    let request = Executor(context, topology::PROFILE_CONFIG).run(
-                        &mut reported,
-                        |core| {
+                    let request = Executor(context, topology::PROFILE_CONFIG)
+                        .try_run(&mut reported, |core| {
                             let result = Session::run(core, Empty {}, |app| {
                                 if matches!(mode, Cancellation::AfterInstall) {
                                     Watch::try_term().expect("installed termination");
@@ -473,9 +465,8 @@ fn cancel_gated_startup() {
                                 .map_err(|error| error.cause())
                                 .expect("worker application");
                             result.ok().expect("validated application")
-                        },
-                        |native| native.expect("worker teardown"),
-                    );
+                        })
+                        .expect("worker teardown");
                     assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
                     Ok::<_, Infallible>(request)
                 },
@@ -484,9 +475,7 @@ fn cancel_gated_startup() {
         };
         match mode {
             Cancellation::ObserverFailure => {
-                let error = Tracker::fail_after(2, run)
-                    .err()
-                    .expect("observer allocation");
+                let error = Tracker::fail_after(2, run).expect_err("observer allocation");
                 let mut failures = 0;
                 for failure in error.faults() {
                     assert!(matches!(

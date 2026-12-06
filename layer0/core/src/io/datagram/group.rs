@@ -1,7 +1,8 @@
 use std::{cell, marker, mem, net, os::fd};
 
 use dope_sys::io::socket::{
-    Domain, Kind, Prepare, Reuse, option::Source as _,
+    Domain, Kind, Prepare, Reuse, addr,
+    option::Source as _,
     route::{self, Attach, Source as _, count},
 };
 use o3::alloc::VecExt as _;
@@ -29,33 +30,31 @@ where
 {
     pub fn bind(addr: net::SocketAddr, plan: route::Plan) -> Result<Self, Error> {
         let mut storage = Backend::STORAGE;
-        let (mut install, ready) =
+        let (ref mut install, ready) =
             Backend::try_prepare(&mut storage, plan).map_err(|plan| Error::Unsupported {
                 address: addr,
                 plan,
             })?;
         let count = plan.count();
         let first = Self::try_open(addr)?;
-        Attach::try_attach(&install, fd::AsFd::as_fd(first.owned())).map_err(Error::install)?;
-        Attach::try_filter(
-            &mut install,
-            count::Index::ZERO,
-            fd::AsFd::as_fd(first.owned()),
-        )
-        .map_err(Error::install)?;
+        Attach::try_attach(install, fd::AsFd::as_fd(first.owned())).map_err(Error::install)?;
+        Attach::try_filter(install, count::Index::ZERO, fd::AsFd::as_fd(first.owned()))
+            .map_err(Error::install)?;
         let failed = |errno| Error::Syscall {
             operation: Operation::Bind,
             errno,
         };
         first.bind(&socket::Inet::from(&addr)).map_err(failed)?;
-        let local = first.local_addr().map_err(Error::LocalAddress)?;
-        let addr = local.into_std().map_err(Error::Address)?;
+        let addr = socket::View::local(fd::AsFd::as_fd(first.owned()), &mut addr::Storage::empty())
+            .map_err(Error::LocalAddress)?
+            .into_std()
+            .map_err(Error::Address)?;
         let bound = socket::Inet::from(&addr);
         let mut sockets = Vec::try_new(usize::from(count.encode())).map_err(Error::Allocation)?;
         sockets.push(first);
         for index in count.indices().skip(1) {
             let socket = Self::try_open(addr)?;
-            Attach::try_filter(&mut install, index, fd::AsFd::as_fd(socket.owned()))
+            Attach::try_filter(install, index, fd::AsFd::as_fd(socket.owned()))
                 .map_err(Error::install)?;
             socket.bind(&bound).map_err(failed)?;
             sockets.push(socket);
@@ -73,16 +72,14 @@ where
 impl Group {
     fn try_open(addr: net::SocketAddr) -> Result<socket::Handle, Error> {
         let file = <Backend as Prepare>::open(Domain::for_addr(&addr), Kind::Dgram)
-            .map_err(|error| Error::Create(socket::Create::from(error)))?;
+            .map_err(Error::Create)?;
         let handle = socket::Handle::new(file);
-        Backend::set_reuse::<crate::Errno>(
-            fd::AsFd::as_fd(handle.owned()),
-            Reuse::Port,
-        )
-        .map_err(|errno| Error::Syscall {
-            operation: Operation::ReusePort,
-            errno,
-        })?;
+        Backend::set_reuse::<crate::Errno>(fd::AsFd::as_fd(handle.owned()), Reuse::Port).map_err(
+            |errno| Error::Syscall {
+                operation: Operation::ReusePort,
+                errno,
+            },
+        )?;
         Ok(handle)
     }
 

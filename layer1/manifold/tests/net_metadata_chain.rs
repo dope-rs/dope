@@ -37,10 +37,9 @@ fn retains_alloc_failure() {
 #[test]
 fn partitions_protected() {
     region::Token::scope(|token| {
-        let mut store =
-            arena::Store::try_new(Config::DEFAULT, NonZero::new(3).expect("three lanes"))
-                .expect("lane allocation");
-        let arena = arena::Arena::<&[u8]>::try_new(&token, &mut store).expect("metadata arena");
+        let store = arena::Store::try_new(Config::DEFAULT, NonZero::new(3).expect("three lanes"))
+            .expect("lane allocation");
+        let arena = arena::Arena::<&[u8]>::try_new(&token, store).expect("metadata arena");
         for (index, (entries, resident)) in [(2731, 699051), (2731, 699051), (2730, 699050)]
             .into_iter()
             .enumerate()

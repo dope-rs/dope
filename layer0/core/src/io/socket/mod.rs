@@ -8,10 +8,10 @@ pub use addr::{
 };
 pub use backlog::Backlog;
 use dope_sys::{
-    Cloexec, Errno, Nonblock,
+    Errno,
     io::{
         socket,
-        socket::{SetupOrigin, Socket as _, addr::Local, option::Source as _},
+        socket::{Socket as _, addr::Local, option::Source as _},
     },
 };
 pub use error::Error;
@@ -132,10 +132,6 @@ impl Handle {
         Backend::set_reuse::<Errno>(self.fd.as_fd(), socket::Reuse::Port)
             .map_err(|error| (Reuse::Port, error))
     }
-
-    pub(crate) fn local_addr(&self) -> Result<Addr, Local<Errno>> {
-        Addr::local(self.fd.as_fd())
-    }
 }
 
 const _: () = {
@@ -147,71 +143,9 @@ const _: () = {
 
 #[derive(Clone, Copy, Debug)]
 pub enum BindError {
-    Socket(crate::Errno),
-    DescriptorFlags(crate::Errno),
-    CloseOnExec(crate::Errno),
+    Socket(<Backend as socket::Socket>::Error),
     Bind(crate::Errno),
     Listen(crate::Errno),
     LocalAddress(Local<Errno>),
     Address(Error),
-}
-
-impl BindError {
-    fn socket(error: impl Into<socket::Failure>) -> Self {
-        match error.into() {
-            socket::Failure::Socket(error) => Self::Socket(error),
-            socket::Failure::Cloexec(Cloexec::Get(error)) => Self::DescriptorFlags(error),
-            socket::Failure::Cloexec(Cloexec::Set(error)) => Self::CloseOnExec(error),
-        }
-    }
-}
-
-/// The exact step that failed while creating a socket descriptor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum CreationStep {
-    Socket,
-    DescriptorFlags,
-    CloseOnExec,
-    StatusFlags,
-    Nonblocking,
-    Sigpipe,
-}
-
-impl CreationStep {
-    /// Exact step and native fault of one failed descriptor creation.
-    pub(crate) const fn from_origin(origin: socket::Origin) -> (Self, crate::Errno) {
-        match origin {
-            socket::Origin::Socket(fault) => (Self::Socket, fault),
-            socket::Origin::Setup(setup) => match setup.origin() {
-                SetupOrigin::Cloexec(Cloexec::Get(error)) => (Self::DescriptorFlags, error),
-                SetupOrigin::Cloexec(Cloexec::Set(error)) => (Self::CloseOnExec, error),
-                SetupOrigin::Nonblock(Nonblock::Get(error)) => (Self::StatusFlags, error),
-                SetupOrigin::Nonblock(Nonblock::Set(error)) => (Self::Nonblocking, error),
-                SetupOrigin::Sigpipe(error) => (Self::Sigpipe, error),
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Create {
-    fault: crate::Errno,
-    step: CreationStep,
-}
-
-impl Create {
-    pub const fn errno(self) -> crate::Errno {
-        self.fault
-    }
-    pub const fn step(self) -> CreationStep {
-        self.step
-    }
-}
-
-impl From<socket::Create> for Create {
-    fn from(error: socket::Create) -> Self {
-        let (step, fault) = CreationStep::from_origin(error.origin());
-        Self { step, fault }
-    }
 }

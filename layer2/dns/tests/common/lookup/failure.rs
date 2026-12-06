@@ -1,13 +1,6 @@
-use std::{net::SocketAddr, num::TryFromIntError};
+use std::num::TryFromIntError;
 
-use dope::{core::executor::session, manifold::app::creation};
-use dope_dns::{
-    TargetError,
-    lookup::{
-        create,
-        error::{self, Error},
-    },
-};
+use dope_dns::{TargetError, lookup::create};
 use dope_test::{fibers, harness::peer};
 use o3::alloc;
 
@@ -21,13 +14,6 @@ pub enum Run {
     Target(TargetError),
     Create(create::Error),
     Fiber(fibers::Run),
-}
-
-#[derive(Debug)]
-pub enum App {
-    Install(creation::Error),
-    Session(session::Error<Result<Result<Option<SocketAddr>, Error<error::Completion<1>>>, Run>>),
-    Run(Run),
 }
 
 #[derive(Debug)]

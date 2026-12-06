@@ -1,7 +1,7 @@
-use std::net::IpAddr;
 use dope_core::dope_sys::io::reactor::event::{Kind, Report};
 use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::storage;
+use std::net::IpAddr;
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope_core::{

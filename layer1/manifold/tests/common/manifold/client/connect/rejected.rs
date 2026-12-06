@@ -3,11 +3,7 @@ use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, rc::Rc};
 
-use dope_core::driver::{
-    self,
-    route::Identity,
-    schedule::{app::Work, ready},
-};
+use dope_core::driver::{self, route::Identity, schedule::app::Work};
 use dope_manifold::{
     app::receive::{self, limits::Retention},
     client::{
@@ -82,8 +78,6 @@ impl<'w, 'd: 'w, ID: Identity + 'd> Application<'w, 'd, wire::Identity, ID> for 
         _: conn::Id<'d, ID>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.mark();

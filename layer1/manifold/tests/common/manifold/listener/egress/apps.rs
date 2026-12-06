@@ -336,7 +336,7 @@ impl bound::Bound for Boxed {
     }
 
     fn get_mut<'a: 'b, 'b, T: 'a>(value: &'b mut Self::Stored<'a, T>) -> &'b mut T {
-        &mut **value
+        value
     }
 
     fn into_inner<'a, T: 'a>(value: Self::Stored<'a, T>) -> T {

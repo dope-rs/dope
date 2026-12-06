@@ -24,11 +24,15 @@ pub(crate) enum Reset {
     Accept,
 }
 
-pub struct Machine<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize = 1> {
+pub(in crate::conn) struct Protocol<const DOMAIN: u8> {
     pub(in crate::conn) egress: output::Egress,
     pub(in crate::conn) control: control::State,
     pub(in crate::conn) handshake: tls::Handshake<DOMAIN>,
     pub(in crate::conn) path: path::State,
+}
+
+pub struct Machine<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize = 1> {
+    pub(in crate::conn) protocol: Protocol<DOMAIN>,
     pub(in crate::conn) streams: Streams<'d, B>,
     pub(in crate::conn) receive: conn::ReceiveState<B>,
     pub(in crate::conn) scratch: conn::Scratch,
@@ -45,12 +49,12 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
     }
 
     fn end(&mut self) {
-        if self.egress.lifecycle.state.is_closing() {
+        if self.protocol.egress.lifecycle.state.is_closing() {
             return;
         }
         self.streams.state.receive.map.discard();
         self.receive.datagrams = collections::VecDeque::new();
-        self.egress.datagrams.clear();
+        self.protocol.egress.datagrams.clear();
         if self.peer.application_deadline.is_some() || self.peer.application_timeout {
             self.peer.application_deadline = None;
             self.peer.application_timeout = false;
@@ -60,50 +64,53 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
 
     pub(in crate::conn) fn close_now(&mut self) {
         self.end();
-        self.egress.lifecycle.state = conn::State::Closed;
+        self.protocol.egress.lifecycle.state = conn::State::Closed;
     }
 
     /// Enforces the admission deadline or admits fixed terminal retention.
     pub(in crate::conn) fn try_terminal(&mut self, now: time::Instant) -> Result<bool, Timing> {
-        let deadline = match self.egress.lifecycle.state {
-            conn::State::Handshaking => match self.egress.lifecycle.deadline {
+        let deadline = match self.protocol.egress.lifecycle.state {
+            conn::State::Handshaking => match self.protocol.egress.lifecycle.deadline {
                 Some(deadline) => deadline,
                 None => return Ok(false),
             },
             conn::State::Established => return Ok(false),
             conn::State::Closed => return Ok(true),
-            conn::State::Closing | conn::State::Draining => match self.egress.lifecycle.deadline {
-                Some(deadline) => deadline,
-                None => {
-                    let deadline = self
-                        .egress
-                        .try_terminal(&self.handshake.keys, now)
-                        .map_err(|error| self.fail_timing(error))?;
-                    self.egress.lifecycle.deadline = Some(deadline);
-                    self.peer.reconcile.insert(Effects::LIFECYCLE);
-                    deadline
+            conn::State::Closing | conn::State::Draining => {
+                match self.protocol.egress.lifecycle.deadline {
+                    Some(deadline) => deadline,
+                    None => {
+                        let deadline = self
+                            .protocol
+                            .egress
+                            .try_terminal(&self.protocol.handshake.keys, now)
+                            .map_err(|error| self.fail_timing(error))?;
+                        self.protocol.egress.lifecycle.deadline = Some(deadline);
+                        self.peer.reconcile.insert(Effects::LIFECYCLE);
+                        deadline
+                    }
                 }
-            },
+            }
         };
         if now >= deadline {
             self.close_now();
             self.peer.reconcile.insert(Effects::LIFECYCLE);
         }
-        Ok(self.egress.lifecycle.state.is_closing())
+        Ok(self.protocol.egress.lifecycle.state.is_closing())
     }
 
     pub(in crate::conn) fn drain(&mut self) -> ControlFlow<()> {
         if matches!(
-            self.egress.lifecycle.state,
+            self.protocol.egress.lifecycle.state,
             conn::State::Draining | conn::State::Closed
         ) {
             return ControlFlow::Continue(());
         }
-        if !self.egress.lifecycle.state.is_closing() {
-            self.egress.lifecycle.deadline = None;
+        if !self.protocol.egress.lifecycle.state.is_closing() {
+            self.protocol.egress.lifecycle.deadline = None;
         }
         self.end();
-        self.egress.lifecycle.state = conn::State::Draining;
+        self.protocol.egress.lifecycle.state = conn::State::Draining;
         ControlFlow::Break(())
     }
 
@@ -111,7 +118,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
         if self.try_terminal(now)? {
             return Ok(());
         }
-        if let Some(idle) = self.egress.recovery.timer.idle
+        if let Some(idle) = self.protocol.egress.recovery.timer.idle
             && now >= idle
         {
             self.close_now();
@@ -126,9 +133,13 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
         }
         let result = 'loss: {
             let Self {
-                egress,
-                control,
-                handshake: tls,
+                protocol:
+                    Protocol {
+                        egress,
+                        control,
+                        handshake: tls,
+                        ..
+                    },
                 streams,
                 ..
             } = &mut *self;
@@ -155,7 +166,11 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
     }
 
     pub(in crate::conn) fn discard(&mut self, epoch: Epoch) {
-        epochs::discard(&mut self.egress, &mut self.handshake, epoch);
+        epochs::discard(
+            &mut self.protocol.egress,
+            &mut self.protocol.handshake,
+            epoch,
+        );
         self.receive.packet_numbers.discard(epoch);
         self.receive.crypto.discard(epoch);
     }
@@ -165,7 +180,8 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
             Some(params) => time::Duration::from_millis(u64::from(params.timing().ack_ms())),
             None => time::Duration::ZERO,
         };
-        self.egress
+        self.protocol
+            .egress
             .recovery
             .rtt
             .try_pto(delay)
@@ -180,13 +196,13 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
     }
 
     pub(in crate::conn) fn reset(&mut self, source: Option<Peer>, token: reset::Token) -> Reset {
-        if self.egress.lifecycle.state == conn::State::Handshaking
-            || !self.path.ingress().has_reset(source, token)
+        if self.protocol.egress.lifecycle.state == conn::State::Handshaking
+            || !self.protocol.path.ingress().has_reset(source, token)
         {
             return Reset::Ignore;
         }
         let _ = self.drain();
-        self.control.probe.record_reset();
+        self.protocol.control.probe.record_reset();
         Reset::Accept
     }
 
@@ -199,7 +215,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
             error,
             conn::Error::AeadLimitReached | conn::Error::ConnectionIdUnavailable
         ) {
-            let changed = self.egress.lifecycle.state != conn::State::Closed;
+            let changed = self.protocol.egress.lifecycle.state != conn::State::Closed;
             self.close_now();
             if changed {
                 self.peer.reconcile.insert(Effects::LIFECYCLE);
@@ -214,13 +230,13 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
     }
 
     pub(crate) fn queue_close(&mut self, close: Close) -> ControlFlow<()> {
-        if self.egress.lifecycle.state.is_closing() {
+        if self.protocol.egress.lifecycle.state.is_closing() {
             return ControlFlow::Continue(());
         }
         self.end();
-        self.egress.lifecycle.pending_close = Some(close);
-        self.egress.lifecycle.deadline = None;
-        self.egress.lifecycle.state = conn::State::Closing;
+        self.protocol.egress.lifecycle.pending_close = Some(close);
+        self.protocol.egress.lifecycle.deadline = None;
+        self.protocol.egress.lifecycle.state = conn::State::Closing;
         ControlFlow::Break(())
     }
 }

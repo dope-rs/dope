@@ -35,13 +35,13 @@ pub(in crate::network::datagram) struct Pending<
 
 pub(in crate::network::datagram) struct Back<'a, 'd, ID: Identity, B, M: send::Mode> {
     budget: Option<Budget<'d>>,
-    entry: ring::Vacant<'a, ring::Fifo<send::Queued<'d, B, M>>>,
+    entry: ring::raw::Vacant<'a, send::Queued<'d, B, M>>,
     owner: owners::Queued<'d, ID>,
 }
 
 /// Borrows the initialized head until submission or retirement consumes it.
 pub(in crate::network::datagram) struct Front<'a, 'd, ID: Identity, B, M: send::Mode> {
-    entry: ring::Front<'a, ring::Fifo<send::Queued<'d, B, M>>>,
+    entry: ring::raw::Front<'a, send::Queued<'d, B, M>>,
     owner: owners::Queued<'d, ID>,
     series: &'a mut Series,
 }
@@ -86,15 +86,6 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
             owner,
             series,
         })
-    }
-
-    pub(in crate::network::datagram) fn pop(
-        &mut self,
-    ) -> Option<(
-        owners::Queued<'d, ID>,
-        slot::Occupied<'_, send::Queued<'d, B, M>>,
-    )> {
-        Some(self.front()?.pop())
     }
 
     pub(in crate::network::datagram) fn is_empty(&self) -> bool {
@@ -152,10 +143,6 @@ impl<'a, 'd, ID: Identity, B, M: send::Mode> Back<'a, 'd, ID, B, M> {
 }
 
 impl<'a, 'd, ID: Identity, B, M: send::Mode> Front<'a, 'd, ID, B, M> {
-    pub(in crate::network::datagram) fn control(&self) -> &M::Queued {
-        &self.entry.get().control
-    }
-
     pub(in crate::network::datagram) fn pop(
         self,
     ) -> (

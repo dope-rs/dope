@@ -1,6 +1,5 @@
 use dope_core::dope_sys::engine::admit;
 use dope_core::dope_sys::io::reactor::event::kind;
-use dope_core::{Backend, driver::result::poll};
 use std::{
     mem::{self, ManuallyDrop},
     ptr,
@@ -153,18 +152,15 @@ impl<'d> Setup<'d> {
         &mut self,
         close: &mut state::Close,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        Poll<()>,
-        admit::Error<<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>>,
-    > {
+    ) -> Result<Poll<()>, flight::cancel::Error> {
         // SAFETY: pending phases retain the exact native cancellation owner.
         let result = unsafe {
             match self.phase {
-                Phase::Tuning if close.can_cancel() => (&mut *self.payload.tuning)
+                Phase::Tuning if close.can_cancel() => (*self.payload.tuning)
                     .try_cancel(driver)
                     .map_err(admit::Error::Full),
                 Phase::Connecting if close.can_cancel() => {
-                    (&mut *self.payload.connecting).try_cancel(driver)
+                    (*self.payload.connecting).try_cancel(driver)
                 }
                 Phase::Tuning | Phase::Connecting => return Ok(Poll::Pending),
                 Phase::Creating | Phase::Idle | Phase::Connected => {

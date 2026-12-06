@@ -3,7 +3,7 @@ use crate::network::{
     conn::{
         egress::{self, storage},
         event,
-        pool::send::submit_queue,
+        pool::send,
         slot::transmit::{self, graceful, outcome},
     },
     listener::{
@@ -43,15 +43,15 @@ impl Wake {
             let flow = match self {
                 Self::Maintenance(flow) => {
                     if let Some(timer) = scope.schedule.as_deref_mut() {
-                        timer.ensure_send(scope.source.key(), driver.driver_ref().clock().now());
+                        timer.ensure_send(scope.source, driver.driver_ref().clock().now());
                     };
                     flow
                 }
                 Self::Io | Self::Progress => {
-                    if matches!(self, Self::Progress) {
-                        if let Some(timer) = scope.schedule.as_deref_mut() {
-                            timer.progress(scope.source.key(), driver.driver_ref().clock().now());
-                        };
+                    if matches!(self, Self::Progress)
+                        && let Some(timer) = scope.schedule.as_deref_mut()
+                    {
+                        timer.progress(scope.source, driver.driver_ref().clock().now());
                     }
                     if scope.source.io().is_closing() {
                         break 'send Ok(flow::Flow::Clear);
@@ -108,7 +108,7 @@ impl Wake {
                     }
                 }
                 flow::Flow::Deferred => {
-                    let done = match submit_queue(
+                    let done = match send::raw::submit_queue(
                         scope.source,
                         &mut scope.state.send.descriptor,
                         scope.queue,
@@ -171,15 +171,14 @@ impl Wake {
         if !matches!(self, Self::Maintenance(_))
             && (matches!(result, flow::Flow::Inflight)
                 || matches!(scope.queue.pending(), egress::Pending::Present))
+            && let Some(timer) = scope.schedule.as_deref_mut()
         {
-            if let Some(timer) = scope.schedule.as_deref_mut() {
-                timer.ensure_send(scope.source.key(), driver.driver_ref().clock().now());
-            };
+            timer.ensure_send(scope.source, driver.driver_ref().clock().now());
         }
         match result {
             flow::Flow::Done => {
                 if let Some(timer) = scope.schedule.as_deref_mut() {
-                    timer.roots.cancel(scope.source.key(), Kind::Send);
+                    timer.cancel(scope.source, Kind::Send);
                 };
                 let body = scope.state.send.sent(scope.writes);
                 writer::release(app.as_mut(), key, body, handler::Disposition::Sent);

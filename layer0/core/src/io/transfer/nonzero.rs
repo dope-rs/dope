@@ -1,9 +1,6 @@
 use std::{mem, num};
 
-use o3::{
-    base::num::bounded,
-    buffer::storage::Zero,
-};
+use o3::{base::num::bounded, buffer::storage::Zero};
 
 use crate::io::{datagram::payload, transfer};
 
@@ -60,7 +57,10 @@ impl NonZero {
     }
 
     /// A positive input and bounded sum place the final offset in `0..i32::MAX`.
-    pub fn checked_add(self, bytes: transfer::Len) -> Result<Self, bounded::Overflow<{ transfer::MAX_BYTES as u32 }>> {
+    pub fn checked_add(
+        self,
+        bytes: transfer::Len,
+    ) -> Result<Self, bounded::Overflow<{ transfer::MAX_BYTES as u32 }>> {
         let actual = self.0.get() as usize + bytes.into_raw();
         let total = transfer::Len::try_new(actual)?;
         Ok(Self(

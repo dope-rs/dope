@@ -3,7 +3,7 @@ use dope_test::harness::observe::VecCellExt as _;
 
 pub mod server;
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::ControlFlow,
@@ -18,8 +18,7 @@ use dope::{
             schedule::{Turn, Waits, clock},
             settings,
         },
-        executor::{self, drive, root, session},
-        topology::lending,
+        executor::{self, drive, root},
     },
     manifold::{
         app::creation,
@@ -28,13 +27,11 @@ use dope::{
 };
 use dope_dns::{
     TargetError,
-    lookup::{Discovery, Metadata, create, error, refresh},
+    lookup::{Discovery, Metadata, error, refresh},
 };
 use o3::base::cell::region;
 use pin_project::pin_project;
 
-pub const DATAGRAM_ROUTE: u8 = 0;
-pub const STREAM_ROUTE: u8 = 1;
 pub const LANES: usize = 1;
 pub const ADDRESSES: usize = 4;
 pub const OUTBOUND: usize = 2;
@@ -43,7 +40,7 @@ pub struct Run {
     pub resolved: Cell<Vec<Vec<SocketAddr>>>,
     pub published: Cell<Vec<Metadata>>,
     pub failures: Cell<u32>,
-    pub fault: Cell<Option<Advance>>,
+    pub fault: OnceCell<Fault>,
     pub changes: Cell<u32>,
     pub allow_failures: bool,
     pub stop_after: usize,
@@ -55,7 +52,7 @@ impl Run {
             resolved: Cell::new(Vec::new()),
             published: Cell::new(Vec::new()),
             failures: Cell::new(0),
-            fault: Cell::new(None),
+            fault: OnceCell::new(),
             changes: Cell::new(0),
             allow_failures: allow,
             stop_after: limit,
@@ -152,7 +149,7 @@ impl<B> Resolution<'_, '_, '_, '_, B> {
                         }
                     )
                 {
-                    Advance::Query(error).record(&run.fault);
+                    let _ = run.fault.set(Fault::Query(error));
                 }
                 run.failures.set(run.failures.get() + 1);
                 run.changes.set(run.changes.get() + 1);
@@ -166,39 +163,24 @@ impl<B> Resolution<'_, '_, '_, '_, B> {
 }
 
 #[derive(Debug)]
-pub enum Advance {
-    Drive(drive::Error),
-    Deadline,
-    Clock(clock::Range),
-    Signal(server::Failure),
+pub enum Fault {
     Query(error::Error<error::Completion<ADDRESSES>>),
     Readiness,
 }
 
-impl Advance {
-    pub(crate) fn record(self, fault: &Cell<Option<Self>>) {
-        if let Some(first) = fault.replace(Some(self)) {
-            fault.set(Some(first));
-        }
-    }
+#[derive(Debug)]
+pub enum Advance<'a> {
+    Drive(drive::Error),
+    Deadline,
+    Clock(clock::Range),
+    Signal(server::Failure),
+    Observed(&'a Fault),
 }
 
 #[derive(Debug)]
-pub enum Failure {
+pub enum Setup {
     Install(creation::Error),
     Target(TargetError),
-    Lookup(create::Error),
-    Advance(Advance),
-    Session(session::Error<Result<(), Advance>>),
-}
-
-impl From<lending::Error<create::Error, Result<(), Advance>>> for Failure {
-    fn from(error: lending::Error<create::Error, Result<(), Advance>>) -> Self {
-        match error {
-            lending::Error::Build(error) => Self::Lookup(error),
-            lending::Error::Run(error) => Self::Session(error),
-        }
-    }
 }
 
 const fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddr {
@@ -242,7 +224,7 @@ unsafe impl<'observe, 'app, 's: 'app, 'd: 'app, B> executor::raw::App<'d>
         }
         let poll_at = Self::poll(this.discovery, this.run, now, token);
         if this.discovery.is_ready(token) {
-            Advance::Readiness.record(&this.run.fault);
+            let _ = this.run.fault.set(Fault::Readiness);
         }
         this.next.set(poll_at);
     }

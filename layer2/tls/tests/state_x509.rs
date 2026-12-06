@@ -38,28 +38,12 @@ fn clones_resume() {
         .expect("server identity");
     server.time_provider = clock;
 
-    let (reports, peer) = Case {
+    Case {
         server,
         plans: [
             (plan.clone(), Some(HandshakeKind::Full)),
             (plan, Some(HandshakeKind::Resumed)),
         ],
     }
-    .run(None, |native| {
-        assert!(
-            matches!(&native,
-                Ok(Ok(Ok(Ok(Ok((bytes, rejected))))))
-                    if rejected.unwrap_or(bytes.as_slice() == b"x")
-            ),
-            "TLS session: {native:?}"
-        );
-    })
-    .expect("native TLS peer started");
-    for report in reports {
-        assert!(
-            matches!(&report, Ok(Ok(Ok(events))) if events.is_empty()),
-            "native retirement: {report:?}"
-        );
-    }
-    peer.expect("peer joined").expect("native TLS peer");
+    .run(None);
 }

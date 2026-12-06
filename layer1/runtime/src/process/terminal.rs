@@ -2,7 +2,7 @@ use std::mem;
 
 use dope_core::executor::Requested;
 
-use crate::process::{self, failure::bus, control::Tx};
+use crate::process::{self, control::Tx, failure::bus};
 
 /// Reports worker failure or consumes its shutdown result.
 pub struct Terminal<'run> {

@@ -18,6 +18,9 @@ pub mod schedule;
 
 pub use id::Id;
 
+type Domain<'d, D = ()> =
+    marker::PhantomData<(crate::driver::schedule::Domain<'d, D>, ThreadBound)>;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Capacity {
@@ -30,7 +33,7 @@ pub enum Capacity {
 pub struct Slab<'d, F, const N: usize, D, S: slab::Storage = slab::Inline<N>> {
     #[pin]
     pub(in crate::executor::task::storage) inner: slab::Pinned<F, D, { u32::MAX }, false, 1, S>,
-    driver: marker::PhantomData<(fn(&'d ()) -> &'d (), ThreadBound)>,
+    driver: Domain<'d>,
 }
 
 impl<'d, F, const N: usize, D> Slab<'d, F, N, D> {

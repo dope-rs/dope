@@ -27,9 +27,8 @@ fn exhaustion_keeps_owner() {
     const COUNT: usize = schedule::LIMIT + 1;
 
     let mut reports = Events(Vec::new());
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let (_, driver, schedule) = core.split();
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
@@ -44,7 +43,7 @@ fn exhaustion_keeps_owner() {
             let fanout = (fanout::Set::try_new(driver, COUNT)).expect("fanout registry");
             let mut q_wait = queue::Registration::<NonZero<usize>>::new();
             let mut q_second = queue::Registration::<NonZero<usize>>::new();
-            let mut x_wait = table::Registration::new();
+            let mut x_wait = None;
             let mut f_wait = [const { fanout::Registration::new() }; COUNT];
 
             assert!(matches!(
@@ -56,7 +55,10 @@ fn exhaustion_keeps_owner() {
                 Ok(())
             ));
             assert!(matches!(
-                exact.try_register(0, &mut x_wait, &wake::Waker::from(x_slot.target())),
+                exact
+                    .try_slot(0)
+                    .expect("exact slot")
+                    .try_keep(&mut x_wait, &wake::Waker::from(x_slot.target())),
                 Ok(())
             ));
             for slot in &mut f_wait {
@@ -121,18 +123,16 @@ fn exhaustion_keeps_owner() {
             }
             assert!(!driver.ready().has_ready());
             assert!(!turn.is_exhausted());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 #[test]
 fn empty_costs_no_budget() {
     let mut reports = Events(Vec::new());
 
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();
@@ -161,8 +161,7 @@ fn empty_costs_no_budget() {
             }
             assert_eq!(work.remaining(), schedule::LIMIT - 1);
             assert!(!turn.is_exhausted());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }

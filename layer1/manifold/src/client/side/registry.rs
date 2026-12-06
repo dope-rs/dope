@@ -396,12 +396,14 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Registry<'d, B, ID> {
                 &mut liveness.io.io,
                 &links.outbound,
                 target.key().lane(),
-                *links.addresses.prepared(&conn.control),
-                conn.state.options(),
-                ptr::NonNull::from(&mut backing).cast(),
-                payload,
-                until,
-                <E::Timing as timing::Policy>::SEND_DEADLINE,
+                oneshot::Request {
+                    address: links.addresses.prepared(&conn.control),
+                    options: conn.state.options(),
+                    authority: ptr::NonNull::from(&mut backing).cast(),
+                    payload,
+                    connect_deadline: until,
+                    send_window: <E::Timing as timing::Policy>::SEND_DEADLINE,
+                },
                 driver,
             )
         };

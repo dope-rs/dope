@@ -23,7 +23,6 @@ use {
             wire::{
                 self, Identity, failure, open,
                 receive::{self, Chunk, eof, mode, publish, reserve},
-                send::reclaim,
                 terminal,
             },
         },
@@ -62,31 +61,27 @@ impl receive::Policy<Teardown> for Recv {
     fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
         (): (),
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
     ) -> Self::Batch<'input>
     where
         Teardown: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
-        let output = Some(&*bytes).into_iter();
-        drop(end);
-        output
+        Some(&*bytes).into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
         (): (),
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Teardown: 'w,
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(Chunk::from_raw(bytes.into()));
-        drop(end);
-        output
+        Some(Chunk::from_raw(bytes.into()))
     }
 }
 
@@ -120,7 +115,6 @@ impl wire::Spec for Teardown {
 
     type Bootstrap = Teardown;
     type Receive = Recv;
-    type Reclaim = reclaim::OnComplete;
 }
 
 pub struct App<'w, 'd: 'w, W: wire::Spec + 'w = Teardown> {

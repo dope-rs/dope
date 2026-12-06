@@ -54,12 +54,9 @@ impl<'d, const DOMAIN: u8> handler::Handler<'d, DOMAIN, Vec<u8>, id::Driver<'d>>
         handle: Self::Connection,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                assert_eq!(*stored, handle);
-                self.get_mut().connected.push(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            assert_eq!(*stored, handle);
+            self.get_mut().connected.push(handle);
         }
         Disposition::Accept
     }
@@ -76,11 +73,8 @@ impl<'event, 'd, const DOMAIN: u8> Observe<SocketEvent<'event, id::Driver<'d>, D
     for Pin<&mut &mut Server<'d, DOMAIN>>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, DOMAIN>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.get_mut().error.get_or_insert(Error::Receive(error));
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.get_mut().error.get_or_insert(Error::Receive(error));
         }
     }
 }

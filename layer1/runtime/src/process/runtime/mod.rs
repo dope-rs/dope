@@ -194,29 +194,24 @@ impl<I: ExactSizeIterator> Input<I> {
     fn new<S, F>(source: I, required: NonZeroUsize) -> Result<Self, execute::Cause<S, F>> {
         let actual = source.len();
         if actual != required.get() {
-            return Err(execute::Cause::Config(config::Error::ResourceCount {
-                actual,
-                required: required.get(),
-            }));
+            return Err(execute::Cause::ResourceCount { actual, required });
         }
         Ok(Self { source, required })
     }
 
     fn next<S, F>(&mut self, yielded: usize) -> Result<I::Item, execute::Cause<S, F>> {
-        self.source
-            .next()
-            .ok_or(execute::Cause::Config(config::Error::ResourceIterator {
-                yielded,
-                required: self.required.get(),
-            }))
+        self.source.next().ok_or(execute::Cause::ResourceIterator {
+            yielded,
+            required: self.required,
+        })
     }
 
     fn finish<S, F>(&mut self) -> Result<(), execute::Cause<S, F>> {
         if self.source.next().is_some() {
-            return Err(execute::Cause::Config(config::Error::ResourceIterator {
+            return Err(execute::Cause::ResourceIterator {
                 yielded: self.required.get().saturating_add(1),
-                required: self.required.get(),
-            }));
+                required: self.required,
+            });
         }
         Ok(())
     }

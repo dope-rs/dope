@@ -1,5 +1,5 @@
 use dope_core::{
-    executor::{Startup, session::Session},
+    executor::session::Session,
     io::{
         fd::handles::Descriptor,
         socket::{self, install::Install},
@@ -18,7 +18,7 @@ pub mod common;
 use std::{cell::Cell, net::UdpSocket, ops::ControlFlow, rc::Rc};
 
 use dope_core::driver::{
-    life::Core,
+    life::{Core, domain::Place},
     retained::flight,
     route::{self, KeyTag, indices::SlotIndex},
     schedule,
@@ -28,15 +28,13 @@ use dope_core::driver::{
 use dope_core::executor::Build as _;
 use dope_runtime::shutdown;
 
-use crate::common::{runtime::executor::turns::*, scenario::rt::Configured};
+use crate::common::{runtime::executor::turns::*, scenario::rt::QUIC};
 
 #[test]
 fn bounds_ready_cascade() {
     let polls = Rc::new(Cell::new(Some(0)));
     let first = Rc::new(Cell::new(None));
-    let config = Configured::quic::<2, 8>()
-        .config()
-        .with_domains(settings::Domain::ONE);
+    let config = QUIC.with_domains(settings::Domain::ONE);
     stopped(config, |(), _, session| {
         let driver = session.driver().driver_ref();
         let target = driver
@@ -68,9 +66,7 @@ fn bounds_ready_cascade() {
 fn admits_root_and_park() {
     let active = Cell::new(None);
     let parked = Cell::new(None);
-    let config = Configured::quic::<2, 8>()
-        .config()
-        .with_domains(settings::Domain::ONE);
+    let config = QUIC.with_domains(settings::Domain::ONE);
     stopped(config, |(), _, session| {
         let driver = session.driver().driver_ref();
         let target = driver
@@ -100,9 +96,7 @@ fn admits_root_and_park() {
 fn preserves_ready_storm() {
     let polls = Rc::new(Cell::new(Some(0)));
     let first = Rc::new(Cell::new(None));
-    let config = Configured::quic::<2, 8>()
-        .config()
-        .with_domains(settings::Domain::ONE);
+    let config = QUIC.with_domains(settings::Domain::ONE);
     let config = config.set_schedule(settings::Schedule::new(
         Slots::fixed::<300>(),
         config.schedule().timers(),
@@ -142,9 +136,7 @@ fn preserves_ready_storm() {
 #[test]
 fn keeps_turn_clock_stable() {
     let stable = Rc::new(Cell::new(None));
-    let config = Configured::quic::<2, 8>()
-        .config()
-        .with_domains(settings::Domain::ONE);
+    let config = QUIC.with_domains(settings::Domain::ONE);
     stopped(config, |(), _, session| {
         let driver = session.driver().driver_ref();
         let target = driver
@@ -173,21 +165,14 @@ fn keeps_turn_clock_stable() {
 fn retains_deferred_event() {
     let mut calls = Some(0);
     let mut fired = None;
-    let config = Configured::quic::<2, 8>()
-        .config()
-        .with_domains(settings::Domain::ONE);
+    let config = QUIC.with_domains(settings::Domain::ONE);
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
     let (source, trigger) = pair.split();
-    let executor = ().try_build(config);
-    assert!(executor.is_ok(), "executor");
-    let Some(executor) = executor.ok() else {
-        return;
-    };
-    let executor = executor.poll(source, <shutdown::Source as Startup>::INTEREST);
-    assert!(executor.is_ok(), "register shutdown");
-    let Some(executor) = executor.ok() else {
-        return;
-    };
+    let mut place = Place::default();
+    let executor = source
+        .try_build(config, &mut place)
+        .map_err(|error| format!("{:?}", error.kind()))
+        .expect("register shutdown");
     let mut reports = Reports::new::<route::Route>(config, []);
 
     {
@@ -278,25 +263,16 @@ fn stopped(
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
     let (source, trigger) = pair.split();
     assert!(trigger.fire().is_ok(), "fire shutdown");
-    let executor = ().try_build(config);
-    assert!(executor.is_ok(), "executor");
-    let Some(executor) = executor.ok() else {
-        return;
-    };
-    let executor = executor.poll(source, <shutdown::Source as Startup>::INTEREST);
-    assert!(executor.is_ok(), "register shutdown");
-    let Some(executor) = executor.ok() else {
-        return;
-    };
+    let mut place = Place::default();
+    let executor = source
+        .try_build(config, &mut place)
+        .map_err(|error| format!("{:?}", error.kind()))
+        .expect("register shutdown");
     let mut reports = Events::default();
 
     assert!(
         executor.run((), (), run, &mut reports).is_ok(),
         "runtime turn"
     );
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }

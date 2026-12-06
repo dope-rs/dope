@@ -65,10 +65,6 @@ impl<'batch> GsoBatch<'batch> {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
     pub fn reserve(&mut self, outer: u16, overhead: usize) -> Option<GsoPacket<'_, 'batch>> {
         if let Some(shape) = self.shape
             && (shape.sealed || usize::from(shape.packets.get()) >= self.limits.capacity().count())
@@ -214,11 +210,7 @@ impl<P> Payload<P> {
     /// Preserve the payload extent and optional segment pairing through
     /// submission and retries; conversion must preserve backing and length.
     pub unsafe fn into_parts(self) -> (Value<P>, Option<GsoSegment>) {
-        let segment = match self.gso {
-            Some((segment, _)) => Some(segment),
-            None => None,
-        };
-        (self.payload, segment)
+        (self.payload, self.gso.map(|(segment, _)| segment))
     }
 }
 

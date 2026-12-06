@@ -91,6 +91,8 @@ impl<'d, A, S, ID: Identity> Observation<'d, A, S, ID> for () {
     type Receipt = ();
 }
 
+pub type Destination<'a, 'd, ID, B> = (conn::Id<'d, ID>, ready::Target<'d>, Queue<'a, 'd, B>);
+
 pub trait Parser<'w, 'd: 'w, W, ID: Identity + 'd = KeyTag<0>>:
     app::Application<'w, 'd, W, ID, Continuation = resume::Retained>
 where
@@ -139,27 +141,30 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut Connection<'w, 'd, ID, Self, W>,
-        id: conn::Id<'d, ID>,
+        destination: Destination<'_, 'd, ID, Self::Send>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        ready: ready::Target<'d>,
-        sink: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, Failure>;
 
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut Connection<'w, 'd, ID, Self, W>,
-        id: conn::Id<'d, ID>,
+        destination: Destination<'_, 'd, ID, Self::Send>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        ready: ready::Target<'d>,
-        sink: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, Failure>;
 }
+
+type Parts<'a, 'd, C, S, A, P> = (
+    &'a mut <C as codec::Codec>::Storage<S>,
+    &'a mut <C as codec::Codec>::State<'d>,
+    &'a mut A,
+    &'a mut response::raw::Pending<P>,
+);
 
 impl<'w, 'd: 'w, ID, N, W> Connection<'w, 'd, ID, N, W>
 where
@@ -169,12 +174,14 @@ where
 {
     pub fn parts(
         &mut self,
-    ) -> (
-        &mut <N::Codec as codec::Codec>::Storage<impl hold::raw::Retain<'d> + buffer::raw::Consume>,
-        &mut <N::Codec as codec::Codec>::State<'d>,
-        &mut N::ConnState,
-        &mut response::raw::Pending<N::Pending>,
-    ) {
+    ) -> Parts<
+        '_,
+        'd,
+        N::Codec,
+        impl hold::raw::Retain<'d> + buffer::raw::Consume,
+        N::ConnState,
+        N::Pending,
+    > {
         (
             &mut self.input.0,
             &mut self.input.1,

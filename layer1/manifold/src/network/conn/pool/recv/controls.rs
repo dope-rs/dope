@@ -1,9 +1,7 @@
-use crate::network::wire::receive::reserve;
 use dope_core::dope_sys::io::reactor::{
     complete::flags::Flow,
     event::{Entry, Item, Report, Retryable, kind},
 };
-use o3::depot::arena::linked;
 use std::{mem::MaybeUninit, ops::ControlFlow, task::Poll};
 
 use dope_core::{
@@ -22,14 +20,16 @@ use crate::network::{
     conn::{
         event::{Completion, ControlRecv, Disposition, ParkRecv},
         pool::{
-            pending,
-            recv::{Borrow, Rearm, input, storage::queue},
+            self, pending,
+            recv::{Rearm, input, storage::queue},
         },
         slot::{recv::Capture, types},
     },
     wire::{self, receive::Policy},
 };
 use queue::Ops as _;
+
+type Native<'d, T> = Entry<flight::Complete<'d>, kind::Recv, Item<T>>;
 
 pub(crate) fn control<
     'a,
@@ -45,17 +45,9 @@ pub(crate) fn control<
     T,
 >(
     source: &mut types::Control<'w, 'd, ID, W>,
-    recv: &mut Borrow<
-        'a,
-        'd,
-        ID,
-        <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
-            <M as input::Mode<W>>::Storage,
-        >,
-        C,
-    >,
+    recv: &mut pool::Receive<'a, 'd, ID, W, M, C>,
     pending: &pending::Queue<'d, ID>,
-    value: Occupied<'event, Entry<flight::Complete<'d>, kind::Recv, Item<T>>>,
+    value: Occupied<'event, Native<'d, T>>,
     driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) -> Option<Disposition>
 where
@@ -97,17 +89,7 @@ where
             return Some(Disposition::Parked(ParkRecv::Failed(cause)));
         }
     }
-    let (_, _, payload) = value.into_inner().into_batch();
-    match T::apply::<FRESH, ID, W>(
-        payload,
-        source,
-        &mut recv.rearm,
-        token,
-        flow,
-        arm,
-        end,
-        driver,
-    ) {
+    match T::apply::<FRESH, ID, W>(value, source, &mut recv.rearm, arm, end, driver) {
         Ok(Some(next)) => Some(Disposition::Control(next)),
         Ok(None) => None,
         Err(cause) => Some(cause),
@@ -125,15 +107,9 @@ pub(crate) fn replay<
     T: Control<'d, EOF>,
 >(
     source: &mut types::Control<'w, 'd, ID, W>,
-    recv: &mut Borrow<
-        '_,
-        'd,
-        ID,
-        <<W::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<M::Storage>,
-        R,
-    >,
+    recv: &mut pool::Receive<'_, 'd, ID, W, M, R>,
     pending: &pending::Queue<'d, ID>,
-    value: Entry<flight::Complete<'d>, kind::Recv, Item<T>>,
+    value: Native<'d, T>,
     driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) -> Option<Disposition> {
     let mut backing = MaybeUninit::uninit();
@@ -196,17 +172,12 @@ pub(crate) trait Control<'d, const EOF: bool>: Sized {
 
     fn result(&self) -> Result<Len, Errno>;
 
-    fn park<R>(
-        value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
-    );
+    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>);
 
     fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
+        value: Occupied<'_, Native<'d, Self>>,
         control: &mut types::Control<'w, 'd, ID, W>,
         rearm: &mut Rearm<'_, 'd, ID>,
-        token: route::Erased<'d, kind::Recv>,
-        flow: Flow,
         arm: bool,
         end: bool,
         driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -226,10 +197,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for () {
         }
     }
 
-    fn park<R>(
-        value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
-    ) {
+    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>) {
         if EOF {
             place.append(Completion::Eof(value));
         } else {
@@ -238,11 +206,9 @@ impl<'d, const EOF: bool> Control<'d, EOF> for () {
     }
 
     fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
+        _: Occupied<'_, Native<'d, Self>>,
         control: &mut types::Control<'w, 'd, ID, W>,
         rearm: &mut Rearm<'_, 'd, ID>,
-        _token: route::Erased<'d, kind::Recv>,
-        _flow: Flow,
         arm: bool,
         end: bool,
         _driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -271,19 +237,14 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Errno {
         Err(*self)
     }
 
-    fn park<R>(
-        value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
-    ) {
+    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>) {
         place.append(Completion::Failed(value));
     }
 
     fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
+        value: Occupied<'_, Native<'d, Self>>,
         control: &mut types::Control<'w, 'd, ID, W>,
         _rearm: &mut Rearm<'_, 'd, ID>,
-        _token: route::Erased<'d, kind::Recv>,
-        _flow: Flow,
         _arm: bool,
         _end: bool,
         _driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -292,7 +253,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Errno {
         'd: 'w,
     {
         control.discard();
-        Ok(Some(ControlRecv::Failed(self)))
+        Ok(Some(ControlRecv::Failed(*value.data())))
     }
 }
 
@@ -301,19 +262,14 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Retryable {
         Err((*self).into())
     }
 
-    fn park<R>(
-        value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
-    ) {
+    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>) {
         place.append(Completion::Starved(value));
     }
 
     fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
+        value: Occupied<'_, Native<'d, Self>>,
         _control: &mut types::Control<'w, 'd, ID, W>,
         rearm: &mut Rearm<'_, 'd, ID>,
-        token: route::Erased<'d, kind::Recv>,
-        flow: Flow,
         arm: bool,
         _end: bool,
         driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -324,7 +280,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Retryable {
         if arm {
             rearm.queue();
         }
-        driver.received(token, flow, Err(self.into()));
+        driver.received(value.token(), value.flow(), Err((*value.data()).into()));
         Ok(Some(ControlRecv::NoChunk))
     }
 }
@@ -336,19 +292,14 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Exhausted<'d> {
         Err(Errno::NO_BUFFER_SPACE)
     }
 
-    fn park<R>(
-        value: Entry<flight::Complete<'d>, kind::Recv, Item<Self>>,
-        place: linked::raw::Vacant<Completion<'d, R>, linked::raw::Bound<'_, Completion<'d, R>>>,
-    ) {
+    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>) {
         place.append(Completion::Exhausted(value));
     }
 
     fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
+        value: Occupied<'_, Native<'d, Self>>,
         control: &mut types::Control<'w, 'd, ID, W>,
         rearm: &mut Rearm<'_, 'd, ID>,
-        token: route::Erased<'d, kind::Recv>,
-        flow: Flow,
         arm: bool,
         end: bool,
         driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -356,6 +307,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Exhausted<'d> {
     where
         'd: 'w,
     {
+        let (token, flow, exhausted) = value.into_inner().into_batch();
         let engine = &mut control.engine;
         if engine.recv.arm.has_waiter() || (!FRESH && !end) {
             if arm {
@@ -374,7 +326,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Exhausted<'d> {
                 return Ok(None);
             }
         };
-        match entry.exhausted(self) {
+        match entry.exhausted(exhausted) {
             Ok(Poll::Ready(trial)) => {
                 if engine.recv.arm.probe().is_needed() {
                     trial.commit();

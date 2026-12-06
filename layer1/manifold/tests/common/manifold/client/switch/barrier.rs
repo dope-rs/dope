@@ -127,8 +127,6 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Case<Barrie
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));
@@ -253,12 +251,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier
     fn decode<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
+        _: (
+            conn::Id<'d, KeyTag<0>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Shared>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         let Some(duplex) = self.state.mode.get() else {
@@ -332,12 +332,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier
     fn decode_eof<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: conn::Id<'d, KeyTag<0>>,
+        _: (
+            conn::Id<'d, KeyTag<0>>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Shared>,
+        ),
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if input.admit(work).is_pending() {

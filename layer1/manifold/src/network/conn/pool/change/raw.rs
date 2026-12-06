@@ -1,5 +1,4 @@
 use crate::network::conn::egress::storage;
-use crate::network::wire::receive::{Policy, reserve};
 use dope_core::dope_sys::io::reactor::event::{Connect, Entry, Report, kind};
 use std::{
     mem::{ManuallyDrop, MaybeUninit},
@@ -11,10 +10,13 @@ use crate::network::wire::{domain, send};
 use dope_core::driver::{
     self, life,
     retained::flight,
-    route::{self, Identity, lease, table::conn},
+    route::{
+        self, Identity, lease,
+        table::{self, conn},
+    },
 };
 use dope_core::io::{
-    fd::handles,
+    fd::{handles, outbound::Reserved},
     socket::{self, option, pending},
 };
 use dope_net::Resource;
@@ -24,7 +26,7 @@ use o3::mem::slot;
 use crate::network::conn::{
     egress::reserve::demand,
     pool::{
-        self, change,
+        self, change, outbound,
         pending::Queue,
         recv::{input, storage::tail},
     },
@@ -93,11 +95,11 @@ pub(crate) fn tuned<'d>(
     let (fd, outcome) = match option::Tuning::complete(item, done) {
         Ok(result) => result,
         Err(item) => {
-            drop(item.into_uninit());
+            item.into_uninit();
             return setup::Completion::Stale;
         }
     };
-    drop(fd.into_uninit());
+    fd.into_uninit();
     let (tag, result) = match outcome {
         Ok(_) if !closing => (Phase::Connected, setup::Completion::Ready),
         Ok(_) => (Phase::Idle, setup::Completion::Cancelled),
@@ -130,11 +132,11 @@ pub(crate) fn connected<'d>(
     let (fd, outcome) = match pending::raw::Owner::complete(item, done) {
         Ok(result) => result,
         Err(item) => {
-            drop(item.into_uninit());
+            item.into_uninit();
             return setup::Completion::Stale;
         }
     };
-    drop(fd.into_uninit());
+    fd.into_uninit();
     let (tag, result) = match outcome {
         Ok(()) => (Phase::Connected, setup::Completion::Ready),
         Err(error) => (Phase::Idle, setup::Completion::Failed(error)),
@@ -144,16 +146,17 @@ pub(crate) fn connected<'d>(
     result
 }
 
-pub(crate) fn created<'d, ID: Identity, A: socket::Prepared>(
-    setup: &mut Setup<'d>,
+pub(crate) fn created<'w, 'd: 'w, ID: Identity + 'w, A: socket::Prepared, W: wire::Spec + 'w>(
+    control: &mut types::Control<'w, 'd, ID, W>,
     made: slot::Occupied<'_, handles::CreatedSlot<'d>>,
     token: route::Erased<'d, kind::Socket>,
     opts: &option::Set,
     addr: &A,
-    target: route::Target<'d, ID>,
     flights: &flight::raw::Slots<'d, ID>,
     driver: &mut driver::Local<'d>,
 ) -> setup::Submission {
+    let target = control.key.target();
+    let setup = &mut control.engine.establish;
     let phase = &raw mut setup.phase;
     if !matches!(setup.phase, Phase::Creating) {
         return setup::Submission::Pending;
@@ -170,24 +173,22 @@ pub(crate) fn created<'d, ID: Identity, A: socket::Prepared>(
     let fd = match handles::CreatedSlot::join(made, item, token) {
         Ok(fd) => fd,
         Err(item) => {
-            drop(item.into_uninit());
+            item.into_uninit();
             return setup::Submission::Pending;
         }
     };
     // SAFETY: Links installed this address before publishing the resident;
     // its backing remains exclusive until terminal native completion.
     let result = unsafe { flights.try_connect(driver, target, &fd, opts, addr) };
+    fd.into_uninit();
     let (tag, result) = match result {
         Ok(flight) => {
-            // SAFETY: Creation's admitted payload extent covers Connection;
-            // join left only its original descriptor prefix initialized.
-            drop(unsafe { pending::raw::Owner::install(fd, flight) }.into_uninit());
+            // SAFETY: join left the descriptor in this union. The full payload owns its flight tail.
+            unsafe { pending::raw::Owner::install(&mut *(&raw mut setup.payload).cast(), flight) }
+                .into_uninit();
             (Phase::Connecting, setup::Submission::Pending)
         }
-        Err(cause) => {
-            drop(fd.into_uninit());
-            (Phase::Idle, setup::Submission::Failed(cause))
-        }
+        Err(cause) => (Phase::Idle, setup::Submission::Failed(cause)),
     };
     // SAFETY: the selected payload has been completely initialized for tag.
     unsafe { phase.write(tag) };
@@ -239,7 +240,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         bytes: domain::Resident,
         end: R,
         driver: &mut driver::Local<'d>,
-    ) -> Result<pool::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>, Resource>
+    ) -> pool::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
     where
         'd: 'w,
         ID: 'w,
@@ -251,17 +252,16 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         let slab = tail::Table::<
             ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
             ID,
-            <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
+            input::Tail<'w, 'd, W, M>,
             _,
         >::try_new(capacity)?;
         let receive = driver.receive();
         let limits = domain::Limits::new(capacity, retain, bytes, receive.buffer_len());
         let runtime = end.try_runtime(limits)?;
         let slab =
-            slab.try_storage::<<<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<<M as input::Mode<W>>::Storage>, C>(receive.buffers(), driver.driver_ref())?;
+            slab.try_storage::<input::Store<W, M>, C>(receive.buffers(), driver.driver_ref())?;
         Ok((
             Prepared {
-                flights: (),
                 slab,
                 egress: self.egress,
                 runtime,
@@ -284,18 +284,16 @@ pub(crate) struct Prepared<
     const IOV: usize,
     D: demand::Mode,
     O,
-    F = flight::raw::Slots<'d, ID>,
-    C = (),
+    C,
 > {
-    pub(crate) flights: F,
-    pub(crate) slab: pool::Resident<'w, 'd, ID, W, S, M, C>,
-    pub(crate) egress: storage::Storage<'d, ID, B, K, IOV, D, O>,
-    pub(crate) runtime: W::Runtime<'w, 'd, ID>,
-    pub(crate) pending: Queue<'d, ID>,
+    slab: pool::Resident<'w, 'd, ID, W, S, M, C>,
+    egress: storage::Storage<'d, ID, B, K, IOV, D, O>,
+    runtime: W::Runtime<'w, 'd, ID>,
+    pending: Queue<'d, ID>,
 }
 
 impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D, O, C>
-    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, (), C>
+    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -304,47 +302,48 @@ where
     K: Copy,
     D: demand::Mode,
 {
-    pub(crate) fn commit(
+    pub(crate) fn try_outbound<A: socket::Prepared>(
         self,
-        flights: flight::raw::Slots<'d, ID>,
-    ) -> Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, flight::raw::Slots<'d, ID>, C> {
-        let Self {
-            flights: (),
-            slab,
-            egress,
-            runtime,
-            pending,
-        } = self;
-        Prepared {
-            flights,
-            slab,
-            egress,
-            runtime,
-            pending,
+        flights: flight::Need<ID>,
+        files: table::Capacity,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<outbound::Prepared<'d, ID, A, Self>, Resource> {
+        let slots = self.slab.capacity();
+        if files.count().get() < slots.count().get() {
+            return Err(Resource::Config(
+                dope_net::ConfigError::PhysicalBelowLogical {
+                    logical: slots,
+                    physical: files,
+                },
+            ));
         }
+        let addresses = outbound::AddressTable::try_new(slots).map_err(Resource::Allocation)?;
+        let reservation = Reserved::<ID>::try_new(driver, files).map_err(Resource::Descriptor)?;
+        let flights = match driver.storage().try_flights(flights) {
+            Ok(flights) => flights.slots(),
+            Err(error) => {
+                drop(addresses);
+                return Err(Resource::Allocation(error));
+            }
+        };
+        Ok(outbound::Prepared {
+            prepared: self,
+            flights,
+            reservation,
+            addresses,
+        })
     }
-}
 
-impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D, O, C>
-    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, flight::raw::Slots<'d, ID>, C>
-where
-    ID: Identity + 'w,
-    W: wire::Spec + 'w + 'd,
-    M: input::Mode<W>,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    D: demand::Mode,
-{
     /// # Safety
     /// The owning Listener or Links must install lifecycle handling before submission.
     pub(crate) unsafe fn bind(
         mut self,
         route: lease::Claim<'d, ID>,
+        flights: flight::raw::Slots<'d, ID>,
     ) -> pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C> {
         self.slab.access().advance_to(route.next_epoch());
         let keys = pool::Keyspace::from_claim(&route);
         let Self {
-            flights,
             slab,
             egress,
             runtime,

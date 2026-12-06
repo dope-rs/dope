@@ -45,9 +45,11 @@ pub(crate) trait Sink<const RANGE: usize> {
     ) where
         Self: 'storage;
 
-    fn recycle<'storage>(packet: Self::Packet<'storage>)
+    fn recycle<'storage>(_: Self::Packet<'storage>)
     where
-        Self: 'storage;
+        Self: 'storage,
+    {
+    }
 }
 
 impl<'batch> Sink<0> for datagram::raw::GsoBatch<'batch> {
@@ -89,13 +91,6 @@ impl<'batch> Sink<0> for datagram::raw::GsoBatch<'batch> {
     {
         // SAFETY: the unchanged reservation retains the completed contiguous packet.
         unsafe { packet.publish() };
-    }
-
-    fn recycle<'storage>(packet: Self::Packet<'storage>)
-    where
-        Self: 'storage,
-    {
-        drop(packet);
     }
 }
 
@@ -148,13 +143,6 @@ impl Sink<1> for Vec<retry::Suffix> {
         // SAFETY: the writer completed this nonempty packet, retaining its start.
         let bytes = unsafe { retry::raw::suffix(bytes, start) }.into_inner();
         slot.insert(bytes);
-    }
-
-    fn recycle<'storage>(packet: Self::Packet<'storage>)
-    where
-        Self: 'storage,
-    {
-        drop(packet);
     }
 }
 
@@ -213,13 +201,6 @@ impl Sink<1> for (&mut Vec<u8>, &mut Vec<Range<u16>>) {
         // SAFETY: the original growth admitted end; the same writer initialized it.
         unsafe { bytes.set_len(end) };
         slot.insert(start as u16..written as u16);
-    }
-
-    fn recycle<'storage>(packet: Self::Packet<'storage>)
-    where
-        Self: 'storage,
-    {
-        drop(packet);
     }
 }
 

@@ -50,17 +50,14 @@ fn routes_work_budget() {
             reports: &mut reports,
             dropped: &dropped,
         };
-        Executor((), runtime.config()).run(
-            &mut sink,
-            |scope| {
+        Executor((), runtime.config())
+            .try_run(&mut sink, |scope| {
                 let config = Config::new(4, 16_384, 4).expect("send bounds");
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                         .expect("two socket domain");
                 let endpoint = group::Handler::bind(
                     plan,
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
                     State {
                         client: client.local_addr().expect("client address"),
                         upstream: upstream.local_addr().expect("upstream address"),
@@ -70,7 +67,7 @@ fn routes_work_budget() {
                     group::Case::Forward,
                     sent.clone(),
                     dropped.clone(),
-                    &mut scope.driver(),
+                    scope.driver(),
                 )
                 .expect("group bind");
                 let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
@@ -128,9 +125,8 @@ fn routes_work_budget() {
                 });
                 assert_eq!(errors.take(), []);
                 assert!(result.is_ok(), "group quiescence");
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert_eq!((received.hits(), sent.hits(), dropped.hits()), (8, 8, 1));
         let events = reports.events().expect("reclaim observations");
         assert_eq!(events.len(), 2);
@@ -160,17 +156,14 @@ fn admission_keeps_owner() {
         let dropped = Gate::new();
         let runtime = Runtime::quic::<64, 2048>();
         let mut sink = Events::default();
-        Executor((), runtime.config()).run(
-            &mut sink,
-            |scope| {
+        Executor((), runtime.config())
+            .try_run(&mut sink, |scope| {
                 let config = Config::new(pending, 16, 1).expect("one resident pool slot");
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                         .expect("two socket domain");
                 let endpoint = group::Handler::bind(
                     plan,
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
                     State {
                         client: client.local_addr().expect("client address"),
                         upstream: client.local_addr().expect("reply address"),
@@ -184,7 +177,7 @@ fn admission_keeps_owner() {
                     },
                     sent.clone(),
                     dropped.clone(),
-                    &mut scope.driver(),
+                    scope.driver(),
                 )
                 .expect("group bind");
                 let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
@@ -210,9 +203,8 @@ fn admission_keeps_owner() {
                 });
                 assert_eq!(errors.take(), []);
                 assert!(result.is_ok(), "group quiescence");
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert_eq!((received.hits(), sent.hits(), dropped.hits()), (1, 1, 1));
         assert_eq!(pool.available(), 2);
     }
@@ -230,8 +222,7 @@ fn reports_native_failure() {
     let upstream = (net::Ipv6Addr::LOCALHOST, 9).into();
     let error = client
         .send_to(&[1], upstream)
-        .err()
-        .expect("incompatible destination");
+        .expect_err("incompatible destination");
     let expected = match error {
         peer::Error::Syscall(cause) => Ok(cause),
         other => Err(other),
@@ -239,16 +230,13 @@ fn reports_native_failure() {
     .expect("native send failure");
     let runtime = Runtime::quic::<64, 2048>();
     let mut sink = Events::default();
-    Executor((), runtime.config()).run(
-        &mut sink,
-        |scope| {
+    Executor((), runtime.config())
+        .try_run(&mut sink, |scope| {
             let config = Config::new(2, 4096, 2).expect("packet and pooled send slots");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");
             let endpoint = group::Handler::bind(
                 plan,
-                (net::Ipv4Addr::LOCALHOST, 0).into(),
-                (net::Ipv4Addr::LOCALHOST, 0).into(),
                 State {
                     client: client.local_addr().expect("client address"),
                     upstream,
@@ -261,7 +249,7 @@ fn reports_native_failure() {
                 },
                 sent.clone(),
                 dropped.clone(),
-                &mut scope.driver(),
+                scope.driver(),
             )
             .expect("IPv4 group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
@@ -273,9 +261,8 @@ fn reports_native_failure() {
             });
             assert_eq!(errors.take(), []);
             assert!(result.is_ok(), "group quiescence");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert_eq!((received.hits(), sent.hits(), dropped.hits()), (1, 2, 1));
     assert_eq!(pool.available(), 1);
     for outcome in outcomes.take() {
@@ -300,16 +287,13 @@ fn forced_finish_retains() {
         dropped: &dropped,
         pool: &pool,
     };
-    Executor((), runtime.config()).run(
-        &mut sink,
-        |scope| {
+    Executor((), runtime.config())
+        .try_run(&mut sink, |scope| {
             let config = Config::new(2, 4096, 1).expect("send bounds");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");
             let endpoint = group::Handler::bind(
                 plan,
-                (net::Ipv4Addr::LOCALHOST, 0).into(),
-                (net::Ipv4Addr::LOCALHOST, 0).into(),
                 State {
                     client: client.local_addr().expect("client address"),
                     upstream: upstream.local_addr().expect("upstream address"),
@@ -319,7 +303,7 @@ fn forced_finish_retains() {
                 group::Case::Forced { pool: &pool },
                 sent.clone(),
                 dropped.clone(),
-                &mut scope.driver(),
+                scope.driver(),
             )
             .expect("group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
@@ -330,14 +314,13 @@ fn forced_finish_retains() {
                 progress.expect("forward admission");
             });
             assert_eq!(errors.take(), []);
-            let error = result.err().expect("forced quiescence timeout");
+            let error = result.expect_err("forced quiescence timeout");
             assert!(matches!(error,
                 session::Error::Quiesce { output: (), drive, disarm: None }
                     if matches!(drive, drive::Error::QuiescenceTimeout)
             ));
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert_eq!((received.hits(), sent.hits(), dropped.hits()), (1, 0, 1));
     assert_eq!(pool.available(), 1);
     let mut receives = Vec::new();

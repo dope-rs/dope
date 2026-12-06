@@ -15,10 +15,7 @@ use dope_core::{
     },
 };
 use o3::depot;
-use std::{
-    mem::{ManuallyDrop, MaybeUninit},
-    ptr,
-};
+use std::{mem::ManuallyDrop, ptr};
 
 use dope_core::{
     driver::{
@@ -62,28 +59,30 @@ use crate::{
     },
 };
 
+type Connections<'w, 'd, ID, N, E> = pool::Connections<
+    'w,
+    'd,
+    ID,
+    <E as env::Spec>::Wire,
+    engine::Record<'w, 'd, ID, N, <E as env::Spec>::Wire>,
+    Owned,
+    <N as app::Application<'w, 'd, <E as env::Spec>::Wire, ID>>::Send,
+    (),
+    { client::IOV_CAP },
+    demand::Fallible,
+    Option<Lease<'d, { client::IOV_CAP }>>,
+    engine::Receipt<'w, 'd, ID, N, <E as env::Spec>::Wire>,
+>;
+type Completion<'event, 'd, K> =
+    Member<'event, 'd, Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>, K>;
+
 pub(crate) struct Links<'w, 'd: 'w, ID: Identity + 'd, N, E>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
 {
-    pub(crate) pool: ManuallyDrop<
-        pool::Connections<
-            'w,
-            'd,
-            ID,
-            E::Wire,
-            engine::Record<'w, 'd, ID, N, E::Wire>,
-            Owned,
-            N::Send,
-            (),
-            { client::IOV_CAP },
-            demand::Fallible,
-            Option<Lease<'d, { client::IOV_CAP }>>,
-            engine::Receipt<'w, 'd, ID, N, E::Wire>,
-        >,
-    >,
+    pub(crate) pool: ManuallyDrop<Connections<'w, 'd, ID, N, E>>,
     pub(crate) outbound: Reserved<'d, ID>,
     pub(crate) addresses: AddressTable<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     pub(crate) primary: Capacity,
@@ -117,19 +116,13 @@ where
         X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     {
         use dope_core::io::event::net::socket::Failure;
-        let pool::Connections {
-            keys,
-            flights,
-            slab,
-            egress,
-            runtime,
-            pending,
-        } = &mut *self.pool;
+
         let (token, done) = Entry::<_, _, Result<_, _>>::consume(done);
-        let key = match keys.parse(token) {
+        let key = match self.pool.keys.parse(token) {
             Ok(parsed) => parsed.connection(),
             Err(_) => return,
         };
+        let (slab, io) = self.pool.parts();
         let tail::Table {
             slab: nodes,
             tail,
@@ -151,13 +144,12 @@ where
             Ok(made) => {
                 let addr = self.addresses.prepared(&slot.control);
                 match change::raw::created(
-                    &mut slot.control.engine.establish,
+                    &mut slot.control,
                     made,
                     token,
                     &opts,
                     addr,
-                    key.target(),
-                    flights,
+                    io.flights,
                     driver.context(),
                 ) {
                     setup::Submission::Pending => return,
@@ -180,13 +172,9 @@ where
         drop(close::close_entry::<false, _, _, _, _, _, _>(
             state,
             target,
-            resident,
-            recv,
+            (resident, recv),
             Reason::Transport,
-            flights,
-            egress,
-            runtime,
-            pending,
+            io,
             turn,
             driver,
         ));
@@ -196,18 +184,10 @@ where
         &mut self,
         state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
         drive: &engine::Drive<'d, ID>,
-        done: Member<
-            'event,
-            'd,
-            Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>,
-            K,
-        >,
+        done: Completion<'event, 'd, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<
-        (),
-        Member<'event, 'd, Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>, K>,
-    >
+    ) -> Result<(), Completion<'event, 'd, K>>
     where
         N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
         N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
@@ -223,19 +203,13 @@ where
             >,
     {
         let now = driver.driver_ref().clock().now();
-        let pool::Connections {
-            keys,
-            flights,
-            slab,
-            egress,
-            runtime,
-            pending,
-        } = &mut *self.pool;
+
         let target = drive.target();
-        let key = match keys.parse(done.get().token()) {
+        let key = match self.pool.keys.parse(done.get().token()) {
             Ok(parsed) => parsed.connection(),
             Err(_) => return Err(done),
         };
+        let (slab, io) = self.pool.parts();
         let (mut resident, mut recv) = match slab.try_entry(key) {
             Ok(pair) => pair,
             Err(_) => return Err(done),
@@ -249,21 +223,14 @@ where
                     .liveness
                     .cancel(&slot.control, target, deadline::Kind::Connect);
                 let owner = slot.state.owner.attempt();
-                match recv.rearm.submit(slot, flights, driver.context()) {
+                match recv.rearm.submit(slot, io.flights, driver.context()) {
                     Ok(()) => {
                         phase::connected(
                             state,
                             target,
-                            resident,
-                            recv,
-                            &self.addresses,
-                            drive,
-                            owner,
-                            now,
-                            flights,
-                            egress,
-                            runtime,
-                            pending,
+                            (resident, recv),
+                            (&self.addresses, drive, owner, now),
+                            io,
                             turn,
                             driver,
                         );
@@ -285,13 +252,9 @@ where
                 drop(close::close_entry::<true, _, _, _, _, _, _>(
                     state,
                     target,
-                    resident,
-                    recv,
+                    (resident, recv),
                     Reason::Transport,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
+                    io,
                     turn,
                     driver,
                 ));
@@ -309,13 +272,9 @@ where
         drop(close::close_entry::<false, _, _, _, _, _, _>(
             state,
             target,
-            resident,
-            recv,
+            (resident, recv),
             Reason::Transport,
-            flights,
-            egress,
-            runtime,
-            pending,
+            io,
             turn,
             driver,
         ));
@@ -362,12 +321,7 @@ where
                 drop(lane.take());
                 let (native, region) = finish.regions();
                 while let Some(body) = queue.take_front(native) {
-                    let mut body = ManuallyDrop::new(body);
-                    let (payload, _) = body.get_mut();
-                    let backing =
-                        unsafe { &mut *ptr::from_mut(payload).cast::<MaybeUninit<N::Send>>() };
-                    let payload = unsafe { slot::raw::Vacant::new(backing).assume_init() };
-                    app::cancel::<_, ID>(app.send_events(), payload, region);
+                    app::cancel::<_, ID>(app.send_events(), body.split().0, region);
                 }
             }
             let pointer = ptr::from_mut(&mut **resident.get_mut());

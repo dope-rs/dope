@@ -7,8 +7,8 @@ use dope_sys::{
 };
 
 use crate::{
-    Admission, Built, Cause, Created, Engine, Host, Primary, Range, Ready, Recovery, Rejection,
-    Removal, Removed, Retained, Ring, Session, Update, Backend, Validate, config, engine, host,
+    Admission, Backend, Built, Cause, Created, Engine, Host, Primary, Range, Ready, Recovery,
+    Rejection, Removal, Removed, Retained, Ring, Session, Update, Validate, config, engine, host,
     memory, num, permit, probe, ready, receive, session,
 };
 

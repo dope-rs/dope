@@ -26,9 +26,9 @@ pub(in crate::executor::task::storage::fixed::schedule) unsafe fn entry<T>(
 }
 
 // SAFETY: the proof retains this exact scope's occupied task and queue index.
-unsafe impl<'loan, 's, 'pool, 'd, F, D, T: Copy, Source>
+unsafe impl<'loan, 's, 'd, F, D, T: Copy, Source>
     depot::raw::Project<&Id<'s, 'd, D, external::Key<Epoch>>>
-    for Pin<&'loan mut Scope<'s, Pin<&'pool mut Pool<'d, F, D, T, Source>>>>
+    for Pin<&'loan mut Scope<'s, Pin<&mut Pool<'d, F, D, T, Source>>>>
 {
     type Output =
         schedule::raw::Record<'loan, 'd, F, T, schedule::raw::Attached<'loan, 'd, Source>>;
@@ -38,7 +38,8 @@ unsafe impl<'loan, 's, 'pool, 'd, F, D, T: Copy, Source>
         // SAFETY: the same proof retains both the occupied allocation and queue index.
         unsafe {
             let slot =
-                depot::raw::Proof::<_, Initialized<()>>::new((storage.slots, id.key.index())).into();
+                depot::raw::Proof::<_, Initialized<()>>::new((storage.slots, id.key.index()))
+                    .into();
             schedule::raw::Record::attach(slot, storage.queue.into_ref())
         }
     }

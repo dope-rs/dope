@@ -80,9 +80,8 @@ fn immediate_reuses_slot() {
     let history = traces::History::default();
     let observed = Observed::default();
     let mut stale = false;
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let driver = core.driver();
             let server = serve.bind(Close(&observed), driver).expect("server");
             let client = build::Builder::flat(
@@ -147,9 +146,8 @@ fn immediate_reuses_slot() {
                 })
                 .expect("session retirement");
             assert!(matches!(result, Err(drive::Error::Shutdown)), "{result:?}");
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     teardown.verify().expect("both receives retired");
     check_events(observed, Events::CONNECTIONS);
     assert!(stale, "retired attempt was not exercised");
@@ -185,9 +183,8 @@ fn borrowed_attempt_context() {
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let history = traces::History::default();
     let observed = Observed::default();
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let client = build::Builder::flat(
                 vec![EndpointSpec {
                     addr: ([127, 0, 0, 1], 9).into(),
@@ -218,9 +215,8 @@ fn borrowed_attempt_context() {
             })
             .expect("session retirement")
             .expect("deferred attempt");
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     teardown.verify().expect("receive retired");
     check_events(observed, 0);
     let attempts = history.attempts.take();
@@ -248,7 +244,7 @@ fn pool_recycles() {
         recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
     let observed = Observed::default();
     let backoff = traces::Immediate::default();
-    Executor(source, settings).run(&mut teardown, |core| {
+    Executor(source, settings).try_run(&mut teardown, |core| {
         let driver = core.driver();
         let server = serve
             .bind(Close::<false>(&observed), driver)
@@ -284,7 +280,7 @@ fn pool_recycles() {
             }
         }).expect("session retirement");
         assert!(matches!(result, Err(drive::Error::Shutdown)), "{result:?}");
-    }, |native| native.expect("native retirement"));
+    }).expect("native retirement");
     teardown.verify().expect("both receives retired");
     check_events(observed, Events::CONNECTIONS);
     assert!(backoff.0.get().is_none(), "{:?}", backoff.0.get());
@@ -325,9 +321,8 @@ fn keeps_issuing_shard() {
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let settings = Events::settings(32, dial.as_ref()).expect("endpoint claim");
         let mut teardown = recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut events = Pull::<PhantomData<receive::Copied>>::default();
                 let client = build::Builder::sharded(
                     vec![peer],
@@ -350,56 +345,54 @@ fn keeps_issuing_shard() {
                     let mut received = 0;
                     let mut buffer = [0; 2048];
                     loop {
-                        if opened {
-                            if let Some(wire) =
+                        if opened
+                            && let Some(wire) =
                                 recv(&socket, remote, &mut buffer).expect("client packet")
-                            {
-                                let wire = wire;
-                                if let Some(peer) = &mut accepted {
-                                    if wire[0] & 0xf0 == 0xd0 {
-                                        peer.read_early(
-                                            wire,
-                                            key.as_ref().expect("issuing early key"),
-                                            b"lane",
-                                            &mut received,
-                                        )
-                                        .expect("early stream bytes");
-                                        if received == 4 {
-                                            assert!(peer.tls.is_handshaking());
-                                        }
-                                    } else {
-                                        let _ = peer
-                                            .receive(wire, &socket, remote, None)
-                                            .expect("handshake input");
-                                    }
-                                    if !early || received == 4 {
-                                        peer.send(&socket, remote).expect("server flight");
+                        {
+                            if let Some(peer) = &mut accepted {
+                                if wire[0] & 0xf0 == 0xd0 {
+                                    peer.read_early(
+                                        wire,
+                                        key.as_ref().expect("issuing early key"),
+                                        b"lane",
+                                        &mut received,
+                                    )
+                                    .expect("early stream bytes");
+                                    if received == 4 {
+                                        assert!(peer.tls.is_handshaking());
                                     }
                                 } else {
-                                    let packet = long::Admission::try_new(wire).expect("Initial");
-                                    let (prefix, entropy) = packet
-                                        .dcid()
-                                        .into_slice()
-                                        .split_first()
-                                        .expect("routed DCID");
-                                    assert_eq!(*prefix, lane);
-                                    issued.push(entropy.try_into().expect("routed CID entropy"));
-                                    let (mut peer, _) = packet::accept(
-                                        &server, &params, local, None, packet, &socket, remote,
-                                    )
-                                    .expect("ClientHello");
-                                    key = peer
-                                        .tls
-                                        .zero_rtt_keys()
-                                        .map(Key::<kind::ZeroRtt, origin::Peer, op::Open>::try_new)
-                                        .transpose()
-                                        .expect("early key");
-                                    assert_eq!(key.is_some(), early);
-                                    if !early {
-                                        peer.send(&socket, remote).expect("first server flight");
-                                    }
-                                    accepted = Some(peer);
+                                    let _ = peer
+                                        .receive(wire, &socket, remote, None)
+                                        .expect("handshake input");
                                 }
+                                if !early || received == 4 {
+                                    peer.send(&socket, remote).expect("server flight");
+                                }
+                            } else {
+                                let packet = long::Admission::try_new(wire).expect("Initial");
+                                let (prefix, entropy) = packet
+                                    .dcid()
+                                    .into_slice()
+                                    .split_first()
+                                    .expect("routed DCID");
+                                assert_eq!(*prefix, lane);
+                                issued.push(entropy.try_into().expect("routed CID entropy"));
+                                let (mut peer, _) = packet::accept(
+                                    &server, &params, local, None, packet, &socket, remote,
+                                )
+                                .expect("ClientHello");
+                                key = peer
+                                    .tls
+                                    .zero_rtt_keys()
+                                    .map(Key::<kind::ZeroRtt, origin::Peer, op::Open>::try_new)
+                                    .transpose()
+                                    .expect("early key");
+                                assert_eq!(key.is_some(), early);
+                                if !early {
+                                    peer.send(&socket, remote).expect("first server flight");
+                                }
+                                accepted = Some(peer);
                             }
                         }
                         let mut turn = app.turn(bound)?;
@@ -469,9 +462,8 @@ fn keeps_issuing_shard() {
                 outcome
                     .expect("session retirement")
                     .expect("routed handshake");
-            },
-            |native| native.expect("native retirement"),
-        );
+            })
+            .expect("native retirement");
         teardown.verify().expect("routed receive retired");
     }
     assert_eq!(issued.len(), 6);

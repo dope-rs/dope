@@ -408,10 +408,7 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Faults<'
     type Mode = evidence::Off;
 }
 
-impl<'d, 'peer> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
-    for Pin<&mut &mut Faults<'d>>
-{
-}
+impl<'d> events::Sink<id::Handle<id::Driver<'d>, 0>, &SocketAddr> for Pin<&mut &mut Faults<'d>> {}
 
 // SAFETY: only the original error fields are borrowed; the installed handler stays in place.
 unsafe impl<'d> endpoint::raw::Control<'d, 0> for &mut Faults<'d> {

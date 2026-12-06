@@ -9,7 +9,7 @@ use option::fast;
 use crate::{
     Cloexec, Errno, Nonblock,
     io::{self, fd},
-    kernel::{self, errno},
+    kernel::errno,
 };
 
 pub mod accept;
@@ -23,25 +23,6 @@ pub mod route;
 
 /// Exact backlog bound the host admits for one listening socket.
 pub const BACKLOG: i32 = libc::SOMAXCONN;
-
-/// Exact synchronous connect failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct Connect(Errno);
-
-impl Connect {
-    pub const fn errno(self) -> Errno {
-        self.0
-    }
-}
-
-impl From<Errno> for Connect {
-    fn from(errno: Errno) -> Self {
-        Self(errno)
-    }
-}
-
-const _: () = assert!(size_of::<Connect>() == size_of::<Errno>());
 
 /// Exact failure to create and initialize one socket descriptor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -207,20 +188,13 @@ pub trait Prepare: Socket {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct Setup {
-    fault: Errno,
-    kind: SetupKind,
-}
-
-/// Concrete leaf retained by one compact setup failure.
-pub enum SetupOrigin {
-    Cloexec(Cloexec),
-    Nonblock(Nonblock),
-    Sigpipe(Errno),
+    pub fault: Errno,
+    pub kind: SetupKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum SetupKind {
+pub enum SetupKind {
     GetFd,
     SetFd,
     GetFlags,
@@ -261,16 +235,6 @@ impl Setup {
             kind: SetupKind::Sigpipe,
         }
     }
-
-    pub const fn origin(self) -> SetupOrigin {
-        match self.kind {
-            SetupKind::GetFd => SetupOrigin::Cloexec(Cloexec::Get(self.fault)),
-            SetupKind::SetFd => SetupOrigin::Cloexec(Cloexec::Set(self.fault)),
-            SetupKind::GetFlags => SetupOrigin::Nonblock(Nonblock::Get(self.fault)),
-            SetupKind::SetFlags => SetupOrigin::Nonblock(Nonblock::Set(self.fault)),
-            SetupKind::Sigpipe => SetupOrigin::Sigpipe(self.fault),
-        }
-    }
 }
 
 const _: () = assert!(mem::size_of::<Setup>() == 2 * mem::size_of::<u32>());
@@ -304,18 +268,13 @@ pub trait Socket: errno::Source {
 
     fn listen<E: From<Errno>>(file: BorrowedFd<'_>, backlog: libc::c_int) -> Result<(), E> {
         // SAFETY: listen returns exactly zero or minus one; errno is read immediately.
-        unsafe {
-            kernel::raw::Status::new(libc::listen(file.as_raw_fd(), backlog)).try_zero::<Self, E>()
-        }
+        unsafe { io::raw::status::<Self, E>(libc::listen(file.as_raw_fd(), backlog)) }
     }
 
     /// Half-closes one socket in the requested direction.
     fn shutdown<E: From<Errno>>(file: BorrowedFd<'_>, how: How) -> Result<(), E> {
         // SAFETY: shutdown returns exactly zero or minus one; errno is read immediately.
-        unsafe {
-            kernel::raw::Status::new(libc::shutdown(file.as_raw_fd(), how.raw()))
-                .try_zero::<Self, E>()
-        }
+        unsafe { io::raw::status::<Self, E>(libc::shutdown(file.as_raw_fd(), how.raw())) }
     }
 
     /// Observes the connected peer into caller-owned native address storage.
@@ -323,12 +282,7 @@ pub trait Socket: errno::Source {
         file: BorrowedFd<'_>,
         address: &mut addr::Storage,
     ) -> Result<(), E> {
-        let (storage, len) = address.prepare();
-        // SAFETY: both exclusive output borrows retain their full native extents.
-        let raw =
-            unsafe { libc::getpeername(file.as_raw_fd(), ptr::from_mut(storage).cast(), len) };
-        // SAFETY: getpeername returns zero or -1; errno is captured immediately.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }
+        raw::name::<Self, E, true>(file, address)
     }
 
     /// Sends one byte string without raising the termination signal.
@@ -422,12 +376,5 @@ pub trait Socket: errno::Source {
         };
         // SAFETY: without MSG_TRUNC, recvfrom returns -1 or initializes at most output.len().
         unsafe { io::raw::Buffer::try_native::<Self, E>(output, raw) }
-    }
-
-    fn try_pair<E: From<Errno>>(kind: libc::c_int) -> Result<(OwnedFd, OwnedFd), E> {
-        let mut fds = [-1; 2];
-        let raw = unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) };
-        // SAFETY: socketpair just returned on this thread and `fds` is its exact destination.
-        unsafe { fd::raw::Pair::new(fds).try_adopt::<Self, E>(raw) }
     }
 }

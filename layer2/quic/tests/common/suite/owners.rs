@@ -149,24 +149,19 @@ impl<'case: 'd, 'd> Handler<'d, 1, Vec<u8>, id::Driver<'d>> for Capture<'case> {
         _: id::Handle<id::Driver<'d>, 1>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Closing => {
-                assert!(matches!(
-                    conn.view().output().lifecycle.pending_close.as_ref(),
-                    Some(Close::LocalApplication {
-                        error_code: code, reason,
-                    }) if code.get() == 401 && reason == b"expired"
-                ));
-            }
-            _ => {}
+        if let Change::Closing = change {
+            assert!(matches!(
+                conn.view().output().lifecycle.pending_close.as_ref(),
+                Some(Close::LocalApplication {
+                    error_code: code, reason,
+                }) if code.get() == 401 && reason == b"expired"
+            ));
         }
         Disposition::Accept
     }
 }
 
-impl<'h, 'case: 'd, 'd> release::Observer<id::Handle<id::Driver<'d>, 1>>
-    for Pin<&'h mut Capture<'case>>
-{
+impl<'case: 'd, 'd> release::Observer<id::Handle<id::Driver<'d>, 1>> for Pin<&mut Capture<'case>> {
     type Mode = evidence::On;
 
     fn release(
@@ -180,8 +175,8 @@ impl<'h, 'case: 'd, 'd> release::Observer<id::Handle<id::Driver<'d>, 1>>
     }
 }
 
-impl<'h, 'peer, 'case: 'd, 'd> events::Sink<id::Handle<id::Driver<'d>, 1>, &'peer SocketAddr>
-    for Pin<&'h mut Capture<'case>>
+impl<'case: 'd, 'd> events::Sink<id::Handle<id::Driver<'d>, 1>, &SocketAddr>
+    for Pin<&mut Capture<'case>>
 {
 }
 
@@ -211,14 +206,11 @@ impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for &mut QueuedClose
 
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &mut QueuedClose> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                let outcome = &mut self.get_mut().0;
-                if outcome.is_ok() {
-                    *outcome = Err(error);
-                }
+        if let SocketEvent::Packet(_, error, _) = event {
+            let outcome = &mut self.get_mut().0;
+            if outcome.is_ok() {
+                *outcome = Err(error);
             }
-            _ => {}
         }
     }
 }
@@ -287,28 +279,25 @@ impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for PeerClosing<'d> 
         _: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Closing => {
-                let view = conn.view();
-                if self.malformed {
-                    assert!(matches!(
-                        view.output().lifecycle.pending_close.as_ref(),
-                        Some(Close::LocalTransport(_))
-                    ));
-                } else {
-                    assert!(matches!(
-                        view.output().lifecycle.pending_close.as_ref(),
-                        Some(Close::PeerTransport { error_code: code, frame_type, reason: Ok(reason) })
-                            if code.get() == 7 && frame_type.get() == 6
-                                && reason.as_slice() == [0x61; 4096]
-                    ));
-                    assert!(matches!(
-                        view.output().lifecycle.state,
-                        State::Draining | State::Closed
-                    ));
-                }
+        if let Change::Closing = change {
+            let view = conn.view();
+            if self.malformed {
+                assert!(matches!(
+                    view.output().lifecycle.pending_close.as_ref(),
+                    Some(Close::LocalTransport(_))
+                ));
+            } else {
+                assert!(matches!(
+                    view.output().lifecycle.pending_close.as_ref(),
+                    Some(Close::PeerTransport { error_code: code, frame_type, reason: Ok(reason) })
+                        if code.get() == 7 && frame_type.get() == 6
+                            && reason.as_slice() == [0x61; 4096]
+                ));
+                assert!(matches!(
+                    view.output().lifecycle.state,
+                    State::Draining | State::Closed
+                ));
             }
-            _ => {}
         }
         Disposition::Accept
     }
@@ -323,23 +312,17 @@ impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for PeerClosing<'d> 
 
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut PeerClosing<'d>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.get_mut().errors.push(error);
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.get_mut().errors.push(error);
         }
     }
 }
 
-impl<'h, 'd> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&'h mut PeerClosing<'d>> {
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut PeerClosing<'d>> {
     type Mode = evidence::Off;
 }
 
-impl<'h, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
-    for Pin<&'h mut PeerClosing<'d>>
-{
-}
+impl<'d> events::Sink<id::Handle<id::Driver<'d>, 0>, &SocketAddr> for Pin<&mut PeerClosing<'d>> {}
 
 pub struct Events(pub Option<Result<(), Error>>);
 
@@ -367,72 +350,67 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
         _: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Closing => {
-                conn.close(Code::ZERO, Vec::new());
-                let mut result: Result<(&[u8], &[u8]), Error> =
-                    match conn.view().output().lifecycle.pending_close.as_ref() {
-                        Some(Close::PeerApplication {
-                            error_code: code,
-                            reason: Ok(reason),
-                        }) if code.get() == 401 && reason == b"expired" => Ok((b"held", b"credit")),
-                        Some(Close::LocalTransport(code)) if code.get() == 0x6 => {
-                            Ok((b"held!", b""))
-                        }
-                        _ => Err(Error::TerminalClose),
-                    };
-                let mut read = 0;
-                for held in terminal.0.drain(..) {
-                    let data = match held.release(&mut conn) {
-                        Ok(data) => data,
-                        Err(error) => {
-                            if result.is_ok() {
-                                result = Err(Error::Release(error.kind()));
-                            }
-                            drop(error.into_inner());
-                            continue;
-                        }
-                    };
-                    let end = read + data.len();
-                    if let Ok((expected, _)) = &result
-                        && expected.get(read..end) != Some(data.as_slice())
-                    {
-                        result = Err(Error::TerminalClose);
-                    }
-                    read = end;
-                }
-                if let Ok((expected, _)) = &result
-                    && read != expected.len()
-                {
-                    result = Err(Error::TerminalClose);
-                }
-                let mut read = 0;
-                for (data, credit) in terminal.1.drain(..) {
-                    let end = read + data.len();
-                    if let Ok((_, expected)) = &result
-                        && expected.get(read..end) != Some(data.as_slice())
-                    {
-                        result = Err(Error::TerminalClose);
-                    }
-                    if let Err(error) = credit.release(&mut conn) {
+        if let Change::Closing = change {
+            conn.close(Code::ZERO, Vec::new());
+            let mut result: Result<(&[u8], &[u8]), Error> =
+                match conn.view().output().lifecycle.pending_close.as_ref() {
+                    Some(Close::PeerApplication {
+                        error_code: code,
+                        reason: Ok(reason),
+                    }) if code.get() == 401 && reason == b"expired" => Ok((b"held", b"credit")),
+                    Some(Close::LocalTransport(code)) if code.get() == 0x6 => Ok((b"held!", b"")),
+                    _ => Err(Error::TerminalClose),
+                };
+            let mut read = 0;
+            for held in terminal.0.drain(..) {
+                let data = match held.release(&mut conn) {
+                    Ok(data) => data,
+                    Err(error) => {
                         if result.is_ok() {
                             result = Err(Error::Release(error.kind()));
                         }
                         drop(error.into_inner());
+                        continue;
                     }
-                    read = end;
-                }
-                if let Ok((_, expected)) = &result
-                    && read != expected.len()
+                };
+                let end = read + data.len();
+                if let Ok((expected, _)) = &result
+                    && expected.get(read..end) != Some(data.as_slice())
                 {
                     result = Err(Error::TerminalClose);
                 }
-                let outcome = &mut self.get_mut().0;
-                if !matches!(outcome, Some(Err(_))) {
-                    *outcome = Some(result.map(|_| ()));
-                }
+                read = end;
             }
-            _ => {}
+            if let Ok((expected, _)) = &result
+                && read != expected.len()
+            {
+                result = Err(Error::TerminalClose);
+            }
+            let mut read = 0;
+            for (data, credit) in terminal.1.drain(..) {
+                let end = read + data.len();
+                if let Ok((_, expected)) = &result
+                    && expected.get(read..end) != Some(data.as_slice())
+                {
+                    result = Err(Error::TerminalClose);
+                }
+                if let Err(error) = credit.release(&mut conn) {
+                    if result.is_ok() {
+                        result = Err(Error::Release(error.kind()));
+                    }
+                    drop(error.into_inner());
+                }
+                read = end;
+            }
+            if let Ok((_, expected)) = &result
+                && read != expected.len()
+            {
+                result = Err(Error::TerminalClose);
+            }
+            let outcome = &mut self.get_mut().0;
+            if !matches!(outcome, Some(Err(_))) {
+                *outcome = Some(result.map(|_| ()));
+            }
         }
         Disposition::Accept
     }
@@ -447,16 +425,13 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
 
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &mut Events> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                if !matches!(error, errors::Receive::Packet(conn::Error::FinalSize)) {
-                    let outcome = &mut self.get_mut().0;
-                    if !matches!(outcome, Some(Err(_))) {
-                        *outcome = Some(Err(Error::Receive(error)));
-                    }
-                }
+        if let SocketEvent::Packet(_, error, _) = event
+            && !matches!(error, errors::Receive::Packet(conn::Error::FinalSize))
+        {
+            let outcome = &mut self.get_mut().0;
+            if !matches!(outcome, Some(Err(_))) {
+                *outcome = Some(Err(Error::Receive(error)));
             }
-            _ => {}
         }
     }
 }

@@ -35,7 +35,7 @@ struct Index {
 }
 
 pub(in crate::conn::wire) struct Fragment {
-    workspace: tail::Block<Index, mem::MaybeUninit<u8>>,
+    workspace: tail::raw::Block<Index, mem::MaybeUninit<u8>>,
 }
 
 pub(in crate::conn::wire) struct Shadow<'a> {
@@ -87,14 +87,8 @@ impl Span {
 }
 
 impl Insert {
-    fn copy(
-        self,
-        target: &mut [mem::MaybeUninit<u8>],
-        body: &[u8],
-        source: usize,
-        span: Span,
-    ) -> Option<Copied> {
-        let source = source.checked_add(span.start().checked_sub(self.input.start())?)?;
+    fn copy(self, target: &mut [mem::MaybeUninit<u8>], body: &[u8], span: Span) -> Option<Copied> {
+        let source = span.start().checked_sub(self.input.start())?;
         let len = span.end().checked_sub(span.start())?;
         let source = body.get(source..source.checked_add(len)?)?;
         let target = target.get_mut(span.range())?;
@@ -107,7 +101,6 @@ impl Insert {
         covered: &[Span],
         target: &mut [mem::MaybeUninit<u8>],
         body: &[u8],
-        source: usize,
     ) -> Option<Written> {
         let mut cursor = self.input.start;
         for &prior in covered {
@@ -119,7 +112,7 @@ impl Insert {
             }
             let end = prior.start.min(self.input.end);
             if cursor < end {
-                self.copy(target, body, source, Span { start: cursor, end })?;
+                self.copy(target, body, Span { start: cursor, end })?;
             }
             cursor = cursor.max(prior.end.min(self.input.end));
             if cursor == self.input.end {
@@ -130,7 +123,6 @@ impl Insert {
             self.copy(
                 target,
                 body,
-                source,
                 Span {
                     start: cursor,
                     end: self.input.end,
@@ -226,7 +218,7 @@ impl Fragment {
     }
 
     pub(in crate::conn::wire) fn bytes(&self, span: Span) -> Option<&[u8]> {
-        let bytes = tail::View::new(&self.workspace)
+        let bytes = tail::raw::View::new(&self.workspace)
             .as_slice()
             .get(span.range())?;
         // SAFETY: Cursor replays this prepared span only after apply writes its
@@ -243,7 +235,7 @@ impl Fragment {
     }
 
     pub(in crate::conn::wire) fn shadow<'a>(&self, spans: &'a mut Vec<Span>) -> Option<Shadow<'a>> {
-        let index = tail::View::new(&self.workspace).header();
+        let index = tail::raw::View::new(&self.workspace).header();
         spans.clear();
         let source = index.spans(index.ranges)?;
         let len = source.len();
@@ -268,7 +260,6 @@ impl Fragment {
     pub(in crate::conn::wire) fn apply(
         &mut self,
         edit: Insert,
-        source: usize,
         body: &[u8],
     ) -> Result<(), conn::Error> {
         let (index, target) = self.workspace.parts_mut();
@@ -278,7 +269,6 @@ impl Fragment {
                 .ok_or(conn::Error::CryptoBufferExceeded)?,
             target,
             body,
-            source,
         )
         .ok_or(conn::Error::CryptoBufferExceeded)?;
         index.apply(edit).ok_or(conn::Error::CryptoBufferExceeded)?;

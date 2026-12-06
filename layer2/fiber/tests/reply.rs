@@ -86,20 +86,12 @@ fn rejects_live_pressure() {
             let second = arena
                 .try_lane(reply::raw::LaneIndex::new::<1>())
                 .expect("second lane");
-            let collect = reply::raw::Receiver::try_new(
-                first,
-                &mut token,
-                [recv::Accepted::Collected],
-                (),
-            )
-            .expect("collect");
-            let stream = reply::raw::Receiver::try_new(
-                second,
-                &mut token,
-                [recv::Accepted::Payload],
-                (),
-            )
-            .expect("stream");
+            let collect =
+                reply::raw::Receiver::try_new(first, &mut token, [recv::Accepted::Collected], ())
+                    .expect("collect");
+            let stream =
+                reply::raw::Receiver::try_new(second, &mut token, [recv::Accepted::Payload], ())
+                    .expect("stream");
             for _ in 0..2 {
                 assert!(
                     reply::raw::Push::new(first, &mut token)
@@ -114,8 +106,7 @@ fn rejects_live_pressure() {
             }
             let row = reply::raw::Push::new(first, &mut token)
                 .try_push(Counted::mixed(&drops))
-                .err()
-                .expect("collection must reject live pressure");
+                .expect_err("collection must reject live pressure");
             assert!(matches!(
                 &row,
                 usage::InsertError::Capacity {

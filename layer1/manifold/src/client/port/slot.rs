@@ -64,7 +64,7 @@ impl<'a, 'token, 'd, B, ID: Identity, K: Copy> Slot<'a, 'token, 'd, B, ID, K> {
         let node = queue.pool.store.node(index);
         let cell = token.borrow_mut(&node.cell);
         cell.value.write((body, MaybeUninit::new(tag)));
-        unsafe { cell.initialize(geometry, queue.lane) };
+        cell.initialize(geometry);
         if entry.state().begin(proof).is_pending() {
             let (body, _) = unsafe { token.borrow_mut(&node.cell).value.assume_init_read() };
             node.release(queue, index, credit::Lane::new(queue).account(), token);

@@ -1,8 +1,8 @@
 use dope_sys::io::reactor::event;
+use o3::mem::slot::Occupied;
 use std::{convert, marker, num::NonZero, ops::ControlFlow};
 
 use crate::driver::{
-    Driver,
     life::{self, creation, domain},
     result, settings,
     settings::errors,
@@ -10,8 +10,6 @@ use crate::driver::{
 };
 
 use crate::{dope_sys::engine::register, driver::schedule::ready::wake::store::Slot};
-
-use o3::base::marker::ThreadBound;
 
 pub mod boot;
 pub mod drain;
@@ -79,7 +77,7 @@ pub(crate) fn failed<Q: Startup>(source: &Q) {
 }
 
 #[must_use]
-pub struct Requested<Q>(marker::PhantomData<(fn(Q) -> Q, ThreadBound)>);
+pub struct Requested<Q>(crate::driver::LocalMarker<Q>);
 
 impl<Q> Requested<Q> {
     pub(crate) const fn new() -> Self {
@@ -101,80 +99,41 @@ impl<E> From<errors::Claim> for InstallError<E> {
     }
 }
 
-/// Failure to construct an executor and its optional shutdown source.
-pub enum Error {
-    Driver(result::CreateError),
-    Shutdown(domain::Register),
+/// A terminal refusal or the sole owner of an incomplete native cleanup.
+pub enum Error<'p> {
+    Refused(result::Refused),
+    Cleanup(Occupied<'p, crate::Resources>),
+    Release(Occupied<'p, crate::Released>),
 }
 
-impl Error {
-    pub fn kind(&self) -> Kind<'_> {
-        match self {
-            Self::Driver(error) => Kind::Driver(error.kind()),
-            Self::Shutdown(error) => Kind::Shutdown(error),
-        }
-    }
-}
-
-impl From<result::CreateError> for Error {
-    fn from(error: result::CreateError) -> Self {
-        Self::Driver(error)
-    }
-}
-
-impl From<domain::Register> for Error {
-    fn from(error: domain::Register) -> Self {
-        Self::Shutdown(error)
+impl From<result::Refused> for Error<'_> {
+    fn from(cause: result::Refused) -> Self {
+        Self::Refused(cause)
     }
 }
 
 #[derive(Debug)]
 pub enum Kind<'a> {
-    Driver(result::CreateKind<'a>),
-    Shutdown(&'a domain::Register),
+    Refused(&'a result::Refused),
+    Cleanup {
+        primary: storage::Failure,
+        cleanup: storage::Failure,
+    },
+    Release {
+        primary: storage::Removal,
+        cleanup: storage::Mapping,
+    },
 }
 
 pub trait Build: Sized {
     type Shutdown: Startup;
 
-    fn try_build(
+    fn try_build<'p>(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, Error>;
+        place: &'p mut domain::Place<Self::Shutdown>,
+    ) -> Result<domain::Generation<'p, Self::Shutdown>, Error<'p>>;
 
-    fn try_run<'env, S, I, F, R, Report>(
-        self,
-        config: settings::Config,
-        plan: S,
-        input: I,
-        report: &'env mut Report,
-        body: F,
-    ) -> Result<R, creation::Error<S, I, F, R, Self::Shutdown>>
-    where
-        Self::Shutdown: 'env,
-        S: storage::Build + 'env,
-        I: 'env,
-        F: 'env
-            + for<'life, 'p, 'd> FnOnce(
-                I,
-                storage::Loan<'life, 'p, 'd, S>,
-                &mut life::Core<'env, 'd, Self::Shutdown, Report>,
-            ) -> R,
-        Report: event::Report<Event = crate::Reported>,
-    {
-        let native = match self.try_build(config) {
-            Ok(native) => native,
-            Err(cause) => {
-                return Err(creation::Error::Create {
-                    cause,
-                    operation: (body, input, plan),
-                });
-            }
-        };
-        native
-            .try_run(plan, input, body, report)
-            .map_err(creation::Error::Domain)
-    }
     fn run<'env, S, I, F, R, Report, T>(
         self,
         config: settings::Config,
@@ -196,17 +155,50 @@ pub trait Build: Sized {
             ) -> R,
         Report: event::Report<Event = crate::Reported>,
     {
-        match self.try_run(config, plan, input, report, body) {
-            Ok(output) => finish(Ok(output)),
-            Err(error) => finish(Err(error.cause())),
-        }
+        let mut place = domain::Place::default();
+        let native = match self.try_build(config, &mut place) {
+            Ok(native) => native,
+            Err(cause) => {
+                let output = finish(Err(creation::Cause::Create(cause.kind())));
+                drop(cause);
+                drop(body);
+                drop(input);
+                drop(plan);
+                return output;
+            }
+        };
+        native.run_native(
+            plan,
+            input,
+            body,
+            report,
+            domain::Rejected::before_run,
+            |_, result, closed| {
+                domain::observed(result, closed, |outcome| match outcome {
+                    Ok(Ok(output)) => finish(Ok(output)),
+                    Ok(Err(rejected)) => finish(Err(creation::Cause::Domain(
+                        domain::Cause::Storage(&rejected.cause),
+                    ))),
+                    Err((failure, retained)) => {
+                        finish(Err(creation::Cause::Domain(domain::Cause::Close {
+                            storage: retained.as_ref().err().map(|rejected| &rejected.cause),
+                            failure,
+                        })))
+                    }
+                })
+            },
+        )
     }
 }
 
 impl Build for () {
     type Shutdown = ();
 
-    fn try_build(self, config: settings::Config) -> Result<domain::Generation, Error> {
-        Ok(domain::Generation::new(Driver::try_new(config)?))
+    fn try_build<'p>(
+        self,
+        config: settings::Config,
+        place: &'p mut domain::Place,
+    ) -> Result<domain::Generation<'p>, Error<'p>> {
+        domain::Generation::try_new(config, place)
     }
 }

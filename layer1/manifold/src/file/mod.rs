@@ -1,11 +1,7 @@
 mod locked;
 pub mod read;
 
-use dope_core::{
-    Errno,
-    dope_sys::io::file::Kind,
-    io::fs::metadata,
-};
+use dope_core::{Errno, dope_sys::io::file::Kind, io::fs::metadata};
 pub use locked::Locked;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

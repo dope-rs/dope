@@ -1,6 +1,5 @@
 use crate::assert_live;
 use crate::common::peer::udp::recv;
-use crate::common::runtime;
 use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::suite::peers::packet::receive_open;
 use dope_quic::runtime::receive;
@@ -21,7 +20,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn loss_preserves_epochs() -> Result<(), runtime::Error> {
+fn loss_preserves_epochs() {
     relay::Events::try_run::<receive::Adaptive>(
         Options::try_datagram::<1200>().expect("transport options"),
         Duration::from_secs(5),
@@ -88,7 +87,7 @@ fn loss_preserves_epochs() -> Result<(), runtime::Error> {
                         let (_, _, view) = endpoint.inspect(handle).expect("server");
                         assert!(view.output().lifecycle.state.is_ready());
                         if messages.len() == count
-                            && view.output().datagrams.len() == 0
+                            && view.output().datagrams.is_empty()
                             && view.output().recovery.packet_journals.count(Epoch::Initial) == 0
                             && view
                                 .output()
@@ -228,4 +227,5 @@ fn loss_preserves_epochs() -> Result<(), runtime::Error> {
             }
         },
     )
+    .expect("loss across recovery epochs");
 }

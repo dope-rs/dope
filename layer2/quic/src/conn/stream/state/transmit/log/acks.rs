@@ -64,14 +64,14 @@ pub(in crate::conn) fn acknowledge<
     }
     let first = unsafe { compact::raw::read(&group).nodes.all.front_key() };
     if first != log::raw::index(*node.key()) {
-        let (key, head) = unsafe { log::raw::node_ref(&**node.source(), first) };
+        let (key, head) = unsafe { log::raw::node_ref(node.source(), first) };
         if !head.is_acked(key) {
             log::raw::untrack(&mut node, &mut group, queues, retry);
         }
         return;
     }
     let Some(mut sender) = transmit.map.occupied(compact::raw::read(&group).owner) else {
-        log::raw::cancel(group, &**node.source(), queues, ledger, retry);
+        log::raw::cancel(group, node.source(), queues, ledger, retry);
         return;
     };
     let id = sender.id();

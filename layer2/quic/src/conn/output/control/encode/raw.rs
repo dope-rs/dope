@@ -6,6 +6,8 @@ use crate::conn::wire::path::local;
 #[derive(Clone, Copy)]
 pub(in crate::conn) enum Sent {
     None,
+    Handshake,
+    DataBlocked,
     Local(array::Index<{ crate::conn::MAX_ACTIVE_CONNECTION_IDS }>),
     Challenge(probe::Position),
     Response(probe::Position),
@@ -23,7 +25,7 @@ impl Sent {
         bytes: usize,
     ) {
         match self {
-            Sent::None => {}
+            Sent::None | Sent::Handshake | Sent::DataBlocked => {}
             Sent::Local(index) => {
                 unsafe { depot::raw::Proof::<_, Initialized<()>>::new((local, index)) }.into()
             }

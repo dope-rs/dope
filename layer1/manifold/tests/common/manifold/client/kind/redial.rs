@@ -3,11 +3,7 @@ use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, time::Duration};
 
 use crate::common::manifold::client::{self, Case, Error::Kind, kind::Error};
-use dope_core::driver::{
-    self,
-    route::KeyTag,
-    schedule::{app::Work, ready},
-};
+use dope_core::driver::{self, route::KeyTag, schedule::app::Work};
 use dope_manifold::{
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
@@ -77,8 +73,6 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, E> app::Application<'w, 'd, W> for Case<Red
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));

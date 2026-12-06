@@ -41,7 +41,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
         Sender {
             ready: sender::can_send(self.machine),
             streams: &mut self.machine.streams,
-            control: &mut self.machine.control,
+            control: &mut self.machine.protocol.control,
             peer: &mut self.machine.peer,
             brand: self.brand,
         }
@@ -49,9 +49,9 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
 
     pub fn receiver(&mut self) -> Receiver<'_, 'conn, 'd, B, TRACKED> {
         Receiver {
-            closing: self.machine.egress.lifecycle.state.is_closing(),
+            closing: self.machine.protocol.egress.lifecycle.state.is_closing(),
             streams: &mut self.machine.streams,
-            control: &mut self.machine.control,
+            control: &mut self.machine.protocol.control,
             effects: &mut self.machine.peer.reconcile,
             brand: self.brand,
         }
@@ -74,13 +74,15 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
     }
 
     pub fn set_ready(&mut self, ready: bool) {
-        let ready = ready && !self.machine.egress.lifecycle.state.is_closing();
+        let ready = ready && !self.machine.protocol.egress.lifecycle.state.is_closing();
         self.machine.peer.reconcile.set_ready(ready);
     }
 
     pub fn set_deadline<'clock>(&mut self, due: Option<clock::Deadline<'clock>>) -> conn::Mutation {
         let due = match due {
-            Some(due) if !self.machine.egress.lifecycle.state.is_closing() => Some(due.into_raw()),
+            Some(due) if !self.machine.protocol.egress.lifecycle.state.is_closing() => {
+                Some(due.into_raw())
+            }
             _ => None,
         };
         let peer = &mut self.machine.peer;
@@ -114,12 +116,12 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
         let Some(route) = self.saved_route() else {
             return Ok(None);
         };
-        self.machine.handshake.peer.try_saved(route)
+        self.machine.protocol.handshake.peer.try_saved(route)
     }
 
     pub(crate) fn take_final(&mut self) -> Option<life::Reconnect> {
         let route = self.saved_route()?;
-        let (token, auth, peer) = self.machine.handshake.peer.take_final()?;
+        let (token, auth, peer) = self.machine.protocol.handshake.peer.take_final()?;
         Some(life::Reconnect::new(token, auth, peer, route))
     }
 
@@ -135,12 +137,12 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
 
     pub fn update_keys(&mut self, now: clock::Moment<'d>) -> Result<(), conn::Error> {
         let now = now.into_raw();
-        if self.machine.egress.lifecycle.state.is_closing() {
+        if self.machine.protocol.egress.lifecycle.state.is_closing() {
             return Err(conn::Error::KeyUpdate);
         }
         let (_, pto) = self.machine.try_pto()?;
-        let ready = self.machine.egress.lifecycle.handshake_confirmed;
-        if let Err(error) = self.machine.handshake.keys.update(ready, now, pto) {
+        let ready = self.machine.protocol.egress.lifecycle.handshake_confirmed;
+        if let Err(error) = self.machine.protocol.handshake.keys.update(ready, now, pto) {
             if matches!(
                 error,
                 conn::Error::Timing(_)

@@ -152,8 +152,8 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
             });
         }
         let now = driver.driver_ref().clock().now().into_raw();
-        let state = life::Lifecycle::try_new(self.backoff, capacity, now)?;
-        let bridge = client::Bridge::new(self.protocol, state);
+        let state = client::raw::Store::try_new(capacity, now)?;
+        let bridge = client::Bridge::new(self.protocol, state, self.backoff);
         let endpoint = endpoint
             .bind::<_, A>(bridge, driver)
             .map_err(Error::Endpoint)?;

@@ -9,7 +9,7 @@ use crate::reply::{
     },
 };
 use o3::{
-    alloc::{self, tail},
+    alloc::tail,
     depot,
     mem::{self, Lease, Return, rc},
 };
@@ -28,14 +28,14 @@ pub(in crate::reply) use owner::{Owner, Payload};
 
 /// Complete owner of reply credits, wake topology, and retained entry state.
 pub(crate) struct Storage<'region> {
-    storage: tail::Block<Core<'region>, Resident, NonZero<u32>>,
+    storage: tail::raw::Block<Core<'region>, Resident, NonZero<u32>>,
 }
 
 impl<'region> Storage<'region> {
     pub(in crate::reply) fn new<const ONE: bool>(
         layout: layout::Layout<ONE>,
         slots: Slots<'region>,
-        memory: tail::Uninit<Core<'region>, Resident, NonZero<u32>>,
+        memory: tail::raw::Uninit<Core<'region>, Resident, NonZero<u32>>,
     ) -> Self {
         let storage = memory.fill(
             Core {
@@ -69,19 +69,19 @@ impl<'region> Storage<'region> {
     }
 
     pub(in crate::reply) fn lanes(&self) -> &Lanes<'region> {
-        &tail::View::new(&self.storage).header().lanes
+        &tail::raw::View::new(&self.storage).header().lanes
     }
 
     pub(in crate::reply) unsafe fn key(&self, index: reply::raw::Index) -> Key<'_, 'region> {
         Key {
             resident: unsafe {
-                alloc::raw::Resident::new(tail::View::new(&self.storage), index.get() as u32)
+                tail::raw::Resident::new(tail::raw::View::new(&self.storage), index.get() as u32)
             },
         }
     }
 
     pub(in crate::reply) fn pop_released(&self) -> Option<Released<'_>> {
-        let view = tail::View::new(&self.storage);
+        let view = tail::raw::View::new(&self.storage);
         let (index, entry) = view.header().released.pop(view.as_slice())?;
         entry.life.settle();
         Some(Released {
@@ -91,20 +91,20 @@ impl<'region> Storage<'region> {
     }
 
     pub(in crate::reply) fn defer(&self, retired: reply::raw::Retired) {
-        let view = tail::View::new(&self.storage);
+        let view = tail::raw::View::new(&self.storage);
         view.header()
             .retiring
             .push_retired(view.as_slice(), retired);
     }
 
     pub(in crate::reply) fn pop_retired(&self) -> Option<reply::raw::Retired> {
-        let view = tail::View::new(&self.storage);
+        let view = tail::raw::View::new(&self.storage);
         let (index, _) = view.header().retiring.pop(view.as_slice())?;
         Some(reply::raw::Retired::new(index))
     }
 
     pub(in crate::reply) fn has_retired(&self) -> bool {
-        let core = tail::View::new(&self.storage).header();
+        let core = tail::raw::View::new(&self.storage).header();
         !core.retiring.is_empty() || !core.released.is_empty()
     }
 }
@@ -142,7 +142,7 @@ struct Parts<'arena, 'region> {
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub(in crate::reply) struct Key<'arena, 'region> {
-    resident: alloc::raw::Resident<'arena, Core<'region>, Resident, NonZero<u32>>,
+    resident: tail::raw::Resident<'arena, Core<'region>, Resident, NonZero<u32>>,
 }
 
 #[derive(Clone, Copy)]

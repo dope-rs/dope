@@ -107,9 +107,8 @@ fn binds_token_routes() {
 
         let mut teardown =
             recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>(), Id::fixed::<2>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut events = relay::Events::default();
                 let mut first = Client::default();
                 let mut renewed = Client::default();
@@ -358,9 +357,8 @@ fn binds_token_routes() {
                 assert!(events.received.is_empty(), "{:?}", events.received);
                 assert!(first.received.is_none(), "{:?}", first.received);
                 assert!(renewed.received.is_none(), "{:?}", renewed.received);
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("native retirement");
     }
 }

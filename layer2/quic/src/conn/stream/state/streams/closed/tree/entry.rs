@@ -1,7 +1,7 @@
 use crate::conn::stream::state::streams::closed;
 use crate::conn::stream::state::streams::closed::half::Number;
-use crate::conn::stream::state::streams::closed::storage::index::Index;
-use crate::conn::stream::state::streams::closed::storage::node::{Interval, Set};
+use crate::conn::stream::state::streams::closed::storage::sealed::index::Index;
+use crate::conn::stream::state::streams::closed::storage::sealed::node;
 use crate::conn::stream::state::streams::closed::tree::edit::Edit;
 use crate::conn::stream::state::streams::closed::tree::insert::Insert;
 use crate::conn::stream::state::streams::closed::tree::path::{Depth, Path};
@@ -24,22 +24,22 @@ impl<L> Copy for Location<'_, L> {}
 
 struct Candidate<'owner, L> {
     location: Location<'owner, L>,
-    interval: Interval,
+    interval: node::Interval,
 }
 
 impl<'owner, L> Candidate<'owner, L> {
-    fn set_start(self, edit: &mut Edit<'owner, L>, start: u64) -> Option<Set> {
+    fn set_start(self, edit: &mut Edit<'owner, L>, start: u64) -> Option<node::Set> {
         edit.node_mut(self.location.node)?
             .key_mut(self.location.key)?
             .start = start;
-        Some(Set)
+        Some(node::Set)
     }
 
-    fn set_end(&self, edit: &mut Edit<'owner, L>, end: u64) -> Option<Set> {
+    fn set_end(&self, edit: &mut Edit<'owner, L>, end: u64) -> Option<node::Set> {
         edit.node_mut(self.location.node)?
             .key_mut(self.location.key)?
             .end = end;
-        Some(Set)
+        Some(node::Set)
     }
 }
 
@@ -125,7 +125,7 @@ impl<'owner, L> Entry<'owner, L> {
                 if Insert::new(
                     &mut entry.edit,
                     entry.path,
-                    Interval {
+                    node::Interval {
                         start: value,
                         end: next,
                     },

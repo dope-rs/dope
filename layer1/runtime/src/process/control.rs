@@ -12,7 +12,7 @@ use dope_core::{
         poll::{self, Poll as _},
         socket::{How, Socket, record},
     },
-    driver::{Driver, life::domain, settings},
+    driver::{life::domain, settings},
 };
 use o3::base::marker::ThreadBound;
 
@@ -224,13 +224,17 @@ impl executor::Startup for &Main {
 impl executor::Build for &Main {
     type Shutdown = Self;
 
-    fn try_build(
+    fn try_build<'p>(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, executor::Error> {
-        domain::Generation::new(Driver::try_new(config)?)
-            .poll(self, <Self as executor::Startup>::INTEREST)
-            .map_err(executor::Error::from)
+        place: &'p mut domain::Place<Self::Shutdown>,
+    ) -> Result<domain::Generation<'p, Self::Shutdown>, executor::Error<'p>> {
+        domain::Generation::try_registered(
+            config,
+            self,
+            <Self as executor::Startup>::INTEREST,
+            place,
+        )
     }
 }
 

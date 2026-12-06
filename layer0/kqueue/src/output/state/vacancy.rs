@@ -1,5 +1,5 @@
 use dope_sys::io::reactor::retry;
-use o3::depot::map::{self, flat};
+use o3::depot::map;
 
 pub struct Vacancy<'a, E: retry::Entry> {
     pub(super) pending: E,
@@ -8,7 +8,7 @@ pub struct Vacancy<'a, E: retry::Entry> {
 }
 
 /// The retained index key and its exact exclusively borrowed insertion slot.
-type Reserved<'a, V> = (usize, map::Vacancy<&'a mut flat::Table<(usize, V)>, u64>);
+type Reserved<'a, V> = (usize, map::Vacancy<&'a mut map::raw::Flat<(usize, V)>, u64>);
 
 impl<E: retry::Entry> retry::Vacancy for Vacancy<'_, E> {
     fn commit(self) {

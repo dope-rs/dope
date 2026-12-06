@@ -42,11 +42,10 @@ fn reuses_hello() {
     )
     .expect("endpoint runtime");
 
-    let (wire, send) = match run.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("initial client open");
+    let (wire, send) = run
+        .try_open()
+        .unwrap_or_default()
+        .expect("initial client open");
     let hello = send.as_slice().to_vec();
     run.retry(wire, send);
     assert!(!hello.is_empty());
@@ -58,11 +57,10 @@ fn reuses_hello() {
         }
         Ok(None) | Err(_) => false,
     });
-    let (mut wire, mut send) = match run.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("reuse admitted connection");
+    let (mut wire, mut send) = run
+        .try_open()
+        .unwrap_or_default()
+        .expect("reuse admitted connection");
     assert!(
         <Tls<ClientConnection> as dope::manifold::network::wire::Spec>::protocol::<KeyTag<0>>(
             &wire
@@ -98,22 +96,20 @@ fn loan_limits() {
         config.bind(&slots),
     )
     .expect("endpoint runtime");
-    let (first, send) = match run.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("first client open");
+    let (first, send) = run
+        .try_open()
+        .unwrap_or_default()
+        .expect("first client open");
     assert!(!send.as_slice().is_empty());
     assert!(matches!(run.try_open(), Ok(None)));
     assert!(matches!(
         output::Storage::release(slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
         Availability::Released
     ));
-    let second = match run.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("send pressure must return its session admission");
+    let second = run
+        .try_open()
+        .unwrap_or_default()
+        .expect("send pressure must return its session admission");
     assert!(!second.1.as_slice().is_empty());
     drop((first, second));
 }
@@ -134,11 +130,10 @@ fn server_slots() {
     .expect("endpoint runtime");
     let mut opened = Vec::new();
     for _ in 0..2 {
-        let parts = match run.try_open() {
-            Ok(parts) => parts,
-            Err(_) => None,
-        }
-        .expect("available server session");
+        let parts = run
+            .try_open()
+            .unwrap_or_default()
+            .expect("available server session");
         assert!(parts.1.as_slice().is_empty());
         opened.push(parts);
     }
@@ -159,11 +154,10 @@ fn runtime_drop() {
         config.bind(&slots),
     )
     .expect("endpoint runtime");
-    let (wire, send) = match run.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("client connection");
+    let (wire, send) = run
+        .try_open()
+        .unwrap_or_default()
+        .expect("client connection");
     drop(run);
     assert!(!send.as_slice().is_empty());
     drop(wire);
@@ -190,11 +184,10 @@ fn pool_return() {
     .expect("endpoint runtime");
     let mut opened = Vec::new();
     for _ in 0..2 {
-        let parts = match run.try_open() {
-            Ok(parts) => parts,
-            Err(_) => None,
-        }
-        .expect("server connection");
+        let parts = run
+            .try_open()
+            .unwrap_or_default()
+            .expect("server connection");
         opened.push(parts);
     }
     for complete in [true, false] {
@@ -221,9 +214,8 @@ fn pool_return() {
 #[test]
 fn cancelled_waiter() {
     let mut reports = Events::default();
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let slots =
@@ -239,11 +231,10 @@ fn cancelled_waiter() {
             )
             .expect("endpoint runtime");
             let mut peers = [(); 2].map(|()| {
-                let (mut wire, mut send) = match run.try_open() {
-                    Ok(parts) => parts,
-                    Err(_) => None,
-                }
-                .expect("handshaking client");
+                let (mut wire, mut send) = run
+                    .try_open()
+                    .unwrap_or_default()
+                    .expect("handshaking client");
                 send.consume_max(Len::MAX);
                 let txn = match Tls::<ClientConnection>::reserve::<KeyTag<0>, Enabled>(
                     &mut wire,
@@ -257,11 +248,10 @@ fn cancelled_waiter() {
                 txn.complete();
                 (wire, send)
             });
-            let (_holder, send) = match run.try_open() {
-                Ok(parts) => parts,
-                Err(_) => None,
-            }
-            .expect("hold the only ciphertext buffer");
+            let (_holder, send) = run
+                .try_open()
+                .unwrap_or_default()
+                .expect("hold the only ciphertext buffer");
             assert!(!send.as_slice().is_empty());
 
             let credits = site
@@ -341,8 +331,7 @@ fn cancelled_waiter() {
             .expect("second handshake acquires the released send buffer");
             txn.complete();
             assert!(!run.is_ready());
-        },
-        |native| native.expect("driver lifecycle"),
-    );
+        })
+        .expect("driver lifecycle");
     reports.assert_empty();
 }

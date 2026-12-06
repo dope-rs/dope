@@ -288,6 +288,8 @@ impl Entry {
             abi: paths::fiber(None),
         };
         let node = crate::tokens::ident(&source, "__dope_provider");
+        let finish = crate::tokens::ident(&source, "__dope_finish");
+        let place = crate::tokens::ident(&source, "__dope_place");
         let report = crate::tokens::ident(&source, "__dope_report");
         let run = crate::tokens::ident(&source, "__dope_business");
         let future = crate::tokens::ident(&source, "__dope_future");
@@ -316,17 +318,21 @@ impl Entry {
             quote::quote!(#business)
         };
         Ok(quote::quote!({
-            let (#node, #report) = #provider;
-            let #result = match #core::client::provider::Setup::config(&#node) {
-                Err(cause) => Err(#core::client::provider::Error::build(
-                    #core::BranchError::First(cause),
-                )),
-                Ok(#admitted) => match #core::executor::Build::try_build((), #admitted) {
-                    Err(cause) => Err(#core::client::provider::Error::Create {
-                        operation: #node,
-                        cause,
-                    }),
-                    Ok(generation) => #core::client::provider::Error::completed(generation.run(
+            let (#node, #report, #finish) = #provider;
+            let mut #place = #core::driver::life::domain::Place::default();
+            match #core::client::provider::Setup::config(&#node) {
+                Err(cause) => {
+                    ::core::mem::drop(#node);
+                    #finish(#report, Err(#core::client::provider::Diagnostic::build(
+                        &#core::BranchError::First(cause),
+                    )))
+                }
+                Ok(#admitted) => match #core::executor::Build::try_build((), #admitted, &mut #place) {
+                    Err(cause) => {
+                        ::core::mem::drop(#node);
+                        #finish(#report, Err(#core::client::provider::Diagnostic::create(&cause)))
+                    }
+                    Ok(generation) => generation.observe(
                         (),
                         #node,
                         |#node, _, #context| {
@@ -341,14 +347,14 @@ impl Entry {
                             ).map_err(|cause| #core::topology::lending::Error::Build(
                                 #core::BranchError::Second(#core::client::provider::Build::Native(cause)),
                             ))?;
-                            #core::executor::session::Session::run(#context, #native, #execute)
+                            #core::executor::session::Observed::run(#context, #native, #execute)
                                 .map_err(#core::topology::lending::Error::Run)
                         },
                         #report,
-                    )),
+                        |#report, #result| #core::client::provider::finish(#report, #result, #finish),
+                    ),
                 },
-            };
-            #result
+            }
         }).into())
     }
 }

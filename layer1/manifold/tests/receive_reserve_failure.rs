@@ -32,9 +32,8 @@ fn batched_keeps_cause() {
             .resolve::<Throughput>()
             .expect("driver layout");
         let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        Executor((), runtime).run(
-            &mut reports,
-            |scope| {
+        Executor((), runtime)
+            .try_run(&mut reports, |scope| {
                 let state = State::new(retry);
                 let hash = HashState::new(scope.driver(), listener::Domain::DEFAULT);
                 {
@@ -63,9 +62,8 @@ fn batched_keeps_cause() {
                     assert!(result.is_ok(), "finish failed receive");
                 };
                 state.check();
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         reports.closed().expect("retired descriptors");
     }
 }
@@ -80,9 +78,8 @@ fn scoped_keeps_cause() {
             .resolve::<Throughput>()
             .expect("driver layout");
         let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        Executor((), runtime).run(
-            &mut reports,
-            |scope| {
+        Executor((), runtime)
+            .try_run(&mut reports, |scope| {
                 let state = State::new(retry);
                 let hash = HashState::new(scope.driver(), listener::Domain::DEFAULT);
                 {
@@ -111,9 +108,8 @@ fn scoped_keeps_cause() {
                     assert!(result.is_ok(), "finish failed receive");
                 };
                 state.check();
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         reports.closed().expect("retired descriptors");
     }
 }

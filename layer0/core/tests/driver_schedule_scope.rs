@@ -20,9 +20,8 @@ fn reuses_quiescent_config() {
     let receive = config.receive();
     let mut events = Events(Vec::new());
 
-    Executor((), config).run(
-        &mut events,
-        |core| {
+    Executor((), config)
+        .try_run(&mut events, |core| {
             core.quiesce();
             let ((), alloc) = Tracker::usage(|| {
                 core.quiesce();
@@ -30,9 +29,8 @@ fn reuses_quiescent_config() {
                 core.quiesce();
             });
             assert_eq!(alloc, (0, 0));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let events = events.0;
     assert!(
         events.is_empty(),
@@ -44,9 +42,8 @@ fn reuses_quiescent_config() {
 fn retains_live_route() {
     let mut events = Events(Vec::new());
 
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
-        &mut events,
-        |core| {
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+        .try_run(&mut events, |core| {
             {
                 let owner = {
                     let driver = core.driver();
@@ -64,9 +61,8 @@ fn retains_live_route() {
             }
             core.quiesce();
             assert!(lease::Owner::<KeyTag<17>>::try_reserve(core.driver()).is_ok());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let events = events.0;
     assert!(
         events.is_empty(),
@@ -78,9 +74,8 @@ fn retains_live_route() {
 fn retains_deferred_route() {
     let mut events = Events(Vec::new());
 
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
-        &mut events,
-        |core| {
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+        .try_run(&mut events, |core| {
             for owned in [false, true] {
                 let retired = {
                     let claim = lease::Owner::<KeyTag<17>>::try_reserve(core.driver())
@@ -109,9 +104,8 @@ fn retains_deferred_route() {
                 .expect("immediate release consumes its defer authority")
                 .commit();
             owner.release(driver);
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let events = events.0;
     assert!(
         events.is_empty(),
@@ -137,9 +131,8 @@ fn retires_route_words() {
         ));
     }
 
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
-        &mut events,
-        |core| {
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+        .try_run(&mut events, |core| {
             for _ in 0..2 {
                 {
                     let driver = core.driver();
@@ -162,9 +155,8 @@ fn retires_route_words() {
                 }
                 core.quiesce();
             }
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let events = events.0;
     assert!(
         events.is_empty(),
@@ -176,9 +168,8 @@ fn retires_route_words() {
 fn retains_dropping_value() {
     let mut events = Events(Vec::new());
 
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>()).run(
-        &mut events,
-        |core| {
+    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+        .try_run(&mut events, |core| {
             let retired = {
                 let claim = lease::Owner::<KeyTag<17>>::try_reserve(core.driver())
                     .expect("the protected value can reserve its route")
@@ -195,9 +186,8 @@ fn retains_dropping_value() {
             assert!(retired.has_deferred());
             core.quiesce();
             assert!(lease::Owner::<KeyTag<17>>::try_reserve(core.driver()).is_ok());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let events = events.0;
     assert!(
         events.is_empty(),

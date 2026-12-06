@@ -1,4 +1,4 @@
-use dope_sys::io::reactor::event;
+use dope_sys::{io::reactor::event, thread::signal::Source};
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -8,10 +8,8 @@ use std::{
 };
 
 use crate::{
-    Errno,
-    dope_sys::thread::signal::Signal as _,
+    Backend, Errno,
     driver::{
-        Driver,
         life::domain,
         schedule::ready::wake::{self, store::Slot},
         settings,
@@ -21,17 +19,16 @@ use crate::{
         drive::{self, clock},
         root, session,
     },
-    platform::signal,
 };
 
 /// Owns the process signal across executor generations.
 pub struct Signal<'process> {
-    source: signal::Source<'process>,
+    source: Source<'process, Backend>,
     result: Cell<Option<Result<(), Errno>>>,
 }
 
 impl<'process> Signal<'process> {
-    pub const fn new(source: signal::Source<'process>) -> Self {
+    pub const fn new(source: Source<'process, Backend>) -> Self {
         Self {
             source,
             result: Cell::new(None),
@@ -68,13 +65,17 @@ impl executor::Startup for &mut Signal<'_> {
 impl<'source, 'process> executor::Build for &'source mut Signal<'process> {
     type Shutdown = Self;
 
-    fn try_build(
+    fn try_build<'p>(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self>, executor::Error> {
-        domain::Generation::new(Driver::try_new(config)?)
-            .poll(self, <Self as executor::Startup>::INTEREST)
-            .map_err(executor::Error::from)
+        place: &'p mut domain::Place<Self::Shutdown>,
+    ) -> Result<domain::Generation<'p, Self>, executor::Error<'p>> {
+        domain::Generation::try_registered(
+            config,
+            self,
+            <Self as executor::Startup>::INTEREST,
+            place,
+        )
     }
 }
 

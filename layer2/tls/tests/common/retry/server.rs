@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use crate::common::{
     native,
     retry::{AFTER, Body, Case, Error, FIRST, PARTIAL_BYTES, Route, SIBLING, Seen, Wire},
@@ -48,6 +47,7 @@ use o3::{
     },
     mem::slot,
 };
+use std::net::IpAddr;
 use std::{
     convert::Infallible, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow, pin::Pin,
     task::Poll,

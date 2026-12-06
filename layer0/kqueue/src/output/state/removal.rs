@@ -1,9 +1,9 @@
 use dope_sys::io::reactor::retry;
-use o3::depot::map::{Found, flat};
+use o3::depot::map::{self, Found};
 
 pub struct Removal<'a, E: retry::Entry> {
-    pub(super) task: Found<&'a mut flat::Table<(usize, E::Record)>>,
-    pub(super) fd: Found<&'a mut flat::Table<(usize, E::Target)>>,
+    pub(super) task: Found<&'a mut map::raw::Flat<(usize, E::Record)>>,
+    pub(super) fd: Found<&'a mut map::raw::Flat<(usize, E::Target)>>,
 }
 
 impl<E: retry::Entry> retry::Occupied for Removal<'_, E> {

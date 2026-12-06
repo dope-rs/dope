@@ -33,11 +33,9 @@ fn alpn_allocation_retries() {
     for allows in 0..3 {
         let (result, activity) =
             Tracker::activity(|| Tracker::fail_after(allows, || runtime.try_open()));
-        let cause = match result {
-            Err(cause) => Some(cause),
-            Ok(_) => None,
-        }
-        .expect("ALPN allocation must fail before opening TLS");
+        let cause = result
+            .err()
+            .expect("ALPN allocation must fail before opening TLS");
         assert!(matches!(
             cause.into_cause(),
             Error::Allocation(o3::alloc::Error::Exhausted)
@@ -49,10 +47,9 @@ fn alpn_allocation_retries() {
         assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
     }
 
-    let parts = match runtime.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("retry must reuse the session and send slots");
+    let parts = runtime
+        .try_open()
+        .unwrap_or_default()
+        .expect("retry must reuse the session and send slots");
     assert!(!parts.1.as_slice().is_empty());
 }

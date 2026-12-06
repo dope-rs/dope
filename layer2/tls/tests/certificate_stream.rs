@@ -2,7 +2,6 @@ use dope_test::reclaim::Reports;
 use rustls::ClientConnection;
 pub mod common;
 
-use crate::common::fiber::client::Client;
 use crate::common::state::{self, certs::Kind};
 use dope::core::driver::{
     route::{Id, table::conn::Capacity},
@@ -36,7 +35,7 @@ fn endpoint_reports_cause() {
                 let store = plan.try_build(core.driver().storage()).expect("client storage");
                 let handle = store.handle();
                 let machine = store.machine_in(wire, core.driver()).expect("TLS machine");
-                let result = Session::run_for(core, Client { machine }, TIMEOUT, |app| {
+                let result = Session::run_for(core, machine, TIMEOUT, |app| {
                         let result = app.drive(dope_fiber::fiber!('_ => async move {
                             let opened = handle.connect(addr).await;
                             assert!(opened.is_ok(), "client connection: {:?}", opened.as_ref().err().map(|cause| cause.map_ref(open::Error::cause)));
@@ -52,10 +51,7 @@ fn endpoint_reports_cause() {
                 });
                 assert!(result.is_ok(), "TLS machine must retire all connection owners");
             }, |native| native.expect("TLS route must finish cleanly"));
-        assert!(
-            reports.events().expect("valid native retirement").is_empty(),
-            "unexpected native retirement: {reports:?}"
-        );
+        reports.assert_empty();
         let cause = server.finish().expect("peer joined").expect("certificate peer");
         let expected = match kind {
             Kind::Raw => AlertDescription::AccessDenied,

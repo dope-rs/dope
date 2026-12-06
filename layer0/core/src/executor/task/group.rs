@@ -315,7 +315,7 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
                 }
             };
 
-            let (index, slot, poll) = match member {
+            let completed = match member {
                 Member::Fresh(index) => {
                     let binding = match self.bindings.start(self.root, index) {
                         Ok(binding) => binding,
@@ -327,29 +327,22 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
                             return None;
                         }
                     };
-                    poll_member(index, self.slots.as_mut(), self.context, binding)
+                    self.ready
+                        .poll_member(index, self.slots.as_mut(), self.context, binding)
                 }
                 Member::Woken(wake) => {
                     let index = wake.local();
                     let Some(binding) = self.bindings.resume(wake) else {
                         continue;
                     };
-                    poll_member(index, self.slots.as_mut(), self.context, binding)
+                    self.ready
+                        .poll_member(index, self.slots.as_mut(), self.context, binding)
                 }
             };
-            let Poll::Ready((output, claim)) = poll else {
-                continue;
-            };
-            let mut state = self.ready.members.get();
-            match claim {
-                task::Reclaim::Reusable => state.next.remove(index),
-                task::Reclaim::Retired => state.next.insert(index),
+            if let Some((index, output)) = completed {
+                self.output.get_mut().completed.insert(index);
+                return Some(output);
             }
-            state.live.remove(index);
-            self.ready.members.set(state);
-            slots::raw::discard(slot);
-            self.output.get_mut().completed.insert(index);
-            return Some(output);
         }
         if self.ready.is_ready() || self.bindings.has_ready() {
             self.context.requeue();
@@ -358,19 +351,30 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
     }
 }
 
-fn poll_member<'a, 'd, F: Fiber<'d>, const N: usize>(
-    index: Index<N>,
-    slots: pin::Pin<&'a mut [MaybeUninit<F>; N]>,
-    context: &mut context::Context<'_, 'd>,
-    binding: impl task::raw::Binding<'d>,
-) -> (Index<N>, Live<'a, F>, Poll<(F::Output, task::Reclaim)>) {
-    let mut slot = Live(task::raw::project(index, slots));
-    let fiber = slots::raw::member(Live(slot.0.as_mut()));
-    let poll = slots::poll(fiber, context, binding);
-    (index, slot, poll)
-}
-
 impl<const N: usize> Ready<N> {
+    fn poll_member<'d, F: Fiber<'d>>(
+        &self,
+        index: Index<N>,
+        slots: pin::Pin<&mut [MaybeUninit<F>; N]>,
+        context: &mut context::Context<'_, 'd>,
+        binding: impl task::raw::Binding<'d>,
+    ) -> Option<(Index<N>, F::Output)> {
+        let mut slot = Live(task::raw::project(index, slots));
+        let fiber = slots::raw::member(Live(slot.0.as_mut()));
+        let Poll::Ready((output, claim)) = slots::poll(fiber, context, binding) else {
+            return None;
+        };
+        let mut state = self.members.get();
+        match claim {
+            task::Reclaim::Reusable => state.next.remove(index),
+            task::Reclaim::Retired => state.next.insert(index),
+        }
+        state.live.remove(index);
+        self.members.set(state);
+        slots::raw::discard(slot);
+        Some((index, output))
+    }
+
     fn new(live: bits::Set<Index<N>, N>) -> Self {
         Self {
             members: cell::Cell::new(State {

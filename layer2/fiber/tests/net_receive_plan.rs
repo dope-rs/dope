@@ -1,8 +1,8 @@
 use std::num::NonZero;
 
 use dope::core::driver::route::table::conn::Capacity;
-use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::Identity;
+use dope::net::tcp::Tcp;
 use dope_fiber::net::{client, read, server};
 
 #[test]

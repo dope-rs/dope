@@ -1,10 +1,11 @@
 use std::{convert::Infallible, marker::PhantomData, rc::Rc};
 
 use dope_test::fibers::Yield;
-use engine::{
-    core::{driver::{route, settings}, executor},
-};
 use engine::core::executor::task::{Fiber, Ready};
+use engine::core::{
+    driver::{route, settings},
+    executor,
+};
 
 #[pin_project::pin_project]
 #[derive(engine::Application)]

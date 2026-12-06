@@ -26,7 +26,7 @@ use dope_core::{
         schedule::Turn,
         settings,
     },
-    executor::{self, Build, drive, root, session, session::Session},
+    executor::{self, Build, root, session::Session},
     io::{
         event,
         fd::handles::{Datagram, Descriptor},
@@ -43,8 +43,6 @@ type Completion<'d> = Entry<flight::Complete<'d>, kind::Tuning, Result<u32, Errn
 
 #[derive(Debug)]
 pub enum Failure {
-    Session(session::Error<Result<usize, drive::Error>>),
-    Drive(drive::Error),
     Unexpected(route::Token, Result<u32, Errno>),
     Missing,
     Authority,
@@ -98,10 +96,11 @@ unsafe impl<'d, ID: route::Identity, const N: usize> executor::raw::App<'d>
     }
 }
 
-pub(crate) fn try_wait<'d, ID: route::Identity, const N: usize>(
+pub(crate) fn try_wait<'d, ID: route::Identity, const N: usize, P>(
     core: &mut Core<'_, 'd, (), impl Report<Event = common::Reported>>,
     targets: [Option<route::Operation<'d, ID, kind::Tuning>>; N],
-) -> Result<[Option<Completion<'d>>; N], Failure> {
+    pending: P,
+) -> Result<(P, [Option<Completion<'d>>; N]), Failure> {
     let count = Cell::new(0);
     let mut done = Ok([const { None }; N]);
     let seen = Seen {
@@ -109,7 +108,7 @@ pub(crate) fn try_wait<'d, ID: route::Identity, const N: usize>(
         expected: targets.iter().flatten().count(),
         first: None,
     };
-    Session::run(
+    let result = Session::run(
         core,
         Tuned {
             targets,
@@ -117,10 +116,14 @@ pub(crate) fn try_wait<'d, ID: route::Identity, const N: usize>(
             count: &count,
         },
         |app| app.drive_on(Duration::from_secs(1), seen),
-    )
-    .map_err(Failure::Session)?
-    .map_err(Failure::Drive)?;
-    done
+    );
+    match result {
+        Ok(Ok(_)) => done.map(|completions| (pending, completions)),
+        failure => {
+            drop(pending);
+            panic!("native tuning wait: {failure:?}");
+        }
+    }
 }
 
 pub(crate) fn try_complete<'place, 'd>(
@@ -141,7 +144,7 @@ impl<'d, ID: route::Identity> Tuned<'_, 'd, ID, 1> {
             Tuning::Pending(pending) => {
                 let mut place = MaybeUninit::uninit();
                 let owner = slot::raw::Vacant::new(&mut place).insert(pending);
-                let [done] = try_wait(core, [Some(target)])?;
+                let (owner, [done]) = try_wait(core, [Some(target)], owner)?;
                 let (fd, outcome) = try_complete(owner, done)?;
                 Ok((fd.into_inner(), outcome))
             }
@@ -149,13 +152,12 @@ impl<'d, ID: route::Identity> Tuned<'_, 'd, ID, 1> {
     }
 }
 
+type ConnectCompletion<'d> = Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>;
+
 pub struct Connected<'a, 'place, 'd, const N: usize> {
     pub pending:
         &'a mut [Option<slot::Occupied<'place, pending::raw::Owner<'d, kind::Connect, ()>>>; N],
-    pub done: &'a mut Result<
-        [Option<Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>>; N],
-        Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>,
-    >,
+    pub done: &'a mut Result<[Option<ConnectCompletion<'d>>; N], ConnectCompletion<'d>>,
     pub count: &'a Cell<usize>,
 }
 
@@ -220,11 +222,17 @@ impl executor::Startup for Notified<'_> {
 
 impl Build for Notified<'_> {
     type Shutdown = Self;
-    fn try_build(
+    fn try_build<'p>(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self>, executor::Error> {
-        Ok(().try_build(config)?.fd(self)?)
+        place: &'p mut domain::Place<Self::Shutdown>,
+    ) -> Result<domain::Generation<'p, Self>, executor::Error<'p>> {
+        domain::Generation::try_registered(
+            config,
+            self,
+            <Self as executor::Startup>::INTEREST,
+            place,
+        )
     }
 }
 
@@ -262,21 +270,16 @@ impl<'d> root::Root<'d> for Query<'_, 'd> {
         Option<Result<peer::Query<'d>, pending::Rejection<'d>>>,
     );
     fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, _, _, mut driver) = context.into_parts();
+        let (this, _, _, driver) = context.into_parts();
         let this = this.get_mut();
         let result = match this.fd.take() {
-            Some(fd) => Some(peer::Query::try_new(
-                &mut driver,
-                this.flights,
-                this.target,
-                fd,
-            )),
+            Some(fd) => Some(peer::Query::try_new(driver, this.flights, this.target, fd)),
             None => None,
         };
         let probe = if matches!(&result, Some(Ok(peer::Query::Pending(_)))) {
             match this.probe.as_deref_mut().and_then(Option::take) {
                 Some(listener) => Some(peer::Query::try_new(
-                    &mut driver,
+                    driver,
                     this.flights,
                     this.target,
                     listener,

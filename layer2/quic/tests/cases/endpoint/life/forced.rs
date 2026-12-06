@@ -54,9 +54,8 @@ fn forced_finish_reclaims() {
     observed.stop.set(Some(stop));
     let settings = Events::settings(64, (server.as_ref(), client.as_ref())).expect("driver claims");
     let mut teardown = reclaim::Events::default();
-    let result = Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    let quiescence_timed_out = Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let (server, client) = {
                 let driver = core.driver();
                 let server = server.bind(Server(&observed), driver).expect("server");
@@ -77,12 +76,18 @@ fn forced_finish_reclaims() {
                 .expect("client");
                 (server, client)
             };
-            Session::run_for(core, App { server, client }, Duration::ZERO, |app| {
-                app.run(TIMEOUT).map(|_| ())
-            })
-        },
-        |native| native.expect("driver retirement"),
-    );
+            matches!(
+                Session::run_for(core, App { server, client }, Duration::ZERO, |app| {
+                    app.run(TIMEOUT).map(|_| ())
+                }),
+                Err(session::Error::Quiesce {
+                    output: Ok(()),
+                    drive: drive::Error::QuiescenceTimeout,
+                    disarm: None,
+                })
+            )
+        })
+        .expect("driver retirement");
     let mut receives = [None; 2];
     let mut shutdown = false;
     for event in teardown.0 {
@@ -114,14 +119,7 @@ fn forced_finish_reclaims() {
     );
     let failure = observed.unexpected.get();
     assert!(failure.is_none(), "{failure:?}");
-    assert!(matches!(
-        result,
-        Err(session::Error::Quiesce {
-            output: Ok(()),
-            drive: drive::Error::QuiescenceTimeout,
-            disarm: None,
-        })
-    ));
+    assert!(quiescence_timed_out);
     assert_eq!(observed.ready.get(), 2);
     assert!(observed.server_closed.get());
     assert!(observed.client_closed.get());

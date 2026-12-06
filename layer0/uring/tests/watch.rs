@@ -82,111 +82,108 @@ fn watch_registration() -> io::Result<()> {
             .and_then(|needs| needs.apply_to(CONFIG))
             .expect("watch layout"),
     )
-    .run(
-        &mut reports,
-        |core| {
-            let port = layout
-                .try_port::<read::Release<Owned<resident::Budget<'_>>>>()
-                .expect("request slots");
-            let reader = read::Reader::<KeyTag<43>>::try_new(&port, core.driver()).expect("reader");
-            let budget = core
-                .driver()
-                .storage()
-                .budget(Resident::bytes(512))
-                .expect("resident budget");
-            let output = Owned::try_allocate(&budget, 8).expect("small output");
-            let request =
+    .try_run(&mut reports, |core| {
+        let port = layout
+            .try_port::<read::Release<Owned<resident::Budget<'_>>>>()
+            .expect("request slots");
+        let reader = read::Reader::<KeyTag<43>>::try_new(&port, core.driver()).expect("reader");
+        let budget = core
+            .driver()
+            .storage()
+            .budget(Resident::bytes(512))
+            .expect("resident budget");
+        let output = Owned::try_allocate(&budget, 8).expect("small output");
+        let request =
+            read::Read::try_new(native, Lease::open(read::Release::default(), output), ())
+                .map_err(Rejected::discard)
+                .expect("nonempty read");
+        Session::run_for(core, reader, LIMIT, |app| {
+            let result = app
+                .drive_on(LIMIT, Operation::new(&port, request))
+                .expect("small read")
+                .map_err(Rejected::discard)
+                .expect("read admission");
+            let (request, cause) = result.err().expect("small record").into_parts();
+            assert_eq!(cause, read::Error::System(Errno::INVALID_ARGUMENT));
+            let (native, output, ()) = request.into_parts();
+            drop(output);
+            let output = Owned::try_allocate(&budget, 512).expect("record buffer");
+            let address = output.as_ref().as_ptr();
+            let mut request =
                 read::Read::try_new(native, Lease::open(read::Release::default(), output), ())
                     .map_err(Rejected::discard)
-                    .expect("nonempty read");
-            Session::run_for(core, reader, LIMIT, |app| {
-                let result = app
-                    .drive_on(LIMIT, Operation::new(&port, request))
-                    .expect("small read")
-                    .map_err(Rejected::discard)
-                    .expect("read admission");
-                let (request, cause) = result.err().expect("small record").into_parts();
-                assert_eq!(cause, read::Error::System(Errno::INVALID_ARGUMENT));
-                let (native, output, ()) = request.into_parts();
-                drop(output);
-                let output = Owned::try_allocate(&budget, 512).expect("record buffer");
-                let address = output.as_ref().as_ptr();
-                let mut request =
-                    read::Read::try_new(native, Lease::open(read::Release::default(), output), ())
-                        .map_err(Rejected::discard)
-                        .expect("record capacity");
-                for name in [c"first", c"second"] {
-                    let mut op = Task::new(Operation::new(&port, request));
-                    if name == c"second" {
-                        assert!(
-                            app.drive_on(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
-                                .expect("empty read admitted")
-                                .is_none()
-                        );
-                        assert!(matches!(
-                            app.run(Duration::from_millis(1)),
-                            Err(drive::Error::Timeout)
-                        ));
-                        fs::rename(dir.path().join("first"), dir.path().join("second"))
-                            .expect("rename");
-                    }
-                    let batch = app
-                        .drive_on(LIMIT, Pin::new(&mut op))
-                        .expect("watch completes")
-                        .map_err(Rejected::discard)
-                        .expect("read admission")
-                        .map_err(Rejected::discard)
-                        .expect("native records");
-                    let mut events = batch.events();
+                    .expect("record capacity");
+            for name in [c"first", c"second"] {
+                let mut op = Task::new(Operation::new(&port, request));
+                if name == c"second" {
+                    assert!(
+                        app.drive_on(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
+                            .expect("empty read admitted")
+                            .is_none()
+                    );
                     assert!(matches!(
-                        events.next(),
-                        Some(Event::MovedIn(bytes)) if bytes.starts_with(name.to_bytes_with_nul())
+                        app.run(Duration::from_millis(1)),
+                        Err(drive::Error::Timeout)
                     ));
-                    assert_eq!(events.next(), None);
-                    request = batch.into_read();
-                    assert_eq!(request.output().as_ref().as_ptr(), address);
+                    fs::rename(dir.path().join("first"), dir.path().join("second"))
+                        .expect("rename");
                 }
-                let moved = dir.path().with_extension("moved");
-                fs::rename(dir.path(), &moved).expect("move parent");
-                fs::rename(&moved, dir.path()).expect("restore fixture");
                 let batch = app
-                    .drive_on(LIMIT, Operation::new(&port, request))
-                    .expect("parent event")
+                    .drive_on(LIMIT, Pin::new(&mut op))
+                    .expect("watch completes")
                     .map_err(Rejected::discard)
                     .expect("read admission")
                     .map_err(Rejected::discard)
                     .expect("native records");
-                assert_eq!(
-                    batch.events().next(),
-                    Some(Event::Invalidated(
-                        NonZero::new(libc::IN_MOVE_SELF).expect("mask"),
-                    ))
-                );
-                let (native, output, ()) = batch.into_read().into_parts();
-                drop(native);
-                let native =
-                    <Backend as Directory>::Watch::try_new(dir.as_ref()).expect("new registration");
-                let request = read::Read::try_new(native, output, ())
-                    .map_err(Rejected::discard)
-                    .expect("reuse buffer");
-                let mut op = Task::new(Operation::new(&port, request));
-                assert!(
-                    app.drive_on(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
-                        .expect("empty read admitted")
-                        .is_none()
-                );
+                let mut events = batch.events();
                 assert!(matches!(
-                    app.run(Duration::from_millis(1)),
-                    Err(drive::Error::Timeout)
+                    events.next(),
+                    Some(Event::MovedIn(bytes)) if bytes.starts_with(name.to_bytes_with_nul())
                 ));
-                drop(op);
-                assert_eq!(budget.resident(), 512);
-            })
-            .expect("native quiescence");
-            assert_eq!(budget.resident(), 0);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+                assert_eq!(events.next(), None);
+                request = batch.into_read();
+                assert_eq!(request.output().as_ref().as_ptr(), address);
+            }
+            let moved = dir.path().with_extension("moved");
+            fs::rename(dir.path(), &moved).expect("move parent");
+            fs::rename(&moved, dir.path()).expect("restore fixture");
+            let batch = app
+                .drive_on(LIMIT, Operation::new(&port, request))
+                .expect("parent event")
+                .map_err(Rejected::discard)
+                .expect("read admission")
+                .map_err(Rejected::discard)
+                .expect("native records");
+            assert_eq!(
+                batch.events().next(),
+                Some(Event::Invalidated(
+                    NonZero::new(libc::IN_MOVE_SELF).expect("mask"),
+                ))
+            );
+            let (native, output, ()) = batch.into_read().into_parts();
+            drop(native);
+            let native =
+                <Backend as Directory>::Watch::try_new(dir.as_ref()).expect("new registration");
+            let request = read::Read::try_new(native, output, ())
+                .map_err(Rejected::discard)
+                .expect("reuse buffer");
+            let mut op = Task::new(Operation::new(&port, request));
+            assert!(
+                app.drive_on(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
+                    .expect("empty read admitted")
+                    .is_none()
+            );
+            assert!(matches!(
+                app.run(Duration::from_millis(1)),
+                Err(drive::Error::Timeout)
+            ));
+            drop(op);
+            assert_eq!(budget.resident(), 512);
+        })
+        .expect("native quiescence");
+        assert_eq!(budget.resident(), 0);
+    })
+    .expect("native lifecycle");
     assert!(
         reports.0.is_empty(),
         "unexpected reclaimed operations: {:?}",

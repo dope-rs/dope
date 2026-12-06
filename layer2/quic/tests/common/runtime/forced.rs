@@ -104,43 +104,40 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
         _: id::Handle<id::Driver<'d>, 0>,
         change: Change<<id::Driver<'d> as id::Temporal>::Observation>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                let stream = match conn.sender().open_bidi() {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        self.0.record(0, Unexpected::Open(error));
-                        self.0.ready(0);
-                        return Disposition::Accept;
-                    }
-                };
-                let payload = match storage::Shared::try_copy(PAYLOAD) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        self.0.record(0, Unexpected::Allocate(error));
-                        self.0.ready(0);
-                        return Disposition::Accept;
-                    }
-                };
-                let payload = match storage::NonEmpty::try_new(
-                    storage::Shared::<resident::State<'_>>::from(payload),
-                ) {
-                    Ok(payload) => payload,
-                    Err(rejected) => {
-                        let (_, error) = rejected.into_parts();
-                        self.0.record(0, Unexpected::Payload(error));
-                        self.0.ready(0);
-                        return Disposition::Accept;
-                    }
-                };
-                assert!(matches!(
-                    conn.sender()
-                        .try_send(stream.send(), send::Buffer::Retained(payload.into())),
-                    SendOutcome::Accepted
-                ));
-                self.0.ready(0);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            let stream = match conn.sender().open_bidi() {
+                Ok(stream) => stream,
+                Err(error) => {
+                    self.0.record(0, Unexpected::Open(error));
+                    self.0.ready(0);
+                    return Disposition::Accept;
+                }
+            };
+            let payload = match storage::Shared::try_copy(PAYLOAD) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    self.0.record(0, Unexpected::Allocate(error));
+                    self.0.ready(0);
+                    return Disposition::Accept;
+                }
+            };
+            let payload = match storage::NonEmpty::try_new(
+                storage::Shared::<resident::State<'_>>::from(payload),
+            ) {
+                Ok(payload) => payload,
+                Err(rejected) => {
+                    let (_, error) = rejected.into_parts();
+                    self.0.record(0, Unexpected::Payload(error));
+                    self.0.ready(0);
+                    return Disposition::Accept;
+                }
+            };
+            assert!(matches!(
+                conn.sender()
+                    .try_send(stream.send(), send::Buffer::Retained(payload.into())),
+                SendOutcome::Accepted
+            ));
+            self.0.ready(0);
         }
         Disposition::Accept
     }
@@ -164,11 +161,8 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
 
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut Server<'_>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.0.record(0, Unexpected::Receive(error));
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.0.record(0, Unexpected::Receive(error));
         }
     }
 }

@@ -14,4 +14,3 @@ pub struct Completed<S, M, F> {
     pub file: File<M>,
     pub reactor: Result<(), F>,
 }
-

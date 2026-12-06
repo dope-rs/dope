@@ -27,6 +27,16 @@ use std::{
     rc::Rc,
 };
 
+#[derive(Debug)]
+pub enum Failure {
+    Packet {
+        from: SocketAddr,
+        error: errors::Receive,
+        len: usize,
+    },
+    Reply(Error),
+}
+
 #[derive(Default)]
 pub struct Events<'d, const ID: u8 = 0> {
     pub owners: Vec<(
@@ -39,7 +49,7 @@ pub struct Events<'d, const ID: u8 = 0> {
     pub datagrams: Vec<(id::Handle<id::Driver<'d>, ID>, Vec<u8>)>,
     pub streams: Vec<(id::Handle<id::Driver<'d>, ID>, Event)>,
     pub closed: Vec<id::Handle<id::Driver<'d>, ID>>,
-    pub error: Option<Error>,
+    pub error: Option<Failure>,
 }
 
 #[derive(Clone, Default)]
@@ -135,14 +145,11 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
     for Pin<&mut Capture<'d, ID>>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        match event {
-            SocketEvent::Packet(from, error, len) => {
-                self.events
-                    .borrow_mut()
-                    .error
-                    .get_or_insert(Error::Packet { from, error, len });
-            }
-            _ => {}
+        if let SocketEvent::Packet(from, error, len) = event {
+            self.events
+                .borrow_mut()
+                .error
+                .get_or_insert(Failure::Packet { from, error, len });
         }
     }
 }
@@ -157,13 +164,15 @@ impl<'d, I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut Capture<'d, 
     }
 }
 
+type Attempt<'d> = (id::Handle<id::Driver<'d>, 0>, Event, Option<Key>);
+
 #[derive(Default)]
 pub struct Deferrals<'d> {
     pub established: Cell<Vec<id::Handle<id::Driver<'d>, 0>>>,
     pub certificates: Cell<bool>,
-    pub attempts: Cell<Vec<(id::Handle<id::Driver<'d>, 0>, Event, Option<Key>)>>,
+    pub attempts: Cell<Vec<Attempt<'d>>>,
     pub reset_deferred: Cell<bool>,
-    pub error: RefCell<Option<Error>>,
+    pub error: RefCell<Option<Failure>>,
 }
 
 #[derive(Clone, Default)]
@@ -175,10 +184,7 @@ impl<'d> Defer<'d> {
     fn reply(conn: &mut Access<'_, 'd, 0, Vec<u8>>, id: Id) -> Result<(), Error> {
         let receive = conn.registry().resolve_recv(id).map_err(Error::Stream)?;
         let send = conn.registry().resolve_send(id).map_err(Error::Stream)?;
-        let bytes = conn
-            .receiver()
-            .recv(receive, ())
-            .ok_or(Error::EmptyReply)?;
+        let bytes = conn.receiver().recv(receive, ()).ok_or(Error::EmptyReply)?;
         assert!(conn.registry().is_recv_eof(receive), "complete request");
         conn.sender().send(send, &bytes).map_err(Error::Stream)?;
         conn.sender().finish(send).map_err(Error::Stream)
@@ -205,11 +211,8 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.state.established.push(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            self.state.established.push(handle);
         }
         Disposition::Accept
     }
@@ -230,10 +233,12 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
         }
         if let Event::Readable { id } = event
             && id != Id::ZERO
+            && let Err(error) = Self::reply(&mut conn, id)
         {
-            if let Err(error) = Self::reply(&mut conn, id) {
-                self.state.error.borrow_mut().get_or_insert(error);
-            }
+            self.state
+                .error
+                .borrow_mut()
+                .get_or_insert(Failure::Reply(error));
         }
         if matches!(event, Event::Reset { .. }) && !self.state.reset_deferred.get() {
             self.state.reset_deferred.set(true);
@@ -253,14 +258,11 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
 
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut Defer<'d>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        match event {
-            SocketEvent::Packet(from, error, len) => {
-                self.state
-                    .error
-                    .borrow_mut()
-                    .get_or_insert(Error::Packet { from, error, len });
-            }
-            _ => {}
+        if let SocketEvent::Packet(from, error, len) = event {
+            self.state
+                .error
+                .borrow_mut()
+                .get_or_insert(Failure::Packet { from, error, len });
         }
     }
 }
@@ -301,11 +303,8 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for ReplyEvents<'d> {
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.get_mut().ready = Some(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            self.get_mut().ready = Some(handle);
         }
         Disposition::Accept
     }
@@ -320,23 +319,17 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for ReplyEvents<'d> {
 
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut ReplyEvents<'d>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.get_mut().errors.push(error);
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.get_mut().errors.push(error);
         }
     }
 }
 
-impl<'h, 'd> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&'h mut ReplyEvents<'d>> {
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut ReplyEvents<'d>> {
     type Mode = evidence::Off;
 }
 
-impl<'h, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
-    for Pin<&'h mut ReplyEvents<'d>>
-{
-}
+impl<'d> events::Sink<id::Handle<id::Driver<'d>, 0>, &SocketAddr> for Pin<&mut ReplyEvents<'d>> {}
 
 #[derive(Default)]
 pub struct Protocol<'d> {
@@ -366,11 +359,8 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for Protocol<'d
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.get_mut().ready = Some(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            self.get_mut().ready = Some(handle);
         }
         Disposition::Accept
     }
@@ -385,20 +375,14 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for Protocol<'d
 
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut Protocol<'d>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.get_mut().received.push(error);
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.get_mut().received.push(error);
         }
     }
 }
 
-impl<'h, 'd> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&'h mut Protocol<'d>> {
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut Protocol<'d>> {
     type Mode = evidence::Off;
 }
 
-impl<'h, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
-    for Pin<&'h mut Protocol<'d>>
-{
-}
+impl<'d> events::Sink<id::Handle<id::Driver<'d>, 0>, &SocketAddr> for Pin<&mut Protocol<'d>> {}

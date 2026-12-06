@@ -21,11 +21,10 @@ use dope_sys::{
 use crate::{
     reactor::{CAPACITY, Events, Kernel},
     store::{change::Batch, table::Files},
-    system::Queue,
 };
 
 pub struct Poll<S, F, const LANES: u8> {
-    kq: Queue,
+    kq: crate::raw::Queue,
     failure: Option<F>,
     cursor: u8,
     slots: marker::PhantomData<fn() -> S>,
@@ -50,7 +49,7 @@ where
     fn try_new() -> Result<Self, reactor::Create> {
         const { assert!(LANES > 0) };
         Ok(Self {
-            kq: Queue::new()?,
+            kq: crate::raw::Queue::new()?,
             failure: None,
             cursor: 0,
             slots: marker::PhantomData,
@@ -141,7 +140,13 @@ where
             batch.commit();
             return Ok(Events([].iter()));
         }
-        let ready = match Queue::wait(self.kq.as_fd(), &updates, events, limit, timeout.as_ref()) {
+        let ready = match crate::raw::Queue::wait(
+            self.kq.as_fd(),
+            &updates,
+            events,
+            limit,
+            timeout.as_ref(),
+        ) {
             Ok(ready) => {
                 batch.commit();
                 ready
@@ -187,14 +192,19 @@ where
         for batch in changes.receipts() {
             let staged = batch.as_slice();
             loop {
-                let received =
-                    match Queue::wait(self.kq.as_fd(), &batch, &mut receipts, staged.len(), None) {
-                        Ok(received) => received,
-                        Err(errno) if errno.is_intr() => continue,
-                        Err(errno) => {
-                            return Err(self.fail(F::from(ready::Cause::Changes(errno))).into());
-                        }
-                    };
+                let received = match crate::raw::Queue::wait(
+                    self.kq.as_fd(),
+                    &batch,
+                    &mut receipts,
+                    staged.len(),
+                    None,
+                ) {
+                    Ok(received) => received,
+                    Err(errno) if errno.is_intr() => continue,
+                    Err(errno) => {
+                        return Err(self.fail(F::from(ready::Cause::Changes(errno))).into());
+                    }
+                };
                 let mut failures = received.iter().zip(staged).filter_map(|(receipt, change)| {
                     let errno = match Kernel(receipt).error() {
                         None => return None,

@@ -12,7 +12,7 @@ use dope_core::driver::{self, Seed, route};
 use dope_manifold::network::conn::{egress, pool::recv::storage};
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::receive::{self, eof, mode, publish, reserve, scoped};
-use dope_manifold::network::wire::{Identity, failure, open, send::reclaim, terminal};
+use dope_manifold::network::wire::{Identity, failure, open, terminal};
 use dope_manifold::{
     app::receive::{Borrowed, Coupled, Failure, Outcome, Scoped, limits::Budget},
     network::listener::{
@@ -354,29 +354,25 @@ impl receive::Policy<BorrowedWire> for BorrowedWire {
     fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
         (): (),
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
     ) -> Self::Batch<'input>
     where
         'd: 'w,
         'w: 'a + 'input,
     {
-        let output = Some(&*bytes).into_iter();
-        drop(end);
-        output
+        Some(&*bytes).into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
         (): (),
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(receive::Chunk::from_raw(bytes.into()));
-        drop(end);
-        output
+        Some(receive::Chunk::from_raw(bytes.into()))
     }
 }
 
@@ -401,7 +397,6 @@ impl wire::Spec for BorrowedWire {
     type TerminalFailure = failure::Never;
     type Bootstrap = Self;
     type Receive = Self;
-    type Reclaim = reclaim::OnComplete;
 }
 
 pub struct BorrowedApp {

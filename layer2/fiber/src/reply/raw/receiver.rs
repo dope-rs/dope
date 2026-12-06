@@ -24,6 +24,34 @@ pub struct Receiver<R, const N: usize = 0> {
     pub(in crate::reply) commands: [reply::raw::Index; N],
 }
 
+type PollItem<T, E> = task::Poll<Result<Option<T>, E>>;
+
+impl<'s, R, const N: usize> Receiver<&'s R, N> {
+    pub fn split<'a>(
+        group: slot::Occupied<'a, Self>,
+    ) -> (
+        Receiver<&'s R>,
+        Members<impl ExactSizeIterator<Item = Receiver<&'s R>> + 'a, N>,
+    )
+    where
+        's: 'a,
+    {
+        let arena = group.arena;
+        let lane = group.lane;
+        let single = move |&terminal: &reply::raw::Index| Receiver {
+            arena,
+            lane,
+            terminal,
+            commands: [],
+        };
+        let terminal = single(&group.terminal);
+        let mut place = group.into_uninit();
+        // SAFETY: this consumed owner lends the unchanged initialized indices for 'a.
+        let commands = unsafe { &(*place.get_mut().as_ptr()).commands };
+        (terminal, Members(commands.iter().map(single)))
+    }
+}
+
 impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize, const N: usize>
     Receiver<&'s reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>, N>
 {
@@ -45,56 +73,11 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize, co
             depot::raw::Proof::<_, Initialized<Self>>::new((self.arena, self.terminal))
         })
     }
-
-    pub fn split<'a>(
-        group: slot::Occupied<'a, Self>,
-    ) -> (
-        Receiver<&'s reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>>,
-        Members<
-            impl ExactSizeIterator<Item = Receiver<&'s reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>>>
-            + 'a,
-            N,
-        >,
-    )
-    where
-        's: 'a,
-        'd: 's,
-        D: 'a,
-        E: 'a,
-        K: 'a,
-        A: 'a,
-    {
-        let lane = group.lane();
-        let terminal = Receiver::single(lane, group.terminal);
-        let mut place = group.into_uninit();
-        // SAFETY: this consumed owner lends the unchanged initialized indices for 'a.
-        let commands = unsafe { &(*place.get_mut().as_ptr()).commands };
-        (
-            terminal,
-            Members(
-                commands
-                    .iter()
-                    .map(move |&index| Receiver::single(lane, index)),
-            ),
-        )
-    }
 }
 
-impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
-    Receiver<&'s reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>>
+impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    Receiver<&reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>>
 {
-    pub(in crate::reply) fn single(
-        lane: reply::raw::Lane<'s, 'd, D, A, E, K, ONE, KINDS>,
-        terminal: reply::raw::Index,
-    ) -> Self {
-        Self {
-            arena: lane.arena,
-            lane: lane.index,
-            terminal,
-            commands: [],
-        }
-    }
-
     pub fn retire_order(self, token: &region::Token<region::Identity<'d>>) -> order::State {
         let order = reply::raw::Arena::order_of(token, unsafe {
             depot::raw::Proof::<_, Initialized<Self>>::new((self.arena, self.terminal))
@@ -133,8 +116,8 @@ impl<'s, 'd, D, A: amount::Amount, E, K> Receiver<&'s reply::raw::Arena<'d, D, A
     }
 }
 
-impl<'s, 'd, D, A: amount::Amount, E, K, const N: usize>
-    Receiver<&'s reply::raw::Arena<'d, D, A, E, K>, N>
+impl<'d, D, A: amount::Amount, E, K, const N: usize>
+    Receiver<&reply::raw::Arena<'d, D, A, E, K>, N>
 {
     pub fn poll_unit(
         &self,
@@ -152,7 +135,7 @@ impl<'s, 'd, D, A: usage::ValueAmount, E, K, const KINDS: usize>
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
-    ) -> task::Poll<Result<Option<retain::raw::Node<'s, 'd, D, A>>, F>> {
+    ) -> PollItem<retain::raw::Node<'s, 'd, D, A>, F> {
         let mut slot = self.slot(token);
         ready!(slot.end::<false, F>(wake))?;
         task::Poll::Ready(slot.try_first().map_err(F::from))
@@ -186,7 +169,7 @@ impl<'s, 'd, D, A: usage::ValueAmount, E, K, const KINDS: usize>
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
-    ) -> task::Poll<Result<Option<retain::raw::Node<'s, 'd, D, A>>, F>> {
+    ) -> PollItem<retain::raw::Node<'s, 'd, D, A>, F> {
         let mut slot = self.slot(token);
         if let Some(node) = slot.try_first()? {
             return task::Poll::Ready(Ok(Some(node)));
@@ -204,9 +187,7 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
         place: <layout::Layout<ONE> as retain::Output<'out, 's, 'd, D, A>>::Place,
-    ) -> task::Poll<
-        Result<Option<<layout::Layout<ONE> as retain::Output<'out, 's, 'd, D, A>>::Value>, F>,
-    >
+    ) -> PollItem<<layout::Layout<ONE> as retain::Output<'out, 's, 'd, D, A>>::Value, F>
     where
         layout::Layout<ONE>: retain::Output<'out, 's, 'd, D, A>,
     {
@@ -234,8 +215,8 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     }
 }
 
-impl<'s, 'd, D, A: amount::Amount, K, const KINDS: usize>
-    Receiver<&'s reply::raw::Arena<'d, D, A, D, K, false, KINDS>>
+impl<'d, D, A: amount::Amount, K, const KINDS: usize>
+    Receiver<&reply::raw::Arena<'d, D, A, D, K, false, KINDS>>
 {
     pub fn poll_next(
         &self,

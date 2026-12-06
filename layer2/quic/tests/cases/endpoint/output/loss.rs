@@ -93,9 +93,8 @@ fn check(widths: &[usize], targets: usize, lengths: &[usize], lost: usize) {
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut events = Events::default();
             let server = plan.bind(&mut events, core.driver()).expect("bound server");
             session::Session::run_for(core, server, TIMEOUT, |app| {
@@ -119,9 +118,8 @@ fn check(widths: &[usize], targets: usize, lengths: &[usize], lost: usize) {
             .expect("native application");
             assert!(events.error.is_none(), "{:?}", events.error);
             assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("native receive retirement");
 }
 

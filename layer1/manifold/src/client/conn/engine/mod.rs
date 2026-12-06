@@ -73,5 +73,16 @@ type Resident<'a, 'w, 'd, ID, N, W> = tail::Slot<
     <<Owned as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
 >;
 
-type Receive<'a, 'w, 'd, ID, N, W> =
-    Borrow<'a, 'd, ID, RecvStore<W>, Receipt<'w, 'd, ID, N, W>>;
+type Receive<'a, 'w, 'd, ID, N, W> = Borrow<'a, 'd, ID, RecvStore<W>, Receipt<'w, 'd, ID, N, W>>;
+
+type Selected<'a, 'w, 'd, ID, N, W> = (
+    Resident<'a, 'w, 'd, ID, N, W>,
+    Receive<'a, 'w, 'd, ID, N, W>,
+);
+type Io<'a, 'w, 'd, ID, B, W> = crate::network::conn::pool::Io<
+    'a,
+    'd,
+    ID,
+    Egress<'d, ID, B>,
+    <W as wire::Spec>::Runtime<'w, 'd, ID>,
+>;

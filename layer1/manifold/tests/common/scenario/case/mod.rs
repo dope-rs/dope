@@ -1,15 +1,14 @@
-use std::{convert::Infallible, net, time};
+use std::{net, time};
 
 use dope_test::reclaim::Reports;
 
 use dope_core::{
     driver::{
         self,
-        life::{creation::Cause, domain},
         route::Identity,
         settings::{self, claim::Needs, errors},
     },
-    executor::{self, session::Error},
+    executor::session::Error,
 };
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::domain::Local;
@@ -43,8 +42,6 @@ pub enum Failure<R> {
 pub enum Run<R> {
     Complete(R),
     Layout(errors::Claim),
-    Create(executor::Error),
-    Retire(domain::Error<Infallible, Result<R, Failure<R>>>),
     Application(Failure<R>),
     Reclaim(Reports<1>),
 }
@@ -52,7 +49,6 @@ pub enum Run<R> {
 #[derive(Debug)]
 pub enum RunError<'a, R> {
     Layout(&'a errors::Claim),
-    Native(Cause<'a, &'a Infallible>),
     Application(&'a Failure<R>),
     Reclaim(&'a Reports<1>),
 }
@@ -62,8 +58,6 @@ impl<R> Run<R> {
         Err(match self {
             Self::Complete(output) => return Ok(output),
             Self::Layout(error) => RunError::Layout(error),
-            Self::Create(error) => RunError::Native(Cause::Create(error.kind())),
-            Self::Retire(error) => RunError::Native(Cause::Domain(error.cause())),
             Self::Application(error) => RunError::Application(error),
             Self::Reclaim(reports) => RunError::Reclaim(reports),
         })
@@ -76,6 +70,10 @@ pub enum PrepareError {
     Config(errors::Claim),
     Retry(health::Error),
 }
+
+type Catalog = service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>, 1>;
+type Pool<'d, ID, const MAX: usize> =
+    service::Pool<'d, ID, tcp::Tcp, sync::Preserve, net::SocketAddr, 1, discover::Silent<MAX>>;
 
 pub struct Connector<const MAX: usize> {
     address: net::SocketAddr,
@@ -118,14 +116,7 @@ impl<const MAX: usize> Connector<MAX> {
 
     pub fn prepare<ID: Identity, E>(
         self,
-    ) -> Result<
-        (
-            settings::Config,
-            plan::Plan<ID, MAX>,
-            service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>, 1>,
-        ),
-        PrepareError,
-    >
+    ) -> Result<(settings::Config, plan::Plan<ID, MAX>, Catalog), PrepareError>
     where
         E: env::Spec<Transport = tcp::Tcp>,
     {
@@ -143,28 +134,10 @@ impl<const MAX: usize> Connector<MAX> {
 
     pub fn build<'d, ID: Identity + 'd, N, E>(
         plan: plan::Plan<ID, MAX>,
-        catalog: service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>, 1>,
+        catalog: Catalog,
         app: N,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        Machine<
-            'd,
-            'd,
-            ID,
-            N,
-            service::Pool<
-                'd,
-                ID,
-                tcp::Tcp,
-                sync::Preserve,
-                net::SocketAddr,
-                1,
-                discover::Silent<MAX>,
-            >,
-            E,
-        >,
-        creation::Error,
-    >
+    ) -> Result<Machine<'d, 'd, ID, N, Pool<'d, ID, MAX>, E>, creation::Error>
     where
         N: session::Parser<'d, 'd, E::Wire, ID, Codec: Codec<Staging = Buffered>>,
         E::Wire: wire::Spec + 'd,

@@ -30,9 +30,8 @@ fn multishot_slot_reuse() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 2>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.split().1;
             let target = driver
                 .driver_ref()
@@ -115,11 +114,7 @@ fn multishot_slot_reuse() {
             );
             drop(accept);
             core.split().1.release(listener);
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclamation: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }

@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     Backend,
-    driver::{self, result::poll, retained::flight, route::kind::Flight},
+    driver::{self, retained::flight, route::kind::Flight},
     io::fd::handles::Descriptor,
 };
 
@@ -25,24 +25,26 @@ pub struct Owner<'d, K: Flight, P = <Backend as admit::Native>::Permit> {
     permit: P,
 }
 
+pub(in crate::io::socket) type Completion<'slot, 'd, P, V> =
+    Result<(slot::Occupied<'slot, Descriptor<'d>>, V), slot::Occupied<'slot, P>>;
+
 impl<'d, K: Flight, P> Owner<'d, K, P> {
     pub const fn fd(&self) -> &Descriptor<'d> {
         &self.fd
     }
 
     pub fn complete<'slot, V: Copy>(
-        mut owner: slot::Occupied<'slot, Self>,
+        owner: slot::Occupied<'slot, Self>,
         done: &Entry<flight::Complete<'d>, K, V>,
-    ) -> Result<(slot::Occupied<'slot, Descriptor<'d>>, V), slot::Occupied<'slot, Self>>
+    ) -> Completion<'slot, 'd, Self, V>
     where
         P: Copy,
     {
         if !owner.flight.matches(done.token()) {
             return Err(owner);
         }
-        let value = ptr::from_mut(owner.get_mut());
         let result = done.outcome();
-        drop(owner.into_uninit());
+        let value = owner.into_uninit().get_mut().as_mut_ptr();
         // SAFETY: the matching terminal completion ends the original flight.
         // The Copy permit has no destructor; only the descriptor prefix remains owned.
         unsafe {
@@ -79,28 +81,23 @@ impl<'d> Owner<'d, kind::Connect, ()> {
     pub fn try_cancel(
         &mut self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        (),
-        admit::Error<<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>>,
-    > {
+    ) -> Result<(), flight::cancel::Error> {
         driver.native().try_stop_at(&mut self.flight, &self.fd)?;
         Ok(())
     }
 
     /// # Safety
-    /// The original backing has this type's size and alignment, with only its
-    /// descriptor prefix initialized and no surviving pin obligation.
+    /// The original slot owns its initialized descriptor prefix and has no live flight.
     pub unsafe fn install<'slot>(
-        mut fd: slot::Occupied<'slot, Descriptor<'d>>,
+        slot: &'slot mut MaybeUninit<Self>,
         flight: flight::Flight<'d, kind::Connect>,
     ) -> slot::Occupied<'slot, Self> {
-        let value = ptr::from_mut(fd.get_mut()).cast::<Self>();
-        drop(fd.into_uninit());
-        // SAFETY: this exact backing owns the vacant flight and unit-permit tail.
+        let value = slot.as_mut_ptr();
+        // SAFETY: the full slot owns the flight and permit fields following its live descriptor.
         unsafe {
             (&raw mut (*value).flight).write(flight);
             (&raw mut (*value).permit).write(());
-            slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Self>>()).assume_init()
+            slot::raw::Vacant::new(slot).assume_init()
         }
     }
 }

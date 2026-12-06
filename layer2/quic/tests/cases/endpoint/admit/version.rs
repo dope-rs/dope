@@ -93,9 +93,8 @@ fn server_negotiates() {
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut events = relay::Events::default();
                 let endpoint = plan
                     .bind(&mut events, core.driver())
@@ -277,9 +276,8 @@ fn server_negotiates() {
                 if mode != 1 {
                     assert!(events.received.is_empty(), "{:?}", events.received);
                 }
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("native receive retirement");
     }
 }
@@ -303,9 +301,8 @@ fn negotiates_retry() {
         let peer = socket.local_addr().expect("server address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut events = Counter::default();
                 let endpoint = plan
                     .bind::<_, owner::Owned>(&mut events, core.driver())
@@ -426,10 +423,8 @@ fn negotiates_retry() {
                             if let Some(wire) =
                                 recv(&socket, remote, &mut buffer).expect("client handshake")
                             {
-                                if let Some(_) = receive_open(&mut server, wire, &socket, remote)
-                                    .expect("client Application input")
-                                {
-                                }
+                                let _ = receive_open(&mut server, wire, &socket, remote)
+                                    .expect("client Application input");
                                 server
                                     .send(&socket, remote)
                                     .expect("server handshake output");
@@ -455,9 +450,8 @@ fn negotiates_retry() {
                 .expect("native retirement")
                 .expect("application");
                 assert!(events.received.is_none(), "{:?}", events.received);
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("native receive retirement");
     }
 }

@@ -50,9 +50,8 @@ fn binds_concurrently() {
             let config = scenario::Runtime::quic::<4096, 2048>().config();
             let mut events1 = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-            let result = Executor((), config).run(
-                &mut events1,
-                |first| {
+            let result = Executor((), config)
+                .try_run(&mut events1, |first| {
                     let endpoint =
                         handler::Handler::idle(received.clone(), addr, &errors, first.driver())?;
                     let result = Session::run_for(first, endpoint, Duration::from_secs(2), |_| {
@@ -60,9 +59,8 @@ fn binds_concurrently() {
                         let mut events2 =
                             Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-                        Executor((), config).run(
-                            &mut events2,
-                            |second| {
+                        Executor((), config)
+                            .try_run(&mut events2, |second| {
                                 let endpoint = handler::Handler::idle(
                                     received.clone(),
                                     addr,
@@ -79,24 +77,16 @@ fn binds_concurrently() {
                                 );
                                 assert_eq!(errors.take(), []);
                                 assert!(result.is_ok(), "second endpoint teardown");
-                            },
-                            |native| native.expect("native lifecycle"),
-                        );
-                        assert!(
-                            events2.events().expect("reclaim validation").is_empty(),
-                            "unexpected reclaimed operations: {events2:?}"
-                        );
+                            })
+                            .expect("native lifecycle");
+                        events2.assert_empty();
                     });
                     assert_eq!(errors.take(), []);
                     assert!(result.is_ok(), "first endpoint teardown");
                     Ok(())
-                },
-                |native| native.expect("native lifecycle"),
-            );
-            assert!(
-                events1.events().expect("reclaim validation").is_empty(),
-                "unexpected reclaimed operations: {events1:?}"
-            );
+                })
+                .expect("native lifecycle");
+            events1.assert_empty();
 
             match result {
                 Ok(()) => Some(()),
@@ -124,9 +114,8 @@ fn finish_reuses_slot() {
     let received = Gate::new();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(
-        &mut reports,
-        |session| {
+    Executor((), config)
+        .try_run(&mut reports, |session| {
             for _ in 0..8 {
                 let endpoint = {
                     let driver = session.driver();
@@ -142,13 +131,9 @@ fn finish_reuses_slot() {
                 assert_eq!(errors.take(), []);
                 assert!(result.is_ok(), "endpoint teardown");
             }
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(
-        reports.events().expect("reclaim validation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
     assert_eq!(received.hits(), 0, "idle sockets received a packet");
 }
 
@@ -164,9 +149,8 @@ fn reinstall_keeps_identity() {
     let received = Cell::new(Vec::new());
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(
-        &mut reports,
-        |session| {
+    Executor((), config)
+        .try_run(&mut reports, |session| {
             let send = plan::Config::new(2, 2, 1).expect("send bounds");
             let mut queued = Vec::new();
             let mut flights = Vec::new();
@@ -227,9 +211,8 @@ fn reinstall_keeps_identity() {
                 assert_eq!(errors.take(), []);
                 assert!(result.is_ok(), "endpoint retirement");
             }
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.events().expect("reclaim validation");
     assert!(
         received.take().is_empty(),
@@ -244,9 +227,8 @@ fn retains_exhaustion() {
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(
-        &mut reports,
-        |session| {
+    Executor((), config)
+        .try_run(&mut reports, |session| {
             {
                 let driver = session.driver();
                 let owner = lease::Owner::<KeyTag<0>>::try_reserve(driver)
@@ -288,10 +270,9 @@ fn retains_exhaustion() {
                     "uninstalled endpoint retirement"
                 );
             }
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(reports.events().expect("reclaim validation").is_empty());
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
 }
 
 #[test]
@@ -304,7 +285,7 @@ fn shutdown_reaps_slot() {
     let received = Gate::new();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(&mut reports, |session| {
+    Executor((), config).try_run(&mut reports, |session| {
         let endpoint = {
             let driver = session.driver();
             handler::Handler::idle(
@@ -335,11 +316,8 @@ fn shutdown_reaps_slot() {
         let result = Session::run_for(session, endpoint, Duration::from_secs(2), |_| {});
         assert_eq!(errors.take(), []);
         assert!(result.is_ok(), "endpoint teardown");
-    }, |native| native.expect("native lifecycle"));
-    assert!(
-        reports.events().expect("reclaim validation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    }).expect("native lifecycle");
+    reports.assert_empty();
 
     assert_eq!(received.hits(), 0, "idle sockets received a packet");
 }

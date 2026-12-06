@@ -36,9 +36,8 @@ fn same_reply_wakes() {
 
     let drops = Drops::new();
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<profile::Tasks>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<profile::Tasks>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let route = core
@@ -160,9 +159,8 @@ fn same_reply_wakes() {
                 current.retire();
                 older.retire();
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
     assert_eq!(drops.count(), 3);
 }
@@ -179,9 +177,8 @@ fn wakes_each_waiter() {
 
     let drops = Drops::new();
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<profile::Tasks>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<profile::Tasks>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [0, 1, 2].map(|index| {
@@ -330,9 +327,8 @@ fn wakes_each_waiter() {
                     reply.retire();
                 }
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -351,9 +347,8 @@ fn cancels_round_frontier() {
 
     let drops = Drops::new();
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<profile::Tasks>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<profile::Tasks>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [2, 3].map(|index| {
@@ -453,9 +448,8 @@ fn cancels_round_frontier() {
                 third.retire();
                 fourth.retire();
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -464,9 +458,8 @@ fn keeps_release_order() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
@@ -551,9 +544,8 @@ fn keeps_release_order() {
                 );
                 assert_eq!(arena.inflight().get(), 0);
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_stop();
 
     assert_eq!(drops.count(), 2);

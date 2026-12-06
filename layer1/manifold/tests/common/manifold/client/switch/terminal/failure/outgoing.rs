@@ -1,10 +1,10 @@
 use {
     crate::common::{Buffer, manifold::client::switch::terminal::failure::Cause},
-    dope_core::{driver::route::Identity, io::transfer},
+    dope_core::driver::route::Identity,
     dope_manifold::network::wire::{
         self, failure, open,
         receive::{self, mode::Disabled},
-        send::{self, progress, reclaim},
+        send::{self, progress},
         terminal,
     },
     std::task::Poll,
@@ -43,7 +43,6 @@ impl<const LATE: bool> wire::Spec for Outgoing<LATE> {
 
     type Bootstrap = Self;
     type Receive = receive::Transparent<Disabled>;
-    type Reclaim = reclaim::OnSubmit;
 
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         _: &mut Self::Connection<'w, ID>,
@@ -60,13 +59,11 @@ impl<const LATE: bool> wire::Spec for Outgoing<LATE> {
     fn after_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
         store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
     ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
         Self: 'w,
     {
         assert!(LATE && wire.failed, "complete outgoing close output");
-        send::Consume::consume_max(store, sent);
         let result = if store.bytes.is_empty() {
             Err(terminal::Error::from_cause(Cause::Completion))
         } else {
@@ -77,15 +74,13 @@ impl<const LATE: bool> wire::Spec for Outgoing<LATE> {
 
     fn settle_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
-        store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
+        _: &mut Self::SendStorage<'w>,
         _: Option<terminal::Drain<'_, 'w, Self>>,
     ) -> (Poll<()>, send::Availability)
     where
         Self: 'w,
     {
         assert!(wire.failed, "retire outgoing close output");
-        send::Consume::consume_max(store, sent);
         (Poll::Ready(()), send::Availability::Unchanged)
     }
 

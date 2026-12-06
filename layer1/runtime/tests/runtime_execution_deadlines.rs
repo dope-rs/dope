@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use common::{
     runtime::executor::client::{Alarm, App, Immediate, Pending},
-    scenario::rt::Configured,
+    scenario::rt::QUIC,
 };
 use dope_core::executor::drive;
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
@@ -14,8 +14,8 @@ use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 fn deadline_preserves_reuse() {
     let mut polls = Some(0);
     let mut reports = Events::default();
-    ().try_run(
-        Configured::quic::<2, 8>().config(),
+    ().run(
+        QUIC,
         (),
         (),
         &mut reports,
@@ -48,14 +48,8 @@ fn deadline_preserves_reuse() {
             })
             .expect("release timed execution session");
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
-    assert_eq!(polls, Some(1));
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
+        |result| result.expect("executor completion"),
     );
+    assert_eq!(polls, Some(1));
+    reports.assert_empty();
 }

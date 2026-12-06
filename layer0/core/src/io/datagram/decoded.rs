@@ -19,9 +19,8 @@ pub enum Decoded<'d> {
 
 impl<'d> Decoded<'d> {
     pub fn decode(buffer: datagram::Received<'d>) -> Self {
-        scope::Owner::with(
-            buffer,
-            |owner| match datagram::Projection::parse(owner.view()) {
+        scope::Owner::with(buffer, |owner| {
+            match datagram::Projection::parse(owner.view()) {
                 datagram::Projection::Packet { source, payload } => Self::Packet {
                     source,
                     payload: owner.project(payload),
@@ -30,20 +29,19 @@ impl<'d> Decoded<'d> {
                     error,
                     buffer: owner.into_inner(),
                 },
-                datagram::Projection::Rejected(cause) => Self::Rejected(datagram::Failure::new(
-                    owner.into_inner(),
-                    cause,
-                )),
-                datagram::Projection::Truncated(cause) => Self::Truncated(datagram::Failure::new(
-                    owner.into_inner(),
-                    cause,
-                )),
-            },
-        )
+                datagram::Projection::Rejected(cause) => {
+                    Self::Rejected(datagram::Failure::new(owner.into_inner(), cause))
+                }
+                datagram::Projection::Truncated(cause) => {
+                    Self::Truncated(datagram::Failure::new(owner.into_inner(), cause))
+                }
+            }
+        })
     }
 }
 
 const _: () = assert!(
-    mem::size_of::<Decoded<'static>>() == mem::size_of::<(net::SocketAddr, datagram::Received<'static>)>()
+    mem::size_of::<Decoded<'static>>()
+        == mem::size_of::<(net::SocketAddr, datagram::Received<'static>)>()
 );
 const _: () = assert!(mem::size_of::<Decoded<'static>>() <= 7 * mem::size_of::<usize>());

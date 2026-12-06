@@ -1,7 +1,6 @@
 use crate::{
     client::{self, protocol},
     conn::{self, id, output::transmit, scope, stream::BoundEvent, wire::path::local},
-    errors,
     proto::{datagram::Size, path::Peer},
     runtime::mux::{self, handler},
     stream::{self, release},
@@ -23,6 +22,33 @@ pub(crate) struct Slot<'d, C, const DOMAIN: u8, B: stream::Recv, T> {
     pub(crate) flags: Flags,
 }
 
+#[derive(Default)]
+pub(crate) struct Epoch {
+    generation: u32,
+    used: bool,
+}
+
+impl Epoch {
+    pub(crate) const fn get(&self) -> u32 {
+        self.generation
+    }
+
+    pub(crate) fn matches(&self, epoch: u32) -> bool {
+        self.used && self.generation == epoch
+    }
+
+    pub(super) fn is_reusable(&self) -> bool {
+        self.generation != u32::MAX
+    }
+
+    /// Consumes the next generation retained by the private FREE front.
+    pub(super) fn issue(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(u32::from(self.used));
+        self.used = true;
+        self.generation
+    }
+}
+
 pub(crate) struct Flags {
     pub(crate) notification: Notification,
     pub(crate) first_flush: bool,
@@ -39,11 +65,12 @@ pub(crate) enum Notification {
 impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
     pub(crate) fn rotate(&mut self) -> local::Rotation {
         let conn = &mut self.conn;
-        if conn.egress.lifecycle.state == conn::State::Established
+        if conn.protocol.egress.lifecycle.state == conn::State::Established
             && matches!(
-                conn.path
+                conn.protocol
+                    .path
                     .local
-                    .rotate(&conn.control, &mut conn.egress.derived),
+                    .rotate(&conn.protocol.control, &mut conn.protocol.egress.derived),
                 local::Rotation::Queued
             )
         {
@@ -57,8 +84,8 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
     }
 
     pub(crate) fn reject_gso(&mut self, path: NonZero<u64>) {
-        if self.conn.path.gso == Some(path) {
-            self.conn.path.gso = None;
+        if self.conn.protocol.path.gso == Some(path) {
+            self.conn.protocol.path.gso = None;
         }
     }
 
@@ -100,7 +127,7 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
         H: handler::Handler<'d, DOMAIN, B, I, Connection = C>,
         for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<I, DOMAIN>>,
     {
-        if self.conn.egress.lifecycle.state.is_closing() {
+        if self.conn.protocol.egress.lifecycle.state.is_closing() {
             if let Some(app) = self.take_app(handler.as_mut(), brand.reborrow(), handle) {
                 H::close(handler, handler::Close::new(brand, at.into()), app, handle);
             }
@@ -134,7 +161,7 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
             conn.peer.reconcile.insert(conn::Effects::NOTIFY);
             return;
         }
-        if conn.egress.lifecycle.state == conn::State::Established
+        if conn.protocol.egress.lifecycle.state == conn::State::Established
             && flags.notification != Notification::Ready
         {
             flags.notification = if H::ESTABLISHED
@@ -229,11 +256,12 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
             conn.peer.application_timeout = true;
             conn.peer.reconcile.set_ready(true);
         }
-        if !conn.egress.lifecycle.state.is_closing() {
+        if !conn.protocol.egress.lifecycle.state.is_closing() {
             let (_, pto) = conn.try_pto().map_err(transmit::Error::Timing)?;
             let effects = conn
+                .protocol
                 .path
-                .try_service(now, pto, token, &mut conn.control)
+                .try_service(now, pto, token, &mut conn.protocol.control)
                 .map_err(transmit::Error::Path)?;
             conn.peer.reconcile.merge(effects);
         }
@@ -243,11 +271,11 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
     pub(super) fn negotiate(&mut self, vn: Negotiation<'_>) {
         let conn = &mut self.conn;
         if matches!(conn.peer.local, Initiator::Client)
-            && conn.egress.lifecycle.state == conn::State::Handshaking
-            && conn.path.origin.peer_first_scid.is_none()
-            && !conn.control.probe.is_retry()
-            && vn.dcid().as_ref() == conn.path.local.cid().as_ref()
-            && vn.scid().as_ref() == conn.path.origin.original_dcid.as_slice()
+            && conn.protocol.egress.lifecycle.state == conn::State::Handshaking
+            && conn.protocol.path.origin.peer_first_scid.is_none()
+            && !conn.protocol.control.probe.is_retry()
+            && vn.dcid().as_ref() == conn.protocol.path.local.cid().as_ref()
+            && vn.scid().as_ref() == conn.protocol.path.origin.original_dcid.as_slice()
             && !vn.contains(packet::QUIC_V1)
         {
             conn.close_now();
@@ -262,7 +290,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, (), DOMAIN, B, T> {
         bridge: pin::Pin<&mut client::Bridge<'d, DOMAIN, P, K>>,
         brand: Identity<'_>,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
-    ) -> Result<Option<(client::AttemptId, B)>, errors::Access>
+    ) -> protocol::Pulled<B>
     where
         P: protocol::Protocol<'d, Receive = B>,
         K: client::Backoff,
@@ -282,7 +310,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, (), DOMAIN, B, T> {
         mut bridge: pin::Pin<&mut client::Bridge<'d, DOMAIN, P, K>>,
         brand: Identity<'_>,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
-    ) -> Result<Option<(client::AttemptId, protocol::Stream<B>)>, errors::Access>
+    ) -> protocol::Pulled<protocol::Stream<B>>
     where
         P: protocol::Protocol<'d, Receive = B>,
         K: client::Backoff,

@@ -139,13 +139,7 @@ fn hoarder_yields_to_peer() {
             },
             |result| result.expect("listener port storage must initialize"),
         );
-        assert!(
-            reports
-                .events()
-                .expect("reclamation observations")
-                .is_empty(),
-            "unexpected reclaimed operations: {reports:?}"
-        );
+        reports.assert_empty();
     };
     let limits = limits.get().expect("wire bootstrap limits observed");
     assert!(limits.retained().into_raw() >= QUEUE_CAP);

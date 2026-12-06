@@ -1,13 +1,10 @@
 use dope_core::dope_sys::engine::admit;
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{mem::ManuallyDrop, task::Poll};
+use std::task::Poll;
 
 use crate::network::conn::event::Completion;
 use crate::network::wire;
-use crate::network::wire::receive::{
-    Policy,
-    reserve::{self, Kind as _},
-};
+use crate::network::wire::receive::{Policy, reserve::Kind as _};
 use dope_core::driver::{
     life::{self, finish},
     receive::{
@@ -22,9 +19,9 @@ use dope_core::{Errno, io::transfer::Len};
 use crate::network::conn::{
     Rearm,
     pool::{
-        pending,
+        self, pending,
         recv::{
-            self, input,
+            input,
             storage::{self, queue::Ops as _, tail},
         },
     },
@@ -38,18 +35,8 @@ pub(crate) enum Kind {
 
 pub(crate) fn prepare<'a, 'w, 'd: 'w, ID, W, M, C: 'a>(
     control: &mut types::Control<'w, 'd, ID, W>,
-    tail: <<<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd> as tail::Store>::Borrow<
-        '_,
-    >,
-    recv: &mut recv::Borrow<
-        'a,
-        'd,
-        ID,
-        <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
-            <M as input::Mode<W>>::Storage,
-        >,
-        C,
-    >,
+    tail: <input::Tail<'w, 'd, W, M> as tail::Store>::Borrow<'_>,
+    recv: &mut pool::Receive<'a, 'd, ID, W, M, C>,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -92,10 +79,7 @@ where
                 break 'prepare None;
             }
         }
-        match <<<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
-            <M as input::Mode<W>>::Storage,
-        > as storage::raw::Mode>::credit::<C>(&recv.storage)
-        .map(Slot::take)
+        match <input::Store<W, M> as storage::raw::Mode>::credit::<C>(&recv.storage).map(Slot::take)
         {
             Some(Take::Ready(wake)) => {
                 let rearm = control
@@ -179,21 +163,8 @@ pub(crate) fn release_send<'w, 'd: 'w, ID, W>(
 }
 
 pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M, C: 'a>(
-    resident: &mut tail::Slot<
-        'a,
-        ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
-        ID,
-        <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
-    >,
-    recv: &mut recv::Borrow<
-        'a,
-        'd,
-        ID,
-        <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
-            <M as input::Mode<W>>::Storage,
-        >,
-        C,
-    >,
+    resident: &mut pool::Slot<'a, 'w, 'd, ID, W, S, M>,
+    recv: &mut pool::Receive<'a, 'd, ID, W, M, C>,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
 ) where

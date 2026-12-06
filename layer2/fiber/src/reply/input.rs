@@ -1,4 +1,3 @@
-use std::ptr;
 use crate::reply;
 use crate::reply::Item;
 use crate::reply::order;
@@ -11,6 +10,7 @@ use crate::reply::usage::amount;
 use o3::depot;
 use o3::mem::slot;
 use std::mem::MaybeUninit;
+use std::ptr;
 pub enum Target<'a, 's, 'd, D, A: amount::Amount> {
     Single(Single<'a, 's, 'd, D, A>),
     Collected(Collected<'a, 's, 'd, D, A>),
@@ -114,7 +114,6 @@ impl<D> Source<D> for slot::Occupied<'_, D> {
         // SAFETY: source and destination are disjoint exclusive loans. The consumed owner
         // leaves destruction of the moved value to the destination.
         unsafe { ptr::copy_nonoverlapping(source.get_mut().as_ptr(), place.as_mut_ptr(), 1) };
-
     }
 }
 

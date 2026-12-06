@@ -24,9 +24,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn wakes_after_cancellation() {
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |scope| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |scope| {
             let (_, context, control) = scope.split();
             let turn = control.begin();
             let driver = context.context();
@@ -115,9 +114,8 @@ fn wakes_after_cancellation() {
                 notifier.flush(work);
                 assert!(!notifier.is_pending());
             };
-        },
-        |native| native.expect("driver lifecycle"),
-    );
+        })
+        .expect("driver lifecycle");
     for event in reports.0 {
         assert!(matches!(event, Reclaimed::Shutdown));
     }

@@ -16,6 +16,8 @@ use dope::manifold::network::wire::receive::reserve;
 const RECV: usize = 0;
 const HANDSHAKE_EGRESS: usize = 1;
 const LANES: usize = 2;
+type Heads = [links::raw::Chain; LANES];
+type Domain = tagged::Domain<Heads, conn::Capacity>;
 
 use reserve::Resource;
 
@@ -40,11 +42,7 @@ pub struct Registration<'a, 'd, ID: route::Identity> {
 }
 
 pub(crate) struct Queue<'d, ID: route::Identity> {
-    waiters: array::raw::Block<
-        lanes::Value<credit::Held<'d, ID>>,
-        tagged::Domain<[links::raw::Chain; LANES], conn::Capacity>,
-        [links::raw::Chain; LANES],
-    >,
+    waiters: array::raw::Block<lanes::Value<credit::Held<'d, ID>>, Domain, Heads>,
 }
 
 impl<'d, ID: route::Identity> Queue<'d, ID> {
@@ -103,7 +101,7 @@ impl<ID: route::Identity> reserve::Registration for Registration<'_, '_, ID> {
 // SAFETY: this fixed Block retains every initialized hook and both original heads.
 unsafe impl<ID: route::Identity> depot::raw::TagStore for Queue<'_, ID> {
     type Head = links::raw::Chain;
-    type Heads = [links::raw::Chain; LANES];
+    type Heads = Heads;
 
     fn heads(&self) -> &Self::Heads {
         self.waiters.state()
@@ -117,7 +115,7 @@ unsafe impl<ID: route::Identity> depot::raw::TagStore for Queue<'_, ID> {
 
 impl<'d, ID: route::Identity> Queue<'d, ID> {
     pub(crate) fn try_new(capacity: conn::Capacity) -> Result<Self, alloc::Error> {
-        let shape = tagged::Domain::<[links::raw::Chain; LANES], conn::Capacity>::new(capacity);
+        let shape = Domain::new(capacity);
         let waiters = shape.allocate()?;
         Ok(Self { waiters })
     }

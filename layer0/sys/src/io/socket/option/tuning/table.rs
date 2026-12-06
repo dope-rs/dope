@@ -3,7 +3,7 @@ use std::pin;
 use crate::io::socket::option::tuning;
 
 /// Address-stable option states indexed by physical descriptor slots.
-pub trait Table<E: Copy, const N: usize>: tuning::Create + tuning::Quiesce {
+pub trait Table<E: Copy, const N: usize>: tuning::Create + tuning::raw::Quiesce {
     type State: tuning::raw::State<E, N>;
     type Occupied<'a>: tuning::Occupied<E>
     where

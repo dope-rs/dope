@@ -124,12 +124,11 @@ where
             .try_flights(pool_req.pair(acc_req))
             .map_err(creation::Error::Allocation)?;
         let (pool_ops, acc_ops) = flights.slots();
-        let pool = pool.commit(pool_ops);
         let accept = accept.commit(acc_ops);
         let route = route.into_claim();
         // SAFETY: this route owns the committed native reservations. The listener
         // owns the pool through terminal completion before releasing its storage.
-        let pool = unsafe { pool.bind(route) };
+        let pool = unsafe { pool.bind(route, pool_ops) };
         Ok(listener::Listener {
             owner: listener::Owner::try_new::<E::Timing>(pool, writes, base, times)
                 .map_err(creation::Error::Heap)?,

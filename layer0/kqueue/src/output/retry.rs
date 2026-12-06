@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, ops::ControlFlow, os::fd};
+use std::{marker::PhantomData, ops::ControlFlow};
 
 use dope_sys::{
     Errno,
@@ -15,7 +15,10 @@ use dope_sys::{
 
 use crate::{
     output::{File, Kind, Pending, State},
-    store::{change::Interest, table::Files},
+    store::{
+        change::Interest,
+        table::{Files, Output},
+    },
 };
 
 pub struct Retry<'a, C: retry::Context, E, P> {
@@ -40,13 +43,7 @@ where
         poll: &mut P,
         slot: <C::Slots as change::raw::Slots>::Physical,
         op: C::Operation,
-    ) -> ControlFlow<
-        (),
-        (
-            fd::BorrowedFd<'a>,
-            Interest<'a, C::Slots, { libc::EVFILT_WRITE }>,
-        ),
-    > {
+    ) -> ControlFlow<(), Output<'a, C::Slots>> {
         poll.execute(
             || files.output(slot),
             |error| match error {

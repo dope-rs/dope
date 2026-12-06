@@ -2,7 +2,7 @@ use crate::common::manifold::client::Case;
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 
-use dope_core::driver::{self, route::KeyTag, schedule::ready};
+use dope_core::driver::{self, route::KeyTag};
 use dope_manifold::{
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
@@ -74,8 +74,6 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Application<'w, 
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));

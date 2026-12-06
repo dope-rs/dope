@@ -1,23 +1,20 @@
-use crate::conn::output::delivery;
 use crate::conn::stream::state::transmit::{log, peer, queue};
 use crate::conn::{
     self,
     life::options::capacity,
     output::{
         control::{self, encode},
-        journals, transmit,
+        journals,
+        transmit::{self, packet::records::Frames},
     },
     stream::state::{Local, resident::table::Table, streams},
-    wire::path,
 };
 use crate::proto::param;
 use crate::wire::{
-    frame,
     stream::{Direction, Id, Initiator},
     varint::VarInt,
 };
 use log::journal;
-use o3::depot::array;
 use std::{mem::MaybeUninit, num::NonZero};
 
 pub(in crate::conn) struct State<'d> {
@@ -25,7 +22,7 @@ pub(in crate::conn) struct State<'d> {
     pub(in crate::conn) scratch_start: u8,
     pub(in crate::conn) scratch_consumed: bool,
     schedule_phase: u8,
-    schedule_remaining: u32,
+    pub(super) schedule_remaining: u32,
     pub(in crate::conn) deliveries: journal::Journal,
     pub(in crate::conn) map: queue::Map<'d>,
     pub(in crate::conn) peer: peer::Peer,
@@ -55,22 +52,22 @@ impl<'d> State<'d> {
         const EARLY: bool,
         W: encode::Transaction,
         const C: usize,
+        const S: usize,
     >(
         &mut self,
         control: &mut control::State,
-        path: &path::State,
         unbound: bool,
-        controls: &mut array::Vec<encode::Written, C>,
-        retries: usize,
+        packet: &mut Frames<'_, C, S>,
         extras: usize,
-        selected: &mut Vec<u8>,
         capacity: journals::Demand,
         frames: &mut W,
-        limit: usize,
-        elicit: &mut bool,
     ) -> Result<u64, transmit::Admission> {
         use crate::stream::send;
 
+        let retries = packet.streams.len();
+        let controls = &mut packet.controls;
+        let selected = &mut *packet.selected;
+        let limit = frames.as_ref().len() + frames.remaining();
         let len = self.scratch_pending.len();
         let slots = conn::MAX_FRAMES_PER_PACKET - retries - extras;
         let rows = selected.spare_capacity_mut().as_chunks_mut::<4>().0;
@@ -126,23 +123,9 @@ impl<'d> State<'d> {
                     if budget == 0
                         && controls.len() < usize::from(capacity.controls.get())
                         && let Some(slot) = controls.vacancy()
-                        && !slot
-                            .as_slice()
-                            .iter()
-                            .any(|item| item.kind() == frame::TYPE_DATA_BLOCKED)
+                        && !slot.as_slice().iter().any(encode::Written::is_blocked)
                     {
-                        let record = delivery::Control::DataBlocked(self.peer.data_credit.limit());
-                        if encode::blocked(
-                            control,
-                            &mut self.peer.data_credit,
-                            record,
-                            path,
-                            frames,
-                            limit,
-                            slot,
-                        )? {
-                            *elicit = true;
-                        }
+                        encode::blocked(control, &mut self.peer.data_credit, None, frames, slot)?;
                     }
                     if credit == 0
                         && pending
@@ -152,10 +135,7 @@ impl<'d> State<'d> {
                     {
                         let id = occupied.id();
                         let credit = occupied.credit_mut();
-                        let record = delivery::Control::StreamDataBlocked(id, credit.limit());
-                        if encode::blocked(control, credit, record, path, frames, limit, slot)? {
-                            *elicit = true;
-                        }
+                        encode::blocked(control, credit, Some(id), frames, slot)?;
                     }
                 }
                 continue;
@@ -193,7 +173,6 @@ impl<'d> State<'d> {
                     written.selection(index as u8).map(MaybeUninit::new);
             }
             count += 1;
-            *elicit = true;
             if EARLY && limit.saturating_sub(frames.as_ref().len()) <= conn::STREAM_FRAME_OVERHEAD {
                 break;
             }
@@ -258,18 +237,9 @@ impl<'d> State<'d> {
         );
         self.scratch_consumed = false;
         self.scratch_start = 0;
-        let result = self.map.data.schedule.snapshot(
-            &mut self.map.core,
-            &mut self.scratch_pending,
-            &mut self.schedule_remaining,
-            control,
-            &self.peer,
-            work,
-            permit,
-            admit,
-        );
+        let result = self.fill_snapshot(control, work, permit, admit);
         if let Some(len) = NonZero::new(self.scratch_pending.len()) {
-            self.scratch_start = (usize::from(self.schedule_phase) % len.get()) as u8;
+            self.scratch_start = (usize::from(self.schedule_phase) % len) as u8;
         }
         if self.schedule_remaining == 0 {
             self.schedule_phase = if self.map.core.length() != 0 {

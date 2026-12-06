@@ -1,12 +1,12 @@
-use dope_core::dope_sys::io::reactor::event::{Entry, Item, Retryable, kind};
-use dope_core::{
-    driver::{
-        receive::{Exhausted, Stale, credit::error::Arm},
-        result,
-        retained::flight,
-        route::{Identity, table::conn},
-    },
-    io::socket,
+use dope_core::dope_sys::io::{
+    reactor::event::{Entry, Item, Retryable, kind},
+    socket::Create,
+};
+use dope_core::driver::{
+    receive::{Exhausted, Stale, credit::error::Arm},
+    result,
+    retained::flight,
+    route::{Identity, table::conn},
 };
 use o3::{depot::queue::tagged::entry, mem::rc};
 
@@ -16,7 +16,7 @@ use crate::network::conn::{Consumed, Source};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ConnectError {
-    Create(socket::Create),
+    Create(Create),
     Option(dope_core::Errno),
     Admission(result::SubmitError),
     Connect(dope_core::Errno),

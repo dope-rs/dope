@@ -24,7 +24,10 @@ pub mod state;
 
 pub const LIMIT: usize = 256;
 
-pub struct Domain<'d, Lane = ()>(marker::PhantomData<fn(&'d (), Lane) -> (&'d (), Lane)>);
+pub struct Domain<'d, Lane = ()>(
+    marker::PhantomData<&'d mut &'d ()>,
+    marker::PhantomData<fn(Lane) -> Lane>,
+);
 
 /// Exact result of acquiring scheduler capacity from a non-empty source.
 #[must_use = "capacity reports whether the scheduler granted the operation"]
@@ -82,12 +85,13 @@ const _: () = {
 };
 
 /// Aggregate liveness of retained work owned by one driver.
+#[derive(Default)]
 #[must_use]
 pub struct Waits<'d>(Option<Wait<'d>>);
 
 impl<'d> Waits<'d> {
     pub fn new() -> Self {
-        Self(None)
+        Self::default()
     }
 
     pub fn as_ref(&self) -> Option<&Wait<'d>> {

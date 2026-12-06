@@ -84,8 +84,7 @@ fn reservation_returns_all() {
             let charge = egress::Charge::of(&value);
             let rejected = queue
                 .try_enqueue(&mut token, value)
-                .err()
-                .expect("full queue");
+                .expect_err("full queue");
             assert!(*rejected.error() == LANE.capacity::<1, 4>(charge));
             let (value, _) = rejected.into_parts();
             assert_eq!(value.as_ref(), A);

@@ -2,7 +2,6 @@ use crate::common::{Reported, fiber::Peer, native, state};
 use dope::core::{
     dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
     driver::{
-        life::domain,
         result::SubmitError,
         retained::flight,
         route::{self, KeyTag, indices::SlotIndex, kind::Class},
@@ -116,8 +115,6 @@ pub enum Error {
     Admit(body::Error),
     Drive(fibers::Run),
     Wait(Wait, fibers::Run),
-    Build(executor::Error),
-    Lifecycle(Box<domain::Error<Infallible, Result<(), Error>>>),
     Reclaim(reclaim::Error),
     Unexpected(Reported),
     Target(usize),
@@ -127,10 +124,8 @@ pub enum Error {
     Tag,
     Suffix,
     Staging,
-    Session {
-        result: Box<Result<Result<(), Error>, session::Error<Result<(), Error>>>>,
-        events: Vec<Error>,
-    },
+    Session(session::Error<Infallible>),
+    Shutdown(Option<session::Shutdown>),
 }
 
 #[derive(Default)]
@@ -567,196 +562,192 @@ impl Case {
             .with_queues(state::QUEUES)
             .with_receive(settings::Receive::fixed::<8, 4096>())
             .with_domains(settings::Domain::fixed::<2>());
-        let driver = ().try_build(config).map_err(Error::Build)?;
-        let result = driver.run(
-            (),
-            (),
-            |(), _, session| {
-                let seen = Seen::new(case);
-                let budget = session
-                    .driver()
-                    .storage()
-                    .budget(Resident::bytes(PARTIAL_BYTES))
-                    .map_err(Error::Resident)?;
-                let first = if case == Case::Partial {
-                    let charge = budget.try_charge(PARTIAL_BYTES).map_err(Error::Charge)?;
-                    let mut body = storage::Owned::try_charge(charge).map_err(Error::Buffer)?;
-                    let mut spare = body.spare();
-                    spare.fill(b'x');
-                    write::Commit::commit(spare);
-                    storage::Shared::<resident::State<'_>>::from(body)
-                } else {
-                    Body::from(b"first reply".as_slice())
-                };
-                let second = Body::from(b"second reply".as_slice());
-                seen.links[0].output.address.set(first.as_ref().as_ptr());
-                seen.links[1].output.address.set(second.as_ref().as_ptr());
-                let pressure = if case == Case::Full {
-                    let (socket, _) = install::Install::bind_udp(
-                        session.driver(),
-                        ([127, 0, 0, 1], 0).into(),
-                        socket::Config::for_datagram(None),
-                    )
-                    .map_err(Error::Bind)?;
-                    let flights = session
+        let result = ()
+            .run(
+                config,
+                (),
+                (),
+                &mut reports,
+                |(), _, session| {
+                    let seen = Seen::new(case);
+                    let budget = session
                         .driver()
                         .storage()
-                        .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<514>()))
-                        .map_err(Error::Allocation)?
-                        .slots();
-                    let target = session
-                        .driver()
-                        .driver_ref()
-                        .targets::<Route>()
-                        .bind(SlotIndex::MAX, Epoch::INITIAL);
-                    seen.pressure.target.set(Some(target));
-                    Some((Descriptor::from(socket), flights, target))
-                } else {
-                    None
-                };
-                let owner =
-                    Owner::<Wire, Route>::try_new(net.connections()).map_err(Error::Resource)?;
-                let mut wire = endpoint::Config::from(Arc::new(key.server().map_err(Error::Tls)?))
-                    .with_send(
-                        NonZero::<usize>::MIN.saturating_add(usize::from(matches!(
-                            case,
-                            Case::Updates | Case::Failed
-                        ))),
-                    );
-                if case == Case::Scoped {
-                    wire = wire
-                        .with_staged(Staged::fixed::<0>())
-                        .with_growth(NonZero::<u32>::MIN);
-                }
-                let Ok(endpoint) = owner.bind(wire);
-                let hash = random::HashState::new(&session.driver(), listener::Domain::DEFAULT);
-                let watch = listener::Watch::new();
-                let prepared =
-                    listener::Install::<Route, Bundle<Tcp, Wire, timing::Throughput>, _>::new(
-                        net, endpoint,
-                    )
-                    .prepare::<_, _, _>(hash, &mut session.driver())
-                    .map_err(Error::Creation)?;
-                let listener = prepared
-                    .build(
-                        server::Server {
-                            seen: &seen,
-                            budget: &budget,
-                            bodies: [Some(first), Some(second)],
-                            pressure,
-                        },
-                        &watch,
-                        &mut session.driver(),
-                    )
-                    .map_err(Error::Creation)?;
-                let address = peer::Peer::at(listener.local_addr());
-                let sockets = [connect(address)?, connect(address)?];
-                let mut peers = [
-                    Peer::try_new(&sockets[0], pubkey)?,
-                    Peer::try_new(&sockets[1], pubkey)?,
-                ];
-                let result = session::Session::run_for(
-                    session,
-                    server::Observed {
-                        listener,
-                        seen: &seen,
-                        pending: None,
-                    },
-                    if case == Case::Partial {
-                        Duration::ZERO
+                        .budget(Resident::bytes(PARTIAL_BYTES))
+                        .map_err(Error::Resident)?;
+                    let first = if case == Case::Partial {
+                        let charge = budget.try_charge(PARTIAL_BYTES).map_err(Error::Charge)?;
+                        let mut body = storage::Owned::try_charge(charge).map_err(Error::Buffer)?;
+                        let mut spare = body.spare();
+                        spare.fill(b'x');
+                        write::Commit::commit(spare);
+                        storage::Shared::<resident::State<'_>>::from(body)
                     } else {
-                        GUARD
-                    },
-                    |running| seen.exercise(running, &mut peers, &budget),
-                );
-                let retained = seen.scoped.retained.replace(Ok(None));
-                if retained.is_err() {
-                    seen.fail(Error::Staging);
-                }
-                drop(retained);
-                let errors = seen.errors.take();
-                if !errors.is_empty() {
-                    return Err(Error::Session {
-                        result: Box::new(result),
-                        events: errors,
-                    });
-                }
-                let output = match result {
-                    Ok(output) if case != Case::Partial => output,
-                    Err(session::Error::Quiesce {
-                        output,
-                        drive: drive::Error::QuiescenceTimeout,
-                        disarm: None,
-                    }) if case == Case::Partial => output,
-                    other => {
-                        return Err(Error::Session {
-                            result: Box::new(other),
-                            events: Vec::new(),
-                        });
+                        Body::from(b"first reply".as_slice())
+                    };
+                    let second = Body::from(b"second reply".as_slice());
+                    seen.links[0].output.address.set(first.as_ref().as_ptr());
+                    seen.links[1].output.address.set(second.as_ref().as_ptr());
+                    let pressure = if case == Case::Full {
+                        let (socket, _) = install::Install::bind_udp(
+                            session.driver(),
+                            ([127, 0, 0, 1], 0).into(),
+                            socket::Config::for_datagram(None),
+                        )
+                        .map_err(Error::Bind)?;
+                        let flights = session
+                            .driver()
+                            .storage()
+                            .try_flights(flight::Need::<Route>::new(
+                                flight::Capacity::fixed::<514>(),
+                            ))
+                            .map_err(Error::Allocation)?
+                            .slots();
+                        let target = session
+                            .driver()
+                            .driver_ref()
+                            .targets::<Route>()
+                            .bind(SlotIndex::MAX, Epoch::INITIAL);
+                        seen.pressure.target.set(Some(target));
+                        Some((Descriptor::from(socket), flights, target))
+                    } else {
+                        None
+                    };
+                    let owner = Owner::<Wire, Route>::try_new(net.connections())
+                        .map_err(Error::Resource)?;
+                    let mut wire =
+                        endpoint::Config::from(Arc::new(key.server().map_err(Error::Tls)?))
+                            .with_send(NonZero::<usize>::MIN.saturating_add(usize::from(
+                                matches!(case, Case::Updates | Case::Failed),
+                            )));
+                    if case == Case::Scoped {
+                        wire = wire
+                            .with_staged(Staged::fixed::<0>())
+                            .with_growth(NonZero::<u32>::MIN);
                     }
-                };
-                output?;
-                if case == Case::Partial {
-                    if seen.links[0].output.returned.handle().hits() != 1 {
-                        return Err(Error::Response(0));
+                    let Ok(endpoint) = owner.bind(wire);
+                    let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
+                    let watch = listener::Watch::new();
+                    let prepared =
+                        listener::Install::<Route, Bundle<Tcp, Wire, timing::Throughput>, _>::new(
+                            net, endpoint,
+                        )
+                        .prepare::<_, _, _>(hash, session.driver())
+                        .map_err(Error::Creation)?;
+                    let listener = prepared
+                        .build(
+                            server::Server {
+                                seen: &seen,
+                                budget: &budget,
+                                bodies: [Some(first), Some(second)],
+                                pressure,
+                            },
+                            &watch,
+                            session.driver(),
+                        )
+                        .map_err(Error::Creation)?;
+                    let address = peer::Peer::at(listener.local_addr());
+                    let sockets = [connect(address)?, connect(address)?];
+                    let mut peers = [
+                        Peer::try_new(&sockets[0], pubkey)?,
+                        Peer::try_new(&sockets[1], pubkey)?,
+                    ];
+                    let result = session::Observed::run_for(
+                        session,
+                        server::Observed {
+                            listener,
+                            seen: &seen,
+                            pending: None,
+                        },
+                        if case == Case::Partial {
+                            Duration::ZERO
+                        } else {
+                            GUARD
+                        },
+                        |running| seen.exercise(running, &mut peers, &budget),
+                    );
+                    let retained = seen.scoped.retained.replace(Ok(None));
+                    if retained.is_err() {
+                        seen.fail(Error::Staging);
                     }
-                    if seen.links[1].output.returned.handle().hits() != 0 {
-                        return Err(Error::Response(1));
+                    drop(retained);
+                    if let Some(error) = seen.errors.into_inner().into_iter().next() {
+                        return Err(error);
                     }
-                } else {
-                    for (index, peer) in peers.iter_mut().enumerate() {
-                        if index == 0 && case == Case::Failed {
-                            match peer.try_recv() {
-                                Err(native::Error::Tls(rustls::Error::AlertReceived(
-                                    rustls::AlertDescription::BadRecordMac,
-                                ))) => {}
-                                Err(cause) => return Err(Error::Native(cause)),
-                                Ok(_) => return Err(Error::Receive),
+                    let (output, shutdown) = result.map_err(Error::Session)?;
+                    output?;
+                    match (case, shutdown) {
+                        (
+                            Case::Partial,
+                            Some(session::Shutdown {
+                                drive: drive::Error::QuiescenceTimeout,
+                                disarm: None,
+                            }),
+                        ) => {}
+                        (case, None) if case != Case::Partial => {}
+                        (_, shutdown) => return Err(Error::Shutdown(shutdown)),
+                    }
+                    if case == Case::Partial {
+                        if seen.links[0].output.returned.handle().hits() != 1 {
+                            return Err(Error::Response(0));
+                        }
+                        if seen.links[1].output.returned.handle().hits() != 0 {
+                            return Err(Error::Response(1));
+                        }
+                    } else {
+                        for (index, peer) in peers.iter_mut().enumerate() {
+                            if index == 0 && case == Case::Failed {
+                                match peer.try_recv() {
+                                    Err(native::Error::Tls(rustls::Error::AlertReceived(
+                                        rustls::AlertDescription::BadRecordMac,
+                                    ))) => {}
+                                    Err(cause) => return Err(Error::Native(cause)),
+                                    Ok(_) => return Err(Error::Receive),
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        let expected: &[u8] =
-                            if index == 1 && matches!(case, Case::Close | Case::Full) {
-                                &[]
-                            } else if index == 0 {
-                                b"first reply"
-                            } else {
-                                b"second reply"
-                            };
-                        let mut bytes = Vec::new();
-                        loop {
-                            match peer.try_recv() {
-                                Ok(part) => bytes.extend(part),
-                                Err(native::Error::Closed) => break,
-                                Err(cause) => return Err(Error::Native(cause)),
+                            let expected: &[u8] =
+                                if index == 1 && matches!(case, Case::Close | Case::Full) {
+                                    &[]
+                                } else if index == 0 {
+                                    b"first reply"
+                                } else {
+                                    b"second reply"
+                                };
+                            let mut bytes = Vec::new();
+                            loop {
+                                match peer.try_recv() {
+                                    Ok(part) => bytes.extend(part),
+                                    Err(native::Error::Closed) => break,
+                                    Err(cause) => return Err(Error::Native(cause)),
+                                }
+                            }
+                            if bytes != expected {
+                                return Err(Error::Response(index));
+                            }
+                            if index == 1
+                                && matches!(case, Case::Close | Case::Full)
+                                && !peer
+                                    .tls
+                                    .process_new_packets()
+                                    .map_err(Error::Protocol)?
+                                    .peer_has_closed()
+                            {
+                                return Err(Error::Receive);
+                            }
+                            if peer.socket.read(&mut [0; 1])? != 0 {
+                                return Err(Error::Receive);
                             }
                         }
-                        if bytes != expected {
-                            return Err(Error::Response(index));
-                        }
-                        if index == 1
-                            && matches!(case, Case::Close | Case::Full)
-                            && !peer
-                                .tls
-                                .process_new_packets()
-                                .map_err(Error::Protocol)?
-                                .peer_has_closed()
-                        {
-                            return Err(Error::Receive);
-                        }
-                        if peer.socket.read(&mut [0; 1])? != 0 {
-                            return Err(Error::Receive);
-                        }
                     }
-                }
-                if budget.resident() != 0 {
-                    return Err(Error::Staging);
-                }
-                Ok(())
-            },
-            &mut reports,
-        );
-        let result = result.map_err(|error| Error::Lifecycle(Box::new(error)))?;
+                    if budget.resident() != 0 {
+                        return Err(Error::Staging);
+                    }
+                    Ok(())
+                },
+                |outcome| outcome.map_err(|cause| format!("{cause:?}")),
+            )
+            .expect("TLS scenario driver");
         for event in reports.into_events().map_err(Error::Reclaim)? {
             if case == Case::Partial {
                 match &event {

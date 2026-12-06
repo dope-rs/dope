@@ -16,27 +16,43 @@ mod ranges;
 
 pub(crate) use ranges::Iter;
 
+pub(crate) trait Space {
+    const EPOCH: conn::Epoch;
+}
+
+impl Space for kind::Initial {
+    const EPOCH: conn::Epoch = conn::Epoch::Initial;
+}
+
+impl Space for kind::Handshake {
+    const EPOCH: conn::Epoch = conn::Epoch::Handshake;
+}
+
+impl Space for kind::ZeroRtt {
+    const EPOCH: conn::Epoch = conn::Epoch::Application;
+}
+
+impl Space for kind::OneRtt {
+    const EPOCH: conn::Epoch = conn::Epoch::Application;
+}
+
 /// A packet kind which is allowed to carry an ACK for exactly one packet
 /// number space. The sealed, zero-sized kind is shared with packet protection,
 /// so selecting ACK state and sealing the packet cannot name different spaces.
-pub(crate) trait AckSpace {
+pub(crate) trait AckSpace: Space {
     const DELAYED: bool;
-    const EPOCH: conn::Epoch;
 }
 
 impl AckSpace for kind::Initial {
     const DELAYED: bool = false;
-    const EPOCH: conn::Epoch = conn::Epoch::Initial;
 }
 
 impl AckSpace for kind::Handshake {
     const DELAYED: bool = false;
-    const EPOCH: conn::Epoch = conn::Epoch::Handshake;
 }
 
 impl AckSpace for kind::OneRtt {
     const DELAYED: bool = true;
-    const EPOCH: conn::Epoch = conn::Epoch::Application;
 }
 
 /// One-byte proof of the exact ACK space committed by a published packet.

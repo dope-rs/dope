@@ -2,11 +2,7 @@ use dope_sys::{
     io::reactor::read,
     table::{change::Id as _, registry, registry::Entry as _},
 };
-use o3::depot::{
-    self,
-    map::{self, flat},
-    queue::indexed::fifo,
-};
+use o3::depot::{self, map, queue::indexed::fifo};
 
 use crate::{
     reactor::input::{Slot, entry::Id},
@@ -14,15 +10,15 @@ use crate::{
 };
 
 pub struct Occupied<'a, C: read::Context> {
-    pub(super) slot: map::Found<&'a mut flat::Table<Slot<C>>>,
-    pub(super) fd: map::Found<&'a mut flat::Table<(usize, Id)>>,
+    pub(super) slot: map::Found<&'a mut map::raw::Flat<Slot<C>>>,
+    pub(super) fd: map::Found<&'a mut map::raw::Flat<(usize, Id)>>,
     pub(super) resume: &'a mut fifo::List<Id>,
 }
 
 impl<'a, C: read::Context> Occupied<'a, C> {
     pub(super) fn new(
-        slot: map::Found<&'a mut flat::Table<Slot<C>>>,
-        by_fd: &'a mut flat::Table<(usize, Id)>,
+        slot: map::Found<&'a mut map::raw::Flat<Slot<C>>>,
+        by_fd: &'a mut map::raw::Flat<(usize, Id)>,
         resume: &'a mut fifo::List<Id>,
     ) -> Self {
         let raw = slot.get().file().fd() as usize;
@@ -31,7 +27,7 @@ impl<'a, C: read::Context> Occupied<'a, C> {
         let source = unsafe {
             depot::raw::Proof::new((by_fd, slot, hash(raw), |entry: &(usize, Id)| entry.0 == raw))
         };
-        let (fd, slot) = flat::Table::member(source);
+        let (fd, slot) = source.member();
         Self { slot, fd, resume }
     }
 }

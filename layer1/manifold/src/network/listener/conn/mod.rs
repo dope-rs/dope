@@ -20,7 +20,7 @@ use dope_core::{
 use dope_net::link::egress::{Entries, Resident, data};
 use o3::{
     base::{Either, num::bounded},
-    mem::{self, Rejected, slot},
+    mem::{self, Rejected},
 };
 
 use crate::network::{
@@ -270,7 +270,7 @@ where
             .schedule
             .as_deref_mut()
             .ok_or(deadline::Error::Sealed)?;
-        schedule.try_ensure(self.source.key(), now, None)
+        schedule.try_ensure(self.source, now, None)
     }
 
     pub fn try_arm(&mut self, at: clock::Deadline<'d>) -> Result<(), deadline::Error> {
@@ -278,12 +278,12 @@ where
             .schedule
             .as_deref_mut()
             .ok_or(deadline::Error::Sealed)?;
-        schedule.try_arm(self.source.key(), at)
+        schedule.try_arm(self.source, at)
     }
 
     pub fn cancel(&mut self) {
         if let Some(schedule) = self.schedule.as_deref_mut() {
-            schedule.roots.cancel(self.source.key(), Kind::Application);
+            schedule.cancel(self.source, Kind::Application);
         }
     }
 
@@ -302,9 +302,9 @@ where
 
     pub fn try_send<'body, S, const BRANCH: u8>(
         &mut self,
-        value: slot::Occupied<'body, (egress::NonEmpty<S, M::Bound>, K)>,
+        value: body::Slot<'body, S, M::Bound, K>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<(), Rejected<slot::Occupied<'body, (egress::NonEmpty<S, M::Bound>, K)>, body::Error>>
+    ) -> body::Admission<'body, S, M::Bound, K>
     where
         B: 'd,
         K: 'd,
@@ -317,7 +317,8 @@ where
             return Err(Rejected::new(value, Error::Deferred(write::Deferred::Turn)));
         };
         let now = driver.driver_ref().clock().now();
-        if self.source.send_status().is_closed() {
+        let sending = self.source.send_status();
+        if sending.is_closed() {
             return Err(Rejected::new(value, Error::Closed));
         }
         let Some(schedule) = self.schedule.as_deref_mut() else {
@@ -325,12 +326,12 @@ where
         };
         let target = self.source.io().wake_target();
         let physical = pool::Physical::bind(self.source.key());
-        let queued = self.queue.pending();
-        let progress = match self.writes.try_claim::<W, M>(
-            self.source,
+        let current = flow::current(&sending, &self.state.send, self.queue.pending());
+        let lane = credit::Lane::new(self.queue);
+        let progress = match self.writes.try_claim(
+            current,
             &self.state.send,
-            self.queue,
-            queued,
+            lane,
             physical,
             target,
             driver.region_token(),
@@ -349,7 +350,7 @@ where
                     body: Some(geometry.wire()),
                     progress: Progress::new(geometry.wire()),
                 });
-                schedule.ensure_send(self.source.key(), now);
+                schedule.ensure_send(self.source, now);
                 advance_send(
                     self.source,
                     &mut self.state.send,
@@ -361,7 +362,7 @@ where
             Err(direct) => {
                 let geometry = value.0.geometry();
                 let amount = credit::Amount::new(Entries::new(1), geometry.resident());
-                if !credit::Lane::new(self.queue).account().fits(amount) {
+                if !lane.account().fits(amount) {
                     let cause = match direct {
                         memory::Deferred::Absent => {
                             let _ = self.writes.headers.cancel(physical, target);
@@ -373,10 +374,10 @@ where
                         },
                         memory::Deferred::Capacity => Some(write::Deferred::Capacity),
                     };
-                    credit::Lane::new(self.queue).cancel(driver.region_token());
+                    lane.cancel(driver.region_token());
                     let cause = match cause {
                         Some(cause) => {
-                            schedule.ensure_send(self.source.key(), now);
+                            schedule.ensure_send(self.source, now);
                             Error::Deferred(cause)
                         }
                         None => Error::Rejected(egress::Reject::Geometry(Full::Reserve(
@@ -397,7 +398,7 @@ where
                     target,
                 ) {
                     task::Poll::Pending => {
-                        schedule.ensure_send(self.source.key(), now);
+                        schedule.ensure_send(self.source, now);
                         return Err(Rejected::new(
                             value,
                             Error::Deferred(write::Deferred::Capacity),
@@ -415,7 +416,6 @@ where
                     task::Poll::Ready(Ok(())) => {}
                 }
                 let Some(index) = self.queue.pool.store.take_one(token) else {
-                    let lane = credit::Lane::new(self.queue);
                     credit::Ready::refund(token, lane, lane.account(), amount);
                     return Err(Rejected::new(
                         value,

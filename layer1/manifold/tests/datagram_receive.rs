@@ -49,15 +49,14 @@ fn packet_return_resumes() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), runtime.config()).run(
-        &mut reports,
-        |session| {
+    Executor((), runtime.config())
+        .try_run(&mut reports, |session| {
             let config = Config::new(1, 1, 1).expect("valid datagram bounds rejected");
             let config = config.retain_recv(2 * bytes.into_nonzero().get() as usize);
             let receiver = {
-                let mut driver = session.driver();
+                let driver = session.driver();
                 let plan = Plan::<KeyTag<0>>::new(config)
-                    .prepare(&mut driver)
+                    .prepare(driver)
                     .expect("receiver preparation failed");
                 handler::Handler::bind(
                     plan,
@@ -67,7 +66,7 @@ fn packet_return_resumes() {
                         done: done.clone(),
                     }),
                     &errors,
-                    &mut driver,
+                    driver,
                 )
                 .expect("receiver bind failed")
             };
@@ -84,9 +83,8 @@ fn packet_return_resumes() {
             });
             assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports
             .matches_one(&Receive::<KeyTag<0>>(Parts::new(
@@ -117,9 +115,9 @@ fn assert_packet<const BYTES: u32>(
         |(), _, session| {
             let config = Config::new(1, 0, 1).expect("receive-only bounds rejected");
             let receiver = {
-                let mut driver = session.driver();
+                let driver = session.driver();
                 let plan = Plan::<KeyTag<0>>::new(config)
-                    .prepare(&mut driver)
+                    .prepare(driver)
                     .expect("receiver preparation failed");
                 handler::Handler::bind(
                     plan,
@@ -136,7 +134,7 @@ fn assert_packet<const BYTES: u32>(
                         }),
                     }),
                     &errors,
-                    &mut driver,
+                    driver,
                 )
                 .expect("receiver bind failed")
             };

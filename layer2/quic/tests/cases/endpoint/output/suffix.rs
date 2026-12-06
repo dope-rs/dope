@@ -52,12 +52,11 @@ fn returns_allocation() {
     let settled = Gate::new();
     let observed = Rc::new(Observed::default());
     let mut native = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor((), config).run(
-        &mut native,
-        |core| {
+    Executor((), config)
+        .try_run(&mut native, |core| {
             let app = {
-                let mut driver = core.driver();
-                let prepared = plan.prepare(&mut driver).expect("prepare");
+                let driver = core.driver();
+                let prepared = plan.prepare(driver).expect("prepare");
                 let sender = Sender {
                     addr: receiver.local_addr().expect("address"),
                     pending: Some(Payload::Retry(suffix)),
@@ -65,7 +64,7 @@ fn returns_allocation() {
                     settled: settled.clone(),
                 };
                 let socket = prepared
-                    .bind((Ipv4Addr::LOCALHOST, 0).into(), &mut driver)
+                    .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
                     .expect("bind");
                 App { socket, sender }
             };
@@ -77,9 +76,8 @@ fn returns_allocation() {
                 })
                 .is_ok()
             );
-        },
-        |native| native.expect("domain completion"),
-    );
+        })
+        .expect("domain completion");
     native.verify().expect("endpoint retirement");
     let received = observed.received.take();
     let rejected = observed.rejected.take();

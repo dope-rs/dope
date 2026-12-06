@@ -6,7 +6,6 @@ use std::pin;
 use dope::core::{driver::result::SubmitCause, io::datagram::ReceiveError};
 
 use crate::client;
-use crate::errors::detail::Diagnostic;
 use crate::client::life;
 use crate::client::protocol;
 use crate::conn::{
@@ -14,6 +13,7 @@ use crate::conn::{
     stream::{BoundEvent, Event},
     wire::{ingress::events, path::local::routes},
 };
+use crate::errors::detail::Diagnostic;
 use crate::runtime::mux::{self, auth, router};
 use crate::{errors, stream::release};
 use dope::core::driver::schedule::clock;
@@ -28,15 +28,17 @@ use writable::Interest as _;
 pub struct Bridge<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B> {
     #[pin]
     protocol: P,
-    lifecycle: life::Lifecycle<'d, DOMAIN, B>,
+    pub(super) table: client::raw::Store<'d, DOMAIN>,
+    backoff: B,
     writable: <P::Writable as writable::Interest>::State,
 }
 
 impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge<'d, DOMAIN, P, B> {
-    pub(super) fn new(protocol: P, life: life::Lifecycle<'d, DOMAIN, B>) -> Self {
+    pub(super) fn new(protocol: P, table: client::raw::Store<'d, DOMAIN>, backoff: B) -> Self {
         Self {
             protocol,
-            lifecycle: life,
+            table,
+            backoff,
             writable: P::Writable::EMPTY,
         }
     }
@@ -45,27 +47,27 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         &self.protocol
     }
 
-    pub(super) fn failure(&self) -> Option<protocol::Failure> {
-        self.lifecycle.failure
-    }
-
     pub(super) fn take(self: pin::Pin<&mut Self>) -> writable::Receipt {
         P::Writable::exchange(self.project().writable, writable::Receipt::Idle)
     }
 
-    pub(super) fn split(
-        self: pin::Pin<&mut Self>,
-    ) -> (pin::Pin<&mut P>, &life::Table<'d, DOMAIN>) {
+    pub(super) fn split(self: pin::Pin<&mut Self>) -> (pin::Pin<&mut P>, &life::Table<'d, DOMAIN>) {
         let this = self.project();
-        (this.protocol, &this.lifecycle.endpoints)
+        (this.protocol, this.table)
     }
 
-    pub(super) fn lifecycle(&self) -> &life::Lifecycle<'d, DOMAIN, B> {
-        &self.lifecycle
+    pub(super) fn table_mut(self: pin::Pin<&mut Self>) -> &mut client::raw::Store<'d, DOMAIN> {
+        self.project().table
     }
 
-    pub(super) fn life_mut(self: pin::Pin<&mut Self>) -> &mut life::Lifecycle<'d, DOMAIN, B> {
-        self.project().lifecycle
+    pub(super) fn defer(
+        self: pin::Pin<&mut Self>,
+        scope: Identity<'_>,
+        due: life::Attempt,
+        seen: time::Instant,
+    ) {
+        let this = self.project();
+        this.table.defer(due, this.backoff, scope, seen);
     }
 
     pub(crate) fn bind_input<'scope>(
@@ -73,11 +75,15 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
         conn: &mut scope::Access<'scope, 'd, DOMAIN, P::Receive>,
     ) -> Result<Option<client::SlotScope<'scope>>, crate::errors::Access> {
-        match self.lifecycle.endpoints.bind_active(conn.brand(), handle) {
-            Ok(Some(bound)) => Ok(Some(bound)),
+        match self.table.bound(conn.brand(), handle) {
+            Some((slot, true)) => Ok(Some(slot)),
             pending => {
                 conn.set_ready(false);
-                pending
+                if pending.is_some() {
+                    Ok(None)
+                } else {
+                    Err(errors::Access::InvalidHandle)
+                }
             }
         }
     }
@@ -142,7 +148,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         let mut left = budget;
         while left != 0 {
             let this = self.as_mut().project();
-            let Some(slot) = this.lifecycle.settle_close(scope.reborrow()) else {
+            let Some(slot) = this.table.closed(scope.reborrow()) else {
                 break;
             };
             left -= 1;
@@ -156,7 +162,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
             let mut left = self.as_mut().drain_close(scope.reborrow(), budget);
             while left != 0 {
                 let this = self.as_mut().project();
-                let Some((slot, _)) = this.lifecycle.settle_ready(scope.reborrow()) else {
+                let Some((slot, _)) = this.table.ready(scope.reborrow()) else {
                     break;
                 };
                 left -= 1;
@@ -179,7 +185,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
             let mut left = self.as_mut().drain_close(scope.reborrow(), budget);
             while left != 0 {
                 let this = self.as_mut().project();
-                let Some((slot, handle)) = this.lifecycle.settle_ready(scope.reborrow()) else {
+                let Some((slot, handle)) = this.table.ready(scope.reborrow()) else {
                     break;
                 };
                 left -= 1;
@@ -188,7 +194,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
                     Ok(index) => index,
                     Err(errors::Access::Closed) => continue,
                     Err(cause @ errors::Access::InvalidHandle) => {
-                        this.lifecycle.fail(protocol::Failure::Access(cause));
+                        this.table.fail(protocol::Failure::Access(cause));
                         break;
                     }
                 };
@@ -239,17 +245,17 @@ where
     ) -> Disposition {
         match change {
             Change::Established(_) => {
-                self.project().lifecycle.establish(handle);
+                self.project().table.establish(handle);
                 return Disposition::Defer;
             }
             Change::Closing => {
                 let again = conn.take_final();
                 let this = self.project();
-                if let Some(bound) = this.lifecycle.endpoints.reconnect(handle, again)
+                if let Some(attempt) = this.table.reconnect(handle, again)
                     && P::CLOSING
                 {
                     let brand = conn.brand();
-                    let slot = bound.scope(brand.reborrow(), handle.domain().identity());
+                    let slot = client::SlotScope::new(brand.reborrow(), attempt);
                     this.protocol
                         .notice(protocol::Notice::Closing(slot, conn.view()));
                 }
@@ -268,7 +274,7 @@ where
         _: clock::Moment<'d>,
     ) {
         let this = self.project();
-        if let Some(bound) = this.lifecycle.endpoints.bind(conn.brand(), handle) {
+        if let Some((bound, _)) = this.table.bound(conn.brand(), handle) {
             protocol::Protocol::datagram(this.protocol, bound, data);
         }
     }
@@ -284,7 +290,7 @@ where
         if !READY {
             return mux::Disposition::Defer;
         }
-        let Some(bound) = self.lifecycle.endpoints.bind(conn.brand(), handle) else {
+        let Some((bound, _)) = self.table.bound(conn.brand(), handle) else {
             return mux::Disposition::Accept;
         };
         let (input, accept) = self.as_mut().receive(&mut conn, event.event());
@@ -334,9 +340,9 @@ where
         (): (),
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
     ) {
-        self.project()
-            .lifecycle
-            .close_at(close.brand(), handle, close.at());
+        let this = self.project();
+        this.table
+            .retire(handle, this.backoff, close.brand(), close.at());
     }
 
     fn writable(
@@ -379,14 +385,14 @@ where
                 if let ReceiveError::Submit(error) = error
                     && error.cause() == SubmitCause::IdentityExhausted
                 {
-                    this.lifecycle.fail(protocol::Failure::Submit(error));
+                    this.table.fail(protocol::Failure::Submit(error));
                 }
                 this.protocol
                     .notice::<DOMAIN>(protocol::Notice::Receive(error));
             }
             handler::SocketEvent::Rejected(_, error) => {
                 self.project()
-                    .lifecycle
+                    .table
                     .fail(protocol::Failure::Rejected(error));
             }
             handler::SocketEvent::Settled(endpoint, _, peer, outcome, payload, _) => {
@@ -394,7 +400,7 @@ where
                 if let send::Outcome::Submit(error) = outcome
                     && error.cause() == SubmitCause::IdentityExhausted
                 {
-                    this.lifecycle.fail(protocol::Failure::Submit(*error));
+                    this.table.fail(protocol::Failure::Submit(*error));
                 } else if P::SEND_ERRORS
                     && let send::Outcome::Failed(error) | send::Outcome::GsoFailed(error) = outcome
                 {
@@ -438,8 +444,8 @@ impl<'peer, 'd, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff>
     }
 }
 
-impl<'peer, 'd, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff>
-    events::Packet<&'peer SocketAddr> for pin::Pin<&mut Bridge<'d, DOMAIN, P, B>>
+impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff>
+    events::Packet<&SocketAddr> for pin::Pin<&mut Bridge<'d, DOMAIN, P, B>>
 {
     fn packet(&mut self, from: &SocketAddr, len: usize, detail: &Diagnostic) {
         self.as_mut()

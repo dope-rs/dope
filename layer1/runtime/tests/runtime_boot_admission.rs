@@ -3,7 +3,7 @@ use std::cell::Cell;
 use dope_core::executor::drive;
 use dope_core::{
     Errno,
-    dope_sys::io::reactor::event::Reclaimed,
+    dope_sys::io::{reactor::event::Reclaimed, socket::Create},
     driver::{
         retained::flight,
         route::{KeyTag, Tag as _, indices::SlotIndex},
@@ -32,9 +32,8 @@ fn native_rejects_boot() {
     let cancel = Cell::new(0);
     let config = settings::Config::for_profile::<Profile>();
     let mut reports = Reports::new(config, [Route::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (slots, target, creation) = {
                 let driver = core.driver();
                 let flights = driver
@@ -73,9 +72,8 @@ fn native_rejects_boot() {
                 "original owner keeps its slot"
             );
             drop(creation);
-        },
-        |native| native.expect("native owner reclamation"),
-    );
+        })
+        .expect("native owner reclamation");
     assert_eq!((polls.get(), cancel.get()), (0, 1));
     let events = reports.events().expect("native retirement succeeds");
     let closed = reports.closed().expect("descriptor retirement succeeds");
@@ -85,8 +83,7 @@ fn native_rejects_boot() {
                 && match (result, close, closed) {
                     (Ok(()), None, [retired]) => retired == slot,
                     (Ok(()), None | Some(Ok(())), []) => true,
-                    (Err(error), None, []) => error.errno() == Errno::CANCELED
-                        && error.step() == socket::CreationStep::Socket,
+                    (Err(error), None, []) => *error == Create::socket(Errno::CANCELED),
                 _ => false,
             }),
         "the original socket reports its exact completion and close: {events:?}, {closed:?}"
@@ -99,7 +96,7 @@ fn capacity_cancels_boot() {
     let cancel = Cell::new(0);
     let config = settings::Config::for_profile::<Profile>();
     let mut reports = Events::default();
-    Executor((), config).run(&mut reports, |core| {
+    Executor((), config).try_run(&mut reports, |core| {
         let driver = core.driver_ref();
         let target = driver
             .targets::<Route>()
@@ -111,7 +108,7 @@ fn capacity_cancels_boot() {
             "startup must preserve exact capacity failure"
         );
         drop(ready);
-    }, |native| native.expect("driver retirement after rejected startup"));
+    }).expect("driver retirement after rejected startup");
     assert_eq!((polls.get(), cancel.get()), (0, 1));
     assert!(
         reports.0.is_empty(),

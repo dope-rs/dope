@@ -21,7 +21,11 @@ use dope_core::{
         socket::{Listener, install::Install},
     },
 };
-use dope_sys::{io::socket::accept::Error, table::registry};
+use dope_sys::{
+    Nonblock,
+    io::socket::{Setup, SetupKind, accept::Error},
+    table::registry,
+};
 
 use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
@@ -30,6 +34,15 @@ pub mod common;
 
 #[test]
 fn failure_provenance() {
+    let errno = dope_core::Errno::INVALID_ARGUMENT;
+    let failure = Failure::from(Error::Setup(Setup::nonblock(Nonblock::Get(errno))));
+    assert_eq!(
+        failure,
+        Failure::Setup(Setup {
+            fault: errno,
+            kind: SetupKind::GetFlags
+        })
+    );
     for cause in [
         registry::Failure::Slot,
         registry::Failure::TargetOccupied,
@@ -67,9 +80,8 @@ fn pending_accept_identity() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.split().1;
             let target = driver
                 .driver_ref()
@@ -209,9 +221,8 @@ fn pending_accept_identity() {
             state.restart();
             assert!(state.begin().is_none());
             core.split().1.release(listener);
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     assert!(reports.events().is_ok(), "{reports:?}");
 }
 
@@ -223,9 +234,8 @@ fn terminal_accept_identity() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let target = driver
                 .driver_ref()
@@ -379,9 +389,8 @@ fn terminal_accept_identity() {
             assert!(Session::run(core, (), |_| ()).is_ok());
 
             core.split().1.release(listener);
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     assert!(reports.events().is_ok(), "{reports:?}");
 }
 
@@ -392,9 +401,8 @@ fn installed_owner_retires() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let [first, second] = [0_u16, 1].map(|index| {
                 driver
@@ -452,8 +460,7 @@ fn installed_owner_retires() {
             state.restart();
             assert!(state.begin().is_some());
             core.split().1.release(listener);
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     assert!(reports.events().is_ok(), "{reports:?}");
 }

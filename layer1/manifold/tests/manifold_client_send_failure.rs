@@ -71,9 +71,8 @@ fn impossible_send() {
 
     {
         let mut reports = Reports::new(settings, [<KeyTag<0> as Tag>::ROUTE]);
-        let output = Executor((), settings).run(
-            &mut reports,
-            |session| {
+        Executor((), settings)
+            .try_run(&mut reports, |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
                     plan,
                     catalog,
@@ -87,12 +86,10 @@ fn impossible_send() {
                         .expect("progress wait");
                 })
                 .expect("application lifecycle")
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok([])), "{reports:?}");
-        output
-    };
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
+    }
 
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
@@ -147,9 +144,8 @@ fn flight_flushes_input() {
 
             {
                 let mut reports = Reports::new(settings, [<KeyTag<0> as Tag>::ROUTE]);
-                let output = Executor((), settings).run(
-                    &mut reports,
-                    |session| {
+                Executor((), settings)
+                    .try_run(&mut reports, |session| {
                         let host = Connector::build::<
                             KeyTag<0>,
                             _,
@@ -167,12 +163,10 @@ fn flight_flushes_input() {
                                 .expect("progress wait")
                         })
                         .expect("application lifecycle")
-                    },
-                    |native| native.expect("native lifecycle"),
-                );
-                assert!(matches!(reports.events(), Ok([])), "{reports:?}");
-                output
-            };
+                    })
+                    .expect("native lifecycle");
+                reports.assert_empty();
+            }
 
             assert!(matches!(audit.faults.values().as_deref(), Ok([])));
             assert_eq!(canceled.hits(), 1);
@@ -261,7 +255,7 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
     }
     .expect("client settings");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    Executor((), runtime).run(&mut reports, |runtime| {
+    Executor((), runtime).try_run(&mut reports, |runtime| {
         let payload = Shared::try_copy(b"x").expect("request payload");
         let app = audit.case(Flight::new(payload, canceled, closed, &reason)
             .closing(ready, isolated, shutdown));
@@ -305,7 +299,7 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
                 reason.get(),
             );
         }
-    }, |native| native.expect("native lifecycle"));
+    }).expect("native lifecycle");
     assert_eq!(release.hits(), 0);
     assert_eq!(isolated.hits(), 1, "late close must preserve retirement");
     assert_eq!(closed.hits(), 1);
@@ -329,7 +323,7 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
         assert_ne!(entered.hits(), 0, "retirement reaches the held wire");
         assert!(matches!(audit.faults.values().as_deref(), Ok([])));
     }
-    assert!(reports.events().expect("reclaimed events").is_empty());
+    reports.assert_empty();
 }
 
 fn check_transmit<const TAKE: bool, const REPORT: bool>() {
@@ -357,9 +351,8 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
         .resolve::<Profile<2000>>()
         .expect("client settings");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let probe = Probe::default();
             let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
             let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
@@ -464,8 +457,7 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
                     .eq(expected.iter().flatten()),
                 "exact close order and diagnostic ownership"
             );
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(reports.events().expect("reclaimed events").is_empty());
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
 }

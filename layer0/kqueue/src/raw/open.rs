@@ -1,4 +1,4 @@
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 
 use dope_sys::{
     Cloexec, Errno, Nonblock,
@@ -15,13 +15,7 @@ impl socket::raw::Open for Handle {
     fn open(domain: Domain, kind: Kind) -> Result<Self, Create> {
         let file =
             Backend::try_open::<Errno>(domain.raw(), kind.raw(), 0).map_err(Create::socket)?;
-        Backend::cloexec(file.as_fd())
-            .map_err(Setup::cloexec)
-            .map_err(Create::setup)?;
-        Backend::set_retry::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_NONBLOCK)
-            .map_err(Nonblock::Set)
-            .map_err(Setup::nonblock)
-            .map_err(Create::setup)?;
+        fresh(file.as_fd()).map_err(Create::setup)?;
         Handle::prepare(file).map_err(Create::setup)
     }
 
@@ -34,11 +28,14 @@ impl socket::raw::Open for Handle {
     fn accept(&self, addr: Option<&mut addr::Storage>) -> Result<Self, accept::Error> {
         let file = <Backend as socket::raw::Source>::accept::<Errno>(self.as_fd(), addr)
             .map_err(accept::Error::Syscall)?;
-        Backend::cloexec(file.as_fd()).map_err(accept::Error::Cloexec)?;
-        Backend::set_retry::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_NONBLOCK)
-            .map_err(Nonblock::Set)
-            .map_err(Setup::nonblock)
-            .map_err(accept::Error::Setup)?;
+        fresh(file.as_fd()).map_err(accept::Error::Setup)?;
         Ok(Self(file))
     }
+}
+
+fn fresh(file: BorrowedFd<'_>) -> Result<(), Setup> {
+    Backend::cloexec(file).map_err(Setup::cloexec)?;
+    Backend::set_retry::<{ libc::F_SETFL }, Errno>(file, libc::O_NONBLOCK)
+        .map_err(Nonblock::Set)
+        .map_err(Setup::nonblock)
 }

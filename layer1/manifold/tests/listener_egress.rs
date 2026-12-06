@@ -267,9 +267,8 @@ fn bounded_needs_egress() {
         .expect("bounded listener resource claim");
     let (result, reports) = {
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let outcome = Executor((), settings).run(
-            &mut reports,
-            |session| {
+        let outcome = Executor((), settings)
+            .try_run(&mut reports, |session| {
                 let install =
                     setup.into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(wiring);
                 let hash = random::HashState::new(
@@ -288,9 +287,8 @@ fn bounded_needs_egress() {
                     entered.set(true)
                 })
                 .map_err(Failure::Application)
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         (outcome, reports)
     };
     assert!(matches!(
@@ -300,10 +298,7 @@ fn bounded_needs_egress() {
         )) if body == ResidentSize::ZERO
     ));
     assert!(!entered.get());
-    assert!(
-        reports.events().expect("reclaimed events").is_empty(),
-        "{reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
@@ -329,9 +324,8 @@ fn unbounded_needs_direct() {
         .expect("unbounded listener resource claim");
     let (result, reports) = {
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let outcome = Executor((), settings).run(
-            &mut reports,
-            |session| {
+        let outcome = Executor((), settings)
+            .try_run(&mut reports, |session| {
                 let install =
                     setup.into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(wiring);
                 let hash = random::HashState::new(
@@ -350,9 +344,8 @@ fn unbounded_needs_direct() {
                     entered.set(true)
                 })
                 .map_err(Failure::Application)
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         (outcome, reports)
     };
     assert!(matches!(
@@ -362,10 +355,7 @@ fn unbounded_needs_direct() {
         )))
     ));
     assert!(!entered.get());
-    assert!(
-        reports.events().expect("reclaimed events").is_empty(),
-        "{reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]

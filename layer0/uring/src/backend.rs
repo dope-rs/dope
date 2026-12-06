@@ -1,13 +1,10 @@
-use std::{
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
-    ptr,
-};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use dope_sys::{
     Cloexec, Nonblock,
     io::{
         Close,
-        fd::{self, Fd},
+        fd::Fd,
         socket::{Setup, Socket as _, addr, option::Source as _},
     },
     thread::Thread,
@@ -15,12 +12,11 @@ use dope_sys::{
 use o3::{buffer::storage::provided::native, depot};
 
 use crate::{
-    Accepted, Borrowed, Canary, Context, Control, Cpus, Encoded, Engine, Enter, Errno, Fault, Fifo,
-    Infallible, MAX, Observe, Outcome, Payload, Poll, Primary, Producer, Range, Ready, Recover,
-    Released, Resources, Ring, Selected, Session, Table, Timer, Waiting, accept, admit, affinity,
-    bounded, buffers, complete, cq, create, engine, enter, errno, error, fast, file, gso, host,
-    kernel, mem, memory, num, op, option, permit, pipe, probe, provided, record, ring, socket, sq,
-    submit, system::signal, token, tuning, types,
+    Accepted, Borrowed, Canary, Context, Control, Encoded, Engine, Enter, Errno, Fault, Fifo,
+    Infallible, MAX, Observe, Outcome, Payload, Poll, Primary, Range, Ready, Recover, Released,
+    Resources, Ring, Selected, Session, Waiting, accept, admit, bounded, buffers, complete, cq,
+    create, engine, enter, error, fast, file, gso, host, kernel, memory, num, op, option, permit,
+    pipe, probe, provided, record, ring, socket, sq, submit, token, tuning, types,
 };
 
 #[derive(Debug)]
@@ -28,66 +24,10 @@ pub struct Backend;
 
 impl Backend {
     pub fn try_crc32() -> Result<bool, Errno> {
-        if let Some(enabled) = Self::crc32() {
-            return Ok(enabled);
-        }
-        // SAFETY: AArch64 AT_HWCAP is immutable loader data; UAPI HWCAP_CRC32 is bit 7.
-        Ok(unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 7) != 0)
-    }
-
-    fn open_with(flags: libc::c_int) -> Result<(OwnedFd, OwnedFd), pipe::Error> {
-        let mut fds = [0; 2];
-        // SAFETY: fds names writable storage for exactly two descriptors.
-        let result = unsafe { libc::pipe2(fds.as_mut_ptr(), flags) };
-        // SAFETY: pipe2 just returned on this thread and `fds` is its exact destination.
-        unsafe { fd::raw::Pair::new(fds).try_adopt::<Self, Errno>(result) }
-            .map_err(pipe::Error::Open)
-    }
-
-    /// # Safety
-    /// `raw` is the unchanged return of a syscall whose success fits `0..=i32::MAX`.
-    pub(crate) unsafe fn status(raw: libc::c_long) -> kernel::raw::Status<-1, { i32::MAX }> {
-        const { assert!(mem::size_of::<libc::c_long>() == mem::size_of::<libc::ssize_t>()) };
-        // SAFETY: the caller retains this syscall's nonnegative c_int success
-        // domain or native -1; the size assertion preserves that exact scalar.
-        unsafe { kernel::raw::Status::from_count(raw as libc::ssize_t) }
-    }
-
-    /// Transfers an anonymous writable mapping, including a successful null address.
-    pub(crate) fn try_map<const FLAGS: libc::c_int>(
-        bytes: num::NonZero<usize>,
-    ) -> Result<*mut libc::c_void, Errno> {
-        const { assert!(FLAGS & !libc::MAP_NORESERVE == 0) };
-        // SAFETY: mmap validates this nonempty anonymous mapping request.
-        let address = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                bytes.get(),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | FLAGS,
-                -1,
-                0,
-            )
-        };
-        if address == libc::MAP_FAILED {
-            // SAFETY: mmap just failed on this thread without an intervening call.
-            Err(unsafe { kernel::raw::Code::last::<Self>().into() })
-        } else {
-            Ok(address)
-        }
-    }
-
-    /// # Safety
-    /// `address` and `bytes` name one complete live mapping owned by the caller.
-    /// Success consumes the mapping; failure leaves ownership with the caller.
-    pub(crate) unsafe fn try_unmap<E: From<Errno>>(
-        address: *mut libc::c_void,
-        bytes: num::NonZero<usize>,
-    ) -> Result<(), E> {
-        // SAFETY: the caller owns this complete live mapping.
-        let result = unsafe { libc::munmap(address, bytes.get()) };
-        // SAFETY: munmap returns zero or -1; failure retains its unchanged errno.
-        unsafe { kernel::raw::Status::new(result).try_zero::<Self, E>() }
+        Ok(match Self::crc32() {
+            Some(enabled) => enabled,
+            None => crate::system::ffi::has_crc32(),
+        })
     }
 }
 
@@ -156,66 +96,13 @@ impl kernel::Source for Backend {
     type Returned = error::Returned;
 }
 
-impl Thread for Backend {
-    type Timer = Timer;
-    type Receiver = signal::Receiver;
-    type Cpus = Cpus;
-
-    fn is_main() -> bool {
-        // SAFETY: both calls are pure identity queries and do not dereference
-        // any caller-provided pointer.
-        unsafe { libc::syscall(libc::SYS_gettid) == libc::getpid() as libc::c_long }
-    }
-
-    fn current() -> Result<Self::Cpus, affinity::Error> {
-        // SAFETY: zero gives the kernel initialized storage even when the CPU
-        // set representation contains padding.
-        let mut mask: libc::cpu_set_t = unsafe { mem::zeroed() };
-        // SAFETY: mask points to writable storage of the exact size supplied.
-        let result =
-            unsafe { libc::sched_getaffinity(0, mem::size_of::<libc::cpu_set_t>(), &mut mask) };
-        // SAFETY: sched_getaffinity returns zero or -1 with errno.
-        unsafe { kernel::raw::Status::new(result).try_zero::<Backend, Errno>() }
-            .map_err(affinity::Error::Current)?;
-        Ok(Cpus::new(&mask))
-    }
-
-    fn bind(cpu: affinity::raw::Cpu) -> Result<(), affinity::Error> {
-        const MAX: u32 = Cpus::LIMIT as u32 - 1;
-        let index = bounded::raw::U32::<0, MAX>::new(u32::from(cpu.raw())).ok_or(
-            affinity::Error::BindingRange {
-                cpu,
-                maximum: MAX as u16,
-            },
-        )?;
-        // SAFETY: zero is the empty set.
-        let mut mask: libc::cpu_set_t = unsafe { mem::zeroed() };
-        // SAFETY: index retains this native mask's admitted bound and mask is initialized.
-        unsafe { libc::CPU_SET(index.into_usize(), &mut mask) };
-        // SAFETY: mask is an initialized cpu_set_t of the exact ABI size.
-        let result =
-            unsafe { libc::sched_setaffinity(0, mem::size_of::<libc::cpu_set_t>(), &mask) };
-        // SAFETY: sched_setaffinity returns zero or -1 with errno.
-        unsafe { kernel::raw::Status::new(result).try_zero::<Backend, Errno>() }
-            .map_err(|fault| affinity::Error::Bind { cpu, fault })?;
-        Ok(())
-    }
-}
-
-impl errno::Source for Backend {
-    fn clear() {
-        // SAFETY: this native TLS cell is written synchronously on its owning thread.
-        unsafe { libc::__errno_location().write(0) };
-    }
-}
-
 impl pipe::Pipe for Backend {
     fn open() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
-        Self::open_with(libc::O_CLOEXEC)
+        crate::raw::pipe(libc::O_CLOEXEC)
     }
 
     fn nonblocking() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
-        Self::open_with(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        crate::raw::pipe(libc::O_CLOEXEC | libc::O_NONBLOCK)
     }
 }
 
@@ -229,7 +116,7 @@ impl provided::Source for Backend {
     type Index = cq::Buffer;
     type Context<L: memory::raw::Receive> = buffers::raw::Context<L>;
     type Canary<L: memory::raw::Canary> = Canary<L>;
-    type Producer<L: memory::raw::Receive> = Producer<L>;
+    type Producer<L: memory::raw::Receive> = buffers::raw::Producer<L>;
     type Pending<E: memory::raw::Extent> = Selected<E, E::Capacity>;
     type Complete<E: memory::raw::Extent> = Selected<E, E::Length>;
 }
@@ -249,8 +136,7 @@ impl socket::Socket for Backend {
     }
 
     fn pair() -> Result<(OwnedFd, OwnedFd), record::Error> {
-        Self::try_pair::<Errno>(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC)
-            .map_err(record::Error::Open)
+        <Self as socket::raw::Source>::try_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC)
     }
 }
 
@@ -308,8 +194,8 @@ impl<T: Copy + Eq, S: Copy + Eq, F: Copy + Eq> Observe<T, S, F> for Backend {
     type Observation = crate::Observed<T>;
 }
 impl tuning::Source for Backend {
-    type State<E: Copy, const N: usize> = crate::State<E, N>;
-    type Table<E: Copy, const N: usize> = Table<E, N>;
+    type State<E: Copy, const N: usize> = crate::driver::raw::State<E, N>;
+    type Table<E: Copy, const N: usize> = crate::driver::raw::Table<E, N>;
 }
 
 impl ring::Source for Backend {

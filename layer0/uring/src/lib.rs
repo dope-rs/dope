@@ -18,9 +18,7 @@ use dope_sys::{
             record,
         },
     },
-    kernel,
-    kernel::errno,
-    memory,
+    kernel, memory,
     memory::buffer::provided,
     probe,
     probe::{accept::Validate, cleanup::Rejection, receive, session},
@@ -30,7 +28,6 @@ use dope_sys::{
         permit,
         token::{self, Codec, host},
     },
-    thread::affinity,
 };
 use driver::engine::Engine;
 use o3::{base::num::bounded, buffer::bytes::bounded::MAX, mem::Rejected};
@@ -42,20 +39,16 @@ use reactor::{
 use reactor::{register::Register, ring::Ring};
 
 use crate::{
-    driver::{
-        poll::Poll,
-        token::Encoded,
-        tuning::{State, Table},
-    },
+    driver::{poll::Poll, token::Encoded},
     reactor::{
-        buffers::{Canary, Cleanup, Payload, Producer, Selected},
+        buffers::{Canary, Cleanup, Payload, Selected},
         cq, op,
         ring::{Accepted, Enter, Outcome, Range, Ready, Session, Waiting},
         sq::Borrowed,
         types,
     },
     sockets::Control,
-    system::{Cpus, Fifo, Timer},
+    system::Fifo,
 };
 
 pub mod reactor;
@@ -74,7 +67,7 @@ const _: () = {
     assert!(mem::align_of::<Observed<u64>>() == mem::align_of::<u64>());
 };
 
-type BufferBuild<L, P> = Rejected<Cleanup<L>, P>;
+type BufferBuild<P> = Rejected<Cleanup, P>;
 
 type Primary = create::Primary<
     create::Cause<kernel::Errno<error::Setup>, kernel::Errno<error::Map>>,

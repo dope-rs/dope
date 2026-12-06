@@ -19,7 +19,6 @@ use dope::core::driver::route::KeyTag;
 use dope::core::driver::schedule;
 use dope::core::driver::schedule::app::Work;
 use dope::core::driver::schedule::clock;
-use dope::core::driver::schedule::ready;
 use dope::core::executor::task::context::wake::RootWaker;
 use dope::manifold::app::Maintain;
 use dope::manifold::app::receive;
@@ -131,14 +130,14 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T,
     {
         engine::Machine::prepare(
             endpoint,
-            (),
-            failures::Root,
-            self,
+            ((), failures::Root, self),
             &self.pending,
             side::Disabled,
-            side::Capacities::standard(self.conns.capacity()),
-            Default::default(),
-            None,
+            (
+                side::Capacities::standard(self.conns.capacity()),
+                Default::default(),
+                None,
+            ),
             driver,
         )
     }
@@ -227,8 +226,8 @@ impl<T: net::Transport, W: wire::Spec, ID: Identity> app::Stop for &Port<'_, '_,
     }
 }
 
-impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd>
-    Application<'w, 'd, W, ID> for &'scope Port<'w, 'd, T, W, ID>
+impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd>
+    Application<'w, 'd, W, ID> for &Port<'w, 'd, T, W, ID>
 {
     type ConnState = ();
     type Continuation = resume::Complete;
@@ -301,8 +300,6 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + '
         id: conn::Id<'d, ID>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         self.conns
@@ -359,8 +356,8 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + '
     }
 }
 
-impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd>
-    Owned<'w, 'd, W, ID> for &'scope Port<'w, 'd, T, W, ID>
+impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd> Owned<'w, 'd, W, ID>
+    for &Port<'w, 'd, T, W, ID>
 {
     const RETENTION: limits::Retention = port::Plan::RETENTION;
 
@@ -431,8 +428,8 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + '
     }
 }
 
-impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd>
-    Requests<'w, 'd, W, ID> for &'scope Port<'w, 'd, T, W, ID>
+impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd> Requests<'w, 'd, W, ID>
+    for &Port<'w, 'd, T, W, ID>
 {
     fn drain(
         &self,
@@ -462,8 +459,7 @@ where
     }
 }
 
-impl<'scope, 'w, 'd: 'w, T, W, ID> end::Sink<'w, 'd, W, ID, failure::Possible>
-    for &'scope Port<'w, 'd, T, W, ID>
+impl<'w, 'd: 'w, T, W, ID> end::Sink<'w, 'd, W, ID, failure::Possible> for &Port<'w, 'd, T, W, ID>
 where
     T: net::Transport,
     W: wire::Spec<TerminalFailure = failure::Possible> + failure::Errors<failure::Terminal> + 'd,

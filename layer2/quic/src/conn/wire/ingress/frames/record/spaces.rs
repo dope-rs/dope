@@ -1,28 +1,21 @@
-use std::{iter, mem, ops, time};
+use std::{iter, mem};
 
 use o3::alloc::{self, VecExt as _};
 
+use super::CryptoRecord;
 use crate::conn::wire::crypto::fragment;
 use crate::conn::{
-    output::{self, control},
     stream::state,
-    wire::{ingress::events, path, tls},
+    wire::ingress::{events, frames},
 };
 use crate::{conn, stream::Recv, wire::ranges};
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Ignore,
-    Direct {
-        start: usize,
-        len: u32,
-    },
-    Reset {
-        start: usize,
-        len: u32,
-    },
+    Direct,
+    Reset,
     Buffered {
-        start: usize,
         insert: fragment::Insert,
         drain: Option<fragment::Span>,
         reset: bool,
@@ -43,12 +36,6 @@ impl Scratch {
             spans: Vec::try_new(ranges::MAX)?,
         })
     }
-}
-
-struct Input<'a> {
-    offset: u64,
-    bytes: &'a [u8],
-    source: usize,
 }
 
 struct State {
@@ -74,39 +61,19 @@ impl Cursor<'_> {
         const TRACKED: usize,
     >(
         &mut self,
-        step: &Kind,
-        body: &[u8],
-        hs: &mut tls::Handshake<DOMAIN>,
-        epoch: conn::Epoch,
-        now: time::Instant,
-        egress: &mut output::Egress,
-        ctrl: &mut control::State,
-        path: &mut path::State,
+        record: &CryptoRecord<'_>,
+        protocol: &mut conn::Protocol<DOMAIN>,
+        meta: &frames::PacketMeta,
         streams: &mut state::State<'_, B>,
         peer: &mut conn::PeerState<TRACKED>,
-        pending: &mut conn::Effects<TRACKED>,
-        hooks: &mut E,
-        identity: I,
-        from: F,
+        observer: &mut events::Datagram<'_, I, F, E>,
     ) -> Result<(), conn::Error> {
-        let (msg, drain, reset) = match *step {
+        let (msg, drain, reset) = match record.step {
             Kind::Ignore => return Ok(()),
-            Kind::Direct { start, len } | Kind::Reset { start, len } => {
-                let msg = if len == 0 {
-                    None
-                } else {
-                    let end = start
-                        .checked_add(len as usize)
-                        .ok_or(conn::Error::CryptoBufferExceeded)?;
-                    Some(
-                        body.get(start..end)
-                            .ok_or(conn::Error::CryptoBufferExceeded)?,
-                    )
-                };
-                (msg, None, matches!(step, Kind::Reset { .. }))
+            Kind::Direct | Kind::Reset => {
+                (Some(record.data), None, matches!(record.step, Kind::Reset))
             }
             Kind::Buffered {
-                start,
                 insert,
                 drain,
                 reset,
@@ -115,7 +82,7 @@ impl Cursor<'_> {
                     .parts
                     .as_deref_mut()
                     .ok_or(conn::Error::CryptoBufferExceeded)?;
-                parts.apply(insert, start, body)?;
+                parts.apply(insert, record.data)?;
                 let msg = match drain {
                     Some(span) => Some(parts.bytes(span).ok_or(conn::Error::CryptoBufferExceeded)?),
                     None => None,
@@ -124,21 +91,7 @@ impl Cursor<'_> {
             }
         };
         if let Some(msg) = msg {
-            hs.read(
-                epoch,
-                msg,
-                egress,
-                ctrl,
-                path,
-                streams,
-                &mut peer.transport_params,
-                peer.local,
-                pending,
-                hooks,
-                now,
-                identity,
-                from,
-            )?;
+            protocol.read_crypto(meta, msg, streams, peer, observer)?;
             *self.next = self
                 .next
                 .checked_add(msg.len() as u64)
@@ -165,126 +118,34 @@ pub(super) enum Failure {
     Allocation(alloc::Exhausted),
 }
 
-impl<'a> Input<'a> {
-    fn new(
-        next: u64,
-        offset: u64,
-        source: ops::Range<usize>,
-        body: &'a [u8],
-    ) -> Result<Option<Self>, conn::Error> {
-        let Some(data) = body.get(source.clone()) else {
-            return Err(conn::Error::CryptoBufferExceeded);
-        };
-        let end = State::end(offset, data.len())?;
-        if data.is_empty() || end <= next {
+impl CryptoRecord<'_> {
+    fn unread(&mut self, next: u64) -> Result<Option<u64>, conn::Error> {
+        let offset = self.offset.get();
+        let end = State::end(offset, self.data.len())?;
+        if self.data.is_empty() || end <= next {
+            self.step = Kind::Ignore;
             return Ok(None);
         }
-        let skip = next.saturating_sub(offset) as usize;
-        let Some(bytes) = data.get(skip..) else {
-            return Err(conn::Error::CryptoBufferExceeded);
-        };
-        Ok(Some(Self {
-            offset: offset.max(next),
-            bytes,
-            source: source
-                .start
-                .checked_add(skip)
-                .ok_or(conn::Error::CryptoBufferExceeded)?,
-        }))
-    }
-}
-
-impl State {
-    const fn new() -> Self {
-        Self {
-            next: 0,
-            parts: None,
-        }
+        self.data = self
+            .data
+            .get(next.saturating_sub(offset) as usize..)
+            .ok_or(conn::Error::CryptoBufferExceeded)?;
+        Ok(Some(offset.max(next)))
     }
 
-    fn prepare<'state, 'rows>(
-        &'state mut self,
-        frames: impl IntoIterator<Item = (u64, ops::Range<usize>, &'rows mut Kind)>,
-        body: &[u8],
-        scratch: &mut Scratch,
-    ) -> Result<Cursor<'state>, Failure> {
-        scratch.clear();
-        let mut frames = frames.into_iter();
-        let mut next = self.next;
-        if let Some(parts) = self.parts.as_ref() {
-            if let Some(first) = frames.next() {
-                let mut shadow = parts
-                    .shadow(&mut scratch.spans)
-                    .ok_or(Failure::Connection(conn::Error::CryptoBufferExceeded))?;
-                for (offset, source, step) in iter::once(first).chain(frames) {
-                    Self::plan_one(&mut next, &mut shadow, offset, source, body, step)
-                        .map_err(Failure::Connection)?;
-                }
-            }
-        } else {
-            while let Some((offset, source, step)) = frames.next() {
-                let input =
-                    Input::new(next, offset, source.clone(), body).map_err(Failure::Connection)?;
-                let Some(input) = input else {
-                    *step = Kind::Ignore;
-                    continue;
-                };
-                if input.offset == next {
-                    let len = input.bytes.len();
-                    *step = Kind::Direct {
-                        start: input.source,
-                        len: len as u32,
-                    };
-                    next = next
-                        .checked_add(len as u64)
-                        .ok_or(Failure::Connection(conn::Error::CryptoBufferExceeded))?;
-                    continue;
-                }
-
-                let mut shadow = fragment::Shadow::new(self.next, &mut scratch.spans);
-                Self::plan_one(&mut next, &mut shadow, offset, source, body, step)
-                    .map_err(Failure::Connection)?;
-                for (offset, source, step) in frames {
-                    Self::plan_one(&mut next, &mut shadow, offset, source, body, step)
-                        .map_err(Failure::Connection)?;
-                }
-                self.parts =
-                    Some(fragment::Fragment::try_new(self.next).map_err(Failure::Allocation)?);
-                break;
-            }
-        }
-        Ok(Cursor {
-            next: &mut self.next,
-            parts: self.parts.as_mut(),
-        })
-    }
-
-    fn plan_one(
+    fn stage(
+        &mut self,
+        offset: u64,
         next: &mut u64,
         shadow: &mut fragment::Shadow<'_>,
-        offset: u64,
-        source: ops::Range<usize>,
-        body: &[u8],
-        step: &mut Kind,
     ) -> Result<(), conn::Error> {
-        let Some(input) = Input::new(*next, offset, source, body)? else {
-            *step = Kind::Ignore;
-            return Ok(());
-        };
-        let start = input.source;
-        if shadow.first().is_none() && input.offset == *next {
-            let len = input.bytes.len();
-            *next = next
-                .checked_add(len as u64)
-                .ok_or(conn::Error::CryptoBufferExceeded)?;
+        if shadow.first().is_none() && offset == *next {
+            *next = State::end(*next, self.data.len())?;
             shadow.reset(*next)?;
-            *step = Kind::Reset {
-                start,
-                len: len as u32,
-            };
+            self.step = Kind::Reset;
             return Ok(());
         }
-        let insert = shadow.stage(input.offset, input.bytes.len())?;
+        let insert = shadow.stage(offset, self.data.len())?;
         let position = shadow.position(*next)?;
         let drain = shadow.first().filter(|span| span.start() == position);
         if let Some(span) = drain {
@@ -297,13 +158,76 @@ impl State {
         if reset {
             shadow.reset(*next)?;
         }
-        *step = Kind::Buffered {
-            start,
+        self.step = Kind::Buffered {
             insert,
             drain,
             reset,
         };
         Ok(())
+    }
+}
+
+fn stage_rest<'rows, 'wire: 'rows>(
+    next: &mut u64,
+    shadow: &mut fragment::Shadow<'_>,
+    records: impl Iterator<Item = &'rows mut CryptoRecord<'wire>>,
+) -> Result<(), conn::Error> {
+    for record in records {
+        if let Some(offset) = record.unread(*next)? {
+            record.stage(offset, next, shadow)?;
+        }
+    }
+    Ok(())
+}
+
+impl State {
+    const fn new() -> Self {
+        Self {
+            next: 0,
+            parts: None,
+        }
+    }
+
+    fn prepare<'state, 'rows, 'wire: 'rows>(
+        &'state mut self,
+        frames: impl IntoIterator<Item = &'rows mut CryptoRecord<'wire>>,
+        scratch: &mut Scratch,
+    ) -> Result<Cursor<'state>, Failure> {
+        scratch.clear();
+        let mut frames = frames.into_iter();
+        let mut next = self.next;
+        if let Some(parts) = self.parts.as_ref() {
+            if let Some(first) = frames.next() {
+                let mut shadow = parts
+                    .shadow(&mut scratch.spans)
+                    .ok_or(Failure::Connection(conn::Error::CryptoBufferExceeded))?;
+                stage_rest(&mut next, &mut shadow, iter::once(first).chain(frames))
+                    .map_err(Failure::Connection)?;
+            }
+        } else {
+            while let Some(record) = frames.next() {
+                let Some(offset) = record.unread(next).map_err(Failure::Connection)? else {
+                    continue;
+                };
+                if offset == next {
+                    record.step = Kind::Direct;
+                    next = Self::end(next, record.data.len()).map_err(Failure::Connection)?;
+                    continue;
+                }
+                let mut shadow = fragment::Shadow::new(self.next, &mut scratch.spans);
+                record
+                    .stage(offset, &mut next, &mut shadow)
+                    .map_err(Failure::Connection)?;
+                stage_rest(&mut next, &mut shadow, frames).map_err(Failure::Connection)?;
+                self.parts =
+                    Some(fragment::Fragment::try_new(self.next).map_err(Failure::Allocation)?);
+                break;
+            }
+        }
+        Ok(Cursor {
+            next: &mut self.next,
+            parts: self.parts.as_mut(),
+        })
     }
 
     fn discard(&mut self) {
@@ -326,14 +250,13 @@ impl Spaces {
         Self([const { State::new() }; 3])
     }
 
-    pub(super) fn prepare<'a, 'rows>(
+    pub(super) fn prepare<'a, 'rows, 'wire: 'rows>(
         &'a mut self,
         epoch: conn::Epoch,
-        frames: impl IntoIterator<Item = (u64, ops::Range<usize>, &'rows mut Kind)>,
-        body: &[u8],
+        frames: impl IntoIterator<Item = &'rows mut CryptoRecord<'wire>>,
         scratch: &mut Scratch,
     ) -> Result<Cursor<'a>, Failure> {
-        epoch.bind_mut(&mut self.0).prepare(frames, body, scratch)
+        epoch.bind_mut(&mut self.0).prepare(frames, scratch)
     }
 
     pub(in crate::conn) fn discard(&mut self, epoch: conn::Epoch) {

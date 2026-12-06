@@ -426,7 +426,7 @@ impl<'env, Q, Report: event::Report<Event = Reported>> Root<'_, 'env, Q, Report>
     {
         let alloc = self.resident.enter(&regions.0);
         let local = Local {
-            driver: driver::Reference::new(shared),
+            driver: driver::Reference::new(shared, regions.0.proof()),
             backend,
             retry: false,
             flights: &*self.flights,

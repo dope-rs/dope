@@ -17,10 +17,9 @@ impl Growth<'_> {
         let (head, first, second) = window.block.state().split(window.block.extent().get());
         // SAFETY: try_grow retains this exact window and admits both disjoint runs.
         unsafe {
-            window.block.relocate(
-                spare,
-                [(head, 0, first), (0, first, second)],
-            );
+            window
+                .block
+                .relocate(spare, [(head, 0, first), (0, first, second)]);
         }
         window.block.state_mut().head = Count::EMPTY;
     }

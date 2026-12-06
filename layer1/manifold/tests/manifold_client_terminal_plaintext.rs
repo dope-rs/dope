@@ -53,9 +53,8 @@ fn plaintext_before_failure() {
             .expect("prepare terminal client");
         let stream = {
             let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-            let output = Executor((), config).run(
-                &mut reports,
-                |session| {
+            let output = Executor((), config)
+                .try_run(&mut reports, |session| {
                     let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>>(
                         plan,
                         catalog,
@@ -90,10 +89,9 @@ fn plaintext_before_failure() {
                         stream
                     })
                     .expect("application lifecycle")
-                },
-                |native| native.expect("native lifecycle"),
-            );
-            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+                })
+                .expect("native lifecycle");
+            reports.assert_empty();
             output
         };
         let events = events.values().expect("terminal events");
@@ -165,9 +163,8 @@ fn parse_partial_and_retry() {
         .expect("prepare plain client");
     let stream = {
         let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-        let output = Executor((), config).run(
-            &mut reports,
-            |session| {
+        let output = Executor((), config)
+            .try_run(&mut reports, |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                     plan,
                     catalog,
@@ -207,10 +204,9 @@ fn parse_partial_and_retry() {
                     stream
                 })
                 .expect("application lifecycle")
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
         output
     };
     let events = events.values().expect("plain parse events");

@@ -1,33 +1,19 @@
+use self::accept::Accept;
+use crate::app::receive::Resources;
 use crate::{
     network::{
-        conn::{
-            egress::credit,
-            pool::{
-                change::{self, close},
-                recv::{
-                    input,
-                    storage::{self, tail},
-                },
-            },
-        },
+        conn::{pool, slot::types},
         listener::{
-            self, Connections, handler,
-            writer::{self, memory, timers},
+            self, Connections, conn, handler,
+            writer::{memory, timers},
         },
-        wire::{
-            self,
-            receive::{Policy, reserve::Kind},
-        },
+        wire,
     },
     timing,
 };
-use dope_core::{
-    dope_sys::io::reactor::event::Report,
-    driver::{life::finish, route::Identity},
-};
-use dope_net::link::egress::Entries;
-use o3::{base::Either, depot::heap};
-use std::{mem::ManuallyDrop, pin, ptr};
+use dope_core::driver::{retained::flight, route::Identity, schedule::Turn};
+use o3::depot::heap;
+use std::pin::Pin;
 
 pub(in crate::network::listener) use schedule::Schedule;
 
@@ -66,7 +52,7 @@ pub(super) struct Owner<'w, 'd: 'w, ID: Identity + 'd, A>
 where
     A: handler::Application<'w, 'd, ID>,
 {
-    pub(super) pool: ManuallyDrop<Connections<'w, 'd, ID, A>>,
+    pub(super) pool: Connections<'w, 'd, ID, A>,
     pub(super) writes: memory::Arena<'d, ID, A::Egress, A::EgressTag>,
     pub(super) deadlines: timers::Schedule<'d, ID>,
 }
@@ -83,159 +69,109 @@ where
     ) -> Result<Self, heap::Error> {
         let timers = timers::Schedule::try_new::<P>(pool.slab.capacity().count(), life, times)?;
         Ok(Self {
-            pool: ManuallyDrop::new(pool),
+            pool,
             writes,
             deadlines: timers,
         })
     }
-    pub(super) fn finish(
-        &mut self,
-        mut app: pin::Pin<&mut A>,
-        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
-    ) {
-        let Self { pool, writes, .. } = self;
-        let pool = &mut **pool;
-        if let Some(storage) =
-            <<<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as Kind<A::Wire>>::Store<
-                <A::Input as input::Mode<A::Wire>>::Storage,
-            > as storage::raw::Mode>::credits::<()>(&pool.slab.storage.storage)
-        {
-            finish.credit().detach(storage);
-        }
-        if pool.slab.is_empty() {
-            return;
-        }
-        for index in pool.slab.capacity() {
-            let Some((mut resident, mut recv)) =
-                tail::Slot::at::<
-                    <<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as Kind<
-                        A::Wire,
-                    >>::Store<<A::Input as input::Mode<A::Wire>>::Storage>,
-                    _,
-                >(&mut pool.slab, *pool.keys, index)
-            else {
-                continue;
-            };
-            let key = recv.rearm.key();
-            close::finish_recv::<ID, A::Wire, _, A::Input, ()>(
-                &mut resident,
-                &mut recv,
-                &mut pool.runtime,
-                finish,
-            );
-            let (output, queue) = pool.egress.lanes.bind_mut(key);
-            {
-                credit::Lane::new(queue).cancel(finish.region_token());
-                if let Some(fd) = output.send.descriptor.take() {
-                    drop(fd);
-                }
-                let (native, _) = finish.regions();
-                while let Some(body) = queue.take_front(native) {
-                    writer::release_payload(
-                        app.as_mut(),
-                        key,
-                        body,
-                        handler::Disposition::Closed,
-                        &writes.headers,
-                    );
-                }
-            }
-            let conn = &mut **resident.get_mut();
-            let pointer = ptr::from_mut(&mut *conn);
-            let body = output.send.detach(writes);
-            let tail::Slot { entry, tail: _ } = resident;
-            recv.rearm.remove();
-            let backing = entry.retire().into_uninit();
-            let send = unsafe { change::raw::release::<false, _, _>(&raw mut (*pointer).control) };
-            pool.pending.retire(key);
-            drop(recv.storage);
-            <<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve::release::<ID>(
-                send,
-                &mut pool.runtime,
-            );
-            writer::release(app.as_mut(), key, body, handler::Disposition::Closed);
-            unsafe { change::raw::drop_state(pointer) };
-            drop(output.failure.take());
-            drop(backing);
+}
+
+pub(super) struct Dispatch<
+    'a,
+    'watch,
+    'w,
+    'd: 'w,
+    ID: Identity + 'd,
+    A: handler::Application<'w, 'd, ID>,
+> {
+    pub(super) app: Pin<&'a mut A>,
+    pub(super) accept: Pin<&'a mut Accept<'watch, 'd, ID>>,
+    pub(super) authority: &'a <A::Input as Resources>::Authority<'d>,
+    pub(super) runtime: &'a mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+    pub(super) writer: Writer<'a, 'd, ID, A::Egress, A::EgressTag>,
+}
+
+pub(super) struct Writer<
+    'a,
+    'd,
+    ID: Identity,
+    B: dope_net::link::egress::data::raw::Payload<'d>,
+    K: Copy,
+> {
+    pub(super) timers: &'a mut timers::Schedule<'d, ID>,
+    pub(super) writes: &'a mut memory::Arena<'d, ID, B, K>,
+    pub(super) flights: &'a flight::raw::Slots<'d, ID>,
+    pub(super) pending: &'a pool::pending::Queue<'d, ID>,
+    pub(super) turn: Turn<'a, 'd>,
+}
+
+impl<'d, ID: Identity + 'd, B: dope_net::link::egress::data::raw::Payload<'d>, K: Copy>
+    Writer<'_, 'd, ID, B, K>
+{
+    pub(super) fn scope<'a, 'w: 'a, W, M>(
+        &'a mut self,
+        source: &'a mut types::Control<'w, 'd, ID, W>,
+        state: &'a mut conn::Control<'d, B, K>,
+        key: pool::Key<'d, ID>,
+        queue: listener::Queue<'a, 'd, B, K, M>,
+    ) -> conn::Ctx<'a, 'w, 'd, ID, W, B, K, M>
+    where
+        'd: 'w,
+        W: wire::Spec + 'w + 'd,
+        M: crate::network::conn::egress::exec::Mode,
+    {
+        let schedule = source.io().has_owner().then_some(&mut *self.timers);
+        let pending = self.pending.bound(key);
+        conn::Ctx {
+            source,
+            state,
+            schedule,
+            writes: self.writes,
+            slots: self.flights,
+            pending,
+            queue,
+            work: self.turn.app(),
         }
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A> Drop for Owner<'w, 'd, ID, A>
+type Parts<'a, 'watch, 'w, 'd, ID, A> = (
+    &'a mut pool::Resident<
+        'w,
+        'd,
+        ID,
+        <A as handler::Application<'w, 'd, ID>>::Wire,
+        listener::Record<'w, 'd, A, ID>,
+        <A as handler::Application<'w, 'd, ID>>::Input,
+    >,
+    &'a mut listener::Egress<'w, 'd, ID, A>,
+    Dispatch<'a, 'watch, 'w, 'd, ID, A>,
+);
+
+impl<'a, 'watch, 'w, 'd: 'w, ID, A, E> listener::Fields<'a, 'watch, 'w, 'd, ID, A, E>
 where
+    ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
+    E: crate::app::env::Spec<Wire = A::Wire>,
 {
-    fn drop(&mut self) {
-        let pool = {
-            let pool = &mut *self.pool;
-            let next = pool.slab.next_epoch();
-            pool.keys.advance_to(next);
-            ptr::from_mut(pool)
-        };
-        let writes = &self.writes;
-        let egress = unsafe { ptr::addr_of_mut!((*pool).egress) };
-        unsafe {
-            ptr::drop_in_place(ptr::addr_of_mut!((*pool).keys));
-            ptr::drop_in_place(ptr::addr_of_mut!((*pool).flights));
-        }
-        {
-            let slab = unsafe { &mut *ptr::addr_of_mut!((*pool).slab) };
-            for value in slab.slab.iter_mut() {
-                let key = value.control.key();
-                let (output, _) = unsafe { &mut *egress }.lanes.bind_mut(key);
-                let conn = ptr::from_mut(&mut **value);
-                let state = unsafe { ptr::addr_of_mut!((*conn).state) };
-                unsafe {
-                    ptr::drop_in_place(ptr::addr_of_mut!((*conn).control));
-                    ptr::drop_in_place(ptr::addr_of_mut!((*state).conn));
-                    ptr::drop_in_place(ptr::addr_of_mut!((*state).admission));
-                }
-                if let Some(direct) = output.send.direct() {
-                    if direct.body.take().is_some() {
-                        let frame = unsafe { direct.home.home.as_ref() }.get();
-                        unsafe { (*frame).source.assume_init_drop() };
-                    }
-                    let home = unsafe { ptr::read(&direct.home) };
-                    let _ = writes.release(home);
-                }
-                drop(output.failure.take());
-            }
-        }
-        unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*pool).slab)) };
-        let nodes = unsafe { ptr::addr_of_mut!((*egress).lanes.pool.store) };
-        let credit = unsafe { ptr::addr_of_mut!((*egress).lanes.pool.credit) };
-        {
-            let slab = unsafe { &mut *nodes };
-            let credit = unsafe { &mut *credit };
-            for node in &mut slab.nodes {
-                let cell = node.cell.get_mut();
-                if !cell.occupied {
-                    continue;
-                }
-                cell.occupied = false;
-                let stored = unsafe { cell.entry.assume_init_ref() };
-                let account = credit::Lane {
-                    pool: &*credit,
-                    index: stored.lane,
-                }
-                .account();
-                unsafe {
-                    account.release(credit::Amount::new(Entries::new(1), stored.resident));
-                }
-                let (payload, _) = unsafe { cell.value.assume_init_mut() };
-                match payload {
-                    Either::Left(header) => {
-                        let listener::raw::Owned { slot, .. } = unsafe { ptr::read(header) };
-                        writes.headers.wake(slot);
-                    }
-                    Either::Right(body) => unsafe { ptr::drop_in_place(body) },
-                }
-            }
-        }
-        unsafe {
-            (&mut *egress).drop_backing();
-            ptr::drop_in_place(ptr::addr_of_mut!((*pool).runtime));
-            ptr::drop_in_place(ptr::addr_of_mut!((*pool).pending));
-        }
+    pub(super) fn parts(self, turn: Turn<'a, 'd>) -> Parts<'a, 'watch, 'w, 'd, ID, A> {
+        let (slab, io) = self.owner.pool.parts();
+        (
+            slab,
+            io.egress,
+            Dispatch {
+                app: self.app,
+                accept: self.accept,
+                authority: self.receive_authority,
+                runtime: io.runtime,
+                writer: Writer {
+                    timers: &mut self.owner.deadlines,
+                    writes: &mut self.owner.writes,
+                    flights: io.flights,
+                    pending: io.pending,
+                    turn,
+                },
+            },
+        )
     }
 }

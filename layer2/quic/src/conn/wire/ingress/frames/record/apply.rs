@@ -1,5 +1,5 @@
 use crate::conn::{
-    output::{journals::table, recovery::epochs},
+    output::recovery::epochs,
     wire::{
         ingress::{
             events,
@@ -10,13 +10,11 @@ use crate::conn::{
     },
 };
 use crate::errors::detail::Diagnostic;
-use crate::proto::{param, path::Peer, recovery::RttTracker};
+use crate::proto::{path::Peer, recovery::RttTracker};
 use crate::wire::{frame::body, stream::Direction};
 use crate::{conn, stream};
 use o3::{alloc, depot::capacity};
-use events::Packet;
-use record::{Kind, build::Build, check, sources, spaces, streams};
-use std::time::Duration;
+use record::{Kind, check, sources, spaces, streams};
 
 pub(super) fn packet<
     'slots,
@@ -30,26 +28,17 @@ pub(super) fn packet<
 >(
     conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
     records: &mut record::Records<'_, '_, 'slots, '_, '_, '_, '_, '_>,
-    build: &mut Build<'slots>,
     buffers: &mut scratch::Buffers,
     meta: frames::PacketMeta,
     cid: Option<frames::PacketCid<'_>>,
     source: S,
-    pending: &mut conn::Effects<TRACKED>,
-    pruned: &mut epochs::Discarded,
-    hooks: &mut E,
-    identity: J,
-    from: F,
-    wire_len: usize,
+    observer: &mut events::Datagram<'_, J, F, E>,
 ) -> Result<frames::Disposition, conn::Error> {
     let epoch = meta.epoch();
     let now = meta.now;
     let body = records.body();
     let conn::Machine {
-        egress,
-        control: ctrl,
-        handshake: hs,
-        path,
+        protocol,
         streams,
         receive: rx,
         peer,
@@ -58,9 +47,9 @@ pub(super) fn packet<
     let local = peer.local;
     let queue = &mut streams.events;
     let state = &mut streams.state;
-    let (evcap, credit) = match streams::reserve(records, state, buffers, build) {
+    let (evcap, credit) = match streams::reserve(records, state, buffers) {
         Ok(plan) => plan,
-        Err(error) => return record::reject(error, hooks, from, wire_len),
+        Err(error) => return record::reject(error, observer),
     };
     let mut crypto = match records.try_crypto(&mut rx.crypto, epoch, &mut buffers.crypto) {
         Ok(crypto) => crypto,
@@ -69,9 +58,16 @@ pub(super) fn packet<
             return Ok(frames::Disposition::Drop);
         }
     };
-    let phase = egress.lifecycle.state;
+    let phase = protocol.egress.lifecycle.state;
     let mut migrated = false;
+    let mut discard_handshake = false;
     let result: Result<_, conn::Error> = 'apply: {
+        let conn::Protocol {
+            egress,
+            control: ctrl,
+            path,
+            ..
+        } = &mut *protocol;
         let frames = records.as_slice();
         if let Err(error) = check::validate(
             state,
@@ -88,8 +84,8 @@ pub(super) fn packet<
             match &record.kind {
                 Kind::PathChallenge { .. } => reply = true,
                 Kind::PathResponse { data } => {
-                    pending.insert(conn::Effects::TRANSMIT);
-                    pending.project(conn::DeadlineMode::Exact);
+                    peer.reconcile.insert(conn::Effects::TRANSMIT);
+                    peer.reconcile.project(conn::DeadlineMode::Exact);
                     match path.try_respond(*data, now, ctrl) {
                         Ok(probe::Completion::Unmatched) => {}
                         Ok(probe::Completion::Accepted { .. }) => matched = true,
@@ -121,7 +117,8 @@ pub(super) fn packet<
                 Some(path::Admission::Validate)
             };
             if let Some(admit) = admit {
-                route = match path.try_admit(ctrl, now, cid.pto, admit, reply, pending) {
+                route = match path.try_admit(ctrl, now, cid.pto, admit, reply, &mut peer.reconcile)
+                {
                     Ok(route) => route,
                     Err(error) => break 'apply Err(conn::Error::Path(error)),
                 };
@@ -133,46 +130,38 @@ pub(super) fn packet<
         let Ok(mut events) = queue.try_reserve(evcap) else {
             break 'apply Ok(frames::Disposition::Drop);
         };
-        let backing = match source.prepare(build.bytes, records, buffers, state) {
+        let backing = match source.prepare(records, buffers, state) {
             Ok(store) => store,
             Err(error) => {
-                if let Some(sink) = hooks.packets() {
-                    sink.packet(from, wire_len, &Diagnostic::Preparation(error));
-                }
+                observer.diagnostic(&Diagnostic::Preparation(error));
                 break 'apply Ok(frames::Disposition::Drop);
             }
         };
         let frames = records.as_slice();
-        let (single, many) = match build.prepare(records, &backing, &mut rx.datagrams) {
+        let dgrams = match records.prepare_datagrams(&backing, &mut rx.datagrams) {
             Ok(prepared) => prepared,
             Err(error) => {
-                if let Some(sink) = hooks.packets() {
-                    sink.packet(from, wire_len, &Diagnostic::Datagram(error));
-                }
+                observer.diagnostic(&Diagnostic::Datagram(error));
                 break 'apply Ok(frames::Disposition::Drop);
             }
         };
-        let dgrams = single.into_iter().chain(many);
         if let Err(error) = buffers.streams.receive(
-            &mut state.receive.map,
-            &mut state.resident,
+            state,
             records,
             &backing,
             &mut buffers.segments,
             &mut buffers.parts,
             &mut events,
         ) {
-            if let Some(sink) = hooks.packets() {
-                sink.packet(from, wire_len, &Diagnostic::Streams(error));
-            }
+            observer.diagnostic(&Diagnostic::Streams(error));
             break 'apply Ok(frames::Disposition::Drop);
         }
         state.receive.connection_window.record(credit);
         if !frames.is_empty() {
-            pending.insert(conn::Effects::OUTPUT);
+            peer.reconcile.insert(conn::Effects::OUTPUT);
         }
-        if evcap != 0 || dgrams.size_hint().0 != 0 {
-            pending.insert(conn::Effects::NOTIFY);
+        if evcap != 0 || records.payloads.datagrams != 0 {
+            peer.reconcile.insert(conn::Effects::NOTIFY);
         }
         if reply {
             for record in frames {
@@ -184,69 +173,28 @@ pub(super) fn packet<
             }
         }
         for record in records.as_slice() {
+            let conn::Protocol {
+                egress,
+                control: ctrl,
+                handshake: hs,
+                path,
+            } = &mut *protocol;
             let id = record.id;
             match &record.kind {
                 Kind::Crypto(record) => {
-                    if let Err(error) = crypto.read(
-                        &record.step,
-                        body,
-                        hs,
-                        epoch,
-                        now,
-                        egress,
-                        ctrl,
-                        path,
-                        state,
-                        peer,
-                        pending,
-                        hooks,
-                        identity,
-                        from,
-                    ) {
+                    if let Err(error) = crypto.read(record, protocol, &meta, state, peer, observer)
+                    {
                         break 'apply Err(error);
                     }
                 }
-                Kind::Ack { delay, ranges } => {
-                    let last = ranges.largest();
-                    let space = epoch.bind_mut(&mut egress.recovery.spaces);
-                    let advanced = space.largest_acked.is_none_or(|prior| last > prior);
-                    if advanced {
-                        space.largest_acked = Some(last);
-                    }
-                    if epoch == conn::Epoch::Application {
-                        hs.keys.acknowledge(last, now);
-                    }
-                    let wait = if epoch == conn::Epoch::Application
-                        && egress.lifecycle.handshake_confirmed
-                    {
-                        let shift = match &peer.transport_params {
-                            Some(params) => params.timing().ack_exponent(),
-                            None => param::DEFAULT_ACK_DELAY_EXPONENT,
-                        };
-                        let max = egress.recovery.peer_max_ack_delay;
-                        let delay = match delay.get().checked_mul(1_u64 << shift) {
-                            Some(delay) => Duration::from_micros(delay),
-                            None => max,
-                        };
-                        delay.min(max)
-                    } else {
-                        Duration::ZERO
-                    };
-                    pending.project(conn::DeadlineMode::Earlier);
-                    if let Err(error) = table::try_ack(
-                        egress,
-                        ctrl,
-                        hs,
+                Kind::Ack(ack) => {
+                    if let Err(error) = ack.apply(
+                        protocol,
                         state,
                         events.events(),
-                        pending,
-                        epoch,
-                        wait,
-                        ranges,
-                        now,
-                        advanced,
-                        hooks,
-                        identity,
+                        peer,
+                        &meta,
+                        &mut observer.delivery,
                     ) {
                         break 'apply Err(error);
                     }
@@ -255,8 +203,8 @@ pub(super) fn packet<
                     egress.lifecycle.handshake_confirmed = true;
                     epochs::discard(egress, hs, conn::Epoch::Initial);
                     epochs::discard(egress, hs, conn::Epoch::Handshake);
-                    pruned.confirm();
-                    pending.project(conn::DeadlineMode::Exact);
+                    discard_handshake = true;
+                    peer.reconcile.project(conn::DeadlineMode::Exact);
                     if let Err(error) = egress.try_update(&hs.keys, local, now) {
                         break 'apply Err(error.into());
                     }
@@ -275,13 +223,11 @@ pub(super) fn packet<
                     match path.accept(notice.clone().into_owned(), *retire, ctrl) {
                         Ok(path::Migration::Committed) => {
                             migrated = true;
-                            pending.insert(conn::Effects::PATH);
+                            peer.reconcile.insert(conn::Effects::PATH);
                         }
                         Ok(path::Migration::Pending) => {}
                         Err(peer::Error::Capacity(error)) => {
-                            if let Some(sink) = hooks.packets() {
-                                sink.packet(from, wire_len, &Diagnostic::Peer(error));
-                            }
+                            observer.diagnostic(&Diagnostic::Peer(error));
                             break 'apply Ok(frames::Disposition::Drop);
                         }
                         Err(peer::Error::Connection(error)) => {
@@ -316,9 +262,7 @@ pub(super) fn packet<
                     if let Err(error) =
                         state.try_credit(id, *max, peer.transport_params.as_ref(), ctrl)
                     {
-                        if let Some(sink) = hooks.packets() {
-                            sink.packet(from, wire_len, &Diagnostic::Send { id, error });
-                        }
+                        observer.diagnostic(&Diagnostic::Send { id, error });
                         break 'apply Ok(frames::Disposition::Drop);
                     }
                 }
@@ -354,18 +298,19 @@ pub(super) fn packet<
         Ok(streams::deliver(
             records.as_slice(),
             state,
-            ctrl,
+            &mut protocol.control,
             &mut events,
-            &mut rx.datagrams,
             dgrams,
-            peer.transport_params.as_ref(),
-            pending,
-            hooks,
-            identity,
-            from,
-            wire_len,
+            peer,
+            observer,
         ))
     };
+    let conn::Protocol {
+        egress,
+        control: ctrl,
+        handshake: hs,
+        path,
+    } = protocol;
     let settled = 'settle: {
         if !result
             .as_ref()
@@ -375,7 +320,7 @@ pub(super) fn packet<
             match path.try_migrate(ctrl) {
                 Ok(path::Migration::Committed) => {
                     migrated = true;
-                    pending.insert(conn::Effects::PATH);
+                    peer.reconcile.insert(conn::Effects::PATH);
                 }
                 Ok(path::Migration::Pending) => {}
                 Err(reason) => {
@@ -402,12 +347,14 @@ pub(super) fn packet<
         }
         Ok(())
     };
-    if matches!(*pruned, epochs::Discarded::Handshake) {
+    if discard_handshake {
         rx.crypto.discard(conn::Epoch::Initial);
         rx.crypto.discard(conn::Epoch::Handshake);
+        rx.packet_numbers.discard(conn::Epoch::Initial);
+        rx.packet_numbers.discard(conn::Epoch::Handshake);
     }
     if phase != egress.lifecycle.state {
-        pending.insert(conn::Effects::LIFECYCLE);
+        peer.reconcile.insert(conn::Effects::LIFECYCLE);
     }
     let result = result?;
     settled?;

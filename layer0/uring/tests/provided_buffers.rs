@@ -42,8 +42,7 @@ fn completion_retains_slot() {
     let pending = unsafe { buffer::raw::Select::select(&producer, zero) }.expect("selected slot");
     let (pending, actual, limit) = pending
         .try_complete(Len::exact::<17>())
-        .err()
-        .expect("oversized completion");
+        .expect_err("oversized completion");
     assert_eq!(actual.get(), 17);
     assert_eq!(limit.get(), 16);
     assert!(pending.index() == zero);
@@ -141,9 +140,7 @@ fn metadata_population() {
                 .install()
                 .expect("thread-local population filter");
             let failures = Failure::try_inject(|| {
-                let error = Producer::new(&context)
-                    .err()
-                    .expect("metadata population failure");
+                let error = Producer::new(&context).expect_err("metadata population failure");
                 let (primary, cleanup) = error.close(context).into_parts();
                 assert!(matches!(primary, Error::Populate { bytes, cause }
                 if bytes.get() == 32 && cause.code().get() == libc::ENOMEM));
@@ -151,7 +148,7 @@ fn metadata_population() {
                 let (owner, first) = state.recover().into_parts();
                 assert!(matches!(first, Error::Unmap { cause, .. }
                 if cause.code().get() == libc::ENOMEM));
-                let state = owner.try_close().err().expect("second unmap failure");
+                let state = owner.try_close().expect_err("second unmap failure");
                 let (owner, second) = state.recover().into_parts();
                 assert!(matches!(second, Error::Unmap { cause, .. }
                 if cause.code().get() == libc::EAGAIN));

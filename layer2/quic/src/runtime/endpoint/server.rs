@@ -178,10 +178,7 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
     pub fn prepare<'pool, 'd, H>(
         self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        owner::Socket<'d, ID, H, R::Buffer<'d>, owner::Owned<L>, datagram::Sealed<'pool>, U>,
-        endpoint::BindError,
-    >
+    ) -> endpoint::Prepared<'d, ID, H, R, owner::Owned<L>, datagram::Sealed<'pool>, U>
     where
         'g: 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,

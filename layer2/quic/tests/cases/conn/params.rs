@@ -234,9 +234,8 @@ fn preferred_server_only() {
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -263,8 +262,7 @@ fn preferred_server_only() {
             })
             .expect("native retirement")
             .expect("application");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("endpoint retirement");
 }

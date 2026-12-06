@@ -21,7 +21,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn retains_terminal() {
     let expected = [b"keep".as_slice()];
-    let inputs = expected.map(|bytes| NonEmpty::try_new(bytes).ok().expect("nonempty input"));
+    let inputs = expected.map(|bytes| NonEmpty::try_new(bytes).expect("nonempty input"));
     let returned = Gate::new();
     let retired = Gate::new();
     let cause = Rc::new(Cell::new(None));

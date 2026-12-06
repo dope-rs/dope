@@ -3,16 +3,16 @@ use std::net::IpAddr;
 use std::{cell::Cell, convert, mem::MaybeUninit, num::NonZero, pin::Pin, rc::Rc, time};
 
 use dope_core::{
+    driver::Seed,
     driver::{
         Local, route,
         schedule::{clock, ready},
     },
-    driver::Seed,
 };
 use dope_manifold::network::conn::slot::types::CloseGate;
-use dope_manifold::network::wire::{Identity, terminal};
 use dope_manifold::network::wire::receive::Chunk;
 use dope_manifold::network::wire::receive::mode::Disabled;
+use dope_manifold::network::wire::{Identity, terminal};
 use dope_manifold::{
     app::{
         receive,
@@ -84,7 +84,8 @@ fn write<'d, ID: route::Identity>(
     driver: &mut Local<'d>,
 ) -> Result<(), Either<Admission, consume::Error>> {
     let mut slot = MaybeUninit::uninit();
-    let mut output = write::raw::Output::try_prefix(conn, driver, &mut slot).map_err(Either::Left)?;
+    let mut output =
+        write::raw::Output::try_prefix(conn, driver, &mut slot).map_err(Either::Left)?;
     output
         .get_mut()
         .header()
@@ -352,7 +353,6 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         handler::Timeout::Discard
     }
 
-
     const RETENTION: Retention = Retention::new(1, 0);
 
     fn receive<'call, R: TryRetain>(
@@ -381,11 +381,9 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         _: &mut Local<'d>,
         reason: events::Wake,
     ) {
-        if let events::Wake::Activate = reason {
-            if self.activate.get() {
-                conn.cancel();
-                self.completed.hit();
-            }
+        if matches!(reason, events::Wake::Activate) && self.activate.get() {
+            conn.cancel();
+            self.completed.hit();
         }
     }
 }
@@ -436,7 +434,6 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         }
         Outcome::Failed(receive::Failure::Contract)
     }
-
 }
 
 impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
@@ -449,18 +446,16 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         driver: &mut Local<'d>,
         reason: events::Wake,
     ) {
-        if let events::Wake::Activate = reason {
-            if *state {
-                let at = driver.driver_ref().clock().now().into();
-                let armed = conn.try_arm(at);
-                let mut output = MaybeUninit::uninit();
-                let written = match write::raw::Output::try_prefix(&mut conn, driver, &mut output) {
-                    Ok(_) => Ok(()),
-                    Err(cause) => Err(cause),
-                };
-                (self.observe)(Observation::Sealed(armed, written));
-                self.activated.hit();
-            }
+        if matches!(reason, events::Wake::Activate) && *state {
+            let at = driver.driver_ref().clock().now().into();
+            let armed = conn.try_arm(at);
+            let mut output = MaybeUninit::uninit();
+            let written = match write::raw::Output::try_prefix(&mut conn, driver, &mut output) {
+                Ok(_) => Ok(()),
+                Err(cause) => Err(cause),
+            };
+            (self.observe)(Observation::Sealed(armed, written));
+            self.activated.hit();
         }
     }
 }

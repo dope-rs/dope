@@ -39,9 +39,8 @@ fn full_queue_retries_once() {
         let config = Config::for_profile::<profile::Datagram<64, 2048>>()
             .with_queues(settings::QueueLayout::fixed::<8, 16>());
         let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-        Executor((), config).run(
-            &mut reports,
-            |core| {
+        Executor((), config)
+            .try_run(&mut reports, |core| {
                 let events = Cell::new(0);
                 let (owner, expected) = {
                     let (_, driver, schedule) = core.split();
@@ -159,9 +158,8 @@ fn full_queue_retries_once() {
                 })
                 .expect("native owner retirement");
                 assert_eq!(events.get(), expected, "idle receives have no CQE");
-            },
-            |native| native.expect("native retirement"),
-        );
+            })
+            .expect("native retirement");
         for event in reports.events().expect("valid reclamation") {
             assert!(Canceled.matches(event), "{event:?}");
         }
@@ -173,9 +171,8 @@ fn cancel_retries_once() {
     let config = Config::for_profile::<profile::Datagram<64, 2048>>()
         .with_queues(settings::QueueLayout::fixed::<8, 8>());
     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let events = Cell::new(0);
             let (owner, expected) = {
                 let (_, driver, schedule) = core.split();
@@ -257,9 +254,8 @@ fn cancel_retries_once() {
                 expected,
                 "only submitted cancellations complete"
             );
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     for event in reports.events().expect("valid reclamation") {
         assert!(
             Canceled.matches(event)
@@ -285,9 +281,8 @@ fn socket_retries_once() {
             config,
             [<KeyTag<0> as Tag>::ROUTE, <KeyTag<1> as Tag>::ROUTE],
         );
-        Executor((), config).run(
-            &mut reports,
-            |core| {
+        Executor((), config)
+            .try_run(&mut reports, |core| {
                 let events = Cell::new(0);
                 let mut places =
                     [const { MaybeUninit::<pending::raw::Owner<'_, kind::Connect, ()>>::uninit() };
@@ -359,10 +354,12 @@ fn socket_retries_once() {
                                 )
                             } {
                                 Ok(flight) => {
+                                    fd.into_uninit();
                                     // SAFETY: the exact flight initializes this original
                                     // full Connection backing's previously vacant tail.
-                                    started
-                                        .push(unsafe { pending::raw::Owner::install(fd, flight) });
+                                    started.push(unsafe {
+                                        pending::raw::Owner::install(place, flight)
+                                    });
                                     continue;
                                 }
                                 Err(cause) => Err((fd.into_inner(), cause)),
@@ -429,9 +426,8 @@ fn socket_retries_once() {
                 )
                 .expect("native owner retirement");
                 assert_eq!(events.get(), expected, "idle receives have no CQE");
-            },
-            |native| native.expect("native retirement"),
-        );
+            })
+            .expect("native retirement");
         for event in reports.events().expect("valid reclamation") {
             assert!(Canceled.matches(event), "{event:?}");
         }

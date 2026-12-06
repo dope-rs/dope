@@ -23,7 +23,7 @@ fn allocation_returns() {
         .expect("server config");
     let auth = Authority::<0>::new(config, Options::default()).expect("authority");
     let cid = cid::Id::try_from([0x71; 8]).expect("connection ID");
-    let accept = || auth.accept(Ids::initial(cid, cid, cid));
+    let accept = || auth.accept::<Vec<u8>>(Ids::initial(cid, cid, cid));
     let (result, count) = Tracker::count(accept);
     drop(result.expect("allocation baseline"));
 

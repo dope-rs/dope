@@ -5,7 +5,6 @@ use dope_core::io::{
 use o3::buffer::{
     self,
     raw::{Chunks as _, Scatter as _},
-    segments::scatter,
 };
 
 use crate::common::file::Message;
@@ -111,12 +110,14 @@ fn cursor_keeps_owner() {
         let graph = input.view();
         graph.chunks()
     };
-    let first = scatter::Take::new(&mut chunks, 3)
+    let first = chunks
+        .take_bytes(3)
         .map(|part| part.bytes())
         .collect::<Vec<_>>();
     assert_eq!(first, [b"ab".as_slice(), b"c".as_slice()]);
     assert_eq!(chunks.remaining(), 3);
-    let last = scatter::Take::new(&mut chunks, usize::MAX)
+    let last = chunks
+        .take_bytes(usize::MAX)
         .next()
         .expect("remaining chunk");
     assert_eq!(last.bytes(), b"def");
@@ -158,7 +159,8 @@ fn offset_keeps_owner() {
             buffer::raw::Chunks::cursor(&graph, offset).expect("bounded offset")
         };
         let mut chunks = cursor;
-        let bytes = scatter::Take::new(&mut chunks, usize::MAX)
+        let bytes = chunks
+            .take_bytes(usize::MAX)
             .flat_map(|part| part.bytes())
             .copied()
             .collect::<Vec<_>>();

@@ -30,20 +30,20 @@ impl<'a, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
         if data.len() > max {
             return Err(errors::SendFailure::TooLarge(data));
         }
-        self.0.egress.datagrams.try_push(data)?;
+        self.0.protocol.egress.datagrams.try_push(data)?;
         self.0.mark(Effects::TRANSMIT);
         Ok(())
     }
 
     pub fn try_datagram(&mut self, data: Vec<u8>) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        if self.0.egress.lifecycle.state.is_closing() {
+        if self.0.protocol.egress.lifecycle.state.is_closing() {
             return Err(errors::SendFailure::Closed(data));
         }
         self.queue(data)
     }
 
     pub fn pop_datagram(&mut self) -> Option<B> {
-        if self.0.egress.lifecycle.state.is_closing() {
+        if self.0.protocol.egress.lifecycle.state.is_closing() {
             return None;
         }
         let result = self.0.receive.datagrams.pop_front();
@@ -54,17 +54,20 @@ impl<'a, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
     }
 
     pub fn try_probe(&mut self, data: [u8; 8]) -> Result<(), probe::Error> {
-        let state = self.0.egress.lifecycle.state;
+        let state = self.0.protocol.egress.lifecycle.state;
         if state != conn::State::Established {
             return Err(probe::Error::State { state, data });
         }
-        self.0.control.probe.try_probe(data, None)?;
+        self.0.protocol.control.probe.try_probe(data, None)?;
         self.0.mark(conn::Effects::TRANSMIT);
         Ok(())
     }
 
     pub fn cancel_probe(&mut self, data: [u8; 8]) {
-        self.0.control.cancel(data, &mut self.0.peer.reconcile);
+        self.0
+            .protocol
+            .control
+            .cancel(data, &mut self.0.peer.reconcile);
     }
 
     pub(crate) fn has_datagram(&self) -> bool {
@@ -87,10 +90,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
             Datagram::protected(wire),
             (),
             now,
-            &mut (),
-            (),
-            (),
-            len,
+            ingress::events::Datagram::new(&mut (), (), (), len),
         )
         .0
     }
@@ -99,12 +99,19 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
         &mut self,
         now: time::Instant,
     ) -> (Vec<retry::Suffix>, Result<(), transmit::Error>) {
-        let packets = if self.0.control.has_output() {
+        let packets = if self.0.protocol.control.has_output() {
             1
         } else {
             conn::MAX_BATCH_PACKETS
         };
-        let capacity = self.0.egress.datagrams.pending_datagrams.len().min(packets);
+        let capacity = self
+            .0
+            .protocol
+            .egress
+            .datagrams
+            .pending_datagrams
+            .len()
+            .min(packets);
         let mut out = match alloc::VecExt::try_new(capacity) {
             Ok(out) => out,
             Err(error) => {
@@ -141,14 +148,15 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
         impl ExactSizeIterator<Item = &'a mut [u8]> + use<'a, 'd, DOMAIN, B>,
         Result<(), transmit::Error>,
     ) {
-        let maximum = maximum.min(self.0.egress.cc.metrics().current_mtu() as usize);
-        let packets = packets
-            .min(conn::MAX_BATCH_PACKETS)
-            .min(if self.0.control.has_output() {
-                1
-            } else {
-                conn::MAX_BATCH_PACKETS
-            });
+        let maximum = maximum.min(self.0.protocol.egress.cc.metrics().current_mtu() as usize);
+        let packets =
+            packets
+                .min(conn::MAX_BATCH_PACKETS)
+                .min(if self.0.protocol.control.has_output() {
+                    1
+                } else {
+                    conn::MAX_BATCH_PACKETS
+                });
         bytes.clear();
         ranges.clear();
         let result = batch::fill::<DOMAIN, B, 0, _, 0, 1>(

@@ -23,9 +23,8 @@ fn transfers_one_credit() {
     {
         let config = Config::for_profile::<Throughput>();
         let mut reports = Events::default();
-        Executor((), config).run(
-            &mut reports,
-            |core| {
+        Executor((), config)
+            .try_run(&mut reports, |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -70,9 +69,8 @@ fn transfers_one_credit() {
                     assert_eq!(work.remaining(), 0);
                 }
                 assert!(!group.is_ready());
-            },
-            |native| native.expect("driver lifecycle"),
-        );
+            })
+            .expect("driver lifecycle");
         reports.assert_empty();
     }
 }
@@ -86,9 +84,8 @@ fn seed_failure_drops() {
     {
         let config = Config::for_profile::<Tight>();
         let mut reports = Events::default();
-        Executor((), config).run(
-            &mut reports,
-            |core| {
+        Executor((), config)
+            .try_run(&mut reports, |core| {
                 let driver = core.driver();
                 let core = driver.driver_ref();
                 let targets = core.targets::<KeyTag<0>>();
@@ -145,9 +142,8 @@ fn seed_failure_drops() {
                 assert_eq!((polls.get(), drops.get()), (0, 4));
                 drop(group);
                 assert_eq!((polls.get(), drops.get()), (0, 5));
-            },
-            |native| native.expect("driver lifecycle"),
-        );
+            })
+            .expect("driver lifecycle");
         reports.assert_empty();
     }
 }
@@ -161,9 +157,8 @@ fn seed_partial_drop() {
     {
         let config = Config::for_profile::<Throughput>();
         let mut reports = Events::default();
-        Executor((), config).run(
-            &mut reports,
-            |core| {
+        Executor((), config)
+            .try_run(&mut reports, |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -247,9 +242,8 @@ fn seed_partial_drop() {
                 let _ = root.take();
                 stale.wake();
                 assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
-            },
-            |native| native.expect("driver lifecycle"),
-        );
+            })
+            .expect("driver lifecycle");
         reports.assert_empty();
     }
 }

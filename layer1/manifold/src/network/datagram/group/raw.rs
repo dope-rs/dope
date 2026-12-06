@@ -12,7 +12,7 @@ use dope_core::{
         route::{self, Identity, indices::SlotIndex, kind::Any, lease},
         schedule::{self, app},
     },
-    io::{datagram::ReceiveError, event},
+    io::event,
 };
 use o3::{
     base::cell::region,
@@ -22,17 +22,17 @@ use o3::{
 };
 
 use crate::network::datagram::{
-    RejectCause, Rejected,
+    Delivery, RejectCause, Rejected, Tag,
     group::{Member, Payload},
     packet, send,
-    socket::{Complete, Sender},
+    socket::{Complete, Received, Sender},
 };
 
 #[pin_project::pin_project(!Unpin, PinnedDrop)]
 pub struct State<'d, ID: Identity> {
     pub(super) members: Box<[Member<'d, ID>]>,
     pub(super) sender: Sender<'d, ID, Payload<'d>, send::Routed>,
-    pub(super) flights: flight::raw::Slots<'d, <ID as route::Materialize<Recv>>::With>,
+    pub(super) flights: flight::raw::Slots<'d, Tag<ID, Recv>>,
     pub(super) owner: lease::Owner<'d, ID>,
     pub(super) ready: fifo::List<SlotIndex>,
     pub(super) deferred: bool,
@@ -108,13 +108,7 @@ impl<'d, ID: Identity> State<'d, ID> {
             PhantomData<ID>,
         >,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<
-        event::Dispatch<'event, 'd, PhantomData<ID>>,
-        Option<(
-            SlotIndex,
-            Result<(SocketAddr, packet::Packet<'event, 'd>), ReceiveError>,
-        )>,
-    >
+    ) -> Delivery<'event, 'd, ID, (SlotIndex, Received<'event, 'd>)>
     where
         event::Member<'event, 'd, Entry<flight::Complete<'d>, Recv, Item<T>>, PhantomData<ID>>:
             Complete<'event, 'd, ID>,
@@ -128,10 +122,7 @@ impl<'d, ID: Identity> State<'d, ID> {
         if !member.receive.is_live() {
             mark(this.ready, slot);
         }
-        ControlFlow::Continue(match received? {
-            Some(packet) => Some((slot, packet)),
-            None => None,
-        })
+        ControlFlow::Continue(received?.map(|packet| (slot, packet)))
     }
 
     pub fn sender(&self) -> &Sender<'d, ID, Payload<'d>, send::Routed> {
@@ -165,10 +156,12 @@ impl<'d, ID: Identity> State<'d, ID> {
             if send {
                 loop {
                     let this = self.as_mut().project();
-                    match this
-                        .sender
-                        .send_routed(this.members, work, driver.context())
-                    {
+                    // SAFETY: this sender holds only slots admitted from these installed members.
+                    let sent = unsafe {
+                        this.sender
+                            .send(this.members.as_ref(), work, driver.context())
+                    };
+                    match sent {
                         Ok(Some(_)) => {}
                         Ok(None) => break,
                         Err(error) => {

@@ -3,10 +3,9 @@ use crate::{
     driver::{
         Closing, Key,
         engine::envelope::Envelope,
-        shutdown,
-        tuning::{Progress, Table},
+        tuning::{self, Progress},
     },
-    reactor::{ring::Ready, sq},
+    reactor::{mappings, register::owned, ring::Ready, sq},
 };
 use dope_sys::{
     Errno,
@@ -41,7 +40,6 @@ use dope_sys::{
     },
 };
 use o3::{
-    base::num::bounded,
     buffer::storage::provided::native,
     mem::{self, slot},
 };
@@ -77,6 +75,7 @@ type Violation<C, F, S, N, H, J> = fault::Violation<
 >;
 type NativeFault<C, F, S, N, H, J> =
     fault::Fault<<F as host::Flight>::Observation, Subject<C, F>, Violation<C, F, S, N, H, J>>;
+type Decoded<T, C, F, S, N, H, J> = Result<Result<T, Errno>, Violation<C, F, S, N, H, J>>;
 type NativeReport<F, P, K, M, T, V, X> = event::Reclaimed<
     <F as host::Flight>::Fault,
     P,
@@ -181,13 +180,10 @@ where
             .map_err(admit::Error::Full)?;
         if let Some(slot) = slot {
             let slot = <Backend as request::Source<C::Inputs>>::target(*slot);
-            if let Some(stopped) = self.tuning.cancel_at(slot, Some(key)) {
-                let index: <Identity<C> as token::Context>::Slot =
-                    bounded::raw::U32::clamp(slot.index() as usize).into();
-                let control = <C::Token as Codec>::Tuning::new(index);
+            if self.tuning.cancel_at(slot, Some(key)).is_break() {
+                let control = tuning::token::<C::Token>(slot);
                 let target = C::Token::tuning(control);
                 let complete = C::Token::cancel_tune(control);
-                *stopped = true;
                 vacant.cancel::<true>(target, complete);
                 return Ok(admit::Cancelled::Submitted);
             }
@@ -210,9 +206,7 @@ where
         let index: num::NonZero<u32> = target.slot().into();
         let bytes = (index.get() - 1).to_le_bytes();
         let fixed = sq::Fixed::new([bytes[0], bytes[1], bytes[2]]);
-        if let Some(stopped) = self.tuning.cancel_at(fixed, None) {
-            *stopped = true;
-        }
+        let _ = self.tuning.cancel_at(fixed, None);
         vacancy.cancel::<true>(C::Token::tuning(target), C::Token::cancel_tune(target));
         Ok(())
     }
@@ -226,24 +220,21 @@ impl<C: ring::Context> Close for Engine<C> {
     type State = Closing<C>;
 
     fn try_close(self) -> Result<(), Self::State> {
+        use dope_sys::io::socket::option::tuning::raw::Quiesce as _;
+
         let Self { ring, tuning } = self;
         match ring.try_close() {
             Ok(()) => Ok(()),
-            Err(ring) => Err(Closing::<C>::new(ring, tuning)),
+            Err(ring) => Err(Closing::<C>::new(ring, tuning.into_storage())),
         }
     }
 }
 
 impl<C: ring::Context> Shutdown for Engine<C> {
-    type State = shutdown::Shutdown<C>;
+    type State = owned::Closing<mappings::Region, Closing<C>>;
 
     fn try_shutdown(self, context: <Self as engine::Buffer>::Context) -> Result<(), Self::State> {
-        use dope_sys::probe::Stopped;
-
-        use crate::driver::shutdown::Shutdown;
-
-        let (context, ()) = Stopped::attach(context, self.try_close())?;
-        context.try_close().map_err(Shutdown::Context)
+        Self::State::close(self.try_close(), context.into_region())
     }
 }
 
@@ -296,7 +287,7 @@ impl<C: ring::Context> engine::raw::Register for Engine<C> {
 
 impl<C, const OPTIONS: usize> Engine<C>
 where
-    C: ring::Context<Tuning = Table<NativeKey<C>, OPTIONS>>,
+    C: ring::Context<Tuning = crate::driver::raw::Table<NativeKey<C>, OPTIONS>>,
 {
     pub fn dispatch<'d, 'p, Q, O, M, D, A, B, Tag, F, S, N, H, J>(
         mode: &mut M,
@@ -304,10 +295,7 @@ where
         work: M::Work,
         pending: &mut M::Pending<'p>,
         observer: &O,
-    ) -> Result<
-        (ControlFlow<M::Held, Drain>, ControlFlow<()>),
-        Failure<<Backend as Source>::Poll, F::Fault>,
-    >
+    ) -> engine::Dispatch<M::Held, <Backend as Source>::Poll, F::Fault>
     where
         'd: 'p,
         B: native::raw::Context + 'd,
@@ -359,8 +347,7 @@ where
                         backend,
                         flights,
                         &fds,
-                        source,
-                        &mut status,
+                        (source, &mut status),
                         observer,
                         output,
                     ) {

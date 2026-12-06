@@ -19,14 +19,12 @@ use crate::{
     },
 };
 
-mod cleanup;
 mod failure;
 mod mapping;
 pub mod path;
 mod removal;
 pub mod resident;
 
-pub use cleanup::Cleanup;
 pub use failure::Failure;
 pub use mapping::Mapping;
 pub use removal::Removal;

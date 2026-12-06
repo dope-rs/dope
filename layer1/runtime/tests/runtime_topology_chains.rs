@@ -24,8 +24,12 @@ fn drains_after_client_drop() {
         let mut reports = Events::default();
         let (source, trigger) = shutdown::Pair::new().expect("shutdown source").split();
         trigger.fire().expect("request shutdown");
-        source
-            .try_run(PROFILE_CONFIG, (), (), &mut reports, |_, _, session| {
+        source.run(
+            PROFILE_CONFIG,
+            (),
+            (),
+            &mut reports,
+            |_, _, session| {
                 let _backing = stages::Backing(&events);
                 let owner = stages::Owner {
                     events: &events,
@@ -72,10 +76,9 @@ fn drains_after_client_drop() {
                     });
                     result.expect("child destruction precedes provider drain");
                 }
-            })
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("lifecycle domain");
+            },
+            |result| result.expect("lifecycle domain"),
+        );
         assert_eq!(events.get(), 0x123456789a);
         assert!(
             reports.0.is_empty(),
@@ -92,8 +95,12 @@ fn lends_two_providers() {
     let mut reports = Events::default();
     let (source, trigger) = shutdown::Pair::new().expect("shutdown source").split();
     trigger.fire().expect("request shutdown");
-    source
-        .try_run(PROFILE_CONFIG, (), (), &mut reports, |_, _, session| {
+    source.run(
+        PROFILE_CONFIG,
+        (),
+        (),
+        &mut reports,
+        |_, _, session| {
             let _first = stages::Backing(&events[0]);
             let _second = stages::Backing(&events[1]);
             let first = stages::Owner {
@@ -123,10 +130,9 @@ fn lends_two_providers() {
                     (complete, ())
                 });
             result.expect("both clients precede provider finalization");
-        })
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("paired provider domain");
+        },
+        |result| result.expect("paired provider domain"),
+    );
     assert!(events.iter().all(|state| state.get() == 0x123456789a));
     assert_ne!(addrs[0].get(), addrs[1].get());
     assert!(reports.0.is_empty());
@@ -138,27 +144,31 @@ fn rejects_held_provider() {
         let events = Cell::new(0);
         let address = Cell::new(ptr::null());
         let mut reports = Events::default();
-        ().try_run(PROFILE_CONFIG, (), (), &mut reports, |_, _, session| {
-            let _backing = stages::Backing(&events);
-            let owner = stages::Owner {
-                events: &events,
-                address: &address,
-            };
-            if issued {
-                let (result, ()) = Session::lend(session, owner, |core, head| {
-                    let client = head.root_client();
-                    let complete = Completed::<_, _, (), Wall>::reject(core, head, 37);
-                    drop(client);
-                    (complete, ())
-                });
-                assert!(matches!(result, Err(lending::Error::Build(37))));
-            } else {
-                drop(owner);
-            }
-        })
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("uninstalled domain");
+        ().run(
+            PROFILE_CONFIG,
+            (),
+            (),
+            &mut reports,
+            |_, _, session| {
+                let _backing = stages::Backing(&events);
+                let owner = stages::Owner {
+                    events: &events,
+                    address: &address,
+                };
+                if issued {
+                    let (result, ()) = Session::lend(session, owner, |core, head| {
+                        let client = head.root_client();
+                        let complete = Completed::<_, _, (), Wall>::reject(core, head, 37);
+                        drop(client);
+                        (complete, ())
+                    });
+                    assert!(matches!(result, Err(lending::Error::Build(37))));
+                } else {
+                    drop(owner);
+                }
+            },
+            |result| result.expect("uninstalled domain"),
+        );
         assert_eq!(events.get(), if issued { 0x159a } else { 0x9a });
         assert_eq!(address.get().is_null(), !issued);
         assert!(reports.0.is_empty());

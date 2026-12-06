@@ -33,7 +33,7 @@ pub(super) struct Bound<'a, 'd, E, I: identity::Identity> {
 }
 
 pub(super) struct Front<'a, 'd, E, I: identity::Identity, K> {
-    topology: ends::Front<&'a ends::Cell<Resident<I, K>>, Resident<I, K>>,
+    topology: ends::Front<'a, Resident<I, K>>,
     pub(super) bound: Bound<'a, 'd, E, I>,
     link: &'a Link<I, K>,
 }
@@ -186,13 +186,9 @@ impl<I: identity::Identity, K> Link<I, K> {
 impl<'a, 'd, E, I: identity::Identity, K> Front<'a, 'd, E, I, K> {
     pub(in crate::net::port::table) fn pop(self) -> Bound<'a, 'd, E, I> {
         // SAFETY: topology owns this exact front and its branded link.
-        unsafe {
-            ends::Front::pop(depot::raw::Proof::new((
-                self.topology,
-                self.bound,
-                |resident, bound| (self.link.take(resident), bound),
-            )))
-        }
+        let next = self.link.take(self.topology.get());
+        let _ = ends::Front::advance(unsafe { depot::raw::Proof::new((self.topology, next)) });
+        self.bound
     }
 }
 

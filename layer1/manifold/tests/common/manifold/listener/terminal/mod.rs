@@ -1,18 +1,16 @@
-use std::net::IpAddr;
 use dope_core::driver::Seed;
 use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::write::{
     Sink as _,
     consume::{self, scope},
 };
+use std::net::IpAddr;
 pub mod eof;
 pub mod wire;
 
 use std::{cell::Cell, convert, mem::MaybeUninit, pin::Pin, rc::Rc};
 
-use dope_core::{
-    driver::{self, route::Identity},
-};
+use dope_core::driver::{self, route::Identity};
 use dope_manifold::network::conn::egress;
 use dope_manifold::network::conn::slot::types::CloseGate;
 use dope_manifold::network::wire::receive::scoped;
@@ -51,7 +49,7 @@ pub enum Observation<'d> {
     Prefix(consume::Error),
     Empty,
     Finish(scope::Error),
-    Owned(Result<(), Rejected<slot::Occupied<'d, (egress::NonEmpty<Shared>, ())>, body::Error>>),
+    Owned(Result<(), &'d body::Error>),
     Replay,
     Failure(Option<&'d conn::Failure>),
 }
@@ -250,13 +248,15 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
                 };
                 let mut place = MaybeUninit::uninit();
                 let body = slot::raw::Vacant::new(&mut place).insert((body, ()));
-                (this.observe)(Observation::Owned(conn.try_send(body, driver)));
+                let sent = conn.try_send(body, driver);
+                (this.observe)(Observation::Owned(
+                    sent.as_ref().map_err(Rejected::error).copied(),
+                ));
                 Outcome::Continue
             }
             Ingress::Close | Ingress::Released => Outcome::CloseAfter,
         }
     }
-
 }
 
 impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GATED: bool>
@@ -405,8 +405,8 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Applicati
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> events::Closing<'w, 'd, ID, Self>
-    for Scoped<F>
+impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin>
+    events::Closing<'w, 'd, ID, Self> for Scoped<F>
 {
     fn closing(self: Pin<&mut Self>, _: &mut Scope, end: events::End<'_, 'd, ID>) {
         match end {

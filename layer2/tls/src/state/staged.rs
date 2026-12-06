@@ -5,7 +5,8 @@ use crate::{error, state::buffers};
 
 /// Authenticated plaintext retaining its actual pool loan and exact processing result.
 pub(crate) struct Output<'d> {
-    pub(crate) chunk: Option<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>>,
+    pub(crate) chunk:
+        Option<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>>,
     pub(crate) control: Result<(), crate::Error>,
 }
 

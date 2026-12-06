@@ -1,4 +1,3 @@
-use dope::manifold::app::{Maintain, Park};
 use crate::context::wake;
 use crate::core::driver::route::indices;
 use crate::core::driver::route::table;
@@ -13,6 +12,7 @@ use crate::net::port::entry;
 use crate::net::port::state;
 use dope::core::driver::route::Identity;
 use dope::core::driver::route::KeyTag;
+use dope::manifold::app::{Maintain, Park};
 use o3::alloc;
 use o3::base::cell::region;
 use o3::buffer::resident;
@@ -153,7 +153,6 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
         entry.requests.close();
         entry.advance();
     }
-
 
     pub(crate) fn shutdown(&self) {
         if self.shutting_down.replace(true) {

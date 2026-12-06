@@ -41,12 +41,11 @@ fn stops_pending_datagram() {
     config.query.total_timeout = Duration::from_secs(60);
     let run = refresh::Run::new(false, 1);
     let mut received = Vec::new();
-    let (storage, plan, layout) = fixture::try_prepare::<
+    let (storage, plan, layout) = fixture::prepare::<
         { refresh::OUTBOUND },
         { refresh::LANES },
         { refresh::ADDRESSES },
-    >(config, &mut received)
-    .expect("DNS resources");
+    >(config, &mut received);
     let mut reports = Events::default();
     ().run(
         layout,
@@ -84,13 +83,11 @@ fn stops_pending_datagram() {
                 let done = session.with_app::<clock::Bound<clock::Span>, _, _, _, drive::Error>(
                     app,
                     scenario::TIMEOUT,
-                    |_| Ok::<(), refresh::Advance>(()),
+                    |_| (),
                 );
                 (done, ())
             });
-            result
-                .expect("pending DNS shutdown")
-                .expect("DNS application");
+            result.expect("pending DNS shutdown");
         },
         |result| {
             result.expect("DNS scope");
@@ -100,8 +97,8 @@ fn stops_pending_datagram() {
         fixture::reclaim(report).expect("DNS reclaim");
     }
     assert!(matches!(
-        run.fault.take(),
-        Some(refresh::Advance::Query(error::Error::Query {
+        run.fault.get(),
+        Some(refresh::Fault::Query(error::Error::Query {
             kind: error::Kind::Datagram(error::Datagram::Rejected(RejectCause::Inactive)),
             ..
         }))
@@ -174,8 +171,7 @@ fn refresh_cases() {
         let run = Run::new(allow, limit);
         let mut received = Vec::new();
         let (storage, plan, layout) =
-            fixture::try_prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
-                .expect("refresh layout");
+            fixture::prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received);
         let mut reports = Events::default();
         let outcome = ().run(
             layout,
@@ -185,9 +181,9 @@ fn refresh_cases() {
             |plan, storage, core| {
                 let owner = plan
                     .bind(storage.pinned().get_ref(), core.driver())
-                    .map_err(refresh::Failure::Install)?;
+                    .map_err(refresh::Setup::Install)?;
                 let target =
-                    Target::parse("service.example:443").map_err(refresh::Failure::Target)?;
+                    Target::parse("service.example:443").map_err(refresh::Setup::Target)?;
                 let now = core.driver().driver_ref().clock().now();
                 let (result, ()) = Session::lend(core, owner, |core, head| {
                     let resolver = head.root_client();
@@ -216,8 +212,8 @@ fn refresh_cases() {
                             let fixed = app
                                 .drive_on((now, scenario::TIMEOUT), run.until(&mut server))
                                 .map_err(Advance::Drive)?;
-                            if let Some(error) = run.fault.take() {
-                                return Err(error);
+                            if let Some(error) = run.fault.get() {
+                                return Err(Advance::Observed(error));
                             }
                             if let Some((reply, peer)) = fixed.map_err(Advance::Signal)? {
                                 let delay = delay.take().ok_or(Advance::Signal(Failure::Alias))?;
@@ -237,16 +233,17 @@ fn refresh_cases() {
                     });
                     (done, ())
                 });
-                result
-                    .map_err(refresh::Failure::from)?
-                    .map_err(refresh::Failure::Advance)
+                Ok::<_, refresh::Setup>(result)
             },
             |result| result.expect("refresh scope"),
         );
         for report in reports.0 {
             fixture::reclaim(report).expect("refresh reclaim");
         }
-        outcome.expect("refresh application");
+        outcome
+            .expect("refresh setup")
+            .expect("refresh session")
+            .expect("refresh application");
         assert!(
             received.is_empty(),
             "unexpected DNS receive failure: {received:?}"

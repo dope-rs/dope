@@ -1,5 +1,5 @@
-use crate::client::session::Observation as _;
 use crate::client::close::Request as _;
+use crate::client::session::Observation as _;
 
 use dope_core::driver::{
     self,

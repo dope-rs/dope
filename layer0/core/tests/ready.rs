@@ -32,9 +32,8 @@ fn drains_empty() {
     )));
 
     let mut reports = Events(Vec::new());
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (_, context, control) = core.split();
             let site = context.driver_ref();
             let key = site
@@ -49,9 +48,8 @@ fn drains_empty() {
                 }
             });
             assert_eq!(usage, (0, 0));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -78,9 +76,8 @@ fn preserves_sparse_rounds() {
                 .resolve(Schedule::new(capacity, config.schedule().timers())),
         );
         let mut reports = Events(Vec::new());
-        Executor((), config).run(
-            &mut reports,
-            |core| {
+        Executor((), config)
+            .try_run(&mut reports, |core| {
                 let site = core.driver().driver_ref();
                 let slots = (0..count)
                     .map(|index| {
@@ -143,9 +140,8 @@ fn preserves_sparse_rounds() {
                         .collect::<Vec<_>>()
                 );
                 assert!(!site.ready().has_ready());
-            },
-            |native| native.expect("native retirement"),
-        );
+            })
+            .expect("native retirement");
         reports.assert_empty();
     }
 }

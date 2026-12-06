@@ -78,7 +78,7 @@ fn owner_survives_barrier() {
         let config = (plan.configured()).expect("configure executor");
         let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-        Executor((), config).run(&mut reclaim1, |runtime| {
+        Executor((), config).try_run(&mut reclaim1, |runtime| {
             let mode = Rc::new(Cell::new(Some(false)));
             let target = Rc::new(Cell::new(None));
             let bytes = Bytes {
@@ -251,8 +251,8 @@ runtime.driver(),
                     );
                 }
             }
-        }, |native| native.expect("native lifecycle"));
-        assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
+        }).expect("native lifecycle");
+        reclaim1.assert_empty();
 
         assert_eq!(
             stream
@@ -541,7 +541,7 @@ fn run<W>(
         },
         finish,
     );
-    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
+    reclaim1.assert_empty();
 
     assert_eq!(
         stream

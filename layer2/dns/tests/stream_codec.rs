@@ -11,7 +11,10 @@ fn keeps_truncated_lengths() {
     for (wire, required) in [(&[0][..], 2), (&[0, 3, 7][..], 5)] {
         assert_eq!(
             Prefix::finish(wire),
-            Err(Error::Truncated { actual: wire.len(), required }),
+            Err(Error::Truncated {
+                actual: wire.len(),
+                required
+            }),
         );
     }
 }

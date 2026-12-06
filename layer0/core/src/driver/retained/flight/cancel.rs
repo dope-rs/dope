@@ -1,5 +1,11 @@
 use dope_sys::engine::admit;
 
+pub type Failure = <crate::Backend as admit::Native>::Error<(
+    super::Echo,
+    admit::Cause<crate::driver::result::poll::Cause>,
+)>;
+pub type Error = admit::Error<Failure>;
+
 pub enum Outcome {
     Submitted,
     Queued,

@@ -77,9 +77,8 @@ fn error_keeps_terminal() {
     let peer = socket.local_addr().expect("server address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let endpoint = plan
                 .bind::<_, owner::Owned>(Auth::default(), core.driver())
                 .expect("client endpoint");
@@ -112,9 +111,8 @@ fn error_keeps_terminal() {
                     if let Some(wire) =
                         recv(&socket, remote, &mut buffer).expect("client handshake wire")
                     {
-                        if let Some(_) = receive_open(&mut server, wire, &socket, remote)
-                            .expect("client protected input")
-                        {}
+                        let _ = receive_open(&mut server, wire, &socket, remote)
+                            .expect("client protected input");
                         server
                             .send(&socket, remote)
                             .expect("server handshake output");
@@ -196,8 +194,7 @@ fn error_keeps_terminal() {
             })
             .expect("native retirement")
             .expect("application");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("native receive retirement");
 }

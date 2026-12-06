@@ -7,7 +7,7 @@ use crate::{
     errors,
     proto::datagram::{self, Sealed},
     runtime::{
-        endpoint::{Endpoint, Interest, Native, SendError, native::buffers, owner, udp},
+        endpoint::{Host, Interest, SendError, native::buffers, owner, udp},
         mux::{auth, handler, router},
     },
     stream,
@@ -38,9 +38,7 @@ where
     A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
 {
     pub(crate) fn try_new<C, M: owner::Binding<'d, DOMAIN, Mode = A>, U: udp::Protocol>(
-        endpoint: pin::Pin<
-            &'a mut Endpoint<'d, DOMAIN, H, B, C, M, Native<'d, DOMAIN, H, B, Sealed<'pool>, U>>,
-        >,
+        endpoint: pin::Pin<&'a mut Host<'d, DOMAIN, H, B, C, M, Sealed<'pool>, U>>,
         now: time::Instant,
     ) -> Result<Self, SendError> {
         let host = endpoint.project();
@@ -91,7 +89,7 @@ where
         let result = {
             let storage =
                 &mut unsafe { state.table.registry.entries.get_unchecked_mut(index.get()) }.value;
-            let slot: &mut routes::Slot<'d, H::Connection, DOMAIN, B, A::Session> =
+            let slot: &mut routes::Resident<'d, A, H::Connection, DOMAIN, B> =
                 unsafe { mem::raw::Storage::project_mut(storage) };
             peer = slot.peer_addr;
             let mtu = slot.max_packet_bytes.get() as usize;

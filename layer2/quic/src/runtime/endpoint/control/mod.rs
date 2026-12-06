@@ -104,7 +104,7 @@ where
         &'v mut self,
     ) -> (
         H::View<'v>,
-        &'v mut router::State<'d, M::Mode, H::Connection, ID, B>,
+        &'v mut router::HandlerState<'d, M::Mode, H, ID, B>,
     )
     where
         H: endpoint::raw::Control<'d, ID, B>,
@@ -133,8 +133,8 @@ where
     pub fn try_send_to(
         &mut self,
         peer: net::SocketAddr,
-        packet: udp::Packet<U::Buffer, U::Receipt>,
-    ) -> Result<(), Rejected<udp::Packet<U::Buffer, U::Receipt>>> {
+        packet: udp::Outgoing<U>,
+    ) -> Result<(), Rejected<udp::Outgoing<U>>> {
         let host = self.endpoint.as_mut().project();
         let bytes = packet.as_ref().len();
         let queued = host.input.queue_to(packet, peer)?;
@@ -175,17 +175,9 @@ where
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Reconnect> {
         let this = self.endpoint.as_mut().project();
         config.cap_udp(this.transport.packet);
-        let mux = this.mux.project();
+        let mux = this.mux;
         Identity::scope(|brand| {
-            mux.state.reconnect_in(
-                mux.handler,
-                brand,
-                (),
-                &mut config,
-                again,
-                route,
-                now.into_raw(),
-            )
+            mux.reconnect_in(brand, (), &mut config, again, route, now.into_raw())
         })
     }
 }

@@ -12,6 +12,8 @@ use crate::{
     reactor::{register, ring, sq},
 };
 
+const _: () = assert!(mem::size_of::<libc::c_long>() == mem::size_of::<libc::ssize_t>());
+
 #[derive(Debug)]
 pub(crate) struct Fd(OwnedFd);
 
@@ -87,7 +89,7 @@ impl Fd {
                 )
             };
             // SAFETY: these io_uring_register operations return -1 or a c_int count.
-            let status = unsafe { Backend::status(result) };
+            let status = unsafe { kernel::raw::Status::from_count(result as libc::ssize_t) };
             match decode(status) {
                 Ok(value) => return Ok(value),
                 Err(errno) if errno.is_code(dope_sys::Errno::INTERRUPTED) => continue,
@@ -128,7 +130,8 @@ impl Fd {
     ) -> Result<bounded::raw::U32<0, { i32::MAX as u32 }>, kernel::Errno<error::Register<24>>> {
         self.try_register(ring::ffi::REGISTER_SYNC_CANCEL, payload, |status| {
             // SAFETY: synchronous cancel returns a c_int count or -1 with unchanged errno.
-            let count = unsafe { status.try_count::<Backend, kernel::Errno<error::Register<24>>>() }?;
+            let count =
+                unsafe { status.try_count::<Backend, kernel::Errno<error::Register<24>>>() }?;
             Ok(count.bounded())
         })
     }
@@ -163,7 +166,10 @@ impl Fd {
             )
         };
         // SAFETY: io_uring_enter consumes at most the `submit` submissions it was given.
-        unsafe { Backend::status(result).try_count::<Backend, kernel::Errno<error::Enter>>() }?;
+        unsafe {
+            kernel::raw::Status::from_count(result as libc::ssize_t)
+                .try_count::<Backend, kernel::Errno<error::Enter>>()
+        }?;
         Ok(())
     }
 }

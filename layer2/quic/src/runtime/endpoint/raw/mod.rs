@@ -45,6 +45,8 @@ pub unsafe trait Control<'d, const ID: u8, B: stream::Recv = Vec<u8>>:
         Self: 'step,
         'd: 'step;
 
+    /// # Safety
+    /// The pinned handler must belong to this installed endpoint.
     unsafe fn root<'step>(owner: pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step;
@@ -145,7 +147,7 @@ pub(in crate::runtime) struct Cache {
 
 /// Vacant queue entry coupled to its packet and byte credits until commit.
 pub(crate) struct Reservation<'storage> {
-    vacant: ring::Vacant<'storage, ring::Fifo<Flight>>,
+    vacant: ring::raw::Vacant<'storage, Flight>,
     packets: &'storage mut usize,
     bytes: &'storage mut usize,
     cache: &'storage mut Cache,

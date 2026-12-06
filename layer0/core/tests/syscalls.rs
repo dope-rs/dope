@@ -18,7 +18,8 @@ fn preserves_file_ownership() {
     let base = env::temp_dir();
     let temp = Directory::try_with(&base, "syscalls", |result| {
         result.expect("fixture directory cleanup")
-    }).expect("isolated directory");
+    })
+    .expect("isolated directory");
     let mut path = temp.path().as_os_str().as_bytes().to_vec();
     path.extend_from_slice(b"/data");
     let path = std::ffi::CString::new(path).expect("child path");
@@ -69,7 +70,8 @@ fn reads_at_keeps_cursor() {
     let base = env::temp_dir();
     let temp = Directory::try_with(&base, "read_at", |result| {
         result.expect("fixture directory cleanup")
-    }).expect("isolated directory");
+    })
+    .expect("isolated directory");
     let path = temp.path().join("data");
     fs::write(&path, b"record\n").expect("fixture bytes");
     let file = File::from(fs::File::open(&path).expect("open reader"));
@@ -106,7 +108,8 @@ fn open_keeps_failure() {
     let base = env::temp_dir();
     let temp = Directory::try_with(&base, "syscalls", |result| {
         result.expect("fixture directory cleanup")
-    }).expect("isolated directory");
+    })
+    .expect("isolated directory");
     let mut path = temp.path().as_os_str().as_bytes().to_vec();
     path.extend_from_slice(b"/missing");
     let path = std::ffi::CString::new(path).expect("child path");

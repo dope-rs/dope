@@ -285,8 +285,7 @@ fn receipts_full() {
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     let Failures { first, rest } = poll
         .revoke(&mut files)
-        .err()
-        .expect("invalid descriptor changes must fail");
+        .expect_err("invalid descriptor changes must fail");
     let write = Failure::Revoke {
         fd: usize::MAX,
         filter: change::Filter::Write,
@@ -303,8 +302,7 @@ fn receipts_full() {
     assert_eq!(poll.check(), Err(write));
     let Failures { first, rest } = poll
         .revoke(&mut files)
-        .err()
-        .expect("failed reactor must retain retirement failure");
+        .expect_err("failed reactor must retain retirement failure");
     assert_eq!(first, write);
     assert!(rest.into_iter().all(|entry| entry.is_none()));
     assert_eq!(files.changes().len(), 2);
@@ -326,7 +324,7 @@ fn missing_update_fails() {
         errno: Errno::NOT_FOUND,
     };
     assert_eq!(
-        poll.revoke(&mut files).err().expect("missing filter").first,
+        poll.revoke(&mut files).expect_err("missing filter").first,
         failure
     );
     assert_eq!(poll.check(), Err(failure));

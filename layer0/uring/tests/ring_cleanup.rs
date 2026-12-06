@@ -2,6 +2,7 @@ use dope::{core::platform::thread::Join, runtime::process};
 pub mod common;
 
 use std::{
+    mem::MaybeUninit,
     num::NonZero,
     os::{fd::AsFd as _, unix::net},
 };
@@ -47,8 +48,7 @@ fn retains_setup_primary() {
     let mut observed = Vec::new();
     let faults = Failure::try_inject(|| {
         let error = Backend::try_ring::<8, 4>(false)
-            .err()
-            .expect("completion capacity below submission capacity");
+            .expect_err("completion capacity below submission capacity");
         let state = match error {
             create::Error::Cleanup(state) => Some(state),
             _ => None,
@@ -62,8 +62,7 @@ fn retains_setup_primary() {
         assert_eq!(state.failure().into_parts().2.code().get(), libc::ENOMEM);
         let state = state
             .try_close(|cause| observed.push(cause))
-            .err()
-            .expect("second backing unmap failure");
+            .expect_err("second backing unmap failure");
         assert!(state.primary() == primary);
         let second = state.failure();
         assert_eq!(state.failure().into_parts().2.code().get(), libc::EAGAIN);
@@ -86,16 +85,13 @@ fn retains_probe_primary() {
     let ring = Host::try_ring().expect("cleanup ring setup");
     let mut observed = Vec::new();
     let faults = Failure::try_inject(|| {
-        let state = Recover::raw(ring, 41)
-            .err()
-            .expect("first probe unmap failure");
+        let state = Recover::raw(ring, 41).expect_err("first probe unmap failure");
         assert_eq!(state.primary(), 41);
         let first = state.failure();
         assert!(matches!(first, probe::cleanup::Failure::Storage(_)));
         let state = state
             .try_close(|cause| observed.push(cause))
-            .err()
-            .expect("second probe unmap failure");
+            .expect_err("second probe unmap failure");
         assert_eq!(state.primary(), 41);
         let second = state.failure();
         assert!(second != first);
@@ -128,17 +124,14 @@ fn retains_resource_primary() {
     });
     let mut observed = Vec::new();
     let faults = Failure::try_inject(|| {
-        let state = Cleanup::raw(ring, primary)
-            .err()
-            .expect("first resource unmap failure");
+        let state = Cleanup::raw(ring, primary).expect_err("first resource unmap failure");
         let state = Resources::probe(state);
         assert!(state.primary() == primary);
         let first = state.failure();
         assert!(matches!(first, create::Failure::Storage(_)));
         let state = state
             .try_close(|cause| observed.push(cause))
-            .err()
-            .expect("second resource unmap failure");
+            .expect_err("second resource unmap failure");
         assert!(state.primary() == primary);
         let second = state.failure();
         assert!(second != first);
@@ -155,6 +148,47 @@ fn retains_resource_primary() {
     assert_eq!(
         [faults[0].code.get(), faults[1].code.get()],
         [libc::ENOMEM, libc::EAGAIN]
+    );
+}
+
+#[test]
+fn open_retries_buffer_before_ring() {
+    use dope_sys::{
+        memory::{
+            self, Cleanup as _,
+            buffer::{canary::raw::Storage as _, provided},
+        },
+        ring::create::Retain as _,
+    };
+
+    type Canary = <Backend as provided::Source>::Canary<Layout>;
+    let ring = Host::try_ring().expect("cleanup ring setup");
+    let canary = Canary::new().expect("mapped canary");
+    let primary = Primary::Memory(memory::Error::Length {
+        element: 41,
+        count: 43,
+    });
+    let mut reported = Vec::new();
+    let attempts = Failure::try_inject(|| {
+        let Err(state) = Resources::canary(ring, primary, canary) else {
+            panic!("first buffer unmap succeeded");
+        };
+        let Err(state) = state.try_close(|cause| reported.push(cause)) else {
+            panic!("second buffer unmap succeeded");
+        };
+        assert!(matches!(
+            state.try_close(|cause| reported.push(cause)),
+            Ok(value) if value == primary
+        ));
+    })
+    .expect("two failed buffer unmaps");
+    assert_eq!(
+        reported,
+        attempts.map(|attempt| create::Failure::Memory(memory::Error::Unmap {
+            address: attempt.address,
+            bytes: NonZero::new(attempt.length).expect("mapping length"),
+            cause: Errno::try_from(attempt.code).expect("native errno"),
+        }))
     );
 }
 
@@ -180,15 +214,12 @@ fn retains_removed_slot() {
         .expect("occupied removal slot");
     let mut observed = Vec::new();
     let faults = Failure::try_inject(|| {
-        let state = Released::raw(ring, file, 41)
-            .err()
-            .expect("first removal unmap failure");
+        let state = Released::raw(ring, file, 41).expect_err("first removal unmap failure");
         assert!(state.primary() == (41, slot));
         let first = state.failure();
         let state = state
             .try_close(|cause| observed.push(cause))
-            .err()
-            .expect("second removal unmap failure");
+            .expect_err("second removal unmap failure");
         assert!(state.primary() == (41, slot));
         let second = state.failure();
         assert!(second != first);
@@ -313,8 +344,7 @@ fn keeps_next() {
         .expect("first completion consumed");
     let cause = probe::Cause::Check(
         done.canceled()
-            .err()
-            .expect("the consumed NOP completion is not a cancellation"),
+            .expect_err("the consumed NOP completion is not a cancellation"),
     );
     let waiting = Waiting::submit(ring, |ring| ring, &entry, 7).expect("second probe submission");
     let waiting = unsafe { waiting.inspect(|ring| ring.enter().try_wait(None)) }
@@ -359,14 +389,14 @@ fn release_keeps_mappings() {
         let ring = ring.try_register().expect("ring registration");
         Filter::Unregister.install().expect("thread-local unregister filter");
         let unmaps = Failure::try_inject(|| {
-            let state = ring.try_close().err().expect("unregister denied");
+            let state = ring.try_close().expect_err("unregister denied");
             let first = state.failure();
             assert!(
                 matches!(&first, map::Storage::Unregister(error) if error.code().get() == libc::EPERM)
             );
             let (owner, cause) = state.recover().into_parts();
             assert_eq!(cause, first);
-            let state = owner.try_close().err().expect("unregister retry denied");
+            let state = owner.try_close().expect_err("unregister retry denied");
             assert_eq!(state.failure(), first);
         });
         assert!(matches!(unmaps, Err(Error::Missing([None, None]))));
@@ -382,7 +412,7 @@ fn mapping_retry_stays_free() {
             let ring = ring.try_register().expect("ring registration");
             let mut observed = Vec::new();
             let unmaps = Failure::try_inject(|| {
-                let state = ring.try_close().err().expect("first mapping failure");
+                let state = ring.try_close().expect_err("first mapping failure");
                 let first = state.failure();
                 let (owner, cause) = state.recover().into_parts();
                 assert_eq!(cause, first);
@@ -390,7 +420,7 @@ fn mapping_retry_stays_free() {
                 Filter::Unregister
                     .install()
                     .expect("thread-local unregister filter");
-                let state = owner.try_close().err().expect("second mapping failure");
+                let state = owner.try_close().expect_err("second mapping failure");
                 let second = state.failure();
                 let (owner, cause) = state.recover().into_parts();
                 assert_eq!(cause, second);
@@ -430,7 +460,7 @@ fn native_wait_errors() {
         Join::scope(
             move || {
                 assert!(matches!(
-                    &Inputs::with(|owner| {
+                    &Inputs::with(&mut MaybeUninit::uninit(), |owner| {
                         Filter::Wait(code)
                             .install()
                             .expect("thread-local wait filter");

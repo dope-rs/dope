@@ -123,9 +123,8 @@ fn recycles_client_leases() {
     let peer = socket.local_addr().expect("server address");
     let sinkaddr = capture.local_addr().expect("ticket capture address");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -405,9 +404,8 @@ fn recycles_client_leases() {
                 }
             })
             .expect("native retirement");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("endpoint retirement");
 }
 
@@ -454,9 +452,8 @@ fn recycles_server_leases() {
     let socket = Socket::bind(BIND).expect("client socket");
     socket.nonblock(true);
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout) = {
                 let driver = core.driver();
@@ -613,8 +610,7 @@ fn recycles_server_leases() {
                 "{:?}",
                 relaylog.received
             );
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("endpoint retirement");
 }

@@ -225,14 +225,12 @@ impl Feedback for Notify {
 }
 
 impl Access for Notify {
-
     fn is_enabled(&self) -> bool {
         true
     }
 }
 
 impl<D> Access for Gate<D> {
-
     fn is_enabled(&self) -> bool {
         self.enabled
     }

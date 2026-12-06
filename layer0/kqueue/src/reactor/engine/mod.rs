@@ -217,10 +217,7 @@ where
         work: M::Work,
         pending: &mut M::Pending<'p>,
         observer: &O,
-    ) -> Result<
-        (ControlFlow<M::Held, Drain>, ControlFlow<()>),
-        Failure<<Self as ready::Backend<C>>::Failure, Fault<F>>,
-    >
+    ) -> engine::Dispatch<M::Held, <Self as ready::Backend<C>>::Failure, Fault<F>>
     where
         C::Context: ready::raw::Decode + 'd,
         E: entry::Context<Outbound = A::Outbound, Handle = Handle, Failure = F::AcceptFailure>,

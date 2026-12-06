@@ -64,9 +64,8 @@ fn retains_scalar_failure() {
     let stop = Rc::new(Cell::new(Some(stop)));
     let mut teardown =
         recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
-    Executor(source, config).run(
-        &mut teardown,
-        |core| {
+    Executor(source, config)
+        .try_run(&mut teardown, |core| {
             let srv = Rc::new(Events::default());
             let cli = Rc::new(Events::default());
             let srv_net = Observed::default();
@@ -145,7 +144,7 @@ fn retains_scalar_failure() {
             assert_eq!(before, 0, "failure must precede scalar removal");
             assert_eq!(srv.closed.take(), [handle]);
             assert!(cli.transmit.take().is_empty());
-            let failure = srv_net.finish().err().expect("server transmit failure");
+            let failure = srv_net.finish().expect_err("server transmit failure");
             assert!(
                 matches!(&failure, Failure::Transmit(cause) if cause == &expected),
                 "{failure:?}"
@@ -156,9 +155,8 @@ fn retains_scalar_failure() {
                 failures.is_empty(),
                 "fixture or shutdown failure: {failures:?}"
             );
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown
         .verify()
         .expect("endpoint receive owners retire exactly once");

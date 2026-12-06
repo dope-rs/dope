@@ -19,39 +19,67 @@ use crate::network::conn::pool::recv::{
     input,
     storage::{queue::Ops as _, tail},
 };
-use crate::network::wire::receive::{
-    Policy,
-    reserve::{self, Kind as _},
-};
+use crate::network::wire::receive::{Policy, reserve::Kind as _};
 
 pub mod change;
 mod key;
 pub mod outbound;
 pub mod pending;
 mod physical;
+pub(crate) mod raw;
 pub mod recv;
 pub mod send;
 pub use key::Key;
 pub(crate) use key::Keyspace;
 pub use physical::Physical;
 
-type Resident<'w, 'd, ID, W, S, M, C = ()> = tail::Table<
+type Lookup<T, ID> = Result<T, errors::Lookup<Epoch, ID>>;
+
+pub(crate) type Resident<'w, 'd, ID, W, S, M, C = ()> = tail::Table<
     ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
     ID,
-    <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
-    recv::State<
-        'd,
-        <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as reserve::Kind<W>>::Store<
-            <M as input::Mode<W>>::Storage,
-        >,
-        C,
-    >,
+    input::Tail<'w, 'd, W, M>,
+    recv::State<'d, input::Store<W, M>, C>,
 >;
 
-type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C = ()> = (
-    change::raw::Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, (), C>,
-    flight::Need<ID>,
+pub(crate) type Slot<'a, 'w, 'd, ID, W, S, M> =
+    tail::Slot<'a, ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>, ID, input::Tail<'w, 'd, W, M>>;
+
+pub(crate) type Receive<'a, 'd, ID, W, M, C = ()> = recv::Borrow<'a, 'd, ID, input::Store<W, M>, C>;
+
+type Selected<'a, 'w, 'd, ID, W, S, M, C> =
+    (Slot<'a, 'w, 'd, ID, W, S, M>, Receive<'a, 'd, ID, W, M, C>);
+
+pub(crate) struct Io<'a, 'd, ID: Identity, E, R> {
+    pub(crate) flights: &'a flight::raw::Slots<'d, ID>,
+    pub(crate) egress: &'a mut E,
+    pub(crate) runtime: &'a mut R,
+    pub(crate) pending: &'a pending::Queue<'d, ID>,
+}
+
+impl<'d, ID: Identity, E, R> Io<'_, 'd, ID, E, R> {
+    pub(crate) fn reborrow(&mut self) -> Io<'_, 'd, ID, E, R> {
+        Io {
+            flights: self.flights,
+            egress: self.egress,
+            runtime: self.runtime,
+            pending: self.pending,
+        }
+    }
+}
+
+type Parts<'a, 'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C> = (
+    &'a mut Resident<'w, 'd, ID, W, S, M, C>,
+    Io<'a, 'd, ID, Storage<'d, ID, B, K, IOV, D, O>, <W as wire::Spec>::Runtime<'w, 'd, ID>>,
 );
+
+type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C> = Result<
+    (
+        change::raw::Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>,
+        flight::Need<ID>,
+    ),
+    dope_net::Resource,
+>;
 
 pub(crate) struct Connections<
     'w,
@@ -100,6 +128,18 @@ where
     K: Copy,
     D: demand::Mode,
 {
+    pub(crate) fn parts(&mut self) -> Parts<'_, 'w, 'd, ID, W, S, M, B, K, IOV, D, O, C> {
+        (
+            &mut self.slab,
+            Io {
+                flights: &self.flights,
+                egress: &mut self.egress,
+                runtime: &mut self.runtime,
+                pending: &self.pending,
+            },
+        )
+    }
+
     pub(crate) fn is_send_idle(&self) -> bool {
         self.pending.is_empty() && !(self.pending.has_waiting() && W::has_capacity(&self.runtime))
     }
@@ -107,7 +147,7 @@ where
     pub(crate) fn resume_recv(
         &mut self,
         target: route::Target<'d, ID>,
-    ) -> Result<ready::Key<'d>, errors::Lookup<Epoch, ID>> {
+    ) -> Lookup<ready::Key<'d>, ID> {
         let key = Key::from_target(target);
         let Self {
             slab,

@@ -7,7 +7,7 @@ use crate::conn::{
             self, plane,
             store::{self, recv},
         },
-        state::resident::{scopes, table::Table},
+        state::{State, resident::scopes},
     },
     wire::ingress::frames::record::{self, sources},
 };
@@ -70,15 +70,15 @@ impl Storage {
 
     pub(in crate::conn) fn receive<'wire, B: Recv, S: sources::Backing<B>>(
         &mut self,
-        map: &mut Map<B>,
-        table: &mut Table,
+        state: &mut State<'_, B>,
         records: &record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
         backing: &S,
         segs: &mut Vec<ops::Range<u64>>,
         parts: &mut Vec<inserts::Part>,
         events: &mut queue::Permit<'_>,
     ) -> Result<(), detail::Streams> {
-        table.scope(|mut table| {
+        let map = &mut state.receive.map;
+        state.resident.scope(|mut table| {
             let body = records.body();
             let Map {
                 core,
@@ -96,41 +96,34 @@ impl Storage {
                         continue;
                     }
                     prior = Some(id);
-                    let (mut indices, rest) =
+                    let (indices, rest) =
                         order.split_while(|index| records.receive_id(*index) == id);
                     order = rest;
-                    let first = loop {
-                        let Some((&index, rest)) = indices.split_first() else {
-                            break None;
-                        };
-                        indices = rest;
-                        if let Some(first) = records.get(index).stream() {
-                            let payload = match sources::Payload::try_new(
+                    let mut frames = indices.iter().filter_map(|&index| {
+                        let stream = records.get(index).stream()?;
+                        let frame = *index.as_inner() as usize;
+                        Some(
+                            sources::Payload::try_new(
                                 body,
-                                first.data.clone(),
-                                first.payload.range(),
-                            ) {
-                                Ok(payload) => payload,
-                                Err(error) => {
-                                    break 'prepare Err(detail::Scope::Prepare {
-                                        id,
-                                        error: detail::Stream::Backing {
-                                            frame: *index.as_inner() as usize,
-                                            error,
-                                        },
-                                    });
-                                }
-                            };
-                            break Some((index, first, payload));
+                                stream.data.clone(),
+                                stream.payload.range(),
+                            )
+                            .map(|payload| (frame, stream, payload))
+                            .map_err(|error| detail::Stream::Backing { frame, error }),
+                        )
+                    });
+                    let first = match frames.next() {
+                        Some(Ok(first)) => first,
+                        Some(Err(error)) => {
+                            break 'prepare Err(detail::Scope::Prepare { id, error });
                         }
+                        None => continue,
                     };
-                    let Some((index, first, payload)) = first else {
-                        continue;
-                    };
-                    let binding = match table.claim(first.key, id) {
+                    let binding = match table.claim(first.1.key, id) {
                         Ok(binding) => binding,
                         Err(error) => break 'prepare Err(detail::Scope::Stale(error)),
                     };
+                    let frames = std::iter::once(Ok(first)).chain(frames);
                     let bound = match binding {
                         scopes::Entry::Occupied {
                             lease: resident,
@@ -151,11 +144,7 @@ impl Storage {
                                     entry: entry.get_mut(),
                                     arena,
                                 },
-                                index,
-                                first,
-                                payload,
-                                indices,
-                                records,
+                                frames,
                                 backing,
                                 segs,
                                 parts,
@@ -182,11 +171,7 @@ impl Storage {
                                     entry: entry.get_mut(),
                                     arena,
                                 },
-                                index,
-                                first,
-                                payload,
-                                indices,
-                                records,
+                                frames,
                                 backing,
                                 segs,
                                 parts,
@@ -265,27 +250,25 @@ impl Storage {
     }
 }
 
-fn prepare<'wire, 'slots, B: Recv, S: sources::Backing<B>>(
+fn prepare<'wire, 'frame, B: Recv, S: sources::Backing<B>>(
     target: views::Write<'_, '_, B>,
-    index: capacity::Key<'slots, u8>,
-    first: &record::StreamRecord,
-    payload: sources::Payload<'wire>,
-    indices: &[capacity::Key<'slots, u8>],
-    records: &record::Records<'_, '_, 'slots, 'wire, '_, '_, '_, '_>,
+    frames: impl Iterator<
+        Item = Result<
+            (usize, &'frame record::StreamRecord, sources::Payload<'wire>),
+            detail::Stream,
+        >,
+    >,
     backing: &S,
     segs: &mut Vec<ops::Range<u64>>,
     parts: &mut Vec<inserts::Part>,
 ) -> Result<recv::Prepared<'wire, B>, detail::Stream> {
-    let body = records.body();
     let mut input = views::Input::try_new(target, segs, parts)?;
-    let mut indices = indices.iter();
-    let mut next = (index, first, payload);
-    'frames: loop {
-        let (index, record, payload) = next;
+    for frame in frames {
+        let (index, record, payload) = frame?;
         let data = backing
             .stream(payload)
             .map_err(|error| detail::Stream::Backing {
-                frame: *index.as_inner() as usize,
+                frame: index,
                 error,
             })?;
         input.try_push(
@@ -294,20 +277,6 @@ fn prepare<'wire, 'slots, B: Recv, S: sources::Backing<B>>(
             data,
             record.boundary,
         )?;
-        next = loop {
-            let Some(&index) = indices.next() else {
-                break 'frames;
-            };
-            if let Some(record) = records.get(index).stream() {
-                let payload =
-                    sources::Payload::try_new(body, record.data.clone(), record.payload.range())
-                        .map_err(|error| detail::Stream::Backing {
-                            frame: *index.as_inner() as usize,
-                            error,
-                        })?;
-                break (index, record, payload);
-            }
-        };
     }
     Ok(input.try_finish()?)
 }

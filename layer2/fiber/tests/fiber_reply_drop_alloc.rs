@@ -5,8 +5,8 @@ use dope_fiber::reply::{
     recv::attach::Error,
     usage::{Bytes, Usage},
 };
-use dope_test::{alloc, reclaim::Events};
 use dope_test::harness::Executor;
+use dope_test::{alloc, reclaim::Events};
 
 pub mod common;
 
@@ -37,13 +37,9 @@ fn drop_allocates_none() {
             let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
             let lane = (lane).expect("lane exists");
             {
-                let reply = reply::raw::Receiver::try_new(
-                    lane,
-                    &mut token,
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("reply registration");
+                let reply =
+                    reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::Payload], ())
+                        .expect("reply registration");
                 for _ in 0..4 {
                     assert!(
                         reply::raw::Push::new(lane, &mut token)
@@ -70,7 +66,8 @@ fn mixed_lanes_release() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    Executor((), Config::for_profile::<Throughput>()).run(&mut reports, |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[6; 3], [3; 3]]).expect("reply layout");
             {
@@ -198,7 +195,8 @@ fn mixed_lanes_release() {
                 next_r.retire();
                 next_l.retire();
             };
-        }, |native| native.expect("native lifecycle"));
+        })
+        .expect("native lifecycle");
     reports.assert_stop();
 
     assert_eq!(drops.count(), 12);
@@ -210,7 +208,7 @@ fn owner_holds_credits() {
         let drops = Drops::new();
         let mut reports = Events(Vec::with_capacity(1));
 
-        Executor((), Config::for_profile::<Throughput>()).run(
+        Executor((), Config::for_profile::<Throughput>()).try_run(
             &mut reports,
             |session| {
                 let proof = session.driver().region_token().proof();
@@ -297,7 +295,7 @@ fn owner_holds_credits() {
                     assert!(released.map(|lane| lane.index().get()).eq([0]));
                     assert!((arena.work()) == (Work::Idle));
                 };
-            }, |native| native.expect("native lifecycle"));
+            }).expect("native lifecycle");
         reports.assert_stop();
 
         assert_eq!(drops.count(), if forget { 2 } else { 3 });
@@ -320,26 +318,27 @@ fn batch_drops_before_pool() {
                         .expect("reply arena");
                 let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
                 let lane = (lane).expect("lane exists");
-                let response = reply::raw::Receiver::try_new(
-                    lane,
-                    &mut token,
-                    [recv::Accepted::Complete],
-                    (),
-                )
-                .expect("reply registration");
-                for _ in 0..4 {
-                    assert!(
-                        reply::raw::Push::new(lane, &mut token)
-                            .try_push(Counted::data(&drops))
-                            .is_ok()
-                    );
-                }
-                reply::raw::Push::new(lane, &mut token).complete();
-                let Poll::Ready(Ok(batch)) = (unsafe { response.poll_all(&mut token, None) })
-                else {
-                    panic!("completed batch")
+                let batch = {
+                    let response = reply::raw::Receiver::try_new(
+                        lane,
+                        &mut token,
+                        [recv::Accepted::Complete],
+                        (),
+                    )
+                    .expect("reply registration");
+                    for _ in 0..4 {
+                        assert!(
+                            reply::raw::Push::new(lane, &mut token)
+                                .try_push(Counted::data(&drops))
+                                .is_ok()
+                        );
+                    }
+                    reply::raw::Push::new(lane, &mut token).complete();
+                    match unsafe { response.poll_all(&mut token, None) } {
+                        Poll::Ready(Ok(batch)) => batch,
+                        _ => panic!("completed batch"),
+                    }
                 };
-                drop(response);
                 assert_eq!(batch.len().get(), 4);
                 measure = Some(Tracker::begin());
                 if forget {
@@ -394,14 +393,7 @@ fn scalar_nodes_return_data() {
                 drops: &drops,
             }) {
                 Err(InsertError::Backpressure { value, cause }) => {
-                    assert_eq!(
-                        cause.into_parts(),
-                        (
-                            usage::Resource::Items,
-                            1,
-                            0,
-                        )
-                    );
+                    assert_eq!(cause.into_parts(), (usage::Resource::Items, 1, 0,));
                     value
                 }
                 _ => panic!("queued item"),
@@ -437,14 +429,7 @@ fn scalar_nodes_return_data() {
                 drops: &drops,
             }) {
                 Err(InsertError::Backpressure { value, cause }) => {
-                    assert_eq!(
-                        cause.into_parts(),
-                        (
-                            usage::Resource::Values,
-                            1,
-                            0,
-                        )
-                    );
+                    assert_eq!(cause.into_parts(), (usage::Resource::Values, 1, 0,));
                     value
                 }
                 _ => panic!("retained values"),

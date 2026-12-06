@@ -34,6 +34,8 @@ pub(in crate::conn) struct Storage {
 
 pub(in crate::conn) struct Records<'a, 'f, 'slots, 'wire, 'r, 'recv, 's, 'send> {
     body: &'wire [u8],
+    pub(super) payloads: super::build::Payloads,
+    pub(super) close: Option<capacity::Key<'slots, u8>>,
     pub(super) frames:
         &'a mut init::Prefix<'f, 'slots, FrameRecord<'wire>, { conn::MAX_FRAMES_PER_PACKET }>,
     pub(super) receives:
@@ -70,6 +72,8 @@ impl Storage {
                             |sends| {
                                 run(Records {
                                     body,
+                                    payloads: Default::default(),
+                                    close: None,
                                     frames,
                                     receives,
                                     sends,
@@ -131,7 +135,7 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
     pub(super) fn admit_stops(&mut self, key: Option<resident::Key>) {
         for index in self.indices {
             if let Kind::Stop(record) = &mut self.frames.get_mut(*index).kind {
-                record.key = key;
+                record.action.key = key;
                 record.admitted = true;
             }
         }
@@ -168,9 +172,9 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
         let will = self.has_reset();
         let stream = streams::Relative::new(id, state.local());
         if stream.is_local() {
-            state
-                .validate(id, Access::Receive)
-                .map_err(Receive::Access)?;
+            if !state.can_access(id, Access::Receive) {
+                return Err(Receive::StreamState);
+            }
         } else {
             let number = stream.number();
             let dir = stream.direction();
@@ -406,12 +410,9 @@ impl<'a, 'f, 'slots, 'wire, 'r, 'recv, 's, 'send>
                 .as_mut_slice()
                 .iter_mut()
                 .filter_map(|record| match &mut record.kind {
-                    Kind::Crypto(record) => {
-                        Some((record.offset.get(), record.data.clone(), &mut record.step))
-                    }
+                    Kind::Crypto(record) => Some(record),
                     _ => None,
                 }),
-            self.body,
             scratch,
         )
     }

@@ -12,9 +12,15 @@ impl Error {
     pub(crate) const fn from_backend(error: <Engine as engine::raw::Poll>::Error) -> Self {
         Self(error)
     }
+}
 
-    pub fn into_cause(self) -> poll::Cause {
-        poll::Cause::from(self.0)
+impl<E> From<Error> for poll::Cause
+where
+    Engine: engine::raw::Poll<Error = E>,
+    Self: From<E>,
+{
+    fn from(error: Error) -> Self {
+        Self::from(error.0)
     }
 }
 

@@ -36,8 +36,7 @@ fn settles_exact_owner() {
     let source = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("shutdown socket");
     let error = source
         .send_to(&expected[0], addr)
-        .err()
-        .expect("incompatible native destination");
+        .expect_err("incompatible native destination");
     let error = dope_core::Errno::try_from(error.raw_os_error().expect("native send error"))
         .expect("errno");
     let settled = Gate::new();
@@ -49,9 +48,8 @@ fn settles_exact_owner() {
     let config = scenario::Runtime::quic::<64, 2048>().config();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let config = Config::new(1, 4096, 1).expect("single-slot send bounds rejected");
             let endpoint = {
                 let driver = core.driver();
@@ -130,9 +128,8 @@ fn settles_exact_owner() {
             );
             assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports
             .matches_one(&Receive::<KeyTag<0>>(Parts::new(

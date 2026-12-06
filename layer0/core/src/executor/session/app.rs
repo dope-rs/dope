@@ -1,4 +1,4 @@
-use dope_sys::{engine::Drain, io::reactor::event};
+use dope_sys::io::reactor::event;
 use std::{
     mem::{self, MaybeUninit},
     ops::ControlFlow,
@@ -15,7 +15,6 @@ use crate::{
     client,
     driver::{
         life,
-        retained::flight,
         schedule::{clock::Sample, ready},
     },
     executor::{
@@ -114,22 +113,7 @@ where
     pub fn turn<C: clock::Input<'d>>(
         &mut self,
         source: C,
-    ) -> Result<
-        scope::Core<
-            '_,
-            'd,
-            modes::App<
-                '_,
-                'app,
-                'd,
-                D,
-                mem::ManuallyDrop<D>,
-                (ControlFlow<(), Drain>, ControlFlow<()>),
-            >,
-            Report,
-        >,
-        drive::Error,
-    > {
+    ) -> Result<scope::Dispatched<'_, 'app, 'd, D, Report>, drive::Error> {
         let source = source
             .admit(self.core.driver_ref().clock())
             .map_err(Into::into)?;
@@ -232,10 +216,7 @@ where
         }
     }
 
-    pub fn drive_until<R>(
-        &mut self,
-        root: R,
-    ) -> Result<ControlFlow<R::Output, executor::Requested<Q>>, drive::Error>
+    pub fn drive_until<R>(&mut self, root: R) -> super::Driven<R::Output, Q>
     where
         R: root::Root<'d>,
     {
@@ -345,19 +326,18 @@ where
 }
 use crate::executor::drive::clock::Time as _;
 
+type Beginning<'turn, 'app, 'd, D, S, Report> = (
+    scope::Core<'turn, 'd, modes::App<'turn, 'app, 'd, D, S>, Report>,
+    &'turn mut Option<crate::io::event::Output<'d>>,
+);
+
 impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: event::Report<Event = crate::Reported>, S>
     App<'app, 'env, 'd, D, Report, Q, S>
 where
     D: executor::raw::App<'d>,
     S: lending::raw::Project<App = D>,
 {
-    pub(crate) fn begin(
-        &mut self,
-        tick: Sample,
-    ) -> (
-        scope::Core<'_, 'd, modes::App<'_, 'app, 'd, D, S>, Report>,
-        &mut Option<event::raw::Completion<'d, flight::Complete<'d>>>,
-    ) {
+    pub(crate) fn begin(&mut self, tick: Sample) -> Beginning<'_, 'app, 'd, D, S, Report> {
         let life::Core {
             token,
             lifecycle: driver,

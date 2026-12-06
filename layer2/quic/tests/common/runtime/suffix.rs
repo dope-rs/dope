@@ -227,7 +227,7 @@ unsafe impl<'d> executor::raw::App<'d> for App<'d> {
         let mut this = owner.project();
         if proof.is_forced() || !this.socket.sender().is_empty() {
             let mut drain = this.socket.as_mut().sender_mut().finish(proof);
-            while let Some((_, outcome, payload)) = drain.next() {
+            while let Some((_, outcome, payload)) = drain.pop() {
                 this.sender.settle(outcome, payload);
             }
         }

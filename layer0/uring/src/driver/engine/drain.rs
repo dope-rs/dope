@@ -5,7 +5,7 @@ use crate::{
             Engine, NativeFault, NativeKey, NativeReport, NativeReturned, NativeSlot,
             envelope::{self, Envelope},
         },
-        tuning::{Progress, Table},
+        tuning::Progress,
     },
 };
 use dope_sys::{
@@ -20,7 +20,7 @@ use dope_sys::{
         },
         socket::{
             self,
-            option::tuning::{Occupied as _, Quiesce as _},
+            option::tuning::{self, Occupied as _},
         },
     },
     kernel::Returned as _,
@@ -54,7 +54,7 @@ pub(super) struct Drain<'a, 'd, C: ring::Context, D, A, R> {
 impl<'d, C, D, A, R, F, S, N, H, J, P, K, M, T, V, X, const OPTIONS: usize>
     Drain<'_, 'd, C, D, A, R>
 where
-    C: ring::Context<Tuning = Table<NativeKey<C>, OPTIONS>>,
+    C: ring::Context<Tuning = crate::driver::raw::Table<NativeKey<C>, OPTIONS>>,
     NativeSlot<C>: TryFrom<u32>,
     F: host::Flight<
             Key = NativeKey<C>,
@@ -95,7 +95,7 @@ where
                 .cancel_all()
                 .map_err(|cause| Cause::File(cause.into()))?;
             self.drain::<RESUME, true, B>()?;
-            if !self.backend.tuning.is_quiescent() {
+            if !tuning::raw::Quiesce::is_quiescent(&self.backend.tuning) {
                 return Err(Cause::Tuning);
             }
         }
@@ -135,7 +135,7 @@ where
                         drop(vacancy);
                         continue 'retire;
                     }
-                    if !tuning.is_quiescent() {
+                    if !tuning::raw::Quiesce::is_quiescent(tuning) {
                         return Err(Cause::Tuning);
                     }
                     if let Some(source) = source {
@@ -161,7 +161,7 @@ where
             }
         }
         self.backend.ring.flush();
-        if self.backend.tuning.is_quiescent() {
+        if tuning::raw::Quiesce::is_quiescent(&self.backend.tuning) {
             Ok(())
         } else {
             Err(Cause::Tuning)

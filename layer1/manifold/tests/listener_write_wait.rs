@@ -67,9 +67,8 @@ fn reports_early_frames() {
         .expect("listener settings");
     let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), runtime).run(
-        &mut reports,
-        |core| {
+    Executor((), runtime)
+        .try_run(&mut reports, |core| {
             let config = config::Prepared {
                 connections: Capacity::fixed::<16>(),
                 direct_flights: 1.into(),
@@ -133,10 +132,9 @@ fn reports_early_frames() {
                     .expect("spawn handshake peer");
             })
             .expect("application lifecycle");
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
 }
 
 #[test]
@@ -152,9 +150,8 @@ fn recycle_resumes_waiter() {
         .expect("listener settings");
     let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), runtime).run(
-        &mut reports,
-        |core| {
+    Executor((), runtime)
+        .try_run(&mut reports, |core| {
             let config = config::Prepared {
                 connections: Capacity::fixed::<4>(),
                 direct_flights: 2.into(),
@@ -278,8 +275,7 @@ fn recycle_resumes_waiter() {
                     .expect("drive progress");
             })
             .expect("application lifecycle");
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
 }

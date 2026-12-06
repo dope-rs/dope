@@ -154,7 +154,7 @@ fn run<C: observe::Input<E>, E: PartialEq>(
         },
         finish,
     );
-    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
+    reclaim1.assert_empty();
 }
 
 #[test]
@@ -207,9 +207,8 @@ fn retained_eof_send_close() {
 
                 {
                     let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-                    let output = Executor((), config).run(
-                        &mut reports,
-                        |session| {
+                    Executor((), config)
+                        .try_run(&mut reports, |session| {
                             let host = Connector::build::<
                                 KeyTag<0>,
                                 _,
@@ -232,12 +231,10 @@ fn retained_eof_send_close() {
                                     .expect("progress wait");
                             })
                             .expect("application lifecycle")
-                        },
-                        |native| native.expect("native lifecycle"),
-                    );
-                    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
-                    output
-                };
+                        })
+                        .expect("native lifecycle");
+                    reports.assert_empty();
+                }
 
                 assert_eq!(received.take().as_slice(), RESPONSE);
                 assert!(matches!(audit.values(),
@@ -287,7 +284,7 @@ fn held_eof_timeout_closes() {
             let config = plan.configured().expect("configure executor");
             let mut reclaim = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-            Executor((), config).run(
+            Executor((), config).try_run(
 &mut reclaim,
 |runtime| {
                     let setup = audit.case(Half {
@@ -340,9 +337,9 @@ runtime.driver(),
                             assert!(result.is_ok(), "application teardown");
 
 }
-                }, |native| native.expect("native lifecycle"));
+                }).expect("native lifecycle");
 
-            assert!(matches!(reclaim.events(), Ok([])), "{reclaim:?}");
+            reclaim.assert_empty();
             assert_eq!([conn.hits(), closed.hits()], [1; 2]);
             assert_eq!(input.take(), b"x");
             assert!(matches!(audit.values(),

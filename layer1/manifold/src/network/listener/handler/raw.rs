@@ -1,5 +1,5 @@
-use crate::network::listener::handler::events;
 use crate::network::conn::slot::types::Readiness;
+use crate::network::listener::handler::events;
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::{ops::ControlFlow, pin};
 
@@ -48,20 +48,8 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
         return;
     }
     {
-        let mut fields = listener.as_mut().project();
-        let listener::Owner {
-            pool,
-            deadlines: timers,
-            writes,
-        } = fields.owner;
-        let pool::Connections {
-            flights,
-            slab,
-            egress,
-            runtime,
-            pending,
-            ..
-        } = &mut **pool;
+        let fields = listener.as_mut().project();
+        let (slab, egress, mut call) = fields.parts(turn);
         let key = pool::Key::from_target(target);
         let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
             return;
@@ -77,19 +65,9 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
                     conn: app_conn,
                     admission: _,
                 } = state;
-                let schedule = source.io().has_owner().then_some(&mut *timers);
-                let scope = conn::Ctx {
-                    source,
-                    state: &mut *output,
-                    schedule,
-                    writes: &mut *writes,
-                    slots: flights,
-                    pending: pending.bound(key),
-                    queue,
-                    work: turn.reborrow().app(),
-                };
+                let scope = call.writer.scope(source, output, key, queue);
                 events::Wake::Activate.dispatch::<ID, A>(
-                    fields.app.as_mut(),
+                    call.app.as_mut(),
                     app_conn,
                     scope,
                     driver.context(),
@@ -98,10 +76,10 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
             phase::current::<ID, A>(
                 &mut resident,
                 &mut recv,
-                fields.app.as_ref(),
+                call.app.as_ref(),
                 &output.send,
                 queue,
-                pending.bound(key),
+                call.writer.pending.bound(key),
                 None,
             ) == Readiness::Due
         };
@@ -109,18 +87,10 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
             let _ = writer::finish::<false, ID, A>(
                 resident,
                 recv,
-                ControlFlow::Break(true),
-                false,
-                fields.app,
-                fields.accept,
-                timers,
-                writes,
-                flights,
+                (ControlFlow::Break(true), false),
+                &mut call,
                 output,
                 queue,
-                runtime,
-                pending,
-                turn.reborrow(),
                 driver,
             );
         }

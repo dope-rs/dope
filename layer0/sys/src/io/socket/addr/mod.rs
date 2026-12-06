@@ -6,7 +6,8 @@ use std::{
     ptr,
 };
 
-use crate::{Errno, io::socket::Domain, kernel};
+use crate::{Errno, io, kernel};
+use io::socket::{self, Domain};
 
 mod internet;
 pub use internet::Internet;
@@ -311,14 +312,8 @@ impl<'a> Addr<'a> {
         file: BorrowedFd<'_>,
         storage: &'a mut Storage<Length>,
     ) -> Result<Self, Local<E>> {
-        let (address, length) = storage.prepare();
-        // SAFETY: the exclusive address and length borrows retain their full
-        // capacity through getsockname, which returns zero or minus one.
-        let status =
-            unsafe { libc::getsockname(file.as_raw_fd(), ptr::from_mut(address).cast(), length) };
-        // SAFETY: getsockname returns zero or -1; failure reads its unchanged errno.
-        unsafe { kernel::raw::Status::new(status).try_zero::<S, E>() }.map_err(Local::Syscall)?;
-        let actual = *length as usize;
+        socket::raw::name::<S, E, false>(file, storage).map_err(Local::Syscall)?;
+        let actual = storage.len.0 as usize;
         let len = Socklen::try_from_len(actual).ok_or(Local::Length {
             actual,
             capacity: CAPACITY,
@@ -330,19 +325,21 @@ impl<'a> Addr<'a> {
         self,
         file: BorrowedFd<'_>,
     ) -> Result<(), E> {
-        // SAFETY: the borrowed native payload retains its exact admitted extent.
-        let status = unsafe { libc::bind(file.as_raw_fd(), self.addr.as_ptr(), self.len.raw()) };
-        // SAFETY: bind returns zero or -1; failure reads its unchanged errno.
-        unsafe { kernel::raw::Status::new(status).try_zero::<S, E>() }
+        // SAFETY: bind borrows this admitted extent and returns zero or -1 with errno.
+        unsafe {
+            let status = libc::bind(file.as_raw_fd(), self.addr.as_ptr(), self.len.raw());
+            io::raw::status::<S, E>(status)
+        }
     }
 
     pub fn try_connect<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
         self,
         file: BorrowedFd<'_>,
     ) -> Result<(), E> {
-        // SAFETY: the borrowed native payload retains its exact admitted extent.
-        let status = unsafe { libc::connect(file.as_raw_fd(), self.addr.as_ptr(), self.len.raw()) };
-        // SAFETY: connect returns zero or -1; failure reads its unchanged errno.
-        unsafe { kernel::raw::Status::new(status).try_zero::<S, E>() }
+        // SAFETY: connect borrows this admitted extent and returns zero or -1 with errno.
+        unsafe {
+            let status = libc::connect(file.as_raw_fd(), self.addr.as_ptr(), self.len.raw());
+            io::raw::status::<S, E>(status)
+        }
     }
 }

@@ -1,35 +1,14 @@
-use dope_core::driver::{life::domain, settings};
-use dope_core::executor;
+use dope_core::driver::settings;
 
-pub struct Configured(settings::Config);
-
-impl Configured {
-    pub fn throughput() -> Self {
-        Self(settings::Config::for_profile::<Profile>())
-    }
-
-    pub fn quic<const SLOTS: u16, const BYTES: u32>() -> Self {
-        Self(settings::Config::new(
-            settings::QueueLayout::fixed::<256, 1024>(),
-            settings::Schedule::DEFAULT,
-            settings::FileSlots::fixed::<0, 16>(),
-            settings::Datagram::fixed::<SLOTS, BYTES>().receive(),
-            settings::Domain::fixed::<2>(),
-            settings::Progress::Prompt,
-        ))
-    }
-
-    pub const fn config(&self) -> settings::Config {
-        self.0
-    }
-
-    pub fn try_source<B: executor::Build>(
-        self,
-        source: B,
-    ) -> Result<domain::Generation<B::Shutdown>, executor::Error> {
-        source.try_build(self.0)
-    }
-}
+pub const THROUGHPUT: settings::Config = settings::Config::for_profile::<Profile>();
+pub const QUIC: settings::Config = settings::Config::new(
+    settings::QueueLayout::fixed::<256, 1024>(),
+    settings::Schedule::DEFAULT,
+    settings::FileSlots::fixed::<0, 16>(),
+    settings::Datagram::fixed::<2, 8>().receive(),
+    settings::Domain::fixed::<2>(),
+    settings::Progress::Prompt,
+);
 
 struct Profile;
 

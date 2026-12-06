@@ -59,9 +59,11 @@ pub trait Source: socket::Prepare + addr::Source + gso::Source + Sized {
                 .as_addr()
                 .try_connect::<Self, Errno>(file.as_fd())
                 .map_err(Error::Connect)?;
-            let mut storage = addr::Storage::empty();
-            addr::Addr::local::<Self, Errno>(file.as_fd(), &mut storage).map_err(Error::Local)?;
-            let mut local = storage.to_std().map_err(Error::Address)?;
+            let mut local =
+                addr::Addr::local::<Self, Errno>(file.as_fd(), &mut addr::Storage::empty())
+                    .map_err(Error::Local)?
+                    .into_std()
+                    .map_err(Error::Address)?;
             if local.ip().to_canonical().is_unspecified() {
                 return Err(Error::Unspecified(local));
             }

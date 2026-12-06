@@ -66,7 +66,6 @@ where
                                 }
                             }
                         }
-                        drop(core);
                         core = state.begin(source.start());
                         (events, status) = match core.dispatch::<Q, Q>((), observer) {
                             Ok(result) => result,

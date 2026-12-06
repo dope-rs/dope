@@ -21,9 +21,8 @@ fn holds_until_snapshot() {
             .try_lane(reply::raw::LaneIndex::ZERO)
             .expect("reply lane");
         let owner = Reservation::try_new(lane, reserved).expect("payload");
-        let response =
-            reply::raw::Receiver::try_new(lane, &mut token, [Accepted::Collected], ())
-                .expect("reply");
+        let response = reply::raw::Receiver::try_new(lane, &mut token, [Accepted::Collected], ())
+            .expect("reply");
         assert!(response.poll_unit(&mut token, None).is_pending());
         assert!(matches!(
             reply::raw::Push::new(lane, &mut token).try_push(Counted::mixed(&drops)),

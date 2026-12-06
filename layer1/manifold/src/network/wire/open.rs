@@ -34,6 +34,11 @@ where
     }
 }
 
+type Opened<'w, W, ID> = (
+    <W as wire::Spec>::Connection<'w, ID>,
+    <W as wire::Spec>::SendStorage<'w>,
+);
+
 /// State that opens one connection for its exact wire route.
 pub trait Runtime<'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity + 'w> {
     fn is_ready(&self) -> bool {
@@ -44,9 +49,7 @@ pub trait Runtime<'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity + 'w> {
         None
     }
 
-    fn try_open(
-        &mut self,
-    ) -> Result<Option<(W::Connection<'w, ID>, W::SendStorage<'w>)>, Error<'w, W>>;
+    fn try_open(&mut self) -> Result<Option<Opened<'w, W, ID>>, Error<'w, W>>;
 
     fn retry(&mut self, wire: W::Connection<'w, ID>, send: W::SendStorage<'w>) {
         drop((wire, send));

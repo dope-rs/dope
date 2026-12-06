@@ -1,11 +1,13 @@
 use std::{cell::Cell, convert::Infallible, time::Instant};
 
-use dope_core::driver::{
-    life::{creation::Attempt, domain},
-    storage,
+use dope_core::{
+    driver::storage,
+    executor::{Build as _, drive::clock::Wall, session::Session},
 };
-use dope_core::executor::{self, Build as _, session::Completion};
-use dope_test::{harness::scenario::TIMEOUT, scope::Run};
+use dope_test::{
+    harness::{Executor, scenario::TIMEOUT},
+    reclaim::Events,
+};
 
 pub mod common;
 
@@ -16,75 +18,49 @@ use crate::common::{
 
 #[test]
 fn installs_earlier_clock() {
-    let mut attempt = Attempt::new();
-    let driver =
-        ().try_build(&mut attempt, PROFILE_CONFIG)
-            .map_err(|error| format!("{:?}", error.kind()))
-            .expect("driver");
-    let mut teardown = domain::Teardown::default();
-    executor::enter(
-        driver,
-        &mut teardown,
-        (),
-        Run::new(|_, session| {
+    Executor((), PROFILE_CONFIG)
+        .try_run(&mut Events::default(), |core| {
+            let clock = core.driver_ref().clock();
             let before = Instant::now();
-            let mut start = session.admit(None).ok().expect("start");
-            let clock = start.driver().driver_ref().clock();
+            let start = Session::admit(core, (), None);
             let building = Instant::now();
-            let bound = start
-                .with_app::<_, Infallible, _>(Empty {}, |_| clock.now().into_raw())
-                .finish(&mut Completion::new())
-                .expect("owned application");
+            let completed = match start {
+                Ok(start) => start.with_app::<Wall, _, Infallible, _, _>(Empty {}, Wall, |_| {
+                    clock.now().into_raw()
+                }),
+                Err(error) => error,
+            };
+            let bound = completed.finish().expect("owned application");
             assert!((before..=building).contains(&bound));
-        }),
-        drop,
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("domain");
+        })
+        .expect("domain");
 }
 
 #[test]
 fn yields_before_publish() {
-    let mut finish = Completion::new();
     let storage = (
         storage::Value::new(Cell::new(0)),
         storage::Value::new(Cell::new(0)),
     );
-    let mut attempt = Attempt::new();
-    let driver =
-        ().try_build(&mut attempt, PROFILE_CONFIG)
-            .map_err(|error| format!("{:?}", error.kind()))
-            .expect("driver");
-    let mut teardown = domain::Teardown::default();
-    let mut reports = Vec::new();
-    executor::enter(
-        driver,
-        &mut teardown,
+    let mut reports = Events::default();
+    ().run(
+        PROFILE_CONFIG,
         storage,
-        Run::new(|storage, mut session| {
+        (),
+        &mut reports,
+        |(), storage, core| {
             let (left, right) = storage.pinned().get_ref();
-            session
-                .drive(YieldOnce(left))
+            core.drive(YieldOnce(left))
                 .expect("first boot")
                 .expect("first");
             assert_eq!((left.get(), right.get()), (2, 0));
-            session
-                .drive(YieldOnce(right))
+            core.drive(YieldOnce(right))
                 .expect("second boot")
                 .expect("second");
-            session
-                .with_quiesce(&mut finish, Empty {}, TIMEOUT, |_| {})
-                .expect("finalize");
+            Session::run_for(core, Empty {}, TIMEOUT, |_| {}).expect("finalize");
             assert_eq!((left.get(), right.get()), (2, 2));
-        }),
-        |event| reports.push(event),
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("yielding domain");
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        },
+        |result| result.expect("yielding domain"),
     );
+    reports.assert_empty();
 }

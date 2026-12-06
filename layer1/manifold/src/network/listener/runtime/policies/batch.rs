@@ -1,15 +1,11 @@
 use crate::{
     app::receive::{Batch, Mode, Outcome},
     network::{
-        conn::{
-            event,
-            pool::{pending, recv::input},
-            slot::types,
-        },
+        conn::{event, pool::recv::input, slot::types},
         listener::{
             self, handler,
-            runtime::{accept::Accept, policies::scope},
-            writer::{self, memory, phase, timers},
+            runtime::policies::scope,
+            writer::{self, phase},
         },
         wire::{
             self,
@@ -20,26 +16,17 @@ use crate::{
 };
 use dope_core::{
     dope_sys::io::reactor::event::Report,
-    driver::{life, retained::flight, route::Identity, schedule},
+    driver::{life, route::Identity},
 };
 use o3::mem::slot;
 use reserve::{Kind as _, Park as _};
-use std::pin;
 
 pub(super) fn read<'a, 'bytes, 'watch, 'w: 'a, 'd: 'w + 'bytes, ID: Identity + 'd, W, I, A>(
-    mut resident: listener::Resident<'a, 'w, 'd, ID, A>,
-    mut recv: listener::Receive<'a, 'w, 'd, ID, A>,
+    (mut resident, mut recv): listener::Selected<'a, 'w, 'd, ID, A>,
     mut bytes: slot::Occupied<'bytes, crate::Received<'d>>,
     mut arm: bool,
-    mut app: pin::Pin<&mut A>,
-    accept: pin::Pin<&mut Accept<'watch, 'd, ID>>,
-    timers: &mut timers::Schedule<'d, ID>,
-    writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-    flights: &flight::raw::Slots<'d, ID>,
+    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
     egress: &mut listener::Egress<'w, 'd, ID, A>,
-    runtime: &mut W::Runtime<'w, 'd, ID>,
-    pending: &pending::Queue<'d, ID>,
-    turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) -> usize
 where
@@ -64,11 +51,12 @@ where
         };
         let send = engine.active.get().is_none().then_some(send);
         let loan = match <W::Receive as Policy<W>>::Reserve::reserve::<ID, I::Storage>(
-            wire, send, runtime,
+            wire,
+            send,
+            call.runtime,
         ) {
             reserve::Outcome::Ready(loan) => loan,
             reserve::Outcome::Blocked(block) => {
-                drop(end);
                 let parked = block.park(&mut recv.storage, &mut recv.rearm, engine, (bytes, ()));
                 break 'receive event::Disposition::Parked(parked);
             }
@@ -85,7 +73,6 @@ where
             )
         {
             drop(loan);
-            drop(end);
             recv.rearm.queue_if(arm);
             break 'receive event::Disposition::Control(event::ControlRecv::Discarded { finished });
         }
@@ -106,22 +93,13 @@ where
                 control: source,
                 state,
             } = &mut **conn;
-            let mut scope = scope::open::<ID, A>(
-                source,
-                output,
-                timers,
-                writes,
-                flights,
-                pending.bound(key),
-                queue,
-                turn.reborrow().app(),
-                driver.context(),
-            );
+            let mut scope = call.writer.scope(source, output, key, queue);
+            scope::progress(&mut scope, driver.context());
 
             let done = 'items: {
                 for chunk in &mut input {
                     match A::receive(
-                        app.as_mut(),
+                        call.app.as_mut(),
                         &mut state.conn,
                         scope.reborrow(),
                         chunk,
@@ -138,7 +116,7 @@ where
             drop(input);
             phase::received(
                 Ok(done),
-                app.as_mut(),
+                call.app.as_mut(),
                 &mut state.conn,
                 scope,
                 &egress.flights,
@@ -146,26 +124,17 @@ where
             )
         };
         let _ = writer::finish::<false, ID, A>(
-            resident, recv, step, ended, app, accept, timers, writes, flights, output, queue,
-            runtime, pending, turn, driver,
+            resident,
+            recv,
+            (step, ended),
+            call,
+            output,
+            queue,
+            driver,
         );
         drop(bytes);
         return count;
     };
-    let _ = writer::received::<ID, A>(
-        resident,
-        recv,
-        Err(cause),
-        app,
-        accept,
-        timers,
-        writes,
-        flights,
-        egress,
-        runtime,
-        pending,
-        turn,
-        driver,
-    );
+    let _ = writer::received::<ID, A>(resident, recv, Err(cause), call, egress, driver);
     1
 }

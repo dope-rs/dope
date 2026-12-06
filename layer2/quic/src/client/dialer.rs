@@ -77,7 +77,7 @@ where
     /// Returns the first permanent failure, if endpoint admission stopped.
     /// Ordinary packet loss and temporary queue saturation do not set this state.
     pub fn failure(&self) -> Option<protocol::Failure> {
-        self.endpoint.handler().failure()
+        self.endpoint.handler().table.failure()
     }
 
     pub fn local_addr(&self) -> net::SocketAddr {
@@ -93,13 +93,13 @@ where
     }
 
     pub fn smoothed_rtt(&self, slot: client::SlotId) -> Option<time::Duration> {
-        let handle = self.endpoint.handler().lifecycle().endpoints.handle(slot)?;
+        let handle = self.endpoint.handler().table.handle(slot)?;
         let (_, conn) = self.endpoint.mux.state.inspect(handle)?;
         conn.output().recovery.rtt.smoothed_rtt
     }
 
     pub fn path_stats(&self, slot: client::SlotId) -> Option<client::PathStats> {
-        let handle = self.endpoint.handler().lifecycle().endpoints.handle(slot)?;
+        let handle = self.endpoint.handler().table.handle(slot)?;
         let (_, conn) = self.endpoint.mux.state.inspect(handle)?;
         Some(client::PathStats {
             srtt: conn.output().recovery.rtt.smoothed_rtt,
@@ -117,7 +117,7 @@ where
     /// establishment. This deliberately differs from physical mux connection
     /// count during handshakes and reconnect teardown.
     pub fn live_len(&self) -> usize {
-        self.endpoint.handler().lifecycle().active as usize
+        self.endpoint.handler().table.active as usize
     }
 
     /// Seals retry admission and requests closure of every retained generation
@@ -129,7 +129,7 @@ where
 
     pub fn seal(self: pin::Pin<&mut Self>) {
         let bridge = self.project().endpoint.project().mux.handler_mut();
-        bridge.life_mut().seal();
+        bridge.table_mut().seal();
     }
 
     /// Closes the whole logical endpoint set while leaving reconnect
@@ -139,14 +139,7 @@ where
         let now = now.into_raw();
         let mux = self.as_mut().project().endpoint.project().mux.project();
         let mut peers = router::Set::new(mux.state, now);
-        for handle in mux
-            .handler
-            .as_ref()
-            .get_ref()
-            .lifecycle()
-            .endpoints
-            .handles()
-        {
+        for handle in mux.handler.as_ref().get_ref().table.handles() {
             let _ = peers.try_close(handle);
         }
         self.as_mut().drain_ready(now, usize::MAX);
@@ -154,7 +147,7 @@ where
 
     /// Existing transport deadlines own capacity wakeup.
     fn next_retry(&self) -> Option<time::Instant> {
-        let retry = self.endpoint.handler().lifecycle().endpoints.next_retry()?;
+        let retry = self.endpoint.handler().table.next_retry()?;
         match self.endpoint.mux.state.admission() {
             Admission::Retained => None,
             Admission::Available | Admission::Full => Some(retry),
@@ -173,8 +166,7 @@ where
         let raw = now.into_raw();
         let due = endpoint
             .handler()
-            .lifecycle()
-            .endpoints
+            .table
             .next_due(endpoint.mux.state.domain().identity(), raw)?;
         if matches!(endpoint.mux.state.admission(), Admission::Retained) {
             return None;
@@ -182,55 +174,41 @@ where
         let this = self.project();
         let Some(mut config) = this.config.config(due.scope(scope.reborrow(), now)) else {
             let bridge = this.endpoint.project().mux.handler_mut();
-            bridge.life_mut().defer_due(scope.reborrow(), due, raw);
+            bridge.defer(scope.reborrow(), due, raw);
             return Some(false);
         };
-        let (addr, auth, route) = this.topology.peer(due.slot.index() as usize)?;
+        let (addr, auth, route) = this.topology.peer(due.index.get())?;
         let endpoint = this.endpoint.project();
         config.cap_udp(endpoint.transport.packet);
-        let mux = endpoint.mux.project();
-        let mut bridge = mux.handler;
-        let again = bridge
+        let mut mux = endpoint.mux;
+        let again = mux
             .as_mut()
-            .life_mut()
-            .endpoints
+            .handler_mut()
+            .table_mut()
             .saved(&due)
             .and_then(Option::take);
         let source = auth.admission();
         let result = match again {
             Some(again) => mux
-                .state
-                .reconnect_in(
-                    bridge.as_mut(),
-                    scope.reborrow(),
-                    source,
-                    &mut config,
-                    again,
-                    route,
-                    raw,
-                )
+                .as_mut()
+                .reconnect_in(scope.reborrow(), source, &mut config, again, route, raw)
                 .map_err(|failure| {
                     let (error, again) = failure.into_parts();
                     if let Some(again) = again
-                        && let Some(slot) = bridge.as_mut().life_mut().endpoints.saved(&due)
+                        && let Some(slot) = mux.as_mut().handler_mut().table_mut().saved(&due)
                     {
                         slot.get_or_insert(again);
                     }
                     error
                 }),
-            None => mux.state.route_in(
-                bridge.as_mut(),
-                scope.reborrow(),
-                *addr,
-                source,
-                &mut config,
-                route,
-                raw,
-            ),
+            None => mux
+                .as_mut()
+                .route_in(scope.reborrow(), *addr, source, &mut config, route, raw),
         };
+        let mut bridge = mux.handler_mut();
         match result {
             Ok(handle) => {
-                bridge.life_mut().endpoints.bind_due(due, handle);
+                bridge.table_mut().bind_due(due, handle);
                 Some(true)
             }
             Err(error) => {
@@ -239,7 +217,7 @@ where
                     .split()
                     .0
                     .failed(due.scope(scope.reborrow(), now), error);
-                bridge.life_mut().defer_due(scope, due, raw);
+                bridge.defer(scope, due, raw);
                 Some(false)
             }
         }
@@ -364,7 +342,7 @@ where
     ) -> ControlFlow<()> {
         let core = owner.get_ref();
         let bridge = core.endpoint.handler();
-        if bridge.lifecycle().has_events()
+        if bridge.table.has_events()
             || ((P::DATAGRAMS == Delivery::Pull || P::STREAMS == Delivery::Pull)
                 && !core.endpoint.mux.state.table.registry.entries.state()[mux::APPLICATION_QUEUE]
                     .is_empty())

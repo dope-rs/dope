@@ -7,7 +7,6 @@ use dope::manifold::network::wire::{
 };
 use o3::{
     base::marker::ThreadBound,
-    buffer::write::consume,
     mem::{Lease, lease, quota},
 };
 use std::{
@@ -117,27 +116,13 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID
     }
 
     pub(crate) fn update(&mut self) -> Result<(), crate::Error> {
-        if self.can_write() && !self.native.wants_write() {
-            consume::Error::check(self.native.writer().write(&[])?, 0)
-                .map_err(|_| crate::Error::InvalidBufferProgress)?;
+        if self.can_write() && !self.native.wants_write() && self.native.writer().write(&[])? != 0 {
+            return Err(crate::Error::InvalidBufferProgress);
         }
         Ok(())
     }
 
-    pub(super) fn settle(
-        &mut self,
-        send: &mut output::Storage<'d>,
-        end: Option<terminal::Drain<'_, 'd, Tls<R>>>,
-    ) -> (Poll<()>, send::Availability) {
-        if let Some(end) = end
-            && self.resume(send, end).is_pending()
-        {
-            return (Poll::Pending, send::Availability::Unchanged);
-        }
-        (Poll::Ready(()), send.free_empty())
-    }
-
-    fn resume(
+    pub(super) fn resume(
         &mut self,
         send: &mut output::Storage<'d>,
         end: terminal::Drain<'_, 'd, Tls<R>>,

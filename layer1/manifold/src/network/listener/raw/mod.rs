@@ -1,5 +1,5 @@
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{ops::ControlFlow, pin};
+use std::{ops::ControlFlow, pin, ptr};
 
 use dope_core::{
     control,
@@ -18,6 +18,17 @@ use o3::depot::capacity;
 use crate::{
     app::env,
     network::{
+        conn::{
+            egress::credit,
+            pool::{
+                change::{self, close},
+                recv::{
+                    input,
+                    storage::{self, tail},
+                },
+            },
+            slot::types,
+        },
         listener::{
             self, AcceptError, Listener, handler,
             runtime::{
@@ -26,9 +37,12 @@ use crate::{
                 control::{admit, expire, shutdown},
                 ingress, policies,
             },
-            writer::{phase, phase::send::pump_send},
+            writer::{self, phase, phase::send::pump_send},
         },
-        wire::open,
+        wire::{
+            self, open,
+            receive::{Policy, reserve::Kind},
+        },
     },
 };
 
@@ -45,6 +59,8 @@ pub unsafe trait Control<'d, ID: Identity>: Sized {
         Self: 'step,
         'd: 'step;
 
+    /// # Safety
+    /// The pinned application belongs to this installed listener for the entire returned borrow.
     unsafe fn root<'step>(app: pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step;
@@ -173,7 +189,7 @@ where
                                     break 'accept Ok(());
                                 }
                                 let mut left = lanes.demand(fields.owner.pool.slab.available());
-                                for _ in 0..lanes.entries.len() {
+                                for _ in 0..lanes.entries.capacity() {
                                     if left == 0 || work.remaining() == 0 {
                                         break;
                                     }
@@ -303,7 +319,7 @@ where
             }
         };
         if let Some(waits) = state {
-            if let Some(until) = this.owner.deadlines.roots.earliest() {
+            if let Some(until) = this.owner.deadlines.earliest() {
                 waits.until(until);
             }
             if !retained && let Some(until) = A::deadline(this.app, view.clock()) {
@@ -360,7 +376,7 @@ where
                 &mut *driver,
             ),
             Selected::Send(member) => {
-                let ((token, result), _) = member.take_routed();
+                let (token, result) = member.take_routed();
                 pump_send(this.as_mut(), token, result, turn.reborrow(), &mut *driver)
             }
             Selected::Accept(member) => {
@@ -386,7 +402,61 @@ where
     ) {
         let mut this = app.project();
         this.accept.finish(finish);
-        this.owner.finish(this.app.as_mut(), finish);
+        let listener::Owner { pool, writes, .. } = this.owner;
+        if let Some(credits) =
+            <<<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as Kind<A::Wire>>::Store<
+                <A::Input as input::Mode<A::Wire>>::Storage,
+            > as storage::raw::Mode>::credits::<()>(&pool.slab.storage.storage)
+        {
+            finish.credit().detach(credits);
+        }
+        if pool.slab.is_empty() {
+            return;
+        }
+        for index in pool.slab.capacity() {
+            let Some((mut resident, mut recv)) = tail::Slot::at(&mut pool.slab, *pool.keys, index)
+            else {
+                continue;
+            };
+            let key = recv.rearm.key();
+            close::finish_recv::<ID, A::Wire, _, A::Input, ()>(
+                &mut resident,
+                &mut recv,
+                &mut pool.runtime,
+                finish,
+            );
+            let (output, queue) = pool.egress.lanes.bind_mut(key);
+            credit::Lane::new(queue).cancel(finish.region_token());
+            drop(output.send.descriptor.take());
+            let (native, _) = finish.regions();
+            while let Some(body) = queue.take_front(native) {
+                writer::release_payload(
+                    this.app.as_mut(),
+                    key,
+                    body,
+                    handler::Disposition::Closed,
+                    &writes.headers,
+                );
+            }
+            let body = output.send.detach(writes);
+            recv.rearm.remove();
+            let mut backing = resident.entry.retire().into_uninit();
+            // SAFETY: the withdrawn slot holds the initialized entry until this scope releases it.
+            let types::Entry { control, state } =
+                &mut **unsafe { backing.get_mut().assume_init_mut() };
+            // SAFETY: native work is quiescent and the withdrawn entry owns its control fields.
+            let send = unsafe { change::raw::release::<false, _, _>(control) };
+            pool.pending.retire(key);
+            drop(recv.storage);
+            <<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve::release::<ID>(
+                send,
+                &mut pool.runtime,
+            );
+            writer::release(this.app.as_mut(), key, body, handler::Disposition::Closed);
+            // SAFETY: the disjoint application state is initialized and has one remaining owner.
+            unsafe { ptr::drop_in_place(state) };
+            output.failure = None;
+        }
     }
 
     unsafe fn activate<'app, 'driver, 'turn>(

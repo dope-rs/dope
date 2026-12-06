@@ -30,9 +30,8 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn self_wake_waits_for_turn() {
     let mut reports = Events::default();
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -75,9 +74,8 @@ fn self_wake_waits_for_turn() {
                 drop(report);
                 assert_eq!(polls.get(), 2);
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -85,9 +83,8 @@ fn self_wake_waits_for_turn() {
 fn polls_ready_members() {
     let mut reports = Events::default();
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -149,9 +146,8 @@ fn polls_ready_members() {
                     assert_eq!((polls1.get(), polls2.get()), (2, 1));
                 };
             });
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -159,9 +155,8 @@ fn polls_ready_members() {
 fn stale_wake_misses_reuse() {
     let mut reports = Events::default();
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -264,9 +259,8 @@ fn stale_wake_misses_reuse() {
                 assert_eq!(next, Some(9));
                 assert_eq!(drops2.get(), 1);
             };
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -274,9 +268,8 @@ fn stale_wake_misses_reuse() {
 fn hot_path_allocates_none() {
     let mut reports = Events::default();
 
-    Executor((), Config::for_profile::<Throughput>()).run(
-        &mut reports,
-        |session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -338,8 +331,7 @@ fn hot_path_allocates_none() {
             };
             assert_eq!((allocs, bytes), (0, 0));
             assert_eq!(next, 17);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }

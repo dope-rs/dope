@@ -207,11 +207,11 @@ pub struct Ring<T> {
     local: Invariant<T>,
 }
 
-/// Terminal ownership after queue publication, before registration release.
-pub(crate) struct Release<T> {
+/// Terminal ring storage and its registration authority, when held.
+pub(crate) struct Release<T, A = register::Authority> {
     fd: ffi::Fd,
     maps: map::Set,
-    auth: register::Authority,
+    auth: A,
     local: Invariant<T>,
 }
 
@@ -228,7 +228,11 @@ impl<T> ring::Complete for Ring<T> {
 }
 
 impl<T> Ring<T> {
-    pub(crate) fn into_release(self, auth: register::Authority) -> Release<T> {
+    pub(in crate::reactor) fn publish_completions(&self) {
+        self.mapped.completion.publish();
+    }
+
+    pub(in crate::reactor) fn into_release<A>(self, auth: A) -> Release<T, A> {
         Release {
             fd: self.fd,
             maps: self.mapped.maps,
@@ -348,7 +352,15 @@ impl<T> io::Close for Ring<T> {
     type State = Closing<T>;
 
     fn try_close(self) -> Result<(), Self::State> {
-        Closing::close(self.fd, self.mapped.maps, self.local)
+        io::Close::try_close(self.into_release(()))
+    }
+}
+
+impl<T> io::Close for Release<T, ()> {
+    type State = Closing<T>;
+
+    fn try_close(self) -> Result<(), Self::State> {
+        Closing::close(self.fd, self.maps, self.local)
     }
 }
 

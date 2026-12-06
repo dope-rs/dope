@@ -2,11 +2,11 @@ use dope_sys::{
     io::reactor::read,
     table::{registry, registry::Entry as _},
 };
-use o3::depot::map::{self, flat};
+use o3::depot::map;
 
 use crate::reactor::input::{Slot, entry::Id};
 
-type Vacant<'a, V> = map::Vacancy<&'a mut flat::Table<V>, u64>;
+type Vacant<'a, V> = map::Vacancy<&'a mut map::raw::Flat<V>, u64>;
 
 pub struct Vacancy<'a, C: read::Context> {
     pub(super) value: Slot<C>,

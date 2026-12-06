@@ -13,10 +13,7 @@ pub(in crate::network::conn::egress::credit) struct NodeView<'a> {
 }
 
 impl Nodes<'_> {
-    pub(in crate::network::conn::egress::credit) fn get(
-        &self,
-        index: tree::Index,
-    ) -> &tree::Node {
+    pub(in crate::network::conn::egress::credit) fn get(&self, index: tree::Index) -> &tree::Node {
         // SAFETY: indices enter this wait table through an admitted credit lane
         // and tree links preserve that origin; Core initializes the full plane.
         unsafe { &*self.pointer.as_ptr().add(index.offset()) }
@@ -33,10 +30,7 @@ impl Nodes<'_> {
 }
 
 impl NodeView<'_> {
-    pub(in crate::network::conn::egress::credit) fn get(
-        &self,
-        index: tree::Index,
-    ) -> &tree::Node {
+    pub(in crate::network::conn::egress::credit) fn get(&self, index: tree::Index) -> &tree::Node {
         // SAFETY: the selected index remains in this tree's initialized plane;
         // the view retains its shared Core borrow for the returned node borrow.
         unsafe { &*self.pointer.as_ptr().add(index.offset()) }

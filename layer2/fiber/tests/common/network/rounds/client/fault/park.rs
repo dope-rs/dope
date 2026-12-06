@@ -6,7 +6,6 @@ use dope::core::driver::route::Identity;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
-use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_test::harness::signals::LocalGate;
 use o3::depot::queue::tagged::entry;
@@ -122,31 +121,27 @@ impl receive::Policy<Wire> for Receive {
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction<'a, 'w>,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Self::Batch<'input>
     where
         'd: 'w,
         'w: 'a + 'input,
     {
         txn.complete();
-        let output = Some(&*bytes).into_iter();
-        drop(end);
-        output
+        Some(&*bytes).into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction<'a, 'w>,
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
     {
         txn.complete();
-        let output = Some(bytes.into());
-        drop(end);
-        output.map(receive::Chunk::from_raw)
+        Some(receive::Chunk::from_raw(bytes.into()))
     }
 }
 
@@ -163,13 +158,12 @@ impl wire::Spec for Wire {
     type TerminalFailure = failure::Never;
     type Bootstrap = Self;
     type Receive = Receive;
-    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for &'w State {
     fn try_open(&mut self) -> Result<Option<(Conn<'w>, ())>, open::Error<'w, Wire>> {
         let wire = Conn {
-            state: *self,
+            state: self,
             received: false,
         };
         Ok(Some((wire, ())))

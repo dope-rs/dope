@@ -71,9 +71,8 @@ fn crypto_range_bound() {
         sealer::Raw::initial(&INITIAL_DCID, rustls::Side::Client, 0).expect("client Initial keys");
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -170,9 +169,8 @@ fn crypto_range_bound() {
             })
             .expect("native session retirement")
             .expect("native CRYPTO application");
-        },
-        |native| native.expect("native driver retirement"),
-    );
+        })
+        .expect("native driver retirement");
     teardown
         .verify()
         .expect("native completion and cancellation");
@@ -252,7 +250,7 @@ fn crypto_reassembly() {
             .expect("actual native receive capacity");
         let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(&mut teardown, |core| {
+        Executor(source, settings).try_run(&mut teardown, |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -350,7 +348,7 @@ fn crypto_reassembly() {
                 stop.fire().expect("shutdown");
                 app.run(TIMEOUT).map(|_| ())
             }).expect("native session retirement").expect("native CRYPTO application");
-        }, |native| native.expect("native driver retirement"));
+        }).expect("native driver retirement");
         teardown
             .verify()
             .expect("native completion and cancellation");

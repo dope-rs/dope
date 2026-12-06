@@ -105,7 +105,7 @@ fn startup_hides_target() {
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("prepare side connector topology");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().try_run(
+    ().run(
         config,
         layout,
         (),
@@ -146,15 +146,13 @@ fn startup_hides_target() {
                 drop(alarms);
             };
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("native creation and retirement");
+|result| result.expect("native creation and retirement"),
+);
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
     ));
     assert!(events.values().expect("startup observations").is_empty());
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+    reports.assert_empty();
 }
 
 #[test]
@@ -184,7 +182,7 @@ fn empty_keeps_quota() {
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("side connector layout");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().try_run(
+    ().run(
         config,
         layout,
         (),
@@ -217,10 +215,8 @@ fn empty_keeps_quota() {
             };
             result.expect("client teardown").expect("client progress");
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("native creation and retirement");
+|result| result.expect("native creation and retirement"),
+);
     assert!(
         events
             .values()
@@ -231,7 +227,7 @@ fn empty_keeps_quota() {
                 lifetime::Event::Closed(close::Reason::Timeout(deadline::Kind::Lifetime,)),
             ))
     );
-    assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+    reports.assert_empty();
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
     ));
@@ -266,7 +262,7 @@ fn finish_settles_queue() {
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("side shutdown layout");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().try_run(
+    ().run(
         config,
         layout,
         (),
@@ -339,10 +335,8 @@ fn finish_settles_queue() {
                 }
             };
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("native creation and retirement");
+|result| result.expect("native creation and retirement"),
+);
     reports.events().expect("valid reclaim observations");
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
@@ -392,7 +386,7 @@ fn cancel_bounds_retry() {
     )
     .expect("side retry layout");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().try_run(
+    ().run(
         config,
         layout,
         (),
@@ -433,11 +427,9 @@ fn cancel_bounds_retry() {
             assert!(faults.is_empty(), "side failures: {faults:?}");
             result.expect("side teardown").expect("side progress");
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("native creation and retirement");
-    assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+|result| result.expect("native creation and retirement"),
+);
+    reports.assert_empty();
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
     ));
@@ -534,7 +526,7 @@ fn run<const EAGER: bool>(
         },
         finish,
     );
-    assert!(matches!(reclaim1.events(), Ok([])), "{reclaim1:?}");
+    reclaim1.assert_empty();
 
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()

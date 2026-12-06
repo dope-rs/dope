@@ -1,12 +1,15 @@
 use {
     common::contract::metadata::Counted,
-    dope_manifold::network::conn::egress::metadata::arena,
+    dope_manifold::network::conn::egress::{
+        NonEmpty,
+        metadata::{arena, batch},
+    },
     dope_net::link::egress::{
-        Config, Credit,
+        Config, Credit, Entries, Resident,
         lane::{Capacity, Lane},
     },
     o3::base::cell::region,
-    std::{cell::Cell, mem, num::NonZero},
+    std::{cell::Cell, mem, num::NonZero, pin},
 };
 
 pub mod common;
@@ -37,8 +40,9 @@ fn arena_keeps_lane_count() {
 
 #[test]
 fn drops_before_reuse() {
-    let drops = Cell::new(Some(0));
-    region::Token::scope(|mut token| {
+    let drops = pin::pin!(Cell::new(Some(0)));
+    region::Token::scope_pinned(drops, |mut token, drops| {
+        let drops = drops.into_ref().get_ref();
         for pass in 1..=2 {
             {
                 let store = arena::Store::try_lanes(
@@ -52,9 +56,12 @@ fn drops_before_reuse() {
                     .get(Lane::at(NonZero::<u32>::MIN))
                     .expect("first lane")
                     .queue();
-                for _ in 0..2 {
-                    assert!(queue.try_enqueue(&mut token, Counted(&drops)).is_ok());
-                }
+                assert!(queue.try_enqueue(&mut token, Counted(drops)).is_ok());
+                let plan = batch::Plan::new(Entries::new(1), Resident::ZERO).expect("one slot");
+                let mut draft = batch::Draft::try_new(queue, &mut token, plan).expect("admission");
+                let load = NonEmpty::try_new(Counted(drops)).ok().expect("payload");
+                assert!(draft.try_push(load).is_ok());
+                mem::forget(draft);
             }
             assert_eq!(drops.get(), Some(pass * 2));
         }
@@ -79,8 +86,7 @@ fn holds_forgotten_front() {
         assert!(queue.is_empty());
         let rejected = queue
             .try_enqueue(&mut token, &b"next"[..])
-            .err()
-            .expect("forgotten front retains reservation");
+            .expect_err("forgotten front retains reservation");
         assert_eq!(rejected.into_parts().0, b"next");
     });
 }

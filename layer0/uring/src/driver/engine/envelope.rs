@@ -2,10 +2,10 @@ use crate::{
     Backend,
     driver::{
         engine::{
-            Engine, NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot, Violation,
-            parts::Parts,
+            Decoded, Engine, NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot,
+            Violation, parts::Parts,
         },
-        tuning::{Occupied, Progress as _, Table},
+        tuning::Progress as _,
     },
     reactor::cq,
 };
@@ -41,6 +41,8 @@ use o3::{
 };
 use std::{ops::ControlFlow, os::fd::OwnedFd};
 
+type ByteEntry<F, K> = Entry<F, K, Result<<F as host::Flight>::Length, Errno>>;
+
 pub(super) struct Envelope<'d, C: ring::Context, B, F: host::Flight> {
     pub(super) parts: Parts<C, F>,
     pub(super) buffer: Option<native::raw::Pending<'d, B>>,
@@ -48,7 +50,7 @@ pub(super) struct Envelope<'d, C: ring::Context, B, F: host::Flight> {
 
 impl<'d, C, B, F, S, N, H, J, const OPTIONS: usize> Envelope<'d, C, B, F>
 where
-    C: ring::Context<Tuning = Table<NativeKey<C>, OPTIONS>>,
+    C: ring::Context<Tuning = crate::driver::raw::Table<NativeKey<C>, OPTIONS>>,
     B: native::raw::Context + 'd,
     NativeSlot<C>: TryFrom<u32>,
     F: host::Flight<Key = NativeKey<C>, Fault = NativeFault<C, F, S, N, H, J>>,
@@ -105,8 +107,7 @@ where
         backend: &mut Engine<C>,
         flights: &'d D,
         fds: &A,
-        source: &mut Option<register::Source<'d>>,
-        status: &mut ControlFlow<()>,
+        (source, status): (&mut Option<register::Source<'d>>, &mut ControlFlow<()>),
         observer: &O,
         output: slot::raw::Vacant<'event, event::raw::Completion<'d, F>>,
     ) -> Result<Option<slot::Occupied<'event, event::raw::Completion<'d, F>>>, F::Fault>
@@ -242,7 +243,7 @@ where
                             };
                             return Err(self.parts.reject_bound(flight, cause));
                         };
-                        let bid = (self.parts.raw.flags.0 >> 16) as u16;
+                        let bid = self.parts.raw.flags.bid().0;
                         // SAFETY: this packet retains the original BID, selected owner and initialized prefix.
                         return match unsafe {
                             event::raw::Completion::received(
@@ -328,7 +329,7 @@ where
         &self,
         flight: F,
         proof: kind::Witness<K>,
-    ) -> Result<Entry<F, K, Result<F::Length, Errno>>, F::Fault> {
+    ) -> Result<ByteEntry<F, K>, F::Fault> {
         let value = match self.parts.bytes() {
             Ok(value) => value,
             Err(cause) => return Err(self.parts.reject_bound(flight, cause)),
@@ -336,10 +337,7 @@ where
         Ok(Entry::new(flight, proof, Flow::Last).with_value(value))
     }
 
-    pub(super) fn accepting<A>(
-        &self,
-        fds: &A,
-    ) -> Result<Result<A::Accepted, Errno>, Violation<C, F, S, N, H, J>>
+    pub(super) fn accepting<A>(&self, fds: &A) -> Decoded<A::Accepted, C, F, S, N, H, J>
     where
         A: Slots<F, Index = NativeSlot<C>, Capacity = H>,
     {
@@ -365,7 +363,7 @@ where
 
     fn tuning<'event, D, A>(
         &self,
-        state: Occupied<'_, NativeKey<C>, OPTIONS>,
+        state: crate::driver::raw::Occupied<'_, NativeKey<C>, OPTIONS>,
         flights: &'d D,
         fds: &A,
         control: NativeControl<C>,
@@ -415,9 +413,7 @@ where
 
     /// # Safety
     /// The paired open completion transfers its descriptor exactly once.
-    pub(super) unsafe fn open(
-        &self,
-    ) -> Result<Result<OwnedFd, Errno>, Violation<C, F, S, N, H, J>> {
+    pub(super) unsafe fn open(&self) -> Decoded<OwnedFd, C, F, S, N, H, J> {
         self.parts.plain()?;
         // SAFETY: the caller holds the original, unconsumed native open result.
         unsafe { <Backend as file::raw::Completion>::open(self.parts.raw.outcome) }
@@ -440,9 +436,9 @@ where
     where
         R: buffer::Access<native::raw::Root<'d, B>, F::Exhausted>,
     {
-        if let Some(buffer) = self.buffer.take() {
-            // SAFETY: this CQ loan holds the selected buffer from the same engine's mapping.
-            unsafe { memory::raw::Release::release(backend, buffer) };
+        if self.buffer.take().is_some() {
+            // SAFETY: taking the pending owner returns the BID selected from these unchanged flags.
+            unsafe { memory::raw::Release::release(backend, self.parts.raw.flags.bid().0) };
             driver.release();
         }
     }

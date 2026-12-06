@@ -126,13 +126,7 @@ fn shutdown_preserves_write() {
                 },
                 |native| native.expect("native lifecycle"),
             );
-            assert!(
-                reports
-                    .events()
-                    .expect("reclamation observations")
-                    .is_empty(),
-                "unexpected shutdown reclamation: {reports:?}"
-            );
+            reports.assert_empty();
         },
     )
     .expect("shutdown peers");

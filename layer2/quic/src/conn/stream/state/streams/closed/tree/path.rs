@@ -2,7 +2,7 @@ use o3::depot::array;
 use std::mem;
 
 use crate::conn::stream::state::streams::closed;
-use crate::conn::stream::state::streams::closed::storage::index::Index;
+use crate::conn::stream::state::streams::closed::storage::sealed::index::Index;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -104,5 +104,5 @@ impl<L> Copy for Path<'_, L> {}
 const _: () = {
     assert!(closed::MAX_LEVELS <= u8::MAX as usize);
     assert!(mem::size_of::<Depth>() == mem::size_of::<u8>());
-    assert!(mem::size_of::<Path<'static, ()>>() == 8 * mem::size_of::<u32>());
+    assert!(mem::size_of::<Path<'static, ()>>() == 20);
 };

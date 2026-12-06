@@ -78,18 +78,21 @@ where
         S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
         S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     {
-        let Some((mut round, flights, egress, runtime, pending)) =
-            pending::Round::new(&mut *links.pool)
-        else {
+        let pool = &mut *links.pool;
+        let keys = *pool.keys;
+        let (slab, mut io) = pool.parts();
+        let Some(mut round) = pending::Round::<ID, E::Wire, _, receive::Owned, _>::new(
+            io.pending, slab, keys, io.runtime,
+        ) else {
             return;
         };
         'round: while let Some((mut resident, mut recv)) = round.next(turn.reborrow().maint()) {
             let key = recv.rearm.key();
             if N::Requests::ENABLED.is_some() && resident.get().state.work.has_drain() {
-                let (_, queue) = egress.lanes.bind_mut(key);
+                let (_, queue) = io.egress.lanes.bind_mut(key);
                 self.drain(
                     resident.get_mut(),
-                    pending.bound(key),
+                    io.pending.bound(key),
                     queue,
                     target,
                     turn.reborrow(),
@@ -113,7 +116,7 @@ where
                         break 'resume;
                     }
                     let Some(permit) = turn.reborrow().app().permit() else {
-                        pending.bound(key).wake();
+                        io.pending.bound(key).wake();
                         break 'resume;
                     };
                     let conn = &mut **resident.get_mut();
@@ -133,23 +136,21 @@ where
                         conn.state.work.request_next();
                         break 'resume;
                     };
-                    let (_, queue) = egress.lanes.bind_mut(key);
+                    let (_, queue) = io.egress.lanes.bind_mut(key);
                     let queued = recv.storage.has_queued();
                     let done = <N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::resume(
-                        &mut self.app,
-                        &self.ingress,
-                        &mut active.conn,
-                        &mut conn.control,
-                        &mut conn.state.closing,
-                        &mut conn.state.work,
-                        &mut recv.rearm,
-                        pending.bound(key),
-                        queued,
+                        (&mut self.app, &self.ingress, &mut active.conn),
+                        (
+                            &mut conn.control,
+                            &mut conn.state.closing,
+                            &mut conn.state.work,
+                            &mut recv.rearm,
+                            io.pending.bound(key),
+                            queued,
+                        ),
                         turn.reborrow().app(),
                         permit,
-                        id,
-                        ready,
-                        queue,
+                        (id, ready, queue),
                         driver.context(),
                     );
                     let urgency = gate::take_urgency(&mut conn.control, &mut conn.state.closing);
@@ -170,15 +171,9 @@ where
                     let Some(pair) = receiver::after_app(
                         self,
                         target,
-                        resident,
-                        recv,
-                        urgency,
-                        &outcome,
-                        queued,
-                        flights,
-                        egress,
-                        runtime,
-                        pending,
+                        (resident, recv),
+                        (urgency, &outcome, queued),
+                        io.reborrow(),
                         turn.reborrow(),
                         driver,
                     ) else {
@@ -208,13 +203,9 @@ where
                         let Some(pair) = close::close_entry::<true, _, _, _, _, _, _>(
                             self,
                             target,
-                            resident,
-                            recv,
+                            (resident, recv),
                             reason,
-                            flights,
-                            egress,
-                            runtime,
-                            pending,
+                            io.reborrow(),
                             turn.reborrow(),
                             driver,
                         ) else {
@@ -228,8 +219,8 @@ where
                     types::Demand::Terminal if !conn.state.work.has_next() => {
                         self.finish_send(
                             resident.get_mut(),
-                            flights,
-                            pending.bound(key),
+                            io.flights,
+                            io.pending.bound(key),
                             target,
                             driver.context(),
                         );
@@ -238,22 +229,24 @@ where
                     types::Demand::Barrier | types::Demand::Terminal => None,
                     demand => {
                         let status = conn.send_status();
-                        let (lane, queue) = egress.lanes.bind_mut(key);
+                        let (lane, queue) = io.egress.lanes.bind_mut(key);
                         let queued = !queue.is_empty();
                         if demand == types::Demand::Continue
                             && !status.is_inflight()
                             && (status.retention() == Retention::Held
                                 || (!status.is_waiting() && (queued || status.is_closing()))
-                                || pending.bound(key).has_capacity())
+                                || io.pending.bound(key).has_capacity())
                         {
                             send::submit(
                                 self,
                                 resident.get_mut(),
-                                pending.bound(key),
-                                lane,
-                                queue,
-                                &egress.flights,
-                                flights,
+                                (
+                                    io.pending.bound(key),
+                                    lane,
+                                    queue,
+                                    &io.egress.flights,
+                                    io.flights,
+                                ),
                                 target,
                                 recv.storage.has_queued(),
                                 turn.reborrow(),
@@ -291,13 +284,9 @@ where
                 drop(close::close_entry::<true, _, _, _, _, _, _>(
                     self,
                     target,
-                    resident,
-                    recv,
+                    (resident, recv),
                     reason,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
+                    io.reborrow(),
                     turn.reborrow(),
                     driver,
                 ));
@@ -317,16 +306,7 @@ where
         N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
     {
         if let Some(request) = N::Requests::ENABLED {
-            request.drain::<E, X>(
-                &mut self.app,
-                slot,
-                handle,
-                queue,
-                &mut self.liveness,
-                target,
-                turn,
-                driver,
-            );
+            request.drain::<E, X, S, F>(self, slot, (handle, queue), target, turn, driver);
         }
     }
 

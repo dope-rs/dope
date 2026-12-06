@@ -35,7 +35,7 @@ impl Plan<3> {
             if lanes.get() == 1 {
                 amount
             } else {
-                amount / lanes.get() / 2
+                amount / lanes / 2
             }
         });
         Self {

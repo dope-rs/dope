@@ -170,7 +170,7 @@ fn stages(app: &Spec, report: &TokenStream) -> TokenStream {
             finish.extend(end);
         }
         if !(app.lending && index == 0) {
-            released.extend(Project::new(owner, app).map(quote::quote! { () }, |recv| {
+            released.extend(Project::new(owner, app).map(TokenStream::new(), |recv| {
                 quote::quote! {
                     // SAFETY: this unchanged pinned field has the same ended-client authority.
                     unsafe { <#inner as #core::executor::raw::App<#life>>::released(#recv) };

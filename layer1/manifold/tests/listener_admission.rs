@@ -112,9 +112,8 @@ fn shutdown_cancels_tuning() {
 
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(
-        &mut reports,
-        |sess| {
+    Executor((), config)
+        .try_run(&mut reports, |sess| {
             let hash = random::HashState::new(sess.driver(), listener::Domain::DEFAULT);
 
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
@@ -142,22 +141,18 @@ fn shutdown_cancels_tuning() {
                     gate: tuning.clone(),
                 },
                 Duration::from_secs(2),
-                |mut host| {
-                    let peer = (TcpStream::connect(addr)).expect("connect cancellation peer");
+                |host| {
+                    let peer = TcpStream::connect(addr).expect("connect cancellation peer");
                     fibers::TEST
-                        .try_wait(&mut host, &tuning, 1)
+                        .try_wait(host, &tuning, 1)
                         .expect("drive progress");
                     assert!(matches!(peer.peer_addr(), Ok(observed) if observed == addr));
                 },
             );
             assert!(result.is_ok(), "run cancellation test application");
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(
-        reports.events().expect("reclaimed events").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
 
     assert_eq!(disp.accepts(), 1);
     assert_eq!(disp.tunings(), 1);
@@ -191,9 +186,8 @@ fn recovers_exhaustion() {
         reports,
         failures: &failures,
     };
-    Executor((), config).run(
-        &mut report,
-        |session| {
+    Executor((), config)
+        .try_run(&mut report, |session| {
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
             let mut config = One::config();
             config.stream = StreamConfig::default();
@@ -280,9 +274,8 @@ fn recovers_exhaustion() {
                 },
             )
             .expect("listener retirement");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
 
     let events = report.reports.events().expect("reclaimed events");
     assert_eq!(events.len(), 2);

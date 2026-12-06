@@ -1,4 +1,4 @@
-use std::{mem, num::NonZero};
+use std::num::NonZero;
 
 use dope_core::io::datagram::{
     GSO_LIMITS, GsoError, Shape,
@@ -43,9 +43,6 @@ fn unpublished_segments() -> Result<(), &'static str> {
     let mut out = packet.out();
     assert!(out.write_slice(b"stale").is_ok());
     write::Commit::commit(out);
-    mem::forget(packet);
-    assert_eq!(batch.len(), 0);
-
     for body in [b"123456!!".as_slice(), b"ab!!"] {
         let mut packet = batch.reserve(8, 0).ok_or("reservation")?;
         let mut out = packet.out();

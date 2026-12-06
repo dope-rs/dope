@@ -1,6 +1,6 @@
+use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::driver::retained::flight;
 use std::{convert::Infallible, iter, mem::ManuallyDrop, ops::Deref, ptr};
-use {dope_core::dope_sys::io::reactor::event::Report, o3::base::num::Epoch};
 
 use dope_core::driver::{
     self, life,
@@ -12,16 +12,12 @@ use dope_core::driver::{
     },
     schedule, settings,
 };
-use o3::{
-    alloc::BoxSliceExt,
-    depot::{arena::slab::external::errors, queue::indexed::fifo},
-    mem,
-};
+use o3::{alloc::BoxSliceExt, depot::queue::indexed::fifo, mem};
 
 use crate::network::{
     conn::{
         pool::{
-            Key, Keyspace,
+            Key, Keyspace, Lookup,
             recv::{
                 self,
                 storage::{self, Seal},
@@ -82,11 +78,19 @@ impl<T, ID: Identity, S: Store> Table<T, ID, S, conn::Capacity> {
     }
 }
 
+type Selected<'a, 'd, T, ID, S, P, R> = (Slot<'a, T, ID, S>, recv::Borrow<'a, 'd, ID, P, R>);
+
+type Blocked<'a, 'w, 'd, ID, W, S, T, P, C> = (
+    Slot<'a, ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>, ID, T>,
+    recv::Borrow<'a, 'd, ID, P, C>,
+    SubmitError,
+);
+
 impl<'d, T, ID: Identity, S, P: storage::raw::Mode, R> Stored<'d, T, ID, S, P, R> {
     pub(crate) fn try_entry<'a>(
         &'a mut self,
         key: Key<'d, ID>,
-    ) -> Result<(Slot<'a, T, ID, S>, recv::Borrow<'a, 'd, ID, P, R>), errors::Lookup<Epoch, ID>>
+    ) -> Lookup<Selected<'a, 'd, T, ID, S, P, R>, ID>
     where
         'd: 'a,
         R: 'a,
@@ -122,14 +126,7 @@ where
         runtime: &mut W::Runtime<'w, 'd, ID>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<
-        (),
-        (
-            Slot<'a, ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>, ID, T>,
-            recv::Borrow<'a, 'd, ID, P, C>,
-            SubmitError,
-        ),
-    >
+    ) -> Result<(), Blocked<'a, 'w, 'd, ID, W, S, T, P, C>>
     where
         'w: 'a,
         S: 'a,
@@ -294,7 +291,7 @@ impl<'a, 'd: 'a, T, ID: Identity, S> Slot<'a, T, ID, S> {
         table: &'a mut Stored<'d, T, ID, S, P, R>,
         keys: Keyspace<'d, ID>,
         index: SlotIndex,
-    ) -> Option<(Self, recv::Borrow<'a, 'd, ID, P, R>)> {
+    ) -> Option<Selected<'a, 'd, T, ID, S, P, R>> {
         use o3::depot::raw::Proof;
         let entry = table.slab.access().at(index)?;
         // SAFETY: the admitted resident comes from this same paired table.

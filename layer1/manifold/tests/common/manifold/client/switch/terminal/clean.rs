@@ -3,7 +3,6 @@ use {
     dope_manifold::network::wire::{
         self, failure, open,
         receive::{self, eof, mode, publish},
-        send::reclaim,
         terminal,
     },
     std::option,
@@ -20,7 +19,6 @@ pub struct State {
 impl State {
     fn finish<'d, const EOF: bool, E>(&mut self, end: terminal::Both<'_, 'd, E>) {
         if self.ended {
-            drop(end);
             return;
         }
         self.ended = true;
@@ -104,5 +102,4 @@ impl<const EOF: bool> wire::Spec for Clean<EOF> {
 
     type Bootstrap = Self;
     type Receive = Ingress<EOF>;
-    type Reclaim = reclaim::OnComplete;
 }

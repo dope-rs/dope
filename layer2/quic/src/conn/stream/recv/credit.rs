@@ -234,7 +234,7 @@ impl<'conn, const CONNECTION: bool> Credit<'conn, CONNECTION> {
         let credit = self.credit;
         if let Some(bytes) = NonZero::new(credit.bytes) {
             let conn = &mut access.machine;
-            let ctrl = &mut conn.control;
+            let ctrl = &mut conn.protocol.control;
             let Streams { state, events } = &mut conn.streams;
             let local = state.local();
             let State {

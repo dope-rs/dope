@@ -1,8 +1,6 @@
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
-use std::{
-    cell::Cell, marker::PhantomData, net::SocketAddr, num::NonZero, ops::ControlFlow, pin::Pin,
-};
+use std::{cell::Cell, marker::PhantomData, net::SocketAddr, ops::ControlFlow, pin::Pin};
 
 use crate::common::manifold::datagram::Error;
 use dope_core::{
@@ -25,55 +23,21 @@ use dope_manifold::network::datagram::{
     send,
     socket::{self, Complete as _, Step},
 };
-use dope_test::harness::{
-    observe::VecCellExt,
-    peer::{self, udp},
-    signals::Gate,
-};
+use dope_test::harness::{observe::VecCellExt, signals::Gate};
 
 use dope_manifold::app::creation;
 
-pub struct Collected {
-    pub source: SocketAddr,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Debug)]
-pub enum Collect {
-    Io(peer::Error),
-    Source {
-        expected: SocketAddr,
-        actual: SocketAddr,
-    },
-}
-
-type Pending<A> = (datagram::raw::Payload<Vec<u8>>, datagram::raw::Payload<Vec<u8>>, A);
+type Pending<A> = (
+    datagram::raw::Payload<Vec<u8>>,
+    datagram::raw::Payload<Vec<u8>>,
+    A,
+);
 
 pub struct State<'a, M: send::Segmented = send::Plain> {
     pub queued: Gate,
     pub received: Gate,
     pub(crate) pending: Option<Pending<M::Address>>,
     pub errors: &'a Cell<Vec<Error>>,
-}
-
-impl Collected {
-    pub fn read(socket: &udp::Socket<'_>, count: NonZero<usize>) -> Result<Self, Collect> {
-        let mut got = Vec::new();
-        let mut buf = [0u8; 2048];
-        let (received, source) = socket.recv_from(&mut buf).map_err(Collect::Io)?;
-        got.extend_from_slice(&buf[..received]);
-        for _ in 1..count.get() {
-            let (received, current) = socket.recv_from(&mut buf).map_err(Collect::Io)?;
-            if current != source {
-                return Err(Collect::Source {
-                    expected: source,
-                    actual: current,
-                });
-            }
-            got.extend_from_slice(&buf[..received]);
-        }
-        Ok(Self { source, bytes: got })
-    }
 }
 
 #[pin_project::pin_project]
@@ -153,10 +117,10 @@ where
             }
             other => return ControlFlow::Break(other.dispatch()),
         };
-        if let Some(received) = received {
-            if let Err(error) = this.state.packet(received) {
-                this.state.errors.push(error);
-            }
+        if let Some(received) = received
+            && let Err(error) = this.state.packet(received)
+        {
+            this.state.errors.push(error);
         }
         ControlFlow::Continue(())
     }
@@ -262,7 +226,6 @@ where
         let mut this = owner.project();
         let mut sends = this.socket.as_mut().sender_mut().finish(proof);
         while sends.next_drop().is_some() {}
-        drop(sends);
         this.socket.receive().finish(proof);
     }
 }

@@ -84,8 +84,7 @@ fn cancel_all_accepts_count() {
         let rejected = Checked::new(parts, 7)
             .expect("valid cancellation flags")
             .zero()
-            .err()
-            .expect("cancellation is not zero success");
+            .expect_err("cancellation is not zero success");
         let (probe, cause) = rejected.into_parts();
         assert_eq!(probe, 7);
         let expected =

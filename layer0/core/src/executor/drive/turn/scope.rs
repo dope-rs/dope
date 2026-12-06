@@ -93,22 +93,11 @@ impl<'scope, 'd, M, Report: event::Report<Event = crate::Reported>> Core<'scope,
         &mut self,
         mut pending: <Self as Mode<'d, Q, O>>::Pending<'p>,
         observer: &O,
-    ) -> Result<
-        (
-            ControlFlow<<Self as Mode<'d, Q, O>>::Held, engine::Drain>,
-            ControlFlow<()>,
-        ),
-        drive::Error,
-    >
+    ) -> Result<engine::Progress<<Self as Mode<'d, Q, O>>::Held>, drive::Error>
     where
         'd: 'p,
-        Self: Mode<
-                'd,
-                Q,
-                O,
-                Event = event::raw::Completion<'d, flight::Complete<'d>>,
-                Work = schedule::Turn<'scope, 'd>,
-            > + engine::raw::Owner<'d, crate::Engine, flight::Arena, Access<'d>, Report = Report>,
+        Self: Mode<'d, Q, O, Event = crate::io::event::Output<'d>, Work = schedule::Turn<'scope, 'd>>
+            + engine::raw::Owner<'d, crate::Engine, flight::Arena, Access<'d>, Report = Report>,
         O: executor::Startup<Q>,
     {
         let (reactor, work) = self.turn.split();
@@ -296,20 +285,15 @@ where
     }
 }
 
+pub type Dispatched<'turn, 'app, 'd, D, Report> = Core<
+    'turn,
+    'd,
+    modes::App<'turn, 'app, 'd, D, mem::ManuallyDrop<D>, engine::Progress<()>>,
+    Report,
+>;
+
 impl<'turn, 'app, 'd: 'app, D, Report: event::Report<Event = crate::Reported>>
-    Core<
-        'turn,
-        'd,
-        modes::App<
-            'turn,
-            'app,
-            'd,
-            D,
-            mem::ManuallyDrop<D>,
-            (ControlFlow<(), engine::Drain>, ControlFlow<()>),
-        >,
-        Report,
-    >
+    Dispatched<'turn, 'app, 'd, D, Report>
 where
     D: executor::raw::App<'d>,
 {

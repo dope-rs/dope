@@ -74,8 +74,5 @@ fn reports_send_failure() {
         },
         |native| native.expect("driver lifecycle"),
     );
-    assert!(
-        reports.events().expect("native reclamation").is_empty(),
-        "unexpected reclamation: {reports:?}"
-    );
+    reports.assert_empty();
 }

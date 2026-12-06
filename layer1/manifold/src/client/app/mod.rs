@@ -3,7 +3,7 @@ use std::{convert::Infallible, ops::ControlFlow, task};
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
-    schedule::{self, app::Work, clock, ready},
+    schedule::{self, app::Work, clock},
 };
 use dope_net::link::egress::data;
 use o3::{
@@ -170,8 +170,6 @@ where
         id: conn::Id<'d, ID>,
         state: &mut Self::ConnState,
         close: &impl close::Request,
-        ready: ready::Target<'d>,
-        queue: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     );
 

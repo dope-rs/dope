@@ -1,5 +1,4 @@
 use dope_core::driver;
-use dope_net::link::egress::Entries;
 use o3::{alloc, base::cell::region};
 
 use crate::network::conn::egress::metadata::arena;
@@ -31,7 +30,7 @@ impl<'d, T, K: Copy> Pool<'d, T, K> {
         Ok(Self {
             store: store::Slab::try_new(token, store.config.entries())?,
             credit: credit::Pool {
-                store: store,
+                store,
                 mode: metadata::Local,
             },
             mode: demand::Fallible,
@@ -52,28 +51,5 @@ impl<'d, T, K: Copy, D: demand::Mode, P: position::State> Pool<'d, T, K, credit:
             credit: credit::Pool::try_driver(token, store, owner)?,
             mode,
         })
-    }
-}
-
-impl<'d, T, K: Copy, M, D: demand::Mode, P: position::State> Drop for Pool<'d, T, K, M, D, P> {
-    fn drop(&mut self) {
-        let Self { store, credit, .. } = self;
-        for node in &mut store.nodes {
-            let cell = node.cell.get_mut();
-            if !cell.occupied {
-                continue;
-            }
-            cell.occupied = false;
-            let stored = unsafe { cell.entry.assume_init_ref() };
-            let account = credit::Lane {
-                pool: &*credit,
-                index: stored.lane,
-            }
-            .account();
-            unsafe {
-                account.release(credit::Amount::new(Entries::new(1), stored.resident));
-                cell.value.assume_init_drop();
-            }
-        }
     }
 }

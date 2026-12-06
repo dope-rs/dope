@@ -5,22 +5,16 @@ use std::{
     pin,
 };
 
-use dope_sys::{
-    engine::Mode,
-    io::reactor::event::{self, Report},
-};
+use dope_sys::{engine::Mode, io::reactor::event::Report};
 use o3::{
     base::cell::{brand, region},
     mem::slot,
 };
 
 use crate::{
-    driver::{
-        retained::flight,
-        schedule::{self, app},
-    },
+    driver::schedule::{self, app},
     executor::{self, drive::turn::scope::Core},
-    io::event::Dispatch,
+    io::event::{Dispatch, Output},
     topology::lending,
 };
 
@@ -48,7 +42,7 @@ where
     R: Report<Event = crate::Reported>,
     O: executor::Startup<Q>,
 {
-    type Event = event::raw::Completion<'d, flight::Complete<'d>>;
+    type Event = Output<'d>;
     type Held = ();
     type Work = schedule::Turn<'scope, 'd>;
     type Pending<'p>
@@ -116,7 +110,7 @@ where
     R: Report<Event = crate::Reported>,
     O: executor::Startup<Q>,
 {
-    type Event = event::raw::Completion<'d, flight::Complete<'d>>;
+    type Event = Output<'d>;
     type Held = Infallible;
     type Work = schedule::Turn<'scope, 'd>;
     type Pending<'p>

@@ -1,22 +1,14 @@
 use std::{
     marker,
     os::fd::{AsRawFd as _, BorrowedFd},
-    slice,
 };
 
 use libc::nfds_t;
 use o3::base::marker::ThreadBound;
 
-use crate::{
-    Errno,
-    io::poll,
-    kernel::{self, errno},
-};
+use crate::{Errno, io::poll, kernel::errno};
 
 pub mod raw;
-
-/// Largest registration count the native poll call accepts.
-pub const MAX_ENTRIES: usize = nfds_t::MAX as usize;
 
 /// One native poll registration and the events the kernel reported for it.
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +19,11 @@ pub struct Entry<'fd>(
 );
 
 impl<'fd> Entry<'fd> {
+    /// Whether this registration count is representable by native poll.
+    pub const fn is_valid_len(count: usize) -> bool {
+        count as nfds_t as usize == count
+    }
+
     /// Registers one descriptor for readability.
     pub fn readable(fd: BorrowedFd<'fd>) -> Self {
         Self::new(fd, libc::POLLIN)
@@ -70,13 +67,6 @@ impl<'fd> Entry<'fd> {
     }
 }
 
-/// Projects the raw registrations for the native wait call.
-fn raw<'a>(entries: &'a mut [Entry<'_>]) -> &'a mut [libc::pollfd] {
-    // SAFETY: Entry is repr(transparent) over pollfd, so this slice has the exact
-    // layout and length of the entries it borrows.
-    unsafe { slice::from_raw_parts_mut(entries.as_mut_ptr().cast(), entries.len()) }
-}
-
 pub struct Events<'a, 'fd> {
     entries: &'a [Entry<'fd>],
     count: usize,
@@ -97,15 +87,8 @@ pub trait Poll: errno::Source {
         owner: &'a mut T,
         timeout: i32,
     ) -> Result<poll::Events<'a, 'fd>, E> {
-        const {
-            assert!(T::MAX <= MAX_ENTRIES);
-        }
         let entries = owner.entries();
-        let raw = raw(entries);
-        // SAFETY: the entries stay live and uniquely borrowed for the call.
-        let raw = unsafe { libc::poll(raw.as_mut_ptr(), raw.len() as libc::nfds_t, timeout) };
-        // SAFETY: poll returns -1 or the number of ready registrations it was given.
-        let count = unsafe { kernel::raw::Status::new(raw).try_count::<Self, E>() }?.get();
+        let count = raw::wait::<Self, E>(entries, timeout)?;
         Ok(poll::Events { entries, count })
     }
 }

@@ -14,7 +14,7 @@ use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
 };
-use std::{pin::Pin};
+use std::pin::Pin;
 
 #[derive(Default)]
 pub struct Events<'d> {
@@ -31,7 +31,7 @@ pub struct Events<'d> {
 impl Events<'_> {
     fn settle(&mut self, outcome: &send::Outcome, payload: &[u8]) {
         let failure = match outcome {
-            send::Outcome::Sent(sent) if sent.into_raw() as usize == payload.len() => {
+            send::Outcome::Sent(sent) if sent.into_raw() == payload.len() => {
                 self.sent += 1;
                 return;
             }
@@ -65,11 +65,8 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events<'d> {
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.get_mut().established.push(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            self.get_mut().established.push(handle);
         }
         Disposition::Accept
     }

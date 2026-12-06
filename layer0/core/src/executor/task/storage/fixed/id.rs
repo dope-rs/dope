@@ -1,15 +1,12 @@
 use std::marker;
 
-use o3::{
-    base::{cell::region, marker::ThreadBound},
-    depot::arena::slab::key,
-};
+use o3::{base::cell::region, depot::arena::slab::key};
 
 #[must_use = "dropping a task identity does not remove its fiber"]
 pub struct Id<'s, 'd, D, K = key::Parts> {
     pub(in crate::executor::task::storage) key: K,
     _proof: region::Identity<'s>,
-    domain: marker::PhantomData<(&'d mut &'d (), fn(D) -> D, ThreadBound)>,
+    domain: super::Domain<'d, D>,
 }
 
 impl<'s, 'd, D, K> Id<'s, 'd, D, K> {

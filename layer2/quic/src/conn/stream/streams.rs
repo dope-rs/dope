@@ -365,7 +365,6 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
                     events,
                     &mut peer.reconcile,
                     sink,
-                    (),
                 );
             }
         }
@@ -488,4 +487,4 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
     }
 }
 
-const _: () = assert!(mem::size_of::<Streams<'static, Vec<u8>>>() == 106 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Streams<'static, Vec<u8>>>() == 104 * mem::size_of::<usize>());

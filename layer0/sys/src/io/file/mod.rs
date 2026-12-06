@@ -174,7 +174,9 @@ pub trait File: errno::Source + raw::Directory {
 
     fn mkdir<E: From<Errno>>(path: &std::ffi::CStr, mode: Mode) -> Result<(), E> {
         // SAFETY: the terminated path stays borrowed; mkdir returns zero or -1.
-        unsafe { raw::status::<Self, E>(libc::mkdir(path.as_ptr(), mode.raw() as libc::mode_t)) }
+        unsafe {
+            io::raw::status::<Self, E>(libc::mkdir(path.as_ptr(), mode.raw() as libc::mode_t))
+        }
     }
 
     /// Classifies the named entry itself while retaining its parent directory.
@@ -197,30 +199,30 @@ pub trait File: errno::Source + raw::Directory {
 
     fn unlink<E: From<Errno>>(path: &std::ffi::CStr) -> Result<(), E> {
         // SAFETY: path is terminated and retained; unlink returns zero or -1.
-        unsafe { raw::status::<Self, E>(libc::unlink(path.as_ptr())) }
+        unsafe { io::raw::status::<Self, E>(libc::unlink(path.as_ptr())) }
     }
 
     fn rename<E: From<Errno>>(from: &std::ffi::CStr, to: &std::ffi::CStr) -> Result<(), E> {
         // SAFETY: both terminated paths remain borrowed; rename returns zero or -1.
-        unsafe { raw::status::<Self, E>(libc::rename(from.as_ptr(), to.as_ptr())) }
+        unsafe { io::raw::status::<Self, E>(libc::rename(from.as_ptr(), to.as_ptr())) }
     }
 
     /// Attempts an exclusive advisory lock without waiting for its current owner.
     fn try_lock<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<(), E> {
         // SAFETY: the descriptor remains borrowed; nonblocking flock returns zero or -1.
         unsafe {
-            raw::status::<Self, E>(libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB))
+            io::raw::status::<Self, E>(libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB))
         }
     }
 
     fn sync<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<(), E> {
         // SAFETY: the descriptor remains borrowed; fsync returns zero or -1.
-        unsafe { raw::status::<Self, E>(libc::fsync(file.as_raw_fd())) }
+        unsafe { io::raw::status::<Self, E>(libc::fsync(file.as_raw_fd())) }
     }
 
     fn truncate<E: From<Errno>>(file: BorrowedFd<'_>, len: i64) -> Result<(), E> {
         // SAFETY: the descriptor remains borrowed; ftruncate returns zero or -1.
-        unsafe { raw::status::<Self, E>(libc::ftruncate(file.as_raw_fd(), len)) }
+        unsafe { io::raw::status::<Self, E>(libc::ftruncate(file.as_raw_fd(), len)) }
     }
 
     fn unlink_at<E: From<Errno>>(dir: BorrowedFd<'_>, name: &std::ffi::CStr) -> Result<(), E> {
@@ -260,7 +262,7 @@ pub trait File: errno::Source + raw::Directory {
     ) -> Result<(), E> {
         // SAFETY: the descriptor and terminated names remain borrowed; renameat returns zero or -1.
         unsafe {
-            raw::status::<Self, E>(libc::renameat(
+            io::raw::status::<Self, E>(libc::renameat(
                 dir.as_raw_fd(),
                 old.as_ptr(),
                 dir.as_raw_fd(),

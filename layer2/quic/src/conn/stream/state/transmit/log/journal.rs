@@ -53,9 +53,10 @@ pub(in crate::conn) fn reserve(
     } else {
         for &row in fresh {
             let added = u64::from(outbound::Written::selected_len(row));
-            sent = sent
-                .checked_add(added)
-                .ok_or(ReserveError::Credit { sent, additional: added })?;
+            sent = sent.checked_add(added).ok_or(ReserveError::Credit {
+                sent,
+                additional: added,
+            })?;
         }
     }
     if let Err(reason) = state.deliveries.try_grow(fresh.len()) {

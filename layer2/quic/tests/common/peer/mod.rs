@@ -117,13 +117,15 @@ impl<'d> Connections<'d> {
             let (packets, result) = Packets::new(&mut client).send(now);
             result.map_err(Setup::ClientOutput)?;
             for mut packet in packets {
-                Packets::new(&mut server).recv(&mut work, packet.as_mut(), now)
+                Packets::new(&mut server)
+                    .recv(&mut work, packet.as_mut(), now)
                     .map_err(Setup::ServerInput)?;
             }
             let (packets, result) = Packets::new(&mut server).send(now);
             result.map_err(Setup::ServerOutput)?;
             for mut packet in packets {
-                Packets::new(&mut client).recv(&mut work, packet.as_mut(), now)
+                Packets::new(&mut client)
+                    .recv(&mut work, packet.as_mut(), now)
                     .map_err(Setup::ClientInput)?;
             }
         }

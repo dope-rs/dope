@@ -6,7 +6,7 @@ use dope::manifold::network::wire::domain::{Bootstrap as _, Limits, Reconfigure 
 use dope::manifold::network::wire::open::Runtime as _;
 use dope_test::alloc::Tracker;
 use dope_tls::{
-    config::{Ext as _, raw::Identity},
+    config::{Ext as _, keys::Identity},
     roots::Ext as _,
     tls::{Tls, client::Plan, endpoint},
 };
@@ -51,11 +51,7 @@ fn configs_stay_alive() {
         endpoint::Config::from(plan).bind(&slots),
     )
     .expect("endpoint runtime");
-    let (client, send) = match run.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("client");
+    let (client, send) = run.try_open().unwrap_or_default().expect("client");
     drop(send);
     drop(run);
     assert!(retained.upgrade().is_some());
@@ -71,11 +67,7 @@ fn configs_stay_alive() {
         endpoint::Config::from(native).bind(&slots),
     )
     .expect("endpoint runtime");
-    let (server, send) = match run.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("server");
+    let (server, send) = run.try_open().unwrap_or_default().expect("server");
     drop(send);
     assert!(match run.try_open() {
         Ok(Some((wire, send))) => {
@@ -87,11 +79,10 @@ fn configs_stay_alive() {
     let native = Arc::new(config);
     let next_ref = Arc::downgrade(&native);
     run.reconfigure(native);
-    let (next, send) = match run.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("replacement server");
+    let (next, send) = run
+        .try_open()
+        .unwrap_or_default()
+        .expect("replacement server");
     drop(send);
     drop(run);
     assert!(retained.upgrade().is_some());

@@ -32,14 +32,13 @@ fn backlog_recycles() {
     let runtime = Runtime::quic::<2, 2048>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), runtime.config()).run(
-        &mut reports,
-        |session| {
+    Executor((), runtime.config())
+        .try_run(&mut reports, |session| {
             let endpoint = {
-                let mut driver = session.driver();
+                let driver = session.driver();
                 handler::Handler::bind(
                     plan::Plan::<KeyTag<0>>::new(Config::new(1, 0, 1).expect("send bounds"))
-                        .prepare(&mut driver)
+                        .prepare(driver)
                         .expect("endpoint preparation"),
                     (net::Ipv4Addr::LOCALHOST, 0).into(),
                     handler::State::Backlog(budget::Backlog {
@@ -49,7 +48,7 @@ fn backlog_recycles() {
                         cleared,
                     }),
                     &errors,
-                    &mut driver,
+                    driver,
                 )
                 .expect("endpoint bind")
             };
@@ -66,9 +65,8 @@ fn backlog_recycles() {
             assert_eq!(errors.take(), []);
             result.expect("endpoint retirement");
             assert_eq!(cleared.hits(), 1, "shutdown clears an admitted packet");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports
             .matches_one(&Receive::<KeyTag<0>>(Parts::new(
@@ -89,9 +87,8 @@ fn retained_is_bounded() {
         let mut reports =
             Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        Executor((), runtime.config()).run(
-            &mut reports,
-            |session| {
+        Executor((), runtime.config())
+            .try_run(&mut reports, |session| {
                 let config = Config::new(2, 4096, 2).expect("valid send bounds rejected");
                 let config = if slots {
                     config.retain_slots(NonZero::<usize>::MIN)
@@ -99,9 +96,9 @@ fn retained_is_bounded() {
                     config.retain_recv(bytes.into_nonzero().get() as usize)
                 };
                 let endpoint = {
-                    let mut driver = session.driver();
+                    let driver = session.driver();
                     let plan = plan::Plan::<KeyTag<0>>::new(config)
-                        .prepare(&mut driver)
+                        .prepare(driver)
                         .expect("endpoint preparation failed");
 
                     handler::Handler::bind(
@@ -113,7 +110,7 @@ fn retained_is_bounded() {
                             done: done.clone(),
                         }),
                         &errors,
-                        &mut driver,
+                        driver,
                     )
                     .expect("endpoint bind failed")
                 };
@@ -130,9 +127,8 @@ fn retained_is_bounded() {
                 });
                 assert_eq!(errors.take(), []);
                 assert!(outcome.is_ok(), "application teardown");
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports
                 .matches_one(&Receive::<KeyTag<0>>(Parts::new(
@@ -148,15 +144,14 @@ fn retained_is_bounded() {
 fn slots_overflow() {
     let runtime = Runtime::quic::<2, 2048>();
     let mut events = Events(Vec::new());
-    Executor((), runtime.config()).run(
-        &mut events,
-        |session| {
+    Executor((), runtime.config())
+        .try_run(&mut events, |session| {
             let config = Config::new(1, 0, 1)
                 .expect("datagram configuration")
                 .retain_slots(NonZero::<usize>::MAX);
-            let mut driver = session.driver();
+            let driver = session.driver();
             let bytes = driver.receive().buffer_len().into_nonzero().get() as usize;
-            let result = plan::Plan::<KeyTag<0>>::new(config).prepare::<pool::Cursor>(&mut driver);
+            let result = plan::Plan::<KeyTag<0>>::new(config).prepare::<pool::Cursor>(driver);
             assert!(matches!(
                 result,
                 Err(creation::Error::Config(
@@ -166,8 +161,7 @@ fn slots_overflow() {
                     }
                 )) if slots == NonZero::<usize>::MAX && actual.get() == bytes
             ));
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(events.0.is_empty(), "{:?}", events.0);
 }

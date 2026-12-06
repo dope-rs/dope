@@ -105,9 +105,8 @@ fn retires_client_reset() {
         let address = socket.local_addr().expect("server address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -354,9 +353,8 @@ fn retires_client_reset() {
                 } else {
                     assert!(events.received.is_empty(), "{:?}", events.received);
                 }
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("receive reclaimed");
     }
 }
@@ -405,7 +403,7 @@ fn checks_reset_tails() {
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(&mut teardown, |core| {
+        Executor(source, settings).try_run(&mut teardown, |core| {
             let mut events = relay::Events::default();
             let deadline = core
                 .driver_ref()
@@ -603,7 +601,7 @@ false
             } else {
                 assert!(events.received.is_empty(), "{:?}", events.received);
             }
-        }, |native| native.expect("driver retirement"));
+        }).expect("driver retirement");
         teardown.verify().expect("receive reclaimed");
     }
 }

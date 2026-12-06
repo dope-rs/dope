@@ -173,14 +173,13 @@ pub struct PollFn<'d, F> {
 impl<'d, F> Unpin for PollFn<'d, F> {}
 
 impl<'d, F> PollFn<'d, F> {
-    pub const fn new<T>(mut f: F) -> impl Fiber<'d, Output = T>
+    pub const fn new<T>(
+        mut f: F,
+    ) -> PollFn<'d, impl FnMut(context::raw::Admission<'_, '_, 'd>) -> Poll<T>>
     where
         F: FnMut(&mut context::Context<'_, 'd>) -> Poll<T>,
     {
-        PollFn {
-            f: move |admit: context::raw::Admission<'_, '_, 'd>| f(admit.into_context()),
-            driver: marker::PhantomData,
-        }
+        PollFn::admitted(move |admit| f(admit.into_context()))
     }
 
     /// Retains the poll's initial admission for one child task or ready group.

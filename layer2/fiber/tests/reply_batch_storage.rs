@@ -32,35 +32,37 @@ fn refunds_unpublished() {
         let lane = arena
             .try_lane(reply::raw::LaneIndex::ZERO)
             .expect("reply lane");
-        let reply = reply::raw::Receiver::try_new(lane, &mut token, [Accepted::Complete], ())
-            .expect("reply");
-        let mut selected = reply::raw::Push::new(lane, &mut token);
-        let Ok(Target::Collected(input)) = selected.input() else {
-            panic!("collected input")
-        };
-        let plan = (bytes, NonZero::new(2).expect("two payload items"));
-        let amount = usage::Counted::new(bytes.len() as u32, plan.1);
-        let Ok(held) = input.reserve(amount) else {
-            panic!("collected reservation")
-        };
-        drop(held);
-        let Ok(Target::Collected(input)) = selected.input() else {
-            panic!("collected input")
-        };
-        assert!(match input.reserve(amount) {
-            Ok(mut held) => {
-                held.get_mut().write(Span(plan.0));
-                // SAFETY: this original six-byte plan reserved two logical rows.
-                unsafe { held.assume_init() };
-                true
+        let mut batch = {
+            let reply = reply::raw::Receiver::try_new(lane, &mut token, [Accepted::Complete], ())
+                .expect("reply");
+            let mut selected = reply::raw::Push::new(lane, &mut token);
+            let Ok(Target::Collected(input)) = selected.input() else {
+                panic!("collected input")
+            };
+            let plan = (bytes, NonZero::new(2).expect("two payload items"));
+            let amount = usage::Counted::new(bytes.len() as u32, plan.1);
+            let Ok(held) = input.reserve(amount) else {
+                panic!("collected reservation")
+            };
+            drop(held);
+            let Ok(Target::Collected(input)) = selected.input() else {
+                panic!("collected input")
+            };
+            assert!(match input.reserve(amount) {
+                Ok(mut held) => {
+                    held.get_mut().write(Span(plan.0));
+                    // SAFETY: this original six-byte plan reserved two logical rows.
+                    unsafe { held.assume_init() };
+                    true
+                }
+                Err(_) => false,
+            });
+            selected.complete();
+            match unsafe { reply.poll_all(&mut token, None) } {
+                Poll::Ready(Ok(batch)) => batch,
+                _ => panic!("completed batch"),
             }
-            Err(_) => false,
-        });
-        selected.complete();
-        let Poll::Ready(Ok(mut batch)) = (unsafe { reply.poll_all(&mut token, None) }) else {
-            panic!("completed batch")
         };
-        drop(reply);
         let usage = usage::Usage::new(usage::Bytes::new(bytes.len()), 2);
         assert_eq!(batch.len().get(), 1);
         assert_eq!(batch.usage(), usage);
@@ -101,31 +103,33 @@ fn retains_terminal() {
             let lane = arena
                 .try_lane(reply::raw::LaneIndex::ZERO)
                 .expect("reply lane");
-            let response = reply::raw::Receiver::try_new(
-                lane,
-                driver.region_token(),
-                [Accepted::Complete],
-                (),
-            )
-            .expect("reply attachment");
-            {
-                let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
-                let wake = cx.completion();
-                assert!(unsafe { response.poll_all(cx.region_token(), Some(wake)) }.is_pending());
-            }
-            assert!(matches!(ready.take(), Readiness::Idle));
-            assert!(
-                reply::raw::Push::new(lane, driver.region_token())
-                    .try_push(Scalar {
-                        bytes: SCALAR,
-                        drops: &values
-                    })
-                    .is_ok()
-            );
-            assert!(matches!(ready.take(), Readiness::Idle));
-            reply::raw::Push::new(lane, driver.region_token()).complete();
-            assert!(matches!(ready.take(), Readiness::Ready));
             let batch = {
+                let response = reply::raw::Receiver::try_new(
+                    lane,
+                    driver.region_token(),
+                    [Accepted::Complete],
+                    (),
+                )
+                .expect("reply attachment");
+                {
+                    let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
+                    let wake = cx.completion();
+                    assert!(
+                        unsafe { response.poll_all(cx.region_token(), Some(wake)) }.is_pending()
+                    );
+                }
+                assert!(matches!(ready.take(), Readiness::Idle));
+                assert!(
+                    reply::raw::Push::new(lane, driver.region_token())
+                        .try_push(Scalar {
+                            bytes: SCALAR,
+                            drops: values
+                        })
+                        .is_ok()
+                );
+                assert!(matches!(ready.take(), Readiness::Idle));
+                reply::raw::Push::new(lane, driver.region_token()).complete();
+                assert!(matches!(ready.take(), Readiness::Ready));
                 let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
                 let wake = cx.completion();
                 let Poll::Ready(result) =
@@ -137,54 +141,56 @@ fn retains_terminal() {
                     .map_err(|error| error.failure)
                     .expect("completed batch")
             };
-            drop(response);
+
             assert!(matches!(arena.work(), Work::Idle));
             assert_eq!(batch.iter().next().expect("retained row").bytes, SCALAR);
-            let empty = reply::raw::Receiver::try_new(
-                lane,
-                driver.region_token(),
-                [Accepted::Complete],
-                (),
-            )
-            .expect("empty");
-            reply::raw::Push::new(lane, driver.region_token()).complete();
-            assert!(matches!(
-                unsafe { empty.poll_all(driver.region_token(), None) },
-                Poll::Ready(Ok(batch)) if batch.len().get() == 0
-            ));
-            drop(empty);
-            let failed = reply::raw::Receiver::try_new(
-                lane,
-                driver.region_token(),
-                [Accepted::Complete],
-                (),
-            )
-            .expect("failed");
             {
-                let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
-                let wake = cx.completion();
-                assert!(unsafe { failed.poll_all(cx.region_token(), Some(wake)) }.is_pending());
+                let empty = reply::raw::Receiver::try_new(
+                    lane,
+                    driver.region_token(),
+                    [Accepted::Complete],
+                    (),
+                )
+                .expect("empty");
+                reply::raw::Push::new(lane, driver.region_token()).complete();
+                assert!(matches!(
+                    unsafe { empty.poll_all(driver.region_token(), None) },
+                    Poll::Ready(Ok(batch)) if batch.len().get() == 0
+                ));
             }
-            assert!(
-                reply::raw::Push::new(lane, driver.region_token())
-                    .try_push(Scalar {
-                        bytes: SCALAR,
-                        drops: &values
-                    })
-                    .is_ok()
-            );
-            assert!(matches!(ready.take(), Readiness::Idle));
-            assert!(
-                reply::raw::Push::new(lane, driver.region_token())
-                    .try_fail(Counted::from(&Cause::new(17, &failures)))
-                    .is_ok()
-            );
-            assert!(matches!(ready.take(), Readiness::Ready));
-            let Poll::Ready(Err(error)) = (unsafe { failed.poll_all(driver.region_token(), None) })
-            else {
-                panic!("failed reply")
+            let error = {
+                let failed = reply::raw::Receiver::try_new(
+                    lane,
+                    driver.region_token(),
+                    [Accepted::Complete],
+                    (),
+                )
+                .expect("failed");
+                {
+                    let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
+                    let wake = cx.completion();
+                    assert!(unsafe { failed.poll_all(cx.region_token(), Some(wake)) }.is_pending());
+                }
+                assert!(
+                    reply::raw::Push::new(lane, driver.region_token())
+                        .try_push(Scalar {
+                            bytes: SCALAR,
+                            drops: values
+                        })
+                        .is_ok()
+                );
+                assert!(matches!(ready.take(), Readiness::Idle));
+                assert!(
+                    reply::raw::Push::new(lane, driver.region_token())
+                        .try_fail(Counted::from(&Cause::new(17, failures)))
+                        .is_ok()
+                );
+                assert!(matches!(ready.take(), Readiness::Ready));
+                match unsafe { failed.poll_all(driver.region_token(), None) } {
+                    Poll::Ready(Err(error)) => error,
+                    _ => panic!("failed reply"),
+                }
             };
-            drop(failed);
             assert_eq!(error.failure, Some(17));
             drop(error);
             assert_eq!(values.count(), 0);
@@ -209,7 +215,7 @@ fn retains_terminal() {
                 reply::raw::Push::new(lane, driver.region_token())
                     .try_push(Scalar {
                         bytes: SCALAR,
-                        drops: &values
+                        drops: values
                     })
                     .is_ok()
             );
@@ -237,21 +243,23 @@ fn drains_visited() {
             let lane = arena
                 .try_lane(reply::raw::LaneIndex::ZERO)
                 .expect("reply lane");
-            let reply =
-                reply::raw::Receiver::try_new(lane, &mut token, [Accepted::Complete], ())
-                    .expect("reply");
-            for _ in 0..4 {
-                assert!(
-                    reply::raw::Push::new(lane, &mut token)
-                        .try_push(Counted::mixed(&source))
-                        .is_ok()
-                );
-            }
-            reply::raw::Push::new(lane, &mut token).complete();
-            let Poll::Ready(Ok(mut batch)) = (unsafe { reply.poll_all(&mut token, None) }) else {
-                panic!("completed batch")
+            let mut batch = {
+                let reply =
+                    reply::raw::Receiver::try_new(lane, &mut token, [Accepted::Complete], ())
+                        .expect("reply");
+                for _ in 0..4 {
+                    assert!(
+                        reply::raw::Push::new(lane, &mut token)
+                            .try_push(Counted::mixed(&source))
+                            .is_ok()
+                    );
+                }
+                reply::raw::Push::new(lane, &mut token).complete();
+                match unsafe { reply.poll_all(&mut token, None) } {
+                    Poll::Ready(Ok(batch)) => batch,
+                    _ => panic!("completed batch"),
+                }
             };
-            drop(reply);
             let mut visited = 0;
             let mut result = Ok(());
             while let Some(front) = batch.front() {

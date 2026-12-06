@@ -34,22 +34,19 @@ fn rejects_long_sleep() {
             Slots::fixed::<1>(),
         )))
     })
-    .run(
-        &mut reports,
-        |session| {
-            let timer = session.driver_ref().timer();
-            assert!(
-                matches!(
-                    Sleep::new(timer, Duration::MAX),
-                    Err(Error::Duration {
-                        actual: Duration::MAX
-                    })
-                ),
-                "an unrepresentable deadline must be rejected"
-            );
-        },
-        |native| native.expect("native lifecycle"),
-    );
+    .try_run(&mut reports, |session| {
+        let timer = session.driver_ref().timer();
+        assert!(
+            matches!(
+                Sleep::new(timer, Duration::MAX),
+                Err(Error::Duration {
+                    actual: Duration::MAX
+                })
+            ),
+            "an unrepresentable deadline must be rejected"
+        );
+    })
+    .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -64,55 +61,52 @@ fn reuses_timer_slot() {
             Slots::fixed::<1>(),
         )))
     })
-    .run(
-        &mut reports,
-        |session| {
-            let timer = session.driver_ref().timer();
-            let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
-                app.drive(dope_fiber::fiber!('_ => async move {
-                    let started = Clock::now().await;
-                    {
-                        let first = Budget::try_new(
-                            timer,
-                            started,
-                            Duration::from_secs(1),
-                        );
-                        assert!(first.is_ok(), "reserve the only timer slot");
-                        assert!(matches!(
-                            Budget::try_new(timer, started, Duration::from_secs(1)),
-                            Err(budget::Error::Capacity(_))
-                        ));
-                        assert!(matches!(
-                            Budget::try_new(timer, started, Duration::MAX),
-                            Err(budget::Error::Range(_))
-                        ));
-                    }
-
-                    let mut budget = (Budget::try_new(
+    .try_run(&mut reports, |session| {
+        let timer = session.driver_ref().timer();
+        let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
+            app.drive(dope_fiber::fiber!('_ => async move {
+                let started = Clock::now().await;
+                {
+                    let first = Budget::try_new(
                         timer,
                         started,
-                        Duration::from_secs(60),
-                    )).expect("reuse the released timer slot");
-                    drop(budget.sleep(Duration::ZERO));
-                    let first = budget.timeout(Ready::new(1_u8)).await;
-                    assert!(matches!(first, Ok(1)));
-                    PollFn::new(|context| {
-                        let pending = budget.timeout(PollFn::new(|_| Poll::<Infallible>::Pending));
-                        let mut task = pin!(Task::new(pending));
-                        assert!(context.poll(task.as_mut()).is_pending());
-                        assert!(timer.earliest().is_some());
-                        Poll::Ready(())
-                    })
-                    .await;
-                    assert!(timer.earliest().is_none());
-                    let second = budget.timeout(Ready::new(2_u8)).await;
-                    assert!(matches!(second, Ok(2)));
-                }))
-            });
-            assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+                        Duration::from_secs(1),
+                    );
+                    assert!(first.is_ok(), "reserve the only timer slot");
+                    assert!(matches!(
+                        Budget::try_new(timer, started, Duration::from_secs(1)),
+                        Err(budget::Error::Capacity(_))
+                    ));
+                    assert!(matches!(
+                        Budget::try_new(timer, started, Duration::MAX),
+                        Err(budget::Error::Range(_))
+                    ));
+                }
+
+                let mut budget = (Budget::try_new(
+                    timer,
+                    started,
+                    Duration::from_secs(60),
+                )).expect("reuse the released timer slot");
+                drop(budget.sleep(Duration::ZERO));
+                let first = budget.timeout(Ready::new(1_u8)).await;
+                assert!(matches!(first, Ok(1)));
+                PollFn::new(|context| {
+                    let pending = budget.timeout(PollFn::new(|_| Poll::<Infallible>::Pending));
+                    let mut task = pin!(Task::new(pending));
+                    assert!(context.poll(task.as_mut()).is_pending());
+                    assert!(timer.earliest().is_some());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(timer.earliest().is_none());
+                let second = budget.timeout(Ready::new(2_u8)).await;
+                assert!(matches!(second, Ok(2)));
+            }))
+        });
+        assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
+    })
+    .expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -126,7 +120,7 @@ fn checks_bound_first() {
                 config.schedule().ready(),
                 Slots::fixed::<1>(),
             )))
-        }).run(
+        }).try_run(
         &mut reports,
         |session| {
             let timer = session.driver_ref().timer();
@@ -181,7 +175,7 @@ fn checks_bound_first() {
                 }))
             });
             assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-        }, |native| native.expect("native lifecycle"));
+        }).expect("native lifecycle");
     reports.assert_empty();
 }
 
@@ -196,41 +190,38 @@ fn checks_ready_child_time() {
             Slots::fixed::<1>(),
         )))
     })
-    .run(
-        &mut reports,
-        |session| {
-            let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
-                app.drive(PollFn::new(|context| {
-                    let driver = context.driver();
-                    let now = driver.driver_ref().clock().now();
-                    let timer = driver.driver_ref().timer();
-                    let mut budget = Budget::try_new(timer, now, Duration::from_secs(60))
-                        .expect("reserve the only timer slot");
-                    let mut scope = budget.scope(now, Duration::from_nanos(1));
-                    let check = scope.checkpoint();
-                    let child = PollFn::new(move |_| {
-                        let started = Instant::now();
-                        loop {
-                            if let Err(elapsed) = check.check() {
-                                break Poll::Ready(Err::<(), _>(elapsed));
-                            }
-                            assert!(
-                                started.elapsed() < Duration::from_secs(1),
-                                "deadline check did not expire"
-                            );
+    .try_run(&mut reports, |session| {
+        let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
+            app.drive(PollFn::new(|context| {
+                let driver = context.driver();
+                let now = driver.driver_ref().clock().now();
+                let timer = driver.driver_ref().timer();
+                let mut budget = Budget::try_new(timer, now, Duration::from_secs(60))
+                    .expect("reserve the only timer slot");
+                let mut scope = budget.scope(now, Duration::from_nanos(1));
+                let check = scope.checkpoint();
+                let child = PollFn::new(move |_| {
+                    let started = Instant::now();
+                    loop {
+                        if let Err(elapsed) = check.check() {
+                            break Poll::Ready(Err::<(), _>(elapsed));
                         }
-                    });
-                    let mut timeout = pin!(Task::new(scope.timeout(child)));
-                    assert!(matches!(
-                        context.poll(timeout.as_mut()),
-                        Poll::Ready(Ok(Err(Elapsed::Limit)))
-                    ));
-                    Poll::Ready(())
-                }))
-            });
-            assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+                        assert!(
+                            started.elapsed() < Duration::from_secs(1),
+                            "deadline check did not expire"
+                        );
+                    }
+                });
+                let mut timeout = pin!(Task::new(scope.timeout(child)));
+                assert!(matches!(
+                    context.poll(timeout.as_mut()),
+                    Poll::Ready(Ok(Err(Elapsed::Limit)))
+                ));
+                Poll::Ready(())
+            }))
+        });
+        assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
+    })
+    .expect("native lifecycle");
     reports.assert_empty();
 }

@@ -1,26 +1,35 @@
 use crate::network::{
     conn::{
-        Active, Consumed, Inflight, Source,
-        egress::storage::Lease,
-        event::{SendOutcome, SendSource},
-        pool::send::wake,
+        Active, Consumed, Data, Inflight, Source, Submission,
+        egress::{
+            credit,
+            metadata::{self, pool::store::index::Index},
+            reserve::demand,
+            storage::{Entry, Lease},
+        },
+        event::{SendFailure, SendOutcome, SendSource},
+        pool::send::{shutdown, wake},
         slot::{
-            transmit::{self, graceful, outcome},
+            transmit::{self, Attempt, graceful, outcome, outcome::Progress},
             types,
         },
     },
     wire::{
         self,
-        send::{self, Store as _, reclaim::Policy as _},
+        send::{self, reclaim, reclaim::Proof as _},
         terminal,
     },
 };
 use dope_core::{
     driver::{self, retained::flight, route::Identity},
-    io::transfer,
+    io::{
+        socket::msg,
+        transfer::{self, progress},
+    },
 };
-use o3::mem;
-use std::task::Poll;
+use dope_net::link::egress::data;
+use o3::{depot::arena::pool::recycle, mem};
+use std::{ops::ControlFlow, task::Poll};
 
 /// # Safety
 /// `inflight` came from this control's active slot, which is still vacant.
@@ -74,7 +83,6 @@ pub(crate) unsafe fn complete<
             if let Inflight::Shutdown = inflight {
                 conn.engine.lifecycle.close.finish_write();
             }
-            let sent = bytes;
             let Some(source) = origin else {
                 wake(conn, origin);
                 break 'settled SendOutcome::WriteShutdown;
@@ -89,71 +97,39 @@ pub(crate) unsafe fn complete<
             // SAFETY: the caller took this exact slot and retained its vacancy.
             // The effects above do not access the active slot or install a flight.
             let active = unsafe { mem::raw::Storage::vacancy(&mut conn.engine.active) };
+            let next = Submission {
+                active,
+                state: &mut conn.engine.lifecycle,
+                fd,
+                slots: flights,
+                target,
+                source,
+            };
+            let retained = conn.send.complete(bytes);
             let (submit, free) = match end {
                 terminal::Admission::Open(end) => {
-                    let (result, free) = W::after_send::<ID>(&mut conn.wire, &mut conn.send, sent);
+                    let (result, free) = W::after_send::<ID>(&mut conn.wire, &mut conn.send);
                     let progress = match result {
-                        Ok(()) if W::Reclaim::RETAINS_DIRECT_INPUT => {
-                            conn.engine.lifecycle.idle::<false>()
-                        }
-                        Ok(()) => Active::publish::<_, _, false>(
-                            active,
-                            &mut conn.engine.lifecycle,
-                            source,
-                            fd,
-                            flights,
-                            driver,
-                            target,
-                            transfer::View::prefix(conn.send.as_slice()),
-                        ),
+                        Ok(()) => next.buffered::<W, false>(&conn.send, driver),
                         Err(cause) => {
                             end.terminal(terminal::Terminal::Failed(cause));
-                            if W::Reclaim::RETAINS_DIRECT_INPUT {
-                                conn.engine.lifecycle.idle::<true>()
-                            } else {
-                                Active::publish::<_, _, true>(
-                                    active,
-                                    &mut conn.engine.lifecycle,
-                                    source,
-                                    fd,
-                                    flights,
-                                    driver,
-                                    target,
-                                    transfer::View::prefix(conn.send.as_slice()),
-                                )
-                            }
+                            next.buffered::<W, true>(&conn.send, driver)
                         }
                     };
                     (progress, free)
                 }
                 terminal::Admission::Closed => {
-                    let (resume, free) = W::settle_send::<ID>(
-                        &mut conn.wire,
-                        &mut conn.send,
-                        sent,
-                        conn.terminal.drain(),
-                    );
-                    let progress = if conn.engine.lifecycle.close.is_discarded() {
+                    let (resume, free) =
+                        W::settle_send::<ID>(&mut conn.wire, &mut conn.send, conn.terminal.drain());
+                    let progress = if next.state.close.is_discarded() {
                         outcome::Progress::Discarded
                     } else {
                         match resume {
                             Poll::Pending => {
-                                conn.engine.lifecycle.wait_send(true);
+                                next.state.wait_send(true);
                                 outcome::Progress::Idle
                             }
-                            Poll::Ready(()) if W::Reclaim::RETAINS_DIRECT_INPUT => {
-                                conn.engine.lifecycle.idle::<true>()
-                            }
-                            Poll::Ready(()) => Active::publish::<_, _, true>(
-                                active,
-                                &mut conn.engine.lifecycle,
-                                source,
-                                fd,
-                                flights,
-                                driver,
-                                target,
-                                transfer::View::prefix(conn.send.as_slice()),
-                            ),
+                            Poll::Ready(()) => next.buffered::<W, true>(&conn.send, driver),
                         }
                     };
                     (progress, free)
@@ -186,25 +162,16 @@ pub(crate) unsafe fn complete<
                     conn.discard();
                     SendOutcome::Close
                 }
-                Source::Direct => {
-                    let amount = if W::Reclaim::RETAINS_DIRECT_INPUT {
-                        sent
-                    } else {
-                        transfer::Len::ZERO
-                    };
-                    SendOutcome::Direct {
-                        consumed: Consumed::proven(amount),
-                    }
-                }
+                Source::Direct => SendOutcome::Direct {
+                    consumed: Consumed::proven(retained.unwrap_or(transfer::Len::ZERO)),
+                },
                 Source::Queued => {
-                    let settled = match lane.as_mut() {
-                        Some(lease) if W::Reclaim::RETAINS_DIRECT_INPUT => {
+                    let settled = match (retained, lane.as_mut()) {
+                        (Some(sent), Some(lease)) => {
                             unsafe { lease.prefix(sent) }.map_err(transmit::Invalid::Egress)
                         }
-                        None if W::Reclaim::RETAINS_DIRECT_INPUT => {
-                            Err(transmit::Invalid::SettleStale)
-                        }
-                        _ => Ok(()),
+                        (Some(_), None) => Err(transmit::Invalid::SettleStale),
+                        (None, _) => Ok(()),
                     };
                     match settled {
                         Ok(()) => SendOutcome::Queued,
@@ -235,4 +202,178 @@ pub(crate) unsafe fn complete<
         }
     };
     (event, space)
+}
+
+pub(crate) fn submit_queue<'w, 'd: 'w, ID, W, T, K, D, const IOV: usize>(
+    conn: &mut types::Control<'w, 'd, ID, W>,
+    lane: &mut Option<Lease<'d, IOV>>,
+    queue: metadata::Queue<'_, 'd, T, K, credit::Ready<'d>, D, T::Position>,
+    buffers: &recycle::Store<Entry<IOV>>,
+    flights: &flight::raw::Slots<'d, ID>,
+    driver: &mut driver::Local<'d>,
+) -> ControlFlow<Attempt, (reclaim::Advance, Index<'d>, transfer::Len)>
+where
+    ID: Identity + 'w,
+    W: wire::Spec + 'w + 'd,
+    T: data::raw::Payload<'d>,
+    K: Copy,
+    D: demand::Mode,
+{
+    use send::reclaim::Credit as _;
+    use std::ops::ControlFlow::{Break, Continue};
+
+    let target = conn.key().target();
+    if lane.is_some() {
+        return Break(Attempt::Waiting);
+    }
+    let Some(active) = conn.engine.active.vacant() else {
+        return Break(Attempt::Waiting);
+    };
+    let Some(head) = queue.state().links.head() else {
+        drop(active);
+        let attempt = match graceful::flush(conn, flights, driver, target, Source::Queued) {
+            outcome::Progress::Submitted => Attempt::Waiting,
+            outcome::Progress::Rejected(error) => {
+                Attempt::Rejected(SendFailure::Queued(error), reclaim::Advance::Idle)
+            }
+            outcome::Progress::Idle | outcome::Progress::Ended | outcome::Progress::Discarded => {
+                shutdown(conn, flights, driver, target)
+            }
+        };
+        if let Attempt::Rejected(failure, _) = attempt {
+            if conn.engine.lifecycle.close.can_retry(failure.into_error()) {
+                return Break(Attempt::Runnable(reclaim::Advance::Idle));
+            }
+            conn.discard();
+        }
+        return Break(attempt);
+    };
+    if conn.engine.lifecycle.close.is_discarded() {
+        return Break(Attempt::Waiting);
+    }
+    let handle = conn.engine.establish.ready_handle();
+    let end = match conn.terminal.send(&mut conn.engine.recv, handle) {
+        terminal::Admission::Open(end) => end,
+        terminal::Admission::Closed => return Break(Attempt::Waiting),
+    };
+    let Some(fd) = conn.engine.establish.fd() else {
+        return Break(Attempt::Waiting);
+    };
+    let Some(mut buffer) = buffers.take() else {
+        return Break(Attempt::Waiting);
+    };
+    let mut entry = buffer.get_mut();
+    {
+        // SAFETY: only descriptor contents change while this pool entry stays pinned.
+        let flight = unsafe { entry.as_mut().get_unchecked_mut() };
+        let token = &mut driver.regions_mut().0;
+        let mut bytes = progress::State::new(transfer::Len::MAX);
+        let mut index = head;
+        'prefix: loop {
+            {
+                let mut cursor = queue.pool.store.chunks(token, index);
+                loop {
+                    let Some(vacant) = flight.iovecs.vacancy() else {
+                        break 'prefix;
+                    };
+                    let Some(chunk) = bytes.scatter(&mut cursor) else {
+                        if bytes.is_empty() {
+                            break 'prefix;
+                        }
+                        break;
+                    };
+                    // SAFETY: the queue keeps the selected body until the flight is settled.
+                    let iovec = unsafe { msg::raw::Iovec::retain(chunk.bytes()) };
+                    vacant.insert(iovec);
+                }
+            }
+            let Some(next) = queue.pool.store.next(token, index) else {
+                break;
+            };
+            index = next;
+        }
+        flight.bytes = bytes.len();
+    }
+    let submit = Submission {
+        active,
+        state: &mut conn.engine.lifecycle,
+        fd,
+        slots: flights,
+        target,
+        source: Source::Queued,
+    }
+    .input::<W, _>(
+        &mut conn.wire,
+        &mut conn.send,
+        end,
+        entry.vectored(),
+        driver,
+    );
+    let mut lease = Lease {
+        buffer: buffer.into_raw(),
+        head,
+    };
+    let outcome::Handoff { credit, progress } = submit;
+    let free = credit.immediate();
+    let advance = reclaim::Advance::from(free);
+    match progress {
+        outcome::Progress::Submitted => {
+            let prefix = if W::SendStorage::<'w>::RETAINS_DIRECT_INPUT {
+                Ok(())
+            } else {
+                unsafe { lease.prefix(free) }
+            };
+            *lane = Some(lease);
+            if let Err(error) = prefix {
+                conn.discard();
+                return Break(Attempt::Invalid(transmit::Invalid::Egress(error)));
+            }
+            return Break(Attempt::Waiting);
+        }
+        outcome::Progress::Rejected(error) => {
+            conn.discard();
+            drop(lease);
+            return Break(Attempt::Rejected(SendFailure::Queued(error), advance));
+        }
+        outcome::Progress::Ended | outcome::Progress::Discarded => {
+            drop(lease);
+            return Break(Attempt::Waiting);
+        }
+        outcome::Progress::Idle => {}
+    }
+    if let Err(error) = unsafe { lease.prefix(free) } {
+        conn.discard();
+        drop(lease);
+        return Break(Attempt::Invalid(transmit::Invalid::Egress(error)));
+    }
+    let (head, bytes) = unsafe { lease.release() };
+    Continue((advance, head, bytes))
+}
+
+pub(in crate::network::conn) fn publish<'input, 'd: 'input, const CLOSE: bool, ID: Identity>(
+    next: Submission<'_, 'd, ID>,
+    payload: impl send::raw::Payload<'input>,
+    driver: &mut driver::Local<'d>,
+) -> Progress {
+    next.state.wait_send(false);
+    // SAFETY: the caller retains this payload and descriptor through the submitted flight.
+    let progress = match unsafe { payload.submit(next.fd, next.target, next.slots, driver) } {
+        Ok(Some(send::Submitted { bytes, flight })) => {
+            next.active.insert(Active {
+                inflight: Inflight::Data(Data {
+                    bytes,
+                    source: next.source,
+                }),
+                flight,
+            });
+            Progress::Submitted
+        }
+        Ok(None) if CLOSE => Progress::Ended,
+        Ok(None) => Progress::Idle,
+        Err(error) => return Progress::Rejected(error),
+    };
+    if CLOSE {
+        next.state.close();
+    }
+    progress
 }

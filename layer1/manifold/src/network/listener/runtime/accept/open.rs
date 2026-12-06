@@ -2,15 +2,14 @@ use crate::{
     app::{env, receive},
     network::{
         conn::{
-            pool::{self, change, pending, recv::storage::tail},
+            pool::{change, recv::storage::tail},
             setup,
             slot::types::{self, Readiness},
         },
         listener::{
             self, conn, handler,
-            writer::{self, memory, phase, timers},
+            writer::{self, phase},
         },
-        wire,
     },
 };
 use dope_core::{
@@ -24,6 +23,9 @@ use dope_core::{
     io::event::Member,
 };
 use o3::depot;
+
+type Tuning<'event, 'd, K> =
+    Member<'event, 'd, Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>, K>;
 use std::{ops::ControlFlow, pin};
 
 pub(in crate::network::listener) fn tune<
@@ -37,42 +39,22 @@ pub(in crate::network::listener) fn tune<
     K: route::Selection,
 >(
     root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    member: Member<
-        'event,
-        'd,
-        Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>,
-        K,
-    >,
+    member: Tuning<'event, 'd, K>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) -> Result<
-    (),
-    Member<'event, 'd, Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>, K>,
->
+) -> Result<(), Tuning<'event, 'd, K>>
 where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     let done = member.get();
-    let mut this = root.project();
-    let listener::Owner {
-        pool,
-        writes,
-        deadlines: timers,
-    } = this.owner;
-    let pool::Connections {
-        keys,
-        flights,
-        slab,
-        egress,
-        runtime,
-        pending,
-    } = &mut **pool;
-    let parsed = match keys.parse(done.token()) {
+    let this = root.project();
+    let parsed = match this.owner.pool.keys.parse(done.token()) {
         Ok(key) => key,
         Err(_) => return Err(member),
     };
+    let (slab, egress, mut call) = this.parts(turn);
     let tail::Table {
         slab: nodes,
         tail,
@@ -93,20 +75,7 @@ where
     // SAFETY: the admitted slot and receive storage belong to this same table.
     let recv = unsafe { depot::raw::Proof::new((storage, key)) }.into();
     if matches!(done, setup::Completion::Ready) {
-        finish(
-            resident,
-            recv,
-            writes,
-            this.app.as_mut(),
-            this.accept,
-            timers,
-            flights,
-            egress,
-            runtime,
-            pending,
-            turn,
-            driver,
-        );
+        finish(resident, recv, &mut call, egress, driver);
         return Ok(());
     }
     let (output, queue) = egress.lanes.bind_mut(key);
@@ -116,18 +85,10 @@ where
     let _ = writer::finish::<false, ID, A>(
         resident,
         recv,
-        ControlFlow::Break(true),
-        false,
-        this.app.as_mut(),
-        this.accept,
-        timers,
-        writes,
-        flights,
+        (ControlFlow::Break(true), false),
+        &mut call,
         output,
         queue,
-        runtime,
-        pending,
-        turn,
         driver,
     );
     Ok(())
@@ -136,15 +97,8 @@ where
 pub(super) fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
     mut resident: listener::Resident<'a, 'w, 'd, ID, A>,
     mut recv: listener::Receive<'a, 'w, 'd, ID, A>,
-    writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-    mut app: pin::Pin<&mut A>,
-    accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
-    timers: &mut timers::Schedule<'d, ID>,
-    flights: &flight::raw::Slots<'d, ID>,
+    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
     egress: &mut listener::Egress<'w, 'd, ID, A>,
-    runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
-    pending: &pending::Queue<'d, ID>,
-    turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
@@ -159,7 +113,7 @@ pub(super) fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
             .ready_handle()
             .set_target(key.target().dispatch());
         let now = driver.driver_ref().clock().now();
-        timers.open(conn.control.key(), now);
+        call.writer.timers.open(&conn.control, now);
         let types::Entry {
             control: source,
             state,
@@ -168,14 +122,14 @@ pub(super) fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
         let scope = conn::Ctx {
             source: &mut *source,
             state: &mut *output,
-            schedule: Some(&mut *timers),
-            writes: &mut *writes,
-            slots: flights,
-            pending: pending.bound(key),
+            schedule: Some(&mut *call.writer.timers),
+            writes: call.writer.writes,
+            slots: call.writer.flights,
+            pending: call.writer.pending.bound(key),
             queue,
-            work: turn.reborrow().app(),
+            work: call.writer.turn.app(),
         };
-        match A::accept(app.as_mut(), app_conn, scope) {
+        match A::accept(call.app.as_mut(), app_conn, scope) {
             receive::Outcome::CloseAfter => {
                 source.close_after();
                 false
@@ -188,19 +142,20 @@ pub(super) fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
         }
     };
     if !close {
-        match recv
-            .rearm
-            .submit(&mut **resident.get_mut(), flights, driver.context())
-        {
+        match recv.rearm.submit(
+            &mut **resident.get_mut(),
+            call.writer.flights,
+            driver.context(),
+        ) {
             Err(failure) => output.fail(conn::Failure::Submit(failure)),
             Ok(()) => {
                 if phase::current(
                     &mut resident,
                     &mut recv,
-                    app.as_ref(),
+                    call.app.as_ref(),
                     &output.send,
                     queue,
-                    pending.bound(key),
+                    call.writer.pending.bound(key),
                     None,
                 ) != Readiness::Due
                 {
@@ -212,18 +167,10 @@ pub(super) fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
     let _ = writer::finish::<false, ID, A>(
         resident,
         recv,
-        ControlFlow::Break(true),
-        false,
-        app,
-        accept,
-        timers,
-        writes,
-        flights,
+        (ControlFlow::Break(true), false),
+        call,
         output,
         queue,
-        runtime,
-        pending,
-        turn,
         driver,
     );
 }

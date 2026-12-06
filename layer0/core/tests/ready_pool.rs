@@ -16,9 +16,8 @@ use o3::base::num::Epoch;
 #[test]
 fn reuses_ready_pool() {
     let mut reports = Events(Vec::new());
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -40,9 +39,8 @@ fn reuses_ready_pool() {
                 }
             });
             assert_eq!(usage, (0, 0));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -50,9 +48,8 @@ fn reuses_ready_pool() {
 fn wakes_after_vacancy() {
     let mut reports = Events(Vec::new());
 
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -69,9 +66,8 @@ fn wakes_after_vacancy() {
             });
             assert_eq!(usage, (0, 0));
             assert!(matches!(ready.take(), Readiness::Ready));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -79,9 +75,8 @@ fn wakes_after_vacancy() {
 fn ignores_retired_wake() {
     let mut reports = Events(Vec::new());
 
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -101,8 +96,7 @@ fn ignores_retired_wake() {
                 assert!(matches!(next.take(), Readiness::Ready));
             });
             assert_eq!(usage, (0, 0));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }

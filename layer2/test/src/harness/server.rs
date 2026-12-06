@@ -156,7 +156,7 @@ impl Pair {
                 move || worker.run(server),
                 process::STACK,
                 |join| {
-                    let result = (move || main.run(startup, || client(bind)))();
+                    let result = main.run(startup, || client(bind));
                     (result, join.finish())
                 },
             )

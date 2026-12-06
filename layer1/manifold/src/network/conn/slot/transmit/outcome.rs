@@ -1,4 +1,4 @@
-use dope_core::driver::result;
+use dope_core::{driver::result, io::transfer};
 use send::reclaim;
 
 use crate::network::conn::Consumed;
@@ -21,25 +21,25 @@ pub enum Progress {
 
 /// Native submission result with the credit of its selected reclaim policy.
 #[must_use]
-pub struct Handoff<P: reclaim::Policy> {
+pub struct Handoff<C: reclaim::Credit> {
     pub(in crate::network::conn) progress: Progress,
-    pub(in crate::network::conn) credit: P::Credit,
+    pub(in crate::network::conn) credit: C,
 }
 
-impl<P: reclaim::Policy> Handoff<P> {
+impl<C: reclaim::Credit> Handoff<C> {
     pub(in crate::network::conn) fn blocked() -> Self {
         Self {
-            credit: P::empty(),
+            credit: C::EMPTY,
             progress: Progress::Idle,
         }
     }
 
     pub fn into_parts(self) -> (Progress, Consumed) {
-        (self.progress, Consumed::proven(P::immediate(self.credit)))
+        (self.progress, Consumed::proven(self.credit.immediate()))
     }
 }
 
 const _: () = {
-    assert!(size_of::<Handoff<reclaim::OnComplete>>() == size_of::<Progress>());
-    assert!(size_of::<Handoff<reclaim::OnSubmit>>() == size_of::<usize>());
+    assert!(size_of::<Handoff<reclaim::Exact>>() == size_of::<Progress>());
+    assert!(size_of::<Handoff<transfer::Len>>() == size_of::<usize>());
 };

@@ -76,14 +76,13 @@ fn returned_credit_admits() {
             Duration::from_secs(5),
             |app, server, client, bound| {
                 let stream = once(app, bound, WAIT, |mut turn| {
-                    let stream = assert_live(turn.server(), server, |mut conn| {
+                    assert_live(turn.server(), server, |mut conn| {
                         let stream = conn.sender().open_bidi().expect("configured stream");
                         conn.sender()
                             .send(stream.send(), b"abcdefghij")
                             .expect("bytes beyond stream credit");
                         stream.id()
-                    });
-                    stream
+                    })
                 })
                 .expect("credit send");
                 for (remain, expected) in [(5, b"abcde"), (0, b"fghij")] {
@@ -187,11 +186,17 @@ fn blocked_control_and_fin() {
                         {
                             let number = packet.number().get();
                             let mut frames = Frames::new(packet.body());
+                            let mut blocked = false;
                             while let Some(item) =
                                 frames.next_event(peer).expect("application frame")
                             {
                                 let record = match item {
                                     Item::DataBlocked(limit) => {
+                                        assert!(
+                                            !blocked,
+                                            "duplicate DATA_BLOCKED in packet {number}"
+                                        );
+                                        blocked = true;
                                         (frame::TYPE_DATA_BLOCKED, 0, limit)
                                     }
                                     Item::StreamDataBlocked { id, limit } => {

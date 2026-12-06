@@ -38,9 +38,8 @@ fn drop_requeues_task() {
         let config = Config::for_profile::<Tasks>();
         {
             let mut reports = Events(Vec::new());
-            Executor((), config).run(
-                &mut reports,
-                |core| {
+            Executor((), config)
+                .try_run(&mut reports, |core| {
                     let (_, context, schedule) = core.split();
                     let turn = schedule.begin_at(Sample::new(Instant::now()));
                     let driver = context.context();
@@ -97,9 +96,8 @@ fn drop_requeues_task() {
 
                         assert_eq!(alloc, (0, 0));
                     });
-                },
-                |native| native.expect("native lifecycle"),
-            );
+                })
+                .expect("native lifecycle");
             assert!(
                 reports.0.is_empty(),
                 "unexpected reclaimed operations: {:?}",
@@ -115,9 +113,8 @@ fn forgotten_keeps_order() {
         let config = Config::for_profile::<Tasks>();
         {
             let mut reports = Events(Vec::new());
-            Executor((), config).run(
-                &mut reports,
-                |core| {
+            Executor((), config)
+                .try_run(&mut reports, |core| {
                     let (_, context, schedule) = core.split();
                     let turn = schedule.begin_at(Sample::new(Instant::now()));
                     let driver = context.context();
@@ -186,9 +183,8 @@ fn forgotten_keeps_order() {
                         });
                         assert_eq!(alloc, (0, 0));
                     });
-                },
-                |native| native.expect("native lifecycle"),
-            );
+                })
+                .expect("native lifecycle");
             assert!(
                 reports.0.is_empty(),
                 "unexpected reclaimed operations: {:?}",

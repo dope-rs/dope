@@ -3,16 +3,12 @@ use crate::{
     network::{
         conn::{
             event::{self, ParkError},
-            pool::{
-                pending,
-                recv::{delivery, input},
-            },
+            pool::recv::{delivery, input},
             slot::types,
         },
         listener::{
             self, handler,
-            runtime::accept::Accept,
-            writer::{self, memory, phase, timers},
+            writer::{self, phase},
         },
         wire::{
             self,
@@ -24,13 +20,12 @@ use dope_core::{
     dope_sys::io::reactor::event::Report,
     driver::{
         life,
-        retained::flight,
         route::Identity,
         schedule::{self, app},
     },
 };
 use o3::mem::{self, lease, slot};
-use std::{ops::ControlFlow, pin};
+use std::ops::ControlFlow;
 
 mod batch;
 mod scope;
@@ -73,39 +68,21 @@ pub(in crate::network::listener) trait Input<W: wire::Spec>:
         W: 'd;
 
     fn read<'a, 'bytes, 'turn, 'watch, 'w: 'a, 'd: 'w + 'bytes + 'turn, ID: Identity + 'd, A>(
-        resident: listener::Resident<'a, 'w, 'd, ID, A>,
-        recv: listener::Receive<'a, 'w, 'd, ID, A>,
+        selected: listener::Selected<'a, 'w, 'd, ID, A>,
         bytes: slot::Occupied<'bytes, crate::Received<'d>>,
         arm: bool,
         work: &mut Self::Work<'turn, 'd>,
-        auth: &Self::Authority<'d>,
-        app: pin::Pin<&mut A>,
-        accept: pin::Pin<&mut Accept<'watch, 'd, ID>>,
-        timers: &mut timers::Schedule<'d, ID>,
-        writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-        flights: &flight::raw::Slots<'d, ID>,
+        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
-        runtime: &mut W::Runtime<'w, 'd, ID>,
-        pending: &pending::Queue<'d, ID>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
         W: 'w + 'd,
         A: handler::Application<'w, 'd, ID, Wire = W, Input = Self>;
 
     fn replay<'a, 'watch, 'w: 'a, 'd: 'w, ID: Identity + 'd, A>(
-        _slot: listener::Resident<'a, 'w, 'd, ID, A>,
-        _recv: listener::Receive<'a, 'w, 'd, ID, A>,
-        _auth: &Self::Authority<'d>,
-        _app: pin::Pin<&mut A>,
-        _accept: pin::Pin<&mut Accept<'watch, 'd, ID>>,
-        _timers: &mut timers::Schedule<'d, ID>,
-        _writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-        _flights: &flight::raw::Slots<'d, ID>,
+        _selected: listener::Selected<'a, 'w, 'd, ID, A>,
+        _call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
         _egress: &mut listener::Egress<'w, 'd, ID, A>,
-        _runtime: &mut W::Runtime<'w, 'd, ID>,
-        _pending: &pending::Queue<'d, ID>,
-        _turn: schedule::Turn<'_, 'd>,
         _driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> ControlFlow<()>
     where
@@ -123,21 +100,12 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
         W: 'd;
 
     fn read<'a, 'bytes, 'turn, 'watch, 'w: 'a, 'd: 'w + 'bytes + 'turn, ID: Identity + 'd, A>(
-        mut resident: listener::Resident<'a, 'w, 'd, ID, A>,
-        mut recv: listener::Receive<'a, 'w, 'd, ID, A>,
+        (mut resident, mut recv): listener::Selected<'a, 'w, 'd, ID, A>,
         bytes: slot::Occupied<'bytes, crate::Received<'d>>,
         arm: bool,
         _work: &mut Self::Work<'turn, 'd>,
-        auth: &Self::Authority<'d>,
-        mut app: pin::Pin<&mut A>,
-        accept: pin::Pin<&mut Accept<'watch, 'd, ID>>,
-        timers: &mut timers::Schedule<'d, ID>,
-        writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-        flights: &flight::raw::Slots<'d, ID>,
+        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
-        runtime: &mut W::Runtime<'w, 'd, ID>,
-        pending: &pending::Queue<'d, ID>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
         W: 'w + 'd,
@@ -149,25 +117,11 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
             bytes,
             (),
             arm,
-            runtime,
+            call.runtime,
         ) {
             Ok((chunk, ())) => chunk,
             Err(cause) => {
-                let _ = writer::received::<ID, A>(
-                    resident,
-                    recv,
-                    Err(cause),
-                    app,
-                    accept,
-                    timers,
-                    writes,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                );
+                let _ = writer::received::<ID, A>(resident, recv, Err(cause), call, egress, driver);
                 return;
             }
         };
@@ -179,21 +133,12 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
                 control: source,
                 state,
             } = &mut **conn;
-            let mut scope = scope::open::<ID, A>(
-                source,
-                output,
-                timers,
-                writes,
-                flights,
-                pending.bound(key),
-                queue,
-                turn.reborrow().app(),
-                driver.context(),
-            );
+            let mut scope = call.writer.scope(source, output, key, queue);
+            scope::progress(&mut scope, driver.context());
             let result = match scope::receive(
                 &mut chunk,
-                auth,
-                app.as_mut(),
+                call.authority,
+                call.app.as_mut(),
                 &mut state.conn,
                 &mut scope,
                 driver.context(),
@@ -202,13 +147,12 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
                     drop(chunk);
                     Ok(done)
                 }
-                Err(wait) => {
-                    drop(wait);
+                Err(_) => {
                     if let Some(vacant) = stored.vacant() {
                         vacant.insert(chunk);
                         break 'done (
                             ControlFlow::Continue(phase::pending(
-                                app.as_mut(),
+                                call.app.as_mut(),
                                 &mut state.conn,
                                 scope,
                                 &mut recv,
@@ -226,7 +170,7 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
             };
             phase::received(
                 result,
-                app.as_mut(),
+                call.app.as_mut(),
                 &mut state.conn,
                 scope,
                 &egress.flights,
@@ -234,24 +178,20 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
             )
         };
         let _ = writer::finish::<false, ID, A>(
-            resident, recv, step, ended, app, accept, timers, writes, flights, output, queue,
-            runtime, pending, turn, driver,
+            resident,
+            recv,
+            (step, ended),
+            call,
+            output,
+            queue,
+            driver,
         );
     }
 
     fn replay<'a, 'watch, 'w: 'a, 'd: 'w, ID: Identity + 'd, A>(
-        mut resident: listener::Resident<'a, 'w, 'd, ID, A>,
-        mut recv: listener::Receive<'a, 'w, 'd, ID, A>,
-        auth: &Self::Authority<'d>,
-        mut app: pin::Pin<&mut A>,
-        accept: pin::Pin<&mut Accept<'watch, 'd, ID>>,
-        timers: &mut timers::Schedule<'d, ID>,
-        writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-        flights: &flight::raw::Slots<'d, ID>,
+        (mut resident, mut recv): listener::Selected<'a, 'w, 'd, ID, A>,
+        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
-        runtime: &mut W::Runtime<'w, 'd, ID>,
-        pending: &pending::Queue<'d, ID>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> ControlFlow<()>
     where
@@ -268,21 +208,12 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
             control: source,
             state,
         } = &mut **conn;
-        let mut scope = scope::open::<ID, A>(
-            source,
-            output,
-            timers,
-            writes,
-            flights,
-            pending.bound(key),
-            queue,
-            turn.reborrow().app(),
-            driver.context(),
-        );
+        let mut scope = call.writer.scope(source, output, key, queue);
+        scope::progress(&mut scope, driver.context());
         match scope::receive(
             chunk.get_mut(),
-            auth,
-            app.as_mut(),
+            call.authority,
+            call.app.as_mut(),
             &mut state.conn,
             &mut scope,
             driver.context(),
@@ -291,22 +222,25 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
                 chunk.clear();
                 let (step, ended) = phase::received(
                     Ok(done),
-                    app.as_mut(),
+                    call.app.as_mut(),
                     &mut state.conn,
                     scope,
                     &egress.flights,
                     driver.context(),
                 );
                 writer::finish::<true, ID, A>(
-                    resident, recv, step, ended, app, accept, timers, writes, flights, output,
-                    queue, runtime, pending, turn, driver,
+                    resident,
+                    recv,
+                    (step, ended),
+                    call,
+                    output,
+                    queue,
+                    driver,
                 )
             }
-            Err(wait) => {
-                drop(wait);
-                drop(chunk);
+            Err(_) => {
                 let unheld = phase::pending(
-                    app.as_mut(),
+                    call.app.as_mut(),
                     &mut state.conn,
                     scope,
                     &mut recv,
@@ -316,18 +250,10 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
                 writer::finish::<false, ID, A>(
                     resident,
                     recv,
-                    ControlFlow::Continue(unheld),
-                    false,
-                    app,
-                    accept,
-                    timers,
-                    writes,
-                    flights,
+                    (ControlFlow::Continue(unheld), false),
+                    call,
                     output,
                     queue,
-                    runtime,
-                    pending,
-                    turn,
                     driver,
                 )
             }
@@ -350,21 +276,12 @@ where
         W: 'd;
 
     fn read<'a, 'bytes, 'turn, 'watch, 'w: 'a, 'd: 'w + 'bytes + 'turn, ID: Identity + 'd, A>(
-        mut resident: listener::Resident<'a, 'w, 'd, ID, A>,
-        mut recv: listener::Receive<'a, 'w, 'd, ID, A>,
+        (mut resident, mut recv): listener::Selected<'a, 'w, 'd, ID, A>,
         bytes: slot::Occupied<'bytes, crate::Received<'d>>,
         arm: bool,
         _work: &mut Self::Work<'turn, 'd>,
-        _auth: &Self::Authority<'d>,
-        mut app: pin::Pin<&mut A>,
-        accept: pin::Pin<&mut Accept<'watch, 'd, ID>>,
-        timers: &mut timers::Schedule<'d, ID>,
-        writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-        flights: &flight::raw::Slots<'d, ID>,
+        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
-        runtime: &mut W::Runtime<'w, 'd, ID>,
-        pending: &pending::Queue<'d, ID>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
         W: 'w + 'd,
@@ -382,25 +299,11 @@ where
             bytes,
             (),
             arm,
-            runtime,
+            call.runtime,
         ) {
             Ok((input, ())) => input,
             Err(cause) => {
-                let _ = writer::received::<ID, A>(
-                    resident,
-                    recv,
-                    Err(cause),
-                    app,
-                    accept,
-                    timers,
-                    writes,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                );
+                let _ = writer::received::<ID, A>(resident, recv, Err(cause), call, egress, driver);
                 return;
             }
         };
@@ -412,25 +315,16 @@ where
                 control: source,
                 state,
             } = &mut **conn;
-            let mut scope = scope::open::<ID, A>(
-                source,
-                output,
-                timers,
-                writes,
-                flights,
-                pending.bound(key),
-                queue,
-                turn.reborrow().app(),
-                driver.context(),
-            );
+            let mut scope = call.writer.scope(source, output, key, queue);
+            scope::progress(&mut scope, driver.context());
 
             let done = A::receive::<
                 <<<A::Wire as wire::Spec>::Receive as receive::Policy<A::Wire>>::Batch<'_>
                     as Iterator>::Item,
-            >(app.as_mut(), &mut state.conn, scope.reborrow(), input, driver.context());
+            >(call.app.as_mut(), &mut state.conn, scope.reborrow(), input, driver.context());
             phase::received(
                 Ok(done),
-                app.as_mut(),
+                call.app.as_mut(),
                 &mut state.conn,
                 scope,
                 &egress.flights,
@@ -438,8 +332,13 @@ where
             )
         };
         let _ = writer::finish::<false, ID, A>(
-            resident, recv, step, ended, app, accept, timers, writes, flights, output, queue,
-            runtime, pending, turn, driver,
+            resident,
+            recv,
+            (step, ended),
+            call,
+            output,
+            queue,
+            driver,
         );
     }
 }
@@ -455,21 +354,12 @@ where
         W: 'd;
 
     fn read<'a, 'bytes, 'turn, 'watch, 'w: 'a, 'd: 'w + 'bytes + 'turn, ID: Identity + 'd, A>(
-        resident: listener::Resident<'a, 'w, 'd, ID, A>,
-        recv: listener::Receive<'a, 'w, 'd, ID, A>,
+        (resident, recv): listener::Selected<'a, 'w, 'd, ID, A>,
         bytes: slot::Occupied<'bytes, crate::Received<'d>>,
         arm: bool,
         work: &mut Self::Work<'turn, 'd>,
-        _auth: &Self::Authority<'d>,
-        app: pin::Pin<&mut A>,
-        accept: pin::Pin<&mut Accept<'watch, 'd, ID>>,
-        timers: &mut timers::Schedule<'d, ID>,
-        writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-        flights: &flight::raw::Slots<'d, ID>,
+        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
-        runtime: &mut W::Runtime<'w, 'd, ID>,
-        pending: &pending::Queue<'d, ID>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
         W: 'w + 'd,
@@ -477,10 +367,8 @@ where
     {
         let max =
             <<W::Receive as receive::Policy<W>>::Batch<'d> as receive::raw::Batch>::MAX_ITEMS.get();
-        let used = batch::read::<ID, W, Self, A>(
-            resident, recv, bytes, arm, app, accept, timers, writes, flights, egress, runtime,
-            pending, turn, driver,
-        );
+        let used =
+            batch::read::<ID, W, Self, A>((resident, recv), bytes, arm, call, egress, driver);
         // SAFETY: this root reserved the same fixed MAX and owns the exact batch count.
         unsafe { work.settle(max - used) };
     }

@@ -39,9 +39,8 @@ type Dropped<'a> = ports::Dropped<Box<dyn FnOnce() + 'a>>;
 fn pending_drop_pins() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Throughput>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<Throughput>())
+            .try_run(&mut reports, |core| {
                 let source = Rc::new(
                     Domain::<tcp::Tcp, Dropped<'_>, u8>::try_new(
                         Count::new(1),
@@ -108,9 +107,8 @@ fn pending_drop_pins() {
                 })
                 .expect("native retirement");
                 checked(&audit, &trace, 1);
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -123,9 +121,8 @@ fn pending_drop_pins() {
 fn rejected_keeps_owner() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Throughput>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<Throughput>())
+            .try_run(&mut reports, |core| {
                 let source = Rc::new(
                     Domain::<tcp::Tcp, (), Dropped<'_>>::try_new(
                         Count::new(1),
@@ -209,9 +206,8 @@ fn rejected_keeps_owner() {
                 })
                 .expect("native retirement");
                 checked(&audit, &trace, 1);
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -224,9 +220,8 @@ fn rejected_keeps_owner() {
 fn reclaims_forgotten() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Throughput>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<Throughput>())
+            .try_run(&mut reports, |core| {
                 let pending = Rc::new(Cell::new(0));
                 let context = Rc::new(Cell::new(0));
                 let outcome = Rc::new(Cell::new(0));
@@ -276,9 +271,8 @@ fn reclaims_forgotten() {
                 assert_eq!(pending.get(), 1);
                 assert_eq!(context.get(), 1);
                 assert_eq!(outcome.get(), 1);
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -291,9 +285,8 @@ fn reclaims_forgotten() {
 fn retains_rejected_outcome() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<Throughput>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<Throughput>())
+            .try_run(&mut reports, |core| {
                 let source = Domain::<tcp::Tcp, u64, Box<u64>>::try_new(
                     Count::new(1),
                     &mut core.driver().storage(),
@@ -385,9 +378,8 @@ fn retains_rejected_outcome() {
                 })
                 .expect("native retirement");
                 checked(&audit, &trace, 2);
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",

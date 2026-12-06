@@ -16,12 +16,7 @@ use crate::{
         },
     },
     network::{
-        conn::{
-            Rearm,
-            egress::metadata::Queue,
-            pool::{pending, recv},
-            slot::types,
-        },
+        conn::{Rearm, pool::pending},
         wire::{self, domain, receive::Chunk},
     },
 };
@@ -31,31 +26,18 @@ use dope_core::driver::{
     route::{Identity, table::conn::Capacity},
     schedule::{
         app::{Permit, Work},
-        clock, ready,
+        clock,
     },
 };
-use o3::{
-    base::marker::ThreadBound,
-    buffer::{self, resident},
-    mem::rc,
-};
+use o3::{base::marker::ThreadBound, buffer, mem::rc};
 
 pub struct Retained;
 
 fn run<'w, 'd: 'w, const CHUNK: bool, ID: Identity + 'd, N, W, A: work::Admission>(
-    app: &mut N,
-    budget: &resident::Budget<'d>,
-    conn: &mut session::Connection<'w, 'd, ID, N, W>,
-    control: &mut types::Control<'w, 'd, ID, W>,
-    close: &mut conn::Closing,
-    requests: &mut conn::Work,
-    rearm: &mut recv::Rearm<'_, 'd, ID>,
-    pending: pending::Handle<'_, 'd, ID>,
-    queued: bool,
+    (app, storage, conn): super::Active<'_, 'w, 'd, ID, N, W>,
+    (control, close, requests, rearm, pending, queued): super::Ingress<'_, '_, 'w, 'd, ID, W>,
     work: &mut A,
-    id: conn::Id<'d, ID>,
-    ready: ready::Target<'d>,
-    sink: Queue<'_, 'd, N::Send>,
+    (id, ready, sink): session::Destination<'_, 'd, ID, N::Send>,
     driver: &mut driver::Local<'d>,
 ) -> Result<(), Failure>
 where
@@ -97,7 +79,14 @@ where
             if !close.status().is_receiving() {
                 break 'parse Ok(());
             }
-            let again = match app.decode(conn, id, budget, work, close, ready, sink, driver) {
+            let again = match app.decode(
+                conn,
+                (id, ready, sink),
+                &storage.budget,
+                work,
+                close,
+                driver,
+            ) {
                 Ok(again) => again,
                 Err(cause) => {
                     conn.continuation = response::raw::Pending::default();
@@ -241,21 +230,12 @@ where
     }
 
     fn receive<'turn>(
-        app: &mut N,
-        storage: &staging::Storage<'d, N::Codec>,
-        conn: &mut session::Connection<'w, 'd, ID, N, W>,
-        control: &mut types::Control<'w, 'd, ID, W>,
-        close: &mut conn::Closing,
-        requests: &mut conn::Work,
-        rearm: &mut recv::Rearm<'_, 'd, ID>,
-        pending: pending::Handle<'_, 'd, ID>,
-        queued: bool,
+        (app, storage, conn): super::Active<'_, 'w, 'd, ID, N, W>,
+        (control, close, requests, rearm, pending, queued): super::Ingress<'_, '_, 'w, 'd, ID, W>,
         chunk: Chunk<'w, 'd, W>,
         receipt: <N::Observation as session::Observation<'d, N, N::ConnState, ID>>::Receipt,
         mut work: Work<'turn, 'd>,
-        id: conn::Id<'d, ID>,
-        ready: ready::Target<'d>,
-        sink: Queue<'_, 'd, N::Send>,
+        (id, ready, sink): session::Destination<'_, 'd, ID, N::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), Failure> {
         let prefix = !conn.is_empty();
@@ -285,69 +265,38 @@ where
             driver.region_token(),
         );
         run::<true, ID, N, W, _>(
-            app,
-            &storage.budget,
-            conn,
-            control,
-            close,
-            requests,
-            rearm,
-            pending,
-            queued,
+            (app, storage, conn),
+            (control, close, requests, rearm, pending, queued),
             &mut work,
-            id,
-            ready,
-            sink,
+            (id, ready, sink),
             driver,
         )
     }
 
     fn resume<'turn>(
-        app: &mut N,
-        storage: &staging::Storage<'d, N::Codec>,
-        conn: &mut session::Connection<'w, 'd, ID, N, W>,
-        control: &mut types::Control<'w, 'd, ID, W>,
-        close: &mut conn::Closing,
-        requests: &mut conn::Work,
-        rearm: &mut recv::Rearm<'_, 'd, ID>,
-        pending: pending::Handle<'_, 'd, ID>,
-        queued: bool,
+        (app, storage, conn): super::Active<'_, 'w, 'd, ID, N, W>,
+        (control, close, requests, rearm, pending, queued): super::Ingress<'_, '_, 'w, 'd, ID, W>,
         work: Work<'turn, 'd>,
         permit: Permit<'turn, 'd>,
-        id: conn::Id<'d, ID>,
-        ready: ready::Target<'d>,
-        sink: Queue<'_, 'd, N::Send>,
+        (id, ready, sink): session::Destination<'_, 'd, ID, N::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), Failure> {
         let mut work = work::Reserve::new(work, permit);
         run::<false, ID, N, W, _>(
-            app,
-            &storage.budget,
-            conn,
-            control,
-            close,
-            requests,
-            rearm,
-            pending,
-            queued,
+            (app, storage, conn),
+            (control, close, requests, rearm, pending, queued),
             &mut work,
-            id,
-            ready,
-            sink,
+            (id, ready, sink),
             driver,
         )
     }
 
     fn close<'turn>(
-        app: &mut N,
-        storage: &staging::Storage<'d, N::Codec>,
-        conn: &mut session::Connection<'w, 'd, ID, N, W>,
+        (app, storage, conn): super::Active<'_, 'w, 'd, ID, N, W>,
         close: &mut conn::Packed,
         mut work: Work<'turn, 'd>,
         pending: pending::Handle<'_, 'd, ID>,
-        id: conn::Id<'d, ID>,
-        ready: ready::Target<'d>,
-        sink: Queue<'_, 'd, N::Send>,
+        (id, ready, sink): session::Destination<'_, 'd, ID, N::Send>,
         request: close::Reason,
         driver: &mut driver::Local<'d>,
     ) -> task::Poll<()> {
@@ -404,12 +353,10 @@ where
                 if matches!(reason, close::Reason::Remote) {
                     match app.decode_eof(
                         conn,
-                        id,
+                        (id, ready, sink),
                         &storage.budget,
                         &mut work,
                         Cell::from_mut(close),
-                        ready,
-                        sink,
                         driver,
                     ) {
                         Ok(true) => {}

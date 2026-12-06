@@ -4,14 +4,14 @@ pub mod common;
 
 use std::{thread, time};
 
-use crate::common::{runtime::executor::shutdown::budget::*, scenario::rt::Configured};
+use crate::common::{runtime::executor::shutdown::budget::*, scenario::rt::QUIC};
 
 #[test]
 fn starts_after_call() {
     for manual in [false, true] {
         let mut reports = Events::default();
-        ().try_run(
-            Configured::quic::<2, 8>().config(),
+        ().run(
+            QUIC,
             (),
             (),
             &mut reports,
@@ -35,15 +35,9 @@ fn starts_after_call() {
                     "callback time must not consume the quiescence budget; manual={manual}"
                 );
             },
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("executor completion");
-        assert!(
-            reports.0.is_empty(),
-            "unexpected reclaimed operations: {:?}",
-            reports.0
+            |result| result.expect("executor completion"),
         );
+        reports.assert_empty();
     }
 }
 

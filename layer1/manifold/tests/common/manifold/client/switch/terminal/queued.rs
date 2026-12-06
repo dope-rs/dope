@@ -179,11 +179,15 @@ where
                 const {
                     assert!(
                         mem::size_of::<Entry<'d>>()
-                            == mem::size_of::<event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>>()
+                            == mem::size_of::<
+                                event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>,
+                            >()
                     );
                     assert!(
                         mem::align_of::<Entry<'d>>()
-                            == mem::align_of::<event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>>()
+                            == mem::align_of::<
+                                event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>,
+                            >()
                     );
                 }
                 let (target, flow, ()) = done.into_batch();

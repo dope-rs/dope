@@ -10,6 +10,8 @@ pub unsafe trait Project<'d>: executor::raw::App<'d> {
         Self: 'step,
         'd: 'step;
 
+    /// # Safety
+    /// Borrow the installed root exclusively for this admitted control step.
     unsafe fn root<'step>(owner: Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step;

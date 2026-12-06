@@ -22,8 +22,7 @@ use o3::base::num::bounded;
 use crate::{
     Backend, Ring, error,
     reactor::{
-        buffers::{self, Producer},
-        cq, register, ring,
+        buffers, cq, mappings, register, ring,
         ring::enter::{self, Timeout},
         sq,
     },
@@ -33,13 +32,13 @@ const GROUP: u16 = <Backend as provided::Source>::PROVIDED;
 
 #[repr(transparent)]
 pub struct Ready<T, L: memory::raw::Receive> {
-    pub(crate) owner: owned::Buffered<Producer<L>, GROUP, owned::Registered<T>>,
+    pub(crate) owner: owned::Buffered<buffers::raw::Producer<L>, GROUP, owned::Registered<T>>,
 }
 
 type Failure<T, L> = Error<
     Ring<T>,
-    Producer<L>,
-    <Producer<L> as provided::Producer>::Error,
+    buffers::raw::Producer<L>,
+    <buffers::raw::Producer<L> as provided::Producer>::Error,
     register::Attempt<T>,
     owned::Registered<T>,
     kernel::Errno<error::Register<22>>,
@@ -100,7 +99,7 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> Ready<T, L> {
 impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Ready for Ready<T, L> {
     type Ring = Ring<T>;
     type Context = buffers::raw::Context<L>;
-    type Producer = Producer<L>;
+    type Producer = buffers::raw::Producer<L>;
     type Registration = register::Attempt<T>;
     type Registered = owned::Registered<T>;
     type Error = kernel::Errno<error::Enter>;
@@ -185,10 +184,11 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Ready for Ready<T,
 }
 
 impl<T, L: memory::raw::Receive> Close for Ready<T, L> {
-    type State = owned::Closing<Producer<L>, GROUP, owned::Retained<T>>;
+    type State = owned::Closing<mappings::Region, owned::Retained<T>>;
 
     fn try_close(self) -> Result<(), Self::State> {
-        self.owner.try_close()
+        let owned::Buffered { owner, storage } = self.owner;
+        Self::State::close(owner.try_close(), storage.into_region())
     }
 }
 

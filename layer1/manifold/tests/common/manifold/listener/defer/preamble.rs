@@ -1,10 +1,7 @@
 use std::net::IpAddr;
 use {
     crate::common::Buffer,
-    dope_core::{
-        driver::{self, Seed, route::Identity},
-        io::transfer,
-    },
+    dope_core::driver::{self, Seed, route::Identity},
     dope_manifold::{
         app::receive::{Borrowed, Outcome},
         network::{
@@ -19,7 +16,7 @@ use {
             wire::{
                 self, failure, open,
                 receive::{self, mode, publish},
-                send::{self, progress, reclaim},
+                send::{self, progress},
                 terminal::{self, End},
             },
         },
@@ -70,25 +67,12 @@ where
         self.pending == HANDSHAKE.len()
     }
 
-    fn finish<'w, 'd: 'w, T>(
-        &self,
-        output: T,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>,
-    ) -> T
+    fn finish<'w, 'd: 'w>(&self, end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>)
     where
         Self: 'w,
     {
         if self.eof_on_ready && self.is_ready() {
-            {
-                let output = output;
-                end.eof();
-                output
-            }
-        } else {
-            {
-                drop(end);
-                output
-            }
+            end.eof();
         }
     }
 }
@@ -154,10 +138,8 @@ where
         });
         wire.pending += count;
         let bytes = &bytes[count..];
-        if bytes.is_empty() {
-            return wire.finish(None.into_iter(), end);
-        }
-        wire.finish(Some(bytes).into_iter(), end)
+        wire.finish(end);
+        (!bytes.is_empty()).then_some(bytes).into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
@@ -181,11 +163,13 @@ where
             actual: bytes.consume_max(count),
         });
         wire.pending += count;
-        if bytes.as_ref().is_empty() {
-            return wire.finish(None, end);
-        }
-        wire.finish(Some(bytes.into()), end)
-            .map(receive::Chunk::from_raw)
+        let output = if bytes.as_ref().is_empty() {
+            None
+        } else {
+            Some(bytes.into())
+        };
+        wire.finish(end);
+        output.map(receive::Chunk::from_raw)
     }
 }
 
@@ -215,7 +199,6 @@ where
     type TerminalFailure = failure::Never;
     type Bootstrap = Self;
     type Receive = Recv;
-    type Reclaim = reclaim::OnSubmit;
 
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         wire: &mut Self::Connection<'w, ID>,
@@ -233,31 +216,6 @@ where
             }
         }
         Poll::Ready(Ok(()))
-    }
-
-    fn after_send<'w, ID: Identity + 'w>(
-        _: &mut Self::Connection<'w, ID>,
-        store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
-    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
-    where
-        Self: 'w,
-    {
-        send::Consume::consume_max(store, sent);
-        (Ok(()), send::Availability::Unchanged)
-    }
-
-    fn settle_send<'w, ID: Identity + 'w>(
-        _: &mut Self::Connection<'w, ID>,
-        store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
-        _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (Poll<()>, send::Availability)
-    where
-        Self: 'w,
-    {
-        send::Consume::consume_max(store, sent);
-        (Poll::Ready(()), send::Availability::Unchanged)
     }
 }
 

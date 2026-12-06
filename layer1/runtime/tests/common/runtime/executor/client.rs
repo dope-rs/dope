@@ -80,10 +80,7 @@ unsafe impl<'d, const PARK: bool> executor::raw::App<'d> for Rejected<'_, PARK> 
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
-        let result = match app.1 {
-            Some(main) => Some(main.wait_done(Duration::ZERO)),
-            None => None,
-        };
+        let result = app.1.map(|main| main.wait_done(Duration::ZERO));
         app.0.borrow_mut().push(Lifecycle::Stopped(result));
     }
 

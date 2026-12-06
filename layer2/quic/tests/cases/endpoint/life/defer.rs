@@ -89,9 +89,8 @@ fn parks_until_established() {
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let defer = Defer::default();
                 let events = Rc::clone(&defer.state);
                 let endpoint = pool::Binding::<0>::new(&pool)
@@ -254,9 +253,8 @@ fn parks_until_established() {
                     events.error.borrow()
                 );
                 result.expect("native retirement").expect("application");
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("native receive retirement");
     }
 }

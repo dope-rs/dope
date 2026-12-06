@@ -91,9 +91,8 @@ fn admits_address_tokens() {
     let read = initial_key(&original, Side::Client).expect("server Initial key");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut events = relay::Events::default();
             let bound: Bound<Span> = Duration::from_secs(2).into();
             let endpoint = plan
@@ -189,8 +188,7 @@ fn admits_address_tokens() {
                 events.socket_failures
             );
             assert!(events.received.is_empty(), "{:?}", events.received);
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("endpoint retirement");
 }

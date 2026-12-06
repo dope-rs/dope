@@ -19,9 +19,8 @@ fn finishes_interrupted_app() {
     let (source, trigger) = pair.split();
     assert!(trigger.fire().is_ok(), "fire shutdown");
     let mut reports = Events::default();
-    Executor(source, Config::for_profile::<Tasks>()).run(
-        &mut reports,
-        |core| {
+    Executor(source, Config::for_profile::<Tasks>())
+        .try_run(&mut reports, |core| {
             let result = Session::run_for(core, (), scenario::TIMEOUT, |app| {
                 app.drive(PollFn::new(|_| Poll::<Infallible>::Pending))
             })
@@ -30,8 +29,7 @@ fn finishes_interrupted_app() {
                 matches!(result, Err(drive::Error::Shutdown)),
                 "pending app must be interrupted"
             );
-        },
-        |native| native.expect("shutdown driver domain"),
-    );
+        })
+        .expect("shutdown driver domain");
     reports.assert_empty();
 }

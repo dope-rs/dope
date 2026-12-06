@@ -6,7 +6,7 @@ use dope_quic::{
     runtime::mux::handler,
 };
 use o3::buffer::hold::evidence;
-use std::{pin::Pin};
+use std::pin::Pin;
 
 #[derive(Default)]
 pub struct Counter<'d, const ID: u8 = 0> {
@@ -51,11 +51,8 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
     for Pin<&mut &mut Counter<'d, ID>>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.get_mut().received.get_or_insert(error);
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.get_mut().received.get_or_insert(error);
         }
     }
 }

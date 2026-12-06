@@ -1,5 +1,5 @@
-use dope_core::driver::{route::table::bounds, schedule::clock};
 use crate::network::conn::oneshot;
+use dope_core::driver::{route::table::bounds, schedule::clock};
 use o3::{base::time::Positive, depot::arena::slab::external::errors};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

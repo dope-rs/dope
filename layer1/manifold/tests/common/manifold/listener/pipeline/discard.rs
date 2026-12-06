@@ -1,19 +1,12 @@
-use std::net::IpAddr;
 use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::storage;
 use o3::buffer::write::{Sink as _, consume};
-use std::{
-    cell::Cell,
-    convert, marker,
-    mem::MaybeUninit,
-    pin::Pin,
-    rc::Rc,
-    time::Instant,
-};
+use std::net::IpAddr;
+use std::{cell::Cell, convert, marker, mem::MaybeUninit, pin::Pin, rc::Rc, time::Instant};
 
 use dope_core::{
-    driver::{self, route},
     driver::Seed,
+    driver::{self, route},
 };
 use dope_manifold::network::wire::Identity;
 use dope_manifold::network::wire::receive::mode::Disabled;

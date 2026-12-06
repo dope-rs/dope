@@ -55,9 +55,8 @@ fn deferred_completion() {
         let config = Config::for_profile::<profile::Tasks>();
         {
             let mut reports = Events(Vec::new());
-            Executor((), config).run(
-                &mut reports,
-                |core| {
+            Executor((), config)
+                .try_run(&mut reports, |core| {
                     let (_, context, schedule) = core.split();
                     let turn = schedule.begin_at(Sample::new(Instant::now()));
                     let driver = context.context();
@@ -156,9 +155,8 @@ fn deferred_completion() {
                         });
                     });
                     assert_eq!(activity, (0, 0));
-                },
-                |native| native.expect("native lifecycle"),
-            );
+                })
+                .expect("native lifecycle");
             assert!(
                 reports.0.is_empty(),
                 "unexpected reclaimed operations: {:?}",

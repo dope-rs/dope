@@ -1,6 +1,11 @@
 use std::convert::Infallible;
 
-use crate::{engine::Buffer, io::Retry, memory, ring::map};
+use crate::{
+    engine::Buffer,
+    io::{self, Retry},
+    memory,
+    ring::map,
+};
 
 /// Ends the native reactor and its receive projection as one lifetime.
 pub trait Shutdown: Buffer + Sized {
@@ -21,6 +26,15 @@ pub trait Cleanup: Retry<Failure: Into<Failure<Self::Error>>> {
 pub enum Failure<E> {
     Backend(map::Storage<E>),
     Context(memory::Error),
+}
+
+impl<E, B: Into<map::Storage<E>>, S: Into<memory::Error>> From<io::Cleanup<B, S>> for Failure<E> {
+    fn from(value: io::Cleanup<B, S>) -> Self {
+        match value {
+            io::Cleanup::Owner(cause) => Self::Backend(cause.into()),
+            io::Cleanup::Storage(cause) => Self::Context(cause.into()),
+        }
+    }
 }
 
 impl Cleanup for Infallible {

@@ -9,10 +9,7 @@ use dope::core::{
     },
     io::datagram::{ReceiveError, Residency},
 };
-use dope::manifold::network::datagram::{
-    RejectCause, packet, send,
-    socket::{self, Step},
-};
+use dope::manifold::network::datagram::{RejectCause, packet, send, socket::Step};
 use o3::{
     buffer,
     depot::queue::ring,
@@ -49,7 +46,7 @@ pub(in crate::runtime::endpoint) mod buffers;
 pub(in crate::runtime::endpoint) mod idle;
 pub(in crate::runtime::endpoint) mod run;
 
-pub(super) struct Front<'a>(pub(super) ring::Front<'a, ring::Fifo<Flight>>);
+pub(super) struct Front<'a>(pub(super) ring::raw::Front<'a, Flight>);
 
 impl buffer::Residency for Front<'_> {
     fn resident(&self) -> usize {
@@ -124,7 +121,7 @@ where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
 {
     type Buffer = B;
-    type Input = socket::raw::State<'d, route::KeyTag<ID>, Payload<Q, U::Buffer, U::Receipt>>;
+    type Input = owner::SocketState<'d, ID, Q, U>;
     type Scope = marker::PhantomData<route::KeyTag<ID>>;
 }
 
@@ -209,7 +206,7 @@ where
                 owner = match socket
                     .as_mut()
                     .sender_mut()
-                    .payload::<_, Payload<Q, U::Buffer, U::Receipt>>(Front(front), addr)
+                    .payload::<_, endpoint::Wire<Q, U>>(Front(front), addr)
                 {
                     Ok(owner) => owner,
                     Err(rejected) => {
@@ -371,9 +368,7 @@ where
         &mut self,
         mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
         received: Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>,
-        socket: pin::Pin<
-            &mut socket::raw::State<'d, route::KeyTag<ID>, Payload<Q, U::Buffer, U::Receipt>>,
-        >,
+        socket: pin::Pin<&mut owner::SocketState<'d, ID, Q, U>>,
         now: clock::Moment<'d>,
     ) where
         M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
@@ -408,7 +403,7 @@ where
         mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
         owner: send::Owner<'d, route::KeyTag<ID>>,
         outcome: send::Outcome,
-        done: slot::Occupied<'_, send::Payload<Payload<Q, U::Buffer, U::Receipt>>>,
+        done: slot::Occupied<'_, send::Payload<endpoint::Wire<Q, U>>>,
         now: clock::Moment<'d>,
     ) where
         M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,

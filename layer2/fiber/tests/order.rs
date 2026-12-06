@@ -25,13 +25,8 @@ fn rotates_without_alloc() {
         ]
         .map(|index| arena.try_lane(index).expect("reply lane"));
         let replies = array::from_fn::<_, 3, _>(|index| {
-            reply::raw::Receiver::try_new(
-                lanes[index],
-                &mut token,
-                [Accepted::Unit],
-                index as u8,
-            )
-            .expect("reply reply")
+            reply::raw::Receiver::try_new(lanes[index], &mut token, [Accepted::Unit], index as u8)
+                .expect("reply reply")
         });
         let measure = Tracker::begin();
         for lane in lanes {
@@ -80,10 +75,10 @@ fn preserves_peer_reserve() {
         left.activate(&mut token);
         right.activate(&mut token);
         let measure = Tracker::begin();
-        let first = reply::raw::Receiver::try_new(left, &mut token, [Accepted::Unit], 10)
-            .expect("first");
-        let second = reply::raw::Receiver::try_new(left, &mut token, [Accepted::Unit], 11)
-            .expect("second");
+        let first =
+            reply::raw::Receiver::try_new(left, &mut token, [Accepted::Unit], 10).expect("first");
+        let second =
+            reply::raw::Receiver::try_new(left, &mut token, [Accepted::Unit], 11).expect("second");
         let selected = arena.pick_active(&mut token).expect("protected peer entry");
         let third = reply::raw::Receiver::try_new(selected, &mut token, [Accepted::Unit], 20)
             .expect("peer");

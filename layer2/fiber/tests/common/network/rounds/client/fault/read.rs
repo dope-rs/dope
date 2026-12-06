@@ -2,7 +2,6 @@ use std::{marker, ops::ControlFlow, option};
 
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
-use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::route::Identity;
@@ -148,7 +147,6 @@ impl<S: Observe> wire::Spec for Wire<S> {
 
     type Bootstrap = Self;
     type Receive = Recv;
-    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, S: Observe + 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire<S>, ID>
@@ -173,8 +171,6 @@ impl<'w, S: Observe + 'w> Conn<'w, S> {
         if self.state.observe(bytes).is_break() {
             let cause = terminal::Error::from_cause(Error::Protocol(self.cause));
             end.terminal(Terminal::Failed(cause));
-        } else {
-            drop(end);
         }
         output
     }

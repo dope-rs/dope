@@ -91,16 +91,7 @@ impl Decode {
         storage: &'input mut Storage<S>,
         state: &mut State,
         limit: Limit,
-    ) -> ControlFlow<
-        Result<bool, receive::Failure>,
-        Result<
-            (
-                Head,
-                buffer::raw::Input<&'input mut S, scope::Prefix<{ transfer::MAX_BYTES as u32 }>>,
-            ),
-            Error,
-        >,
-    >
+    ) -> ControlFlow<Result<bool, receive::Failure>, Result<super::Parsed<'input, S, Head>, Error>>
     where
         S: hold::raw::Retain<'d> + buffer::raw::Consume,
     {

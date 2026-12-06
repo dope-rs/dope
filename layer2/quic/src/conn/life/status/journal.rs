@@ -20,8 +20,8 @@ impl Backing {
     ) -> Self {
         let conn = view.conn;
         Self {
-            packet_bytes: conn.egress.recovery.packet_journals.resident(),
-            control_bytes: conn.control.storage.bytes(),
+            packet_bytes: conn.protocol.egress.recovery.packet_journals.resident(),
+            control_bytes: conn.protocol.control.storage.bytes(),
             stream_bytes: conn.streams.transmit.deliveries.resident(),
         }
     }

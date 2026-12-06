@@ -68,16 +68,21 @@ pub(in crate::conn) enum Pooled {
 pub(in crate::conn) fn is_isolated<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> bool {
-    !conn.egress.lifecycle.state.is_closing()
-        && !conn.egress.derived.is_pending()
-        && !conn.streams.state.receive.has_ctrl(&conn.control)
-        && !conn.control.storage.has_sendable()
-        && conn.handshake.keys.has_write()
-        && !conn.egress.recovery.probe.allowance.is_armed()
+    let egress = &conn.protocol.egress;
+    !egress.lifecycle.state.is_closing()
+        && !egress.derived.is_pending()
+        && !conn.streams.state.receive.has_ctrl(&conn.protocol.control)
+        && !conn.protocol.control.storage.has_sendable()
+        && conn.protocol.handshake.keys.has_write()
+        && !egress.recovery.probe.allowance.is_armed()
         && !has_crypto::<kind::Initial, DOMAIN, B, TRACKED>(conn)
         && !has_crypto::<kind::Handshake, DOMAIN, B, TRACKED>(conn)
-        && !conn.control.probe.has_work()
-        && !conn.handshake.crypto.has_sendable(conn::Epoch::Application)
+        && !conn.protocol.control.probe.has_work()
+        && !conn
+            .protocol
+            .handshake
+            .crypto
+            .has_sendable(conn::Epoch::Application)
         && !has_stream(conn)
         && next_probe(conn).is_none()
 }
@@ -85,11 +90,11 @@ pub(in crate::conn) fn is_isolated<const DOMAIN: u8, B: stream::Recv, const TRAC
 pub(in crate::conn) fn next_probe<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> Option<pmtud::Probe> {
-    let metrics = conn.egress.cc.metrics();
+    let metrics = conn.protocol.egress.cc.metrics();
     let left = metrics
         .window()
-        .saturating_sub(conn.egress.recovery.packet_journals.flight());
-    let ceiling = left.min(u64::from(conn.path.address.max_payload().get()));
+        .saturating_sub(conn.protocol.egress.recovery.packet_journals.flight());
+    let ceiling = left.min(u64::from(conn.protocol.path.address.max_payload().get()));
     metrics.next_probe(NonZero::new(ceiling as u16)?)
 }
 
@@ -99,29 +104,30 @@ pub(in crate::conn) fn pooled<const DOMAIN: u8, B: stream::Recv, const TRACKED: 
     now: time::Instant,
     max: NonZero<usize>,
 ) -> Option<Pooled> {
-    if !conn.egress.datagrams.pending_datagrams.is_empty() || !is_isolated(conn) {
+    let egress = &conn.protocol.egress;
+    if !egress.datagrams.pending_datagrams.is_empty() || !is_isolated(conn) {
         return None;
     }
-    let phase = conn.handshake.keys.write()?.is_key_phase();
+    let phase = conn.protocol.handshake.keys.write()?.is_key_phase();
     let number = conn::Epoch::Application
-        .bind(&conn.egress.recovery.spaces)
+        .bind(&egress.recovery.spaces)
         .next()?;
-    if !can_track(&conn.egress) {
+    if !can_track(egress) {
         return None;
     }
     let normal = max
         .get()
-        .min(conn.egress.cc.metrics().current_mtu() as usize)
-        .min(usize::from(conn.path.address.max_payload().get()));
+        .min(egress.cc.metrics().current_mtu() as usize)
+        .min(usize::from(conn.protocol.path.address.max_payload().get()));
     let limit = NonZero::new(limit(
-        &conn.egress.activity,
-        conn.path.address.overhead(),
+        &egress.activity,
+        conn.protocol.path.address.overhead(),
         normal,
     )?)?;
-    let flight = conn.egress.recovery.packet_journals.flight();
-    if !conn.egress.cc.allows_send(now, flight) {
-        if conn.egress.cc.has_window(flight) {
-            return conn.egress.cc.release().map(Pooled::Paced);
+    let flight = egress.recovery.packet_journals.flight();
+    if !egress.cc.allows_send(now, flight) {
+        if egress.cc.has_window(flight) {
+            return egress.cc.release().map(Pooled::Paced);
         }
         return None;
     }
@@ -138,23 +144,25 @@ pub(crate) fn is_gso_ready<const DOMAIN: u8, B: stream::Recv, const TRACKED: usi
     bytes: usize,
     packets: usize,
 ) -> bool {
-    let queue = &conn.egress.datagrams.pending_datagrams;
+    let egress = &conn.protocol.egress;
+    let queue = &egress.datagrams.pending_datagrams;
     if packets <= 1 {
         return true;
     }
     if queue.is_empty() {
         let streams = &conn.streams.state.transmit;
         let pn_len = conn::Epoch::Application
-            .bind(&conn.egress.recovery.spaces)
+            .bind(&egress.recovery.spaces)
             .next()
             .map_or(usize::from(conn::MAX_PACKET_NUMBER_LEN), |number| {
                 usize::from(number.encoded_len())
             });
-        let payload = bytes.saturating_sub(1 + conn.path.peer.id().len() + pn_len + conn::TAG_LEN);
+        let payload =
+            bytes.saturating_sub(1 + conn.protocol.path.peer.id().len() + pn_len + conn::TAG_LEN);
         return streams.deliveries.has_floor(payload, packets)
             || streams.map.pending() > bytes.saturating_mul(packets - 1);
     }
-    conn.egress.datagrams.bytes() > bytes.saturating_mul(packets - 1)
+    egress.datagrams.bytes() > bytes.saturating_mul(packets - 1)
 }
 
 /// Returns an isolated DATAGRAM wire size safe for cross-connection GSO.
@@ -163,24 +171,26 @@ pub(crate) fn gso_len<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     now: time::Instant,
     max: usize,
 ) -> Option<usize> {
+    let egress = &conn.protocol.egress;
+    let path = &conn.protocol.path;
     if !is_isolated(conn)
         || conn.receive.packet_numbers.has_ack::<kind::OneRtt>()
-        || conn.control.has_output()
+        || conn.protocol.control.has_output()
         || !can_send(conn, now)
     {
         return None;
     }
-    let payload = conn.egress.datagrams.pending_datagrams.front()?.len();
+    let payload = egress.datagrams.pending_datagrams.front()?.len();
     let number = conn::Epoch::Application
-        .bind(&conn.egress.recovery.spaces)
+        .bind(&egress.recovery.spaces)
         .next()?;
     let width = widths::Width::from_pn(number.encoding());
     let body = Payload::new(payload + 1, width).get();
-    let packet = 1 + conn.path.peer.id().len() + width.get() + body + conn::TAG_LEN;
+    let packet = 1 + path.peer.id().len() + width.get() + body + conn::TAG_LEN;
     let normal = max
-        .min(conn.egress.cc.metrics().current_mtu() as usize)
-        .min(usize::from(conn.path.address.max_payload().get()));
-    let allowed = limit(&conn.egress.activity, conn.path.address.overhead(), normal)?;
+        .min(egress.cc.metrics().current_mtu() as usize)
+        .min(usize::from(path.address.max_payload().get()));
+    let allowed = limit(&egress.activity, path.address.overhead(), normal)?;
     (packet <= allowed).then_some(packet)
 }
 
@@ -188,9 +198,13 @@ pub(crate) fn can_send<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
     now: time::Instant,
 ) -> bool {
-    let flight = conn.egress.recovery.packet_journals.flight();
-    conn.egress.activity.available(conn.path.address.overhead()) != 0
-        && conn.egress.cc.allows_send(now, flight)
+    let egress = &conn.protocol.egress;
+    let flight = egress.recovery.packet_journals.flight();
+    egress
+        .activity
+        .available(conn.protocol.path.address.overhead())
+        != 0
+        && egress.cc.allows_send(now, flight)
 }
 
 pub(in crate::conn::output::transmit) fn plan_crypto<
@@ -202,11 +216,16 @@ pub(in crate::conn::output::transmit) fn plan_crypto<
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
     now: time::Instant,
 ) -> Option<CryptoIntent> {
-    let key = K::write_key(&conn.handshake.keys)?;
-    let intent = if conn.handshake.crypto.has_sendable(K::EPOCH) && can_send(conn, now) {
+    let key = K::write_key(&conn.protocol.handshake.keys)?;
+    let intent = if conn.protocol.handshake.crypto.has_sendable(K::EPOCH) && can_send(conn, now) {
         CryptoIntent::CongestionControlledPacket
     } else if conn.receive.packet_numbers.is_ack_ready::<K>(now)
-        && conn.egress.activity.available(conn.path.address.overhead()) != 0
+        && conn
+            .protocol
+            .egress
+            .activity
+            .available(conn.protocol.path.address.overhead())
+            != 0
     {
         CryptoIntent::AckOnly
     } else {
@@ -222,7 +241,7 @@ pub(in crate::conn) fn plan_app<const DOMAIN: u8, B: stream::Recv, const TRACKED
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
     now: time::Instant,
 ) -> Option<AppIntent> {
-    if !conn.handshake.keys.has_write() {
+    if !conn.protocol.handshake.keys.has_write() {
         return None;
     }
     let ack = conn
@@ -230,12 +249,16 @@ pub(in crate::conn) fn plan_app<const DOMAIN: u8, B: stream::Recv, const TRACKED
         .packet_numbers
         .is_ack_ready::<kind::OneRtt>(now)
         && fit::can_app::<true, DOMAIN, B, TRACKED>(conn, now, AppIntent::AckOnly);
-    if ack && conn.control.has_output() {
+    if ack && conn.protocol.control.has_output() {
         return Some(AppIntent::AckOnly);
     }
     let can_send = can_send(conn, now);
-    let packet = conn.control.storage.has_sendable()
-        || conn.handshake.crypto.has_sendable(conn::Epoch::Application)
+    let packet = conn.protocol.control.storage.has_sendable()
+        || conn
+            .protocol
+            .handshake
+            .crypto
+            .has_sendable(conn::Epoch::Application)
         || conn.streams.state.transmit.deliveries.has_retry()
         || conn.streams.state.transmit.has_snapshot();
     if can_send {
@@ -248,7 +271,7 @@ pub(in crate::conn) fn plan_app<const DOMAIN: u8, B: stream::Recv, const TRACKED
         {
             return Some(AppIntent::CongestionControlledPacket);
         }
-        if !conn.egress.datagrams.pending_datagrams.is_empty()
+        if !conn.protocol.egress.datagrams.pending_datagrams.is_empty()
             && fit::can_app::<true, DOMAIN, B, TRACKED>(
                 conn,
                 now,
@@ -264,46 +287,46 @@ pub(in crate::conn) fn plan_app<const DOMAIN: u8, B: stream::Recv, const TRACKED
 fn has_crypto<K: numbers::AckSpace, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> bool {
-    conn.handshake.crypto.has_sendable(K::EPOCH) || conn.receive.packet_numbers.has_ack::<K>()
+    conn.protocol.handshake.crypto.has_sendable(K::EPOCH)
+        || conn.receive.packet_numbers.has_ack::<K>()
 }
 
 pub(crate) fn has_pending<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> bool {
-    if conn.egress.lifecycle.state.is_closing() {
-        let keys = &conn.handshake.keys;
-        return conn.egress.lifecycle.close().is_some()
+    let egress = &conn.protocol.egress;
+    let handshake = &conn.protocol.handshake;
+    if egress.lifecycle.state.is_closing() {
+        let keys = &handshake.keys;
+        return egress.lifecycle.close().is_some()
             && (keys.has_write()
                 || keys.long.handshake().is_some()
                 || keys.long.initial().is_some());
     }
-    if conn.egress.recovery.probe.allowance.is_armed() {
+    if egress.recovery.probe.allowance.is_armed() {
         return true;
     }
-    if conn.handshake.keys.long.initial().is_some()
+    if handshake.keys.long.initial().is_some()
         && has_crypto::<kind::Initial, DOMAIN, B, TRACKED>(conn)
     {
         return true;
     }
-    if conn.handshake.keys.long.early().is_some()
-        && !conn.handshake.keys.has_write()
-        && has_stream(conn)
-    {
+    if handshake.keys.long.early().is_some() && !handshake.keys.has_write() && has_stream(conn) {
         return true;
     }
-    if conn.handshake.keys.long.handshake().is_some()
+    if handshake.keys.long.handshake().is_some()
         && has_crypto::<kind::Handshake, DOMAIN, B, TRACKED>(conn)
     {
         return true;
     }
-    conn.handshake.keys.has_write()
+    handshake.keys.has_write()
         && (conn.receive.packet_numbers.has_ack::<kind::OneRtt>()
-            || !conn.egress.datagrams.pending_datagrams.is_empty()
-            || conn.egress.derived.is_pending()
-            || conn.control.probe.has_work()
-            || conn.streams.state.receive.has_ctrl(&conn.control)
-            || !conn.control.storage.is_empty()
-            || conn.handshake.crypto.has_sendable(conn::Epoch::Application)
+            || !egress.datagrams.pending_datagrams.is_empty()
+            || egress.derived.is_pending()
+            || conn.protocol.control.probe.has_work()
+            || conn.streams.state.receive.has_ctrl(&conn.protocol.control)
+            || !conn.protocol.control.storage.is_empty()
+            || handshake.crypto.has_sendable(conn::Epoch::Application)
             || has_stream(conn)
             || next_probe(conn).is_some())
 }
@@ -312,21 +335,24 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
     now: time::Instant,
 ) -> Option<time::Instant> {
+    let egress = &conn.protocol.egress;
+    let handshake = &conn.protocol.handshake;
+    let path = &conn.protocol.path;
     if !has_pending(conn) {
         return None;
     }
-    if let Some(close) = conn.egress.lifecycle.close() {
+    if let Some(close) = egress.lifecycle.close() {
         let max = limit(
-            &conn.egress.activity,
-            conn.path.address.overhead(),
-            conn.egress.cc.metrics().current_mtu() as usize,
+            &egress.activity,
+            path.address.overhead(),
+            egress.cc.metrics().current_mtu() as usize,
         )?;
-        let keys = &conn.handshake.keys;
+        let keys = &handshake.keys;
         let (epoch, limit) = if let Some(write) = keys.write() {
             let epoch = conn::Epoch::Application;
-            let number = epoch.bind(&conn.egress.recovery.spaces).next()?;
+            let number = epoch.bind(&egress.recovery.spaces).next()?;
             let header = short::Ref::new(
-                conn.path.peer.id().as_ref_id(),
+                path.peer.id().as_ref_id(),
                 number.encoding(),
                 write.is_key_phase(),
             );
@@ -346,10 +372,9 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         terminal::admit(close, epoch, limit)?;
         return Some(now);
     }
-    let amplify = conn.egress.activity.available(conn.path.address.overhead()) != 0;
-    if conn.egress.recovery.probe.allowance.is_armed()
-        && conn
-            .egress
+    let amplify = egress.activity.available(path.address.overhead()) != 0;
+    if egress.recovery.probe.allowance.is_armed()
+        && egress
             .recovery
             .probe
             .epoch
@@ -364,7 +389,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
                 now,
                 CryptoIntent::AckOnly,
             )
-            || (conn.handshake.keys.has_write()
+            || (handshake.keys.has_write()
                 && conn
                     .receive
                     .packet_numbers
@@ -374,7 +399,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         return Some(now);
     }
     let recovery = fit::timer_deadline(conn);
-    let ack_at = if conn.handshake.keys.has_write() && amplify {
+    let ack_at = if handshake.keys.has_write() && amplify {
         conn.receive
             .packet_numbers
             .ack_deadline()
@@ -386,44 +411,37 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         conn,
         now,
         CryptoIntent::CongestionControlledPacket,
-    ) || (conn.handshake.keys.long.early().is_some()
-        && !conn.handshake.keys.has_write()
+    ) || (handshake.keys.long.early().is_some()
+        && !handshake.keys.has_write()
         && conn
             .streams
             .state
             .transmit
-            .has_work(&conn.control, can_control(conn))
+            .has_work(&conn.protocol.control, can_control(conn))
         && conn.streams.state.transmit.deliveries.has_room(1)
-        && conn
-            .egress
-            .recovery
-            .packet_journals
-            .pools
-            .budget()
-            .streams
-            .get()
-            != 0
-        && can_track(&conn.egress))
+        && egress.recovery.packet_journals.pools.budget().streams.get() != 0
+        && can_track(egress))
         || fit::can_flush::<kind::Handshake, DOMAIN, B, TRACKED>(
             conn,
             now,
             CryptoIntent::CongestionControlledPacket,
         )
-        || (conn.handshake.keys.has_write() && fit::has_app(conn, now)))
+        || (handshake.keys.has_write() && fit::has_app(conn, now)))
     {
         return earliest(recovery, ack_at);
     }
-    let flight = conn.egress.recovery.packet_journals.flight();
-    if !amplify || !conn.egress.cc.has_window(flight) {
+    let flight = egress.recovery.packet_journals.flight();
+    if !amplify || !egress.cc.has_window(flight) {
         return earliest(recovery, ack_at);
     }
-    earliest(Some(conn.egress.cc.deadline(now)), ack_at)
+    earliest(Some(egress.cc.deadline(now)), ack_at)
 }
 
 pub(in crate::conn) fn can_control<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> bool {
-    conn.peer.local != Initiator::Client || conn.egress.lifecycle.state != conn::State::Handshaking
+    conn.peer.local != Initiator::Client
+        || conn.protocol.egress.lifecycle.state != conn::State::Handshaking
 }
 
 pub(in crate::conn) fn has_stream<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
@@ -434,7 +452,7 @@ pub(in crate::conn) fn has_stream<const DOMAIN: u8, B: stream::Recv, const TRACK
             .streams
             .state
             .transmit
-            .has_work(&conn.control, can_control(conn))
+            .has_work(&conn.protocol.control, can_control(conn))
 }
 
 pub(in crate::conn) fn reconcile<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
@@ -444,7 +462,7 @@ pub(in crate::conn) fn reconcile<const DOMAIN: u8, B: stream::Recv, const TRACKE
     if !conn.streams.events.has_retry() {
         return None;
     }
-    if conn.egress.lifecycle.state.is_closing() {
+    if conn.protocol.egress.lifecycle.state.is_closing() {
         conn.streams.events.clear_retry();
         conn.mark(conn::Effects::SCHEDULER);
         return None;

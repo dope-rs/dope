@@ -8,7 +8,7 @@ pub struct Completed(pub Cell<bool>);
 // worker access to the cell until native joining returns ownership to the test.
 unsafe impl thread::raw::Task for Completed {
     unsafe fn run(context: NonNull<Self>) {
-        // SAFETY: Entry admits this initialized context for this sole execution.
+        // SAFETY: spawn admits this initialized context for this sole execution.
         unsafe { context.as_ref() }.0.set(true);
     }
 }

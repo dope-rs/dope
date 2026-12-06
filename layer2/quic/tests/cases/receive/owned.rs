@@ -64,9 +64,8 @@ fn moves_received_owner() {
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(32, (serve.as_ref(), dial.as_ref())).expect("native claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let mut srv_log = Capture::default();
             let mut cli_log = gso::Events::default();
             let bound: Bound<Span> = Duration::from_secs(5).into();
@@ -286,8 +285,7 @@ fn moves_received_owner() {
             assert!(srv_log.failed.is_none());
             assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
             assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("native retirement");
 }

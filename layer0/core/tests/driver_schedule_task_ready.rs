@@ -21,9 +21,8 @@ fn wake_ceiling() {
     .expect("ready capacity");
 
     let mut reports = Events(Vec::new());
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -65,9 +64,8 @@ fn wake_ceiling() {
                 parent.wake();
             }
             assert!(sets.iter().all(|ready| ready.is_empty()));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 #[test]
@@ -78,9 +76,8 @@ fn stale_wake() {
     .expect("ready capacity");
 
     let mut reports = Events(Vec::new());
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -125,9 +122,8 @@ fn stale_wake() {
             assert!(!dref.ready().has_ready());
             assert_eq!(set.pop(), Some(Index(0)));
             assert_eq!(set.pop(), Some(Index(1)));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -139,9 +135,8 @@ fn drop_reclaims() {
     .expect("ready capacity");
 
     let mut reports = Events(Vec::new());
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -172,9 +167,8 @@ fn drop_reclaims() {
                 .map(Vec::into_boxed_slice))
             .expect("task and deferred topology slots reclaimed");
             assert_eq!(slots.len(), targets.len());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -186,9 +180,8 @@ fn unbind_promotes() {
     .expect("ready capacity");
 
     let mut reports = Events(Vec::new());
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let dref = core.driver().driver_ref();
             let expected = dref.target();
             let slot = (dref.ready().make_slot(expected)).expect("root ready slot");
@@ -218,8 +211,7 @@ fn unbind_promotes() {
 
             assert!(matches!(slot.take(), Readiness::Ready));
             assert!(!dref.ready().has_ready());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }

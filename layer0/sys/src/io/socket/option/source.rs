@@ -8,11 +8,11 @@ use libc::socklen_t;
 
 use crate::{
     Errno,
-    kernel::{self, errno},
     io::{
         socket,
         socket::option::{Kind, Value},
     },
+    kernel::{self, errno},
 };
 
 /// Native socket option selection and access.

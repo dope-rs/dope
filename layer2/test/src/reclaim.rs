@@ -58,6 +58,10 @@ impl<const ROUTES: usize> Reports<ROUTES> {
         self.try_observed()?;
         Ok(&self.events)
     }
+    #[track_caller]
+    pub fn assert_empty(&self) {
+        assert!(matches!(self.events(), Ok([])), "{self:?}");
+    }
     pub fn into_events(self) -> Result<Vec<crate::Reported>, Error> {
         self.failure.map_or(Ok(self.events), Err)
     }

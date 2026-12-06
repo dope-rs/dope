@@ -71,27 +71,24 @@ fn native_is_not_cancelled() {
                 let socket = Peer::at(peer.addr()).try_connect().expect("connect");
                 socket.read_exact(&mut [0]).expect("worker ready");
                 let mut reports = Events::default();
-                peer.completion()
-                    .try_run(
-                        settings::Config::default(),
-                        (),
-                        (),
-                        &mut reports,
-                        |(), _, core| {
-                            let trace = Trace::<_, 0>::new();
-                            Session::run(core, &trace, |app| {
-                                let result = app.drive(PollFn::new(|_| {
-                                    socket.shutdown(net::Shutdown::Write).expect("EOF");
-                                    Poll::<()>::Pending
-                                }));
-                                assert!(matches!(result, Err(drive::Error::Shutdown)));
-                            })
-                            .expect("application cleanup");
-                        },
-                    )
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("executor completion");
+                peer.completion().run(
+                    settings::Config::default(),
+                    (),
+                    (),
+                    &mut reports,
+                    |(), _, core| {
+                        let trace = Trace::<_, 0>::new();
+                        Session::run(core, &trace, |app| {
+                            let result = app.drive(PollFn::new(|_| {
+                                socket.shutdown(net::Shutdown::Write).expect("EOF");
+                                Poll::<()>::Pending
+                            }));
+                            assert!(matches!(result, Err(drive::Error::Shutdown)));
+                        })
+                        .expect("application cleanup");
+                    },
+                    |result| result.expect("executor completion"),
+                );
                 reports.assert_stop();
                 peer.finish().expect("finish");
             },
@@ -112,7 +109,10 @@ fn standalone_accept_peek() {
         .accept_for(Duration::from_secs(1))
         .expect("accept")
         .expect("connected client");
-    assert_eq!(server.peer_addr().expect("bound peer").ip(), net::Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        server.peer_addr().expect("bound peer").ip(),
+        net::Ipv4Addr::LOCALHOST
+    );
     assert_eq!(client.writev(&[b"pe", b"", b"ek"]).expect("write"), 4);
     let mut first = [0];
     assert_eq!(server.peek(&mut first).expect("peek"), 1);

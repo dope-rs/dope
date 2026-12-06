@@ -49,14 +49,11 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Reject<'d> {
 
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut Reject<'d>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                assert!(
-                    matches!(error, errors::Receive::ApplicationRejected),
-                    "{error:?}"
-                );
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            assert!(
+                matches!(error, errors::Receive::ApplicationRejected),
+                "{error:?}"
+            );
         }
     }
 }

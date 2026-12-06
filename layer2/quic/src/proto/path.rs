@@ -28,6 +28,10 @@ impl Peer {
         self.address
     }
 
+    pub(crate) const fn socket_addr(&self) -> &net::SocketAddr {
+        &self.address
+    }
+
     pub const fn ticket(&self) -> Option<&Ticket> {
         self.ticket.as_ref()
     }

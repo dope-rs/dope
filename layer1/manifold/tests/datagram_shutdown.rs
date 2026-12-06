@@ -34,9 +34,8 @@ fn settles_queue_and_flight() {
         let config = scenario::Runtime::quic::<4096, 2048>().config();
         let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        Executor((), config).run(
-            &mut reports,
-            |session| {
+        Executor((), config)
+            .try_run(&mut reports, |session| {
                 let config = Config::new(usize::from(PENDING), bytes, 1)
                     .expect("valid send bounds rejected");
                 let endpoint = {
@@ -76,9 +75,8 @@ fn settles_queue_and_flight() {
                         }) if matches!(drive, drive::Error::QuiescenceTimeout))
                     ),
                 }
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         match mode {
             Mode::Queue => assert!(
                 reports

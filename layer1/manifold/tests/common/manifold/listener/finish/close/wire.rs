@@ -1,10 +1,10 @@
 use {
     crate::common::Buffer,
-    dope_core::{driver::route::Identity, io::transfer},
+    dope_core::driver::route::Identity,
     dope_manifold::network::wire::{
         self, failure, open,
         receive::{self, mode},
-        send::{self, progress, reclaim},
+        send::{self, progress},
         terminal,
     },
     dope_test::harness::signals::{Gate, Progress as _},
@@ -56,7 +56,6 @@ impl wire::Spec for Wire {
     type TerminalFailure = failure::Never;
     type Bootstrap = Wire;
     type Receive = receive::Transparent<mode::Disabled>;
-    type Reclaim = reclaim::OnSubmit;
 
     fn has_capacity<'w, 'd: 'w, ID: Identity + 'w>(runtime: &Self::Runtime<'w, 'd, ID>) -> bool
     where
@@ -85,31 +84,6 @@ impl wire::Spec for Wire {
         }
         store.prepare(input);
         Poll::Ready(Ok(()))
-    }
-
-    fn after_send<'w, ID: Identity + 'w>(
-        _: &mut Self::Connection<'w, ID>,
-        store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
-    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
-    where
-        Self: 'w,
-    {
-        send::Consume::consume_max(store, sent);
-        (Ok(()), send::Availability::Unchanged)
-    }
-
-    fn settle_send<'w, ID: Identity + 'w>(
-        _: &mut Self::Connection<'w, ID>,
-        store: &mut Self::SendStorage<'w>,
-        sent: transfer::Len,
-        _: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (Poll<()>, send::Availability)
-    where
-        Self: 'w,
-    {
-        send::Consume::consume_max(store, sent);
-        (Poll::Ready(()), send::Availability::Unchanged)
     }
 
     fn close_send<'w, ID: Identity + 'w>(

@@ -2,7 +2,7 @@ use std::task::Poll;
 
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::mode;
-use dope::manifold::network::wire::send::{progress, reclaim};
+use dope::manifold::network::wire::send::progress;
 use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_core::driver::route::Identity;
 
@@ -37,7 +37,6 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = receive::Transparent<mode::Disabled>;
-    type Reclaim = reclaim::OnComplete;
 
     fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
         wire: &mut Self::Connection<'w, ID>,

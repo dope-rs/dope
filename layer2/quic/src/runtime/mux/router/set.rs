@@ -11,8 +11,8 @@ use o3::{
 use std::time;
 
 pub struct Set<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
-    root: &'a mut State<'d, A, C, DOMAIN, B>,
-    now: time::Instant,
+    pub(crate) root: &'a mut State<'d, A, C, DOMAIN, B>,
+    pub(crate) now: time::Instant,
 }
 
 impl<'a, 'd, A, C, const DOMAIN: u8, B> Set<'a, 'd, A, C, DOMAIN, B>

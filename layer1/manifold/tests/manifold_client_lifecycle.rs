@@ -74,9 +74,8 @@ fn age_timeout_is_typed() {
 
     {
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        let output = Executor((), config).run(
-            &mut reports,
-            |session| {
+        Executor((), config)
+            .try_run(&mut reports, |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile>>(
                     layout,
                     catalog,
@@ -90,12 +89,10 @@ fn age_timeout_is_typed() {
                         .expect("progress wait")
                 })
                 .expect("application lifecycle")
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok([])), "{reports:?}");
-        output
-    };
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
+    }
 
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
@@ -136,9 +133,8 @@ fn drains_over_turn_limit() {
 
     {
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        let output = Executor((), config).run(
-            &mut reports,
-            |session| {
+        Executor((), config)
+            .try_run(&mut reports, |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                     layout,
                     catalog,
@@ -160,12 +156,10 @@ fn drains_over_turn_limit() {
                     }
                 })
                 .expect("application lifecycle")
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok([])), "{reports:?}");
-        output
-    };
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
+    }
 
     assert_eq!(closed.hits(), CONNECTIONS as u32);
     assert_eq!(ready.hits(), CONNECTIONS as u32);
@@ -204,9 +198,8 @@ fn shutdown_skips_discovery() {
     let config = plan.configured().expect("client resources");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     let pending = Rc::new(Cell::new(None));
-    Executor((), config).run(
-        &mut reports,
-        |runtime| {
+    Executor((), config)
+        .try_run(&mut reports, |runtime| {
             let setup = Session::new(codec::Outbound);
             let hash = random::HashState::new(runtime.driver(), Domain::DEFAULT);
             let plan = plan.bind(Identity, hash);
@@ -235,11 +228,10 @@ fn shutdown_skips_discovery() {
                 |_| pending.set(Some(snapshot)),
             )
             .expect("shutdown completes with ready discovery");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(pending.take().is_some(), "shutdown preserves source work");
-    assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+    reports.assert_empty();
 }
 
 #[test]
@@ -271,9 +263,8 @@ fn idle_timeout_redials() {
 
         let waited = {
             let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-            let output = Executor((), config).run(
-                &mut reports,
-                |session| {
+            let output = Executor((), config)
+                .try_run(&mut reports, |session| {
                     let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                         layout,
                         catalog,
@@ -285,10 +276,9 @@ fn idle_timeout_redials() {
                         fibers::TEST.try_wait(case, &gate, 2)
                     })
                     .expect("application lifecycle")
-                },
-                |native| native.expect("native lifecycle"),
-            );
-            assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+                })
+                .expect("native lifecycle");
+            reports.assert_empty();
             output
         };
 

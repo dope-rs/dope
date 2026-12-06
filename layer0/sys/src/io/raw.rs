@@ -1,4 +1,13 @@
 use crate::{io::socket::msg, kernel};
+
+/// # Safety
+/// The call returned zero or -1 and its failure errno is still current.
+pub(super) unsafe fn status<S: kernel::raw::Source + ?Sized, E: From<crate::Errno>>(
+    result: libc::c_int,
+) -> Result<(), E> {
+    unsafe { kernel::raw::Status::new(result).try_zero::<S, E>() }
+}
+
 /// # Safety
 /// The header and all pointees stay initialized, immutable, and live through `'a`.
 /// Its iovec count fits the target and its byte sum is at most `i32::MAX`.

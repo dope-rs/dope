@@ -14,6 +14,9 @@ pub mod shutdown;
 pub use cancel::Cancel;
 pub use install::Install;
 
+pub type Progress<H> = (ControlFlow<H, Drain>, ControlFlow<()>);
+pub type Dispatch<H, P, F> = Result<Progress<H>, Failure<P, F>>;
+
 /// Exact completed receive ownership and its original projection context.
 pub trait Buffer {
     type Layout: memory::raw::Layout;

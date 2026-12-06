@@ -8,7 +8,6 @@ use o3::{base::cell::region, buffer::storage::Shared};
 use dope_core::driver::{
     self,
     route::{self, Identity, KeyTag, table::conn::Capacity},
-    schedule::ready,
     settings::{self, claim, errors},
     storage,
 };
@@ -44,6 +43,13 @@ pub enum Failure<'d, ID: Identity> {
     Engine(creation::Error),
 }
 
+type Client<'source, 'w, 'd, ID, N, C, O, E = env::Bundle<tcp::Tcp, wire::Identity, Throughput>> =
+    engine::Machine<'w, 'd, ID, N, &'source mailbox::Domain<'d, tcp::Tcp, C, O, ID>, E>;
+type Started<'source, 'w, 'd, ID, N, E> = (
+    Client<'source, 'w, 'd, ID, N, (), (), E>,
+    mailbox::Lease<'source, 'd, tcp::Tcp, (), (), ID>,
+);
+
 pub struct Attempt {
     address: net::SocketAddr,
     stream: tcp::StreamConfig,
@@ -76,13 +82,7 @@ impl Attempt {
         source: &'source mailbox::Domain<'d, tcp::Tcp, (), (), ID>,
         binding: B,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        (
-            engine::Machine<'w, 'd, ID, N, &'source mailbox::Domain<'d, tcp::Tcp, (), (), ID>, E>,
-            mailbox::Lease<'source, 'd, tcp::Tcp, (), (), ID>,
-        ),
-        Failure<'d, ID>,
-    >
+    ) -> Result<Started<'source, 'w, 'd, ID, N, E>, Failure<'d, ID>>
     where
         E: env::Spec<Transport = tcp::Tcp>,
         E::Wire: wire::Spec + 'd,
@@ -94,14 +94,14 @@ impl Attempt {
         let attempt = slot.start((), target);
         let engine = engine::Machine::prepare(
             binding,
-            (),
-            failures::Root,
-            app,
+            ((), failures::Root, app),
             source,
             side::Disabled,
-            side::Capacities::standard(Capacity::fixed::<1>()),
-            Config::default(),
-            None,
+            (
+                side::Capacities::standard(Capacity::fixed::<1>()),
+                Config::default(),
+                None,
+            ),
             driver,
         )
         .map_err(Failure::Engine)?;
@@ -217,35 +217,29 @@ impl<'test, F> Observe<'test, F> {
         trace: &'test Trace,
         invoke: F,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        engine::Machine<
-            'w,
-            'd,
-            KeyTag<0>,
-            Self,
-            &'source mailbox::Domain<'d, tcp::Tcp, C, O>,
-            env::Bundle<tcp::Tcp, wire::Identity, Throughput>,
-        >,
-        creation::Error,
-    >
+    ) -> Result<Client<'source, 'w, 'd, KeyTag<0>, Self, C, O>, creation::Error>
     where
         Self: 'w,
         F: for<'receipt> FnMut(Receipt<'receipt, 'source, 'd, C, O>),
     {
         engine::Machine::prepare(
             wire::Identity,
-            (),
-            failures::Root,
-            Self {
-                invoke,
-                audit,
-                trace,
-            },
+            (
+                (),
+                failures::Root,
+                Self {
+                    invoke,
+                    audit,
+                    trace,
+                },
+            ),
             source,
             side::Disabled,
-            side::Capacities::standard(Capacity::fixed::<1>()),
-            Default::default(),
-            None,
+            (
+                side::Capacities::standard(Capacity::fixed::<1>()),
+                Default::default(),
+                None,
+            ),
             driver,
         )
     }
@@ -265,8 +259,6 @@ impl<'w, 'd: 'w, F> app::Application<'w, 'd, wire::Identity> for Observe<'_, F> 
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(cause));

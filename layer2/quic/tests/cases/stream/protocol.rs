@@ -134,7 +134,7 @@ fn classifies_packets() {
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(&mut teardown, |core| {
+        Executor(source, settings).try_run(&mut teardown, |core| {
             let mut peer = peer;
             let socket = socket;
             let (server, timeout) = {
@@ -531,7 +531,7 @@ fn classifies_packets() {
                     })
                     .expect("native session retirement")
                     .expect("native application");
-        }, |native| native.expect("native driver retirement"));
+        }).expect("native driver retirement");
         teardown
             .verify()
             .expect("receiver completion and cancellation");

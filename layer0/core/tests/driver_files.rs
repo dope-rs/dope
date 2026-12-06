@@ -96,9 +96,8 @@ fn rejects_capacity_early() {
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
 
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let config = socket::Config::default();
             let address = ([127, 0, 0, 1], 0).into();
@@ -118,13 +117,9 @@ fn rejects_capacity_early() {
                 install::Error::Slot(Error::Capacity { available: 0 })
             ));
             core.split().1.release(listener);
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -134,9 +129,8 @@ fn failed_bind_reuses_slots() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             for _ in 0..2 {
                 assert!(matches!(
@@ -151,13 +145,9 @@ fn failed_bind_reuses_slots() {
                         fault, }) if fault.code().get() == libc::EADDRINUSE
                 ));
             }
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -167,9 +157,8 @@ fn rejects_foreign_creator() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -178,7 +167,7 @@ fn rejects_foreign_creator() {
                 .slots();
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             let slots =
-                Reserved::<Route>::try_new(&driver, TWO).expect("reserve two outbound slots");
+                Reserved::<Route>::try_new(driver, TWO).expect("reserve two outbound slots");
             let own1 = driver
                 .driver_ref()
                 .targets::<Route>()
@@ -203,12 +192,12 @@ fn rejects_foreign_creator() {
             let mut ready_b = MaybeUninit::uninit();
             let ready_b = slot::raw::Vacant::new(&mut ready_b).insert(wait_socket(core, own2));
             let (key_a, result_a) = Entry::<_, kind::Socket, Result<_, _>>::consume(ready_a);
-            let made_a = result_a.ok().expect("first socket creation");
+            let made_a = result_a.expect("first socket creation");
             let second = handles::CreatedSlot::join(made_a, second, key_a)
                 .err()
                 .expect("different physical creation authorities must not activate");
             let (key_b, result_b) = Entry::<_, kind::Socket, Result<_, _>>::consume(ready_b);
-            let made_b = result_b.ok().expect("second socket creation");
+            let made_b = result_b.expect("second socket creation");
             let second = handles::CreatedSlot::join(made_b, second, key_b);
             assert!(second.is_ok(), "second socket creation must succeed");
             drop(_first);
@@ -216,13 +205,9 @@ fn rejects_foreign_creator() {
             if let Ok(second) = second {
                 core.split().1.release(second);
             }
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -233,9 +218,8 @@ fn drop_waits_for_result() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -245,7 +229,7 @@ fn drop_waits_for_result() {
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             {
                 let slots =
-                    Reserved::<Route>::try_new(&driver, ONE).expect("reserve the outbound slot");
+                    Reserved::<Route>::try_new(driver, ONE).expect("reserve the outbound slot");
                 let owner = driver
                     .driver_ref()
                     .targets::<Route>()
@@ -264,13 +248,9 @@ fn drop_waits_for_result() {
                 );
             }
             core.quiesce();
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -280,9 +260,8 @@ fn late_owner_joins_close() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -292,7 +271,7 @@ fn late_owner_joins_close() {
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             {
                 let slots =
-                    Reserved::<Route>::try_new(&driver, SIXTEEN).expect("reserve every fixed slot");
+                    Reserved::<Route>::try_new(driver, SIXTEEN).expect("reserve every fixed slot");
                 let owner = driver
                     .driver_ref()
                     .targets::<Route>()
@@ -306,13 +285,9 @@ fn late_owner_joins_close() {
                 drop(outcome);
             }
             reclaim(core);
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -322,9 +297,8 @@ fn stale_creator_pins_slot() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -332,7 +306,7 @@ fn stale_creator_pins_slot() {
                 .expect("flight fixture")
                 .slots();
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
-            let slots = Reserved::<Route>::try_new(&driver, ONE).expect("reserve one fixed slot");
+            let slots = Reserved::<Route>::try_new(driver, ONE).expect("reserve one fixed slot");
             let owner = driver
                 .driver_ref()
                 .targets::<Route>()
@@ -359,13 +333,9 @@ fn stale_creator_pins_slot() {
                 "releasing both affine halves must release the slot"
             );
             assert!(matches!(slots.bind(owner), Err(Vacancy::Full)));
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -375,9 +345,8 @@ fn retiring_waits_close() {
         config,
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -389,7 +358,7 @@ fn retiring_waits_close() {
             let mut done = MaybeUninit::uninit();
             let fd = {
                 let slots =
-                    Reserved::<Route>::try_new(&driver, SIXTEEN).expect("reserve every fixed slot");
+                    Reserved::<Route>::try_new(driver, SIXTEEN).expect("reserve every fixed slot");
                 let owner = driver
                     .driver_ref()
                     .targets::<Route>()
@@ -401,7 +370,7 @@ fn retiring_waits_close() {
                 );
                 let done = slot::raw::Vacant::new(&mut done).insert(wait_socket(core, owner));
                 let (token, outcome) = Entry::<_, kind::Socket, Result<_, _>>::consume(done);
-                let made = outcome.ok().expect("socket creation");
+                let made = outcome.expect("socket creation");
                 handles::CreatedSlot::join(made, creating, token)
             };
             assert!(
@@ -412,11 +381,7 @@ fn retiring_waits_close() {
                 drop(fd);
                 reclaim(core);
             }
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }

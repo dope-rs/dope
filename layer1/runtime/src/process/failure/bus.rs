@@ -1,4 +1,4 @@
-use std::mem;
+use std::{mem, num::NonZeroU32};
 
 use dope_core::platform::affinity;
 
@@ -26,18 +26,18 @@ pub struct RecordSize {
 pub struct Startup {
     pub cpu: affinity::Cpu,
     pub event: Event,
-    pub workers: usize,
-    pub installed: usize,
-    pub ready: usize,
+    pub workers: NonZeroU32,
+    pub installed: u32,
+    pub ready: u32,
     pub gated: bool,
 }
 
 #[derive(Debug)]
 pub struct Drain {
     pub cause: DrainCause,
-    pub workers: usize,
-    pub drained: usize,
-    pub done: usize,
+    pub workers: NonZeroU32,
+    pub drained: u32,
+    pub done: u32,
 }
 
 #[derive(Debug)]
@@ -50,8 +50,8 @@ pub enum DrainCause {
 pub struct Shutdown {
     pub cpu: affinity::Cpu,
     pub event: Event,
-    pub workers: usize,
-    pub done: usize,
+    pub workers: NonZeroU32,
+    pub done: u32,
 }
 
 impl Event {
@@ -106,15 +106,6 @@ pub enum Read {
     Closed,
     Event(Invalid),
     Sequence(Sequence),
-}
-
-#[derive(Debug)]
-pub enum State {
-    StartupEvent(Startup),
-    RuntimeEvent { cpu: affinity::Cpu, event: Event },
-    DrainEvent(Drain),
-    DrainOrder(Drain),
-    ShutdownEvent(Shutdown),
 }
 
 const _: () = {

@@ -3,18 +3,9 @@ use crate::{
     network::{
         conn::{
             egress::{self, credit, exec, metadata, reserve::error, storage::Storage},
-            pool::{
-                self,
-                recv::{Borrow, input, storage::tail},
-                send,
-            },
-            slot::types,
+            pool::{self, send},
         },
         listener::{runtime::accept::Accept, writer::memory},
-        wire::{
-            self,
-            receive::{Policy, reserve::Kind},
-        },
     },
 };
 use dope_core::{
@@ -37,10 +28,8 @@ use o3::{
     base::{Either, cell::region},
     depot::capacity,
 };
-use runtime::Owner;
-use std::{
-    cell::Cell, marker::PhantomData, mem::ManuallyDrop, net, ops::ControlFlow, pin, task::Poll,
-};
+use runtime::{Dispatch, Owner};
+use std::{cell::Cell, marker::PhantomData, net, ops::ControlFlow, pin, task::Poll};
 
 pub use control::Control;
 pub use runtime::install::Install;
@@ -79,35 +68,23 @@ type Connections<'w, 'd, ID, A> = pool::Connections<
 
 type Record<'w, 'd, A, ID> = conn::State<'d, ID, <A as handler::Application<'w, 'd, ID>>::Conn>;
 
-type Resident<'a, 'w, 'd, ID, A> = tail::Slot<
+type Resident<'a, 'w, 'd, ID, A> = pool::Slot<
     'a,
-    ManuallyDrop<
-        types::Entry<
-            'w,
-            'd,
-            ID,
-            <A as handler::Application<'w, 'd, ID>>::Wire,
-            Record<'w, 'd, A, ID>,
-        >,
-    >,
+    'w,
+    'd,
     ID,
-    <<<A as handler::Application<'w, 'd, ID>>::Input as input::Mode<
-        <A as handler::Application<'w, 'd, ID>>::Wire,
-    >>::Kind as input::Kind<<A as handler::Application<'w, 'd, ID>>::Wire>>::Tail<'w, 'd>,
+    <A as handler::Application<'w, 'd, ID>>::Wire,
+    Record<'w, 'd, A, ID>,
+    <A as handler::Application<'w, 'd, ID>>::Input,
 >;
-
-type Receive<'a, 'w, 'd, ID, A> = Borrow<
+type Receive<'a, 'w, 'd, ID, A> = pool::Receive<
     'a,
     'd,
     ID,
-    <<<<A as handler::Application<'w, 'd, ID>>::Wire as wire::Spec>::Receive as Policy<
-        <A as handler::Application<'w, 'd, ID>>::Wire,
-    >>::Reserve as Kind<<A as handler::Application<'w, 'd, ID>>::Wire>>::Store<
-        <<A as handler::Application<'w, 'd, ID>>::Input as input::Mode<
-            <A as handler::Application<'w, 'd, ID>>::Wire,
-        >>::Storage,
-    >,
+    <A as handler::Application<'w, 'd, ID>>::Wire,
+    <A as handler::Application<'w, 'd, ID>>::Input,
 >;
+type Selected<'a, 'w, 'd, ID, A> = (Resident<'a, 'w, 'd, ID, A>, Receive<'a, 'w, 'd, ID, A>);
 
 type Egress<'w, 'd, ID, A> = Storage<
     'd,
@@ -151,7 +128,7 @@ impl Domain {
     }
 }
 
-#[pin_project::pin_project(!Unpin)]
+#[pin_project::pin_project(!Unpin, project = Fields)]
 pub struct Listener<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E>
 where
     A: handler::Application<'w, 'd, ID>,
@@ -190,39 +167,24 @@ where
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let fields = self.project();
-        let Owner {
-            pool,
-            deadlines: timers,
-            writes,
-        } = fields.owner;
-        let pool::Connections {
-            slab,
+        let keys = *fields.owner.pool.keys;
+        let (slab, egress, mut call) = fields.parts(turn);
+        if let Err((resident, recv, cause)) = slab.flush_recv(
             keys,
-            flights,
-            egress,
-            runtime,
-            pending,
-        } = &mut **pool;
-        if let Err((resident, recv, cause)) =
-            slab.flush_recv(**keys, flights, runtime, turn.reborrow(), driver)
-        {
+            call.writer.flights,
+            call.runtime,
+            turn.reborrow(),
+            driver,
+        ) {
             let (output, queue) = egress.lanes.bind_mut(recv.rearm.key());
             output.fail(conn::Failure::Submit(cause));
             let _ = writer::finish::<false, ID, A>(
                 resident,
                 recv,
-                ControlFlow::Break(true),
-                false,
-                fields.app,
-                fields.accept,
-                timers,
-                writes,
-                flights,
+                (ControlFlow::Break(true), false),
+                &mut call,
                 output,
                 queue,
-                runtime,
-                pending,
-                turn,
                 driver,
             );
         }
@@ -280,9 +242,7 @@ where
     where
         A: handler::Application<'w, 'd, ID, EgressTag = ()>,
     {
-        use dope_net::link::egress::Resident;
-
-        let pool = &*self.owner.pool;
+        let pool = &self.owner.pool;
         let key = id.key();
         match pool.slab.get(key.parts()) {
             Some(conn) if !conn.send_status().is_closed() => {}
@@ -299,19 +259,13 @@ where
                 return Err(send::Rejected::Egress(error::Capacity { load, cause }));
             }
         };
-        queue.commit(
-            region,
-            index,
-            Either::Right(load.into_inner()),
-            geometry,
-            Resident::ZERO,
-        );
+        queue.commit(region, index, Either::Right(load.into_inner()), geometry);
         pool.pending.bound(key).wake();
         Ok(())
     }
 
     pub fn close(&self, id: conn::Id<'d, ID>) {
-        let pool = &*self.owner.pool;
+        let pool = &self.owner.pool;
         let key = id.key();
         if let Some(conn) = pool.slab.get(key.parts()) {
             conn.io().close();
@@ -319,6 +273,8 @@ where
         }
     }
 }
+
+type DriveResult<T> = Result<ControlFlow<AcceptError, T>, drive::Error>;
 
 pub struct Watch<'d> {
     error: Cell<Option<AcceptError>>,
@@ -335,6 +291,12 @@ pub enum ExecutionError {
         drive: Option<drive::Error>,
     },
     Drive(drive::Error),
+}
+
+impl Default for Watch<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<'d> Watch<'d> {
@@ -363,34 +325,10 @@ impl<'d> Watch<'d> {
 
     pub fn finish<T, X>(
         &self,
-        result: Result<
-            Result<ControlFlow<AcceptError, T>, drive::Error>,
-            session::Error<Result<ControlFlow<AcceptError, T>, drive::Error>, X>,
-        >,
-    ) -> Result<Result<T, ExecutionError>, session::Error<Result<T, ExecutionError>, X>> {
-        match result {
-            Ok(output) => Ok(self.output(output)),
-            Err(session::Error::Drive(error)) => Err(session::Error::Drive(error)),
-            Err(session::Error::Install { cause, disarm }) => {
-                Err(session::Error::Install { cause, disarm })
-            }
-            Err(session::Error::Quiesce {
-                output,
-                drive,
-                disarm,
-            }) => Err(session::Error::Quiesce {
-                output: self.output(output),
-                drive,
-                disarm,
-            }),
-        }
-    }
-
-    fn output<T>(
-        &self,
-        output: Result<ControlFlow<AcceptError, T>, drive::Error>,
-    ) -> Result<T, ExecutionError> {
-        match (self.error(), output) {
+        result: session::Outcome<DriveResult<T>, X>,
+    ) -> session::Outcome<Result<T, ExecutionError>, X> {
+        let (output, shutdown) = result?;
+        let output = match (self.error(), output) {
             (Some(cause), Err(drive)) => Err(ExecutionError::Accept {
                 cause,
                 drive: Some(drive),
@@ -400,7 +338,8 @@ impl<'d> Watch<'d> {
             }
             (None, Ok(ControlFlow::Continue(output))) => Ok(output),
             (None, Err(drive)) => Err(ExecutionError::Drive(drive)),
-        }
+        };
+        Ok((output, shutdown))
     }
 }
 

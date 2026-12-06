@@ -137,9 +137,8 @@ fn run_handshake(reject: Option<Rejection>) {
     let proxy = socket.local_addr().expect("relay address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let srv_obs = Capture::default();
             let srv_log = Rc::clone(&srv_obs.events);
             let cli_obs = Capture::default();
@@ -549,9 +548,8 @@ fn run_handshake(reject: Option<Rejection>) {
             assert_events(&srv_log.borrow());
             assert_events(&cli_log.borrow());
             result.expect("native retirement").expect("application");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("both native receives retire once");
 }
 

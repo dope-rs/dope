@@ -1,5 +1,5 @@
 use crate::common::suite::drive::{Step, WAIT};
-use crate::common::{recovery, retry, runtime::Error, suite::peers::tls};
+use crate::common::{PooledClient, recovery, retry, runtime::Error, suite::peers::tls};
 use dope::core::{
     driver::{route, schedule::clock},
     executor::{
@@ -22,9 +22,9 @@ use dope_quic::{
         wire::ingress::events,
     },
     errors,
-    proto::{datagram::Sealed, param},
+    proto::param,
     runtime::{
-        endpoint::{self, Endpoint, client, owner, server},
+        endpoint::{self, Endpoint, client, server},
         mux::{self, auth, handler, router::Set},
         receive,
         routing::Plain,
@@ -120,11 +120,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         handle: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.get_mut().established.push(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            self.get_mut().established.push(handle);
         }
         Disposition::Accept
     }
@@ -245,15 +242,7 @@ pub struct Pair<'events, 'd, 'pool> {
     pub server: Endpoint<'d, 0, &'events mut Events<'d, 0>>,
     #[pin]
     #[app(control)]
-    pub client: Endpoint<
-        'd,
-        1,
-        &'events mut Events<'d, 1>,
-        Vec<u8>,
-        endpoint::Idle,
-        owner::Owned,
-        endpoint::Native<'d, 1, &'events mut Events<'d, 1>, Vec<u8>, Sealed<'pool>>,
-    >,
+    pub client: PooledClient<'d, 'pool, &'events mut Events<'d, 1>>,
 }
 
 type Connections<'a, 'd, const ID: u8> =

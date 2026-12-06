@@ -72,9 +72,8 @@ fn reject_reuses_slot() {
             .expect("Initial");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let endpoint = plan
                     .bind(
                         Reject {
@@ -167,9 +166,8 @@ fn reject_reuses_slot() {
                 })
                 .expect("native retirement")
                 .expect("application");
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("native receive retires once");
     });
     assert_eq!(total.allocations, total.deallocations);

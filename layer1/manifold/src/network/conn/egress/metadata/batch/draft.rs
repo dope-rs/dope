@@ -1,5 +1,6 @@
+use dope_core::io::transfer;
 use dope_net::link::egress::{Admission, Credit, Entries, Rejection, Resident};
-use std::mem::{ManuallyDrop, MaybeUninit};
+use std::mem::ManuallyDrop;
 
 use o3::{base::cell::region, depot, depot::arena::linked::fifo::ends};
 
@@ -68,9 +69,7 @@ where
         let previous = self.links.back();
         let node = self.queue.pool.store.node(index);
         let cell = self.token.borrow_mut(&node.cell);
-        cell.value.write((load.into_inner(), MaybeUninit::new(())));
-        unsafe { cell.initialize(geometry, self.queue.lane) };
-        cell.occupied = true;
+        cell.insert(load.into_inner(), geometry);
         if let Some(previous) = previous {
             self.queue
                 .pool
@@ -118,9 +117,9 @@ where
         let node = self.queue.pool.store.node(index);
         let cell = self.token.borrow_mut(&node.cell);
         let next = cell.next;
-        cell.occupied = false;
+        cell.remaining = transfer::Len::ZERO;
         unsafe { cell.value.assume_init_drop() };
-        let resident = unsafe { cell.entry.assume_init_ref() }.resident;
+        let resident = unsafe { cell.geometry() }.resident();
         self.queue.pool.store.recycle_cell(cell, index);
         unsafe { depot::raw::EndsPop::advance(&mut self.links, next) };
         Some(resident)

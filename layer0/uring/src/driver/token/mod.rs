@@ -115,9 +115,9 @@ impl<C: host::Context> token::Codec for Encoded<C> {
             if payload > SLOT {
                 return token::Decoded::Invalid;
             }
-            return token::Decoded::CancelTuning(Tuning::new(C::Slot::from(bounded::raw::U32::clamp(
-                payload as usize,
-            ))));
+            return token::Decoded::CancelTuning(Tuning::new(C::Slot::from(
+                bounded::raw::U32::clamp(payload as usize),
+            )));
         }
         token::Decoded::Invalid
     }

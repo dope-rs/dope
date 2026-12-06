@@ -15,13 +15,12 @@ use crate::{
         side::mode::Mode,
     },
     network::{
-        conn::{event, pool::pending},
+        conn::event,
         wire::{self, terminal},
     },
     service::bindings::failures::{self, end},
 };
 use dope_core::dope_sys::io::reactor::event::Report;
-use dope_core::driver::retained::flight;
 use dope_core::driver::{
     life,
     route::Identity,
@@ -32,13 +31,9 @@ use std::{cell::Cell, ops::ControlFlow};
 pub(in crate::client::conn::engine) fn finish<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
     target: ready::Target<'d>,
-    mut resident: engine::Resident<'a, 'w, 'd, ID, N, E::Wire>,
-    recv: engine::Receive<'a, 'w, 'd, ID, N, E::Wire>,
+    (mut resident, recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
     done: Result<receive::Outcome, event::Disposition>,
-    flights: &flight::raw::Slots<'d, ID>,
-    egress: &mut engine::Egress<'d, ID, N::Send>,
-    runtime: &mut <E::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
-    pending: &pending::Queue<'d, ID>,
+    mut io: engine::Io<'_, 'w, 'd, ID, N::Send, E::Wire>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) -> ControlFlow<()>
@@ -74,7 +69,6 @@ where
                 ) => return ControlFlow::Break(()),
                 Err(Disposition::Parked(ParkRecv::Closing)) => break 'reason Reason::Transport,
                 Err(Disposition::Control(ControlRecv::Failed(error))) => {
-                    let (_, queue) = egress.lanes.bind_mut(key);
                     let link = &mut **resident.get_mut();
                     let packed = conn::Closing::apply(
                         link.state.closing.state.get_mut(),
@@ -96,8 +90,6 @@ where
                                 id,
                                 &mut active.conn.conn_state,
                                 Cell::from_mut(packed),
-                                ready,
-                                queue,
                                 driver.context(),
                             );
                             packed.take_urgency()
@@ -120,7 +112,7 @@ where
                 Ok(Outcome::Continue | Outcome::CloseAfter) => {}
                 _ => {
                     if resident.get().control.terminal.has_send() {
-                        pending.bound(key).wake();
+                        io.pending.bound(key).wake();
                     }
                 }
             }
@@ -273,15 +265,17 @@ where
             }
         }
         let queued = recv.storage.has_queued();
-        let (lane, queue) = egress.lanes.bind_mut(key);
+        let (lane, queue) = io.egress.lanes.bind_mut(key);
         send::submit(
             state,
             resident.get_mut(),
-            pending.bound(key),
-            lane,
-            queue,
-            &egress.flights,
-            flights,
+            (
+                io.pending.bound(key),
+                lane,
+                queue,
+                &io.egress.flights,
+                io.flights,
+            ),
             target,
             queued,
             turn,
@@ -289,18 +283,24 @@ where
         );
         let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) else {
             if flow.is_continue() && resident.get().control.terminal.has_send() {
-                pending.bound(key).wake();
+                io.pending.bound(key).wake();
             }
             return flow;
         };
         reason
     };
     match close::close_entry::<true, _, _, _, _, _, _>(
-        state, target, resident, recv, reason, flights, egress, runtime, pending, turn, driver,
+        state,
+        target,
+        (resident, recv),
+        reason,
+        io.reborrow(),
+        turn,
+        driver,
     ) {
         Some((resident, _)) => {
             if flow.is_continue() && resident.get().control.terminal.has_send() {
-                pending.bound(key).wake();
+                io.pending.bound(key).wake();
             }
             flow
         }

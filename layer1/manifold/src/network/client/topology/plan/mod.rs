@@ -7,7 +7,6 @@ use dope_core::driver::{
     settings::{self, Domain, DomainSum, claim, errors},
 };
 use dope_runtime::random;
-use dope_net::link::egress::data;
 use o3::base::time::Positive;
 use session::{
     codec::{self, staging},
@@ -15,8 +14,8 @@ use session::{
 };
 
 use crate::{
-    app::{creation, env},
-    client::{conn::engine::Machine, session, side, side::registry},
+    app::env,
+    client::{session, side},
     network::{client, wire},
     service,
     service::{discover, sync},
@@ -118,26 +117,18 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
             ENDPOINTS,
         >,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        Machine<
-            'w,
-            'd,
-            ID,
-            N,
-            service::Pool<
-                'd,
-                ID,
-                <E as env::Spec>::Transport,
-                R,
-                I,
-                ENDPOINTS,
-                discover::Silent<MAX>,
-            >,
-            E,
-            side::Disabled,
-            H,
-        >,
-        creation::Error,
+    ) -> client::config::Preparation<
+        'w,
+        'd,
+        ID,
+        N,
+        E,
+        R,
+        I,
+        ENDPOINTS,
+        discover::Silent<MAX>,
+        side::Disabled,
+        H,
     >
     where
         'd: 'w,
@@ -175,26 +166,18 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         >,
         demand: D,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        Machine<
-            'w,
-            'd,
-            ID,
-            N,
-            service::Pool<
-                'd,
-                ID,
-                <E as env::Spec>::Transport,
-                R,
-                I,
-                ENDPOINTS,
-                discover::Watched<D>,
-            >,
-            E,
-            side::Disabled,
-            H,
-        >,
-        creation::Error,
+    ) -> client::config::Preparation<
+        'w,
+        'd,
+        ID,
+        N,
+        E,
+        R,
+        I,
+        ENDPOINTS,
+        discover::Watched<D>,
+        side::Disabled,
+        H,
     >
     where
         'd: 'w,
@@ -228,19 +211,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         failure: H,
         app: N,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        Machine<
-            'w,
-            'd,
-            ID,
-            N,
-            service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS>,
-            E,
-            side::Disabled,
-            H,
-        >,
-        creation::Error,
-    >
+    ) -> client::config::Preparation<'w, 'd, ID, N, E, R, I, ENDPOINTS, (), side::Disabled, H>
     where
         'd: 'w,
         N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
@@ -276,42 +247,34 @@ impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Side, A> {
 impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     Plan<ID, MAX, Side, A, client::Config<'d, W>>
 {
-    pub fn prepare<'r, N, S, H, K, R, I, E, const ENDPOINTS: usize>(
+    pub fn prepare<N, S, H, G, R, I, E, const ENDPOINTS: usize>(
         self,
         limits: ingress::Plan<S>,
         failure: H,
         app: N,
-        mode: side::Enabled<&'r registry::Registry<'d, K, ID>>,
+        mode: side::Enabled<G>,
         set: service::Snapshot<
             service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
             ENDPOINTS,
         >,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        Machine<
-            'd,
-            'd,
-            ID,
-            N,
-            service::Pool<
-                'd,
-                ID,
-                <E as env::Spec>::Transport,
-                R,
-                I,
-                ENDPOINTS,
-                discover::Silent<MAX>,
-            >,
-            E,
-            side::Enabled<&'r registry::Registry<'d, K, ID>>,
-            H,
-        >,
-        creation::Error,
+    ) -> client::config::Preparation<
+        'd,
+        'd,
+        ID,
+        N,
+        E,
+        R,
+        I,
+        ENDPOINTS,
+        discover::Silent<MAX>,
+        side::Enabled<G>,
+        H,
     >
     where
         N: session::Parser<'d, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
-        K: data::raw::StableOwner<'d> + 'd,
+        side::Enabled<G>: side::startup::Startup<'d, ID>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
         E::Transport: dope_net::Transport,

@@ -38,19 +38,11 @@ pub(super) enum Sent {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Challenge {
+pub(super) struct Entry<K, S = ()> {
     pub(super) key: Key,
     pub(super) data: [u8; 8],
-    pub(super) control: Option<owner::Key<kind::Challenge>>,
-    pub(super) sent: Sent,
-    pub(super) path: Option<path::Key>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Reply {
-    pub(super) key: Key,
-    pub(super) data: [u8; 8],
-    pub(super) control: Option<owner::Key<kind::PathResponse>>,
+    pub(super) control: Option<K>,
+    pub(super) sent: S,
     pub(super) path: Option<path::Key>,
 }
 
@@ -84,8 +76,10 @@ impl Flags {
 }
 
 pub struct State {
-    pub(super) challenges: storage::Split<Challenge, { conn::MAX_PATH_TOKENS }>,
-    pub(super) response_controls: storage::Split<Reply, { conn::MAX_PATH_TOKENS }>,
+    pub(super) challenges:
+        storage::Split<Entry<owner::Key<kind::Challenge>, Sent>, { conn::MAX_PATH_TOKENS }>,
+    pub(super) response_controls:
+        storage::Split<Entry<owner::Key<kind::PathResponse>>, { conn::MAX_PATH_TOKENS }>,
     pub(super) retirements: storage::Split<
         (varint::VarInt, Option<owner::Key<kind::RetireCid>>),
         { conn::MAX_PENDING_RETIRE_CONNECTION_IDS },
@@ -191,7 +185,7 @@ impl State {
         unsafe {
             storage::raw::push(
                 values,
-                Challenge {
+                Entry {
                     key,
                     data,
                     control: None,
@@ -240,7 +234,7 @@ impl State {
         unsafe {
             storage::raw::push(
                 values,
-                Challenge {
+                Entry {
                     key: first,
                     data: data[0],
                     control: None,
@@ -250,7 +244,7 @@ impl State {
             );
             storage::raw::push(
                 values,
-                Challenge {
+                Entry {
                     key: second,
                     data: data[1],
                     control: None,
@@ -291,10 +285,11 @@ impl State {
         unsafe {
             storage::raw::push(
                 values,
-                Reply {
+                Entry {
                     key,
                     data,
                     control: None,
+                    sent: (),
                     path,
                 },
             )

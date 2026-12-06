@@ -1,54 +1,33 @@
 use crate::{
     app::receive::{Failure, Outcome},
     network::{
-        conn::{
-            pool::{pending, recv::input},
-            slot::types,
-        },
-        listener::{
-            self, conn, handler,
-            writer::{memory, timers},
-        },
+        conn::pool::recv::input,
+        listener::{conn, handler},
         wire::{
             self,
             receive::{self, mode, scoped},
         },
     },
 };
-use dope_core::driver::{self, retained::flight, route::Identity, schedule::app};
+use dope_core::driver::{self, route::Identity};
 use o3::buffer::resident;
 use std::pin;
 
-pub(super) fn open<'a, 'w: 'a, 'd: 'w, ID: Identity + 'd, A>(
-    source: &'a mut types::Control<'w, 'd, ID, A::Wire>,
-    state: &'a mut conn::Control<'d, A::Egress, A::EgressTag>,
-    timers: &'a mut timers::Schedule<'d, ID>,
-    writes: &'a mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
-    slots: &'a flight::raw::Slots<'d, ID>,
-    pending: pending::Handle<'a, 'd, ID>,
-    queue: listener::Queue<'a, 'd, A::Egress, A::EgressTag, A::EgressMode>,
-    work: app::Work<'a, 'd>,
+pub(super) fn progress<'w, 'd: 'w, ID, W, B, K, M>(
+    scope: &mut conn::Ctx<'_, 'w, 'd, ID, W, B, K, M>,
     driver: &driver::Local<'d>,
-) -> conn::Ctx<'a, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>
-where
-    A: handler::Application<'w, 'd, ID>,
+) where
+    ID: Identity,
+    W: wire::Spec + 'w + 'd,
+    B: dope_net::link::egress::data::raw::Payload<'d>,
+    K: Copy,
+    M: crate::network::conn::egress::exec::Mode,
 {
-    let mut schedule = source.io().has_owner().then_some(timers);
-    if source.terminal.has_send() {
-        pending.wake();
+    if scope.source.terminal.has_send() {
+        scope.pending.wake();
     }
-    if let Some(schedule) = schedule.as_deref_mut() {
-        schedule.progress(source.key(), driver.driver_ref().clock().now());
-    }
-    conn::Ctx {
-        source,
-        state,
-        schedule,
-        writes,
-        slots,
-        pending,
-        queue,
-        work,
+    if let Some(schedule) = scope.schedule.as_deref_mut() {
+        schedule.progress(scope.source, driver.driver_ref().clock().now());
     }
 }
 

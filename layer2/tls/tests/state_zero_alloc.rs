@@ -25,11 +25,10 @@ fn full_admission_no_alloc() {
         config.bind(&slots),
     )
     .expect("endpoint runtime");
-    let first = match run.try_open() {
-        Ok(parts) => parts,
-        Err(_) => None,
-    }
-    .expect("first client open");
+    let first = run
+        .try_open()
+        .unwrap_or_default()
+        .expect("first client open");
     let hello = first.1.as_slice().to_vec();
     assert!(!hello.is_empty());
 

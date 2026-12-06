@@ -71,9 +71,8 @@ fn bind_precedes_app() {
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<0>()]);
         let mut calls = 0;
-        let result = Executor(source, settings).run(
-            &mut report,
-            |core| {
+        let result = Executor(source, settings)
+            .try_run(&mut report, |core| {
                 let result = match plan.bind(Capture, core.driver()) {
                     Err(error) => Err(error),
                     Ok(endpoint) => {
@@ -88,9 +87,8 @@ fn bind_precedes_app() {
                 };
                 stop.fire().expect("shutdown");
                 result
-            },
-            |native| native.expect("driver lifecycle"),
-        );
+            })
+            .expect("driver lifecycle");
         for event in report.events().expect("native ownership reports") {
             assert!(matches!(event, Reclaimed::Shutdown), "{event:?}");
         }
@@ -208,9 +206,8 @@ fn bind_rejects_framing() {
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut report = Reports::new(settings, [Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut report,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut report, |core| {
             let driver = core.driver();
             assert!(matches!(
                 pool::Binding::new(&pool).bind_single(bind, Capture, direct, driver),
@@ -239,9 +236,8 @@ fn bind_rejects_framing() {
             assert!(endpoint.local_addr().port() != 0);
             assert_eq!(endpoint.len(), 0);
             stop.fire().expect("shutdown");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     for event in report.events().expect("native ownership reports") {
         assert!(matches!(event, Reclaimed::Shutdown), "{event:?}");
     }
@@ -271,9 +267,8 @@ fn routed_rejects_framing() {
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut report = Reports::new(settings, [Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut report,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut report, |core| {
             let driver = core.driver();
             assert!(matches!(
                 pool::Binding::new(&pool).bind_routed(
@@ -290,9 +285,8 @@ fn routed_rejects_framing() {
                     if usize::from(prefix.extent().get()) == Ticket::LEN,
             ));
             stop.fire().expect("shutdown");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     for event in report.events().expect("native ownership reports") {
         assert!(matches!(event, Reclaimed::Shutdown), "{event:?}");
     }
@@ -342,9 +336,8 @@ fn owned_routes_start_app() {
             .expect("driver configuration");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<0>(), Id::fixed::<1>()]);
-        let received = Executor(source, settings).run(
-            &mut report,
-            |core| {
+        let received = Executor(source, settings)
+            .try_run(&mut report, |core| {
                 let (first, second) = {
                     let driver = core.driver();
                     let first = first
@@ -388,9 +381,8 @@ fn owned_routes_start_app() {
                 drop(second);
                 stop.fire().expect("shutdown");
                 received
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         opened[usize::from(relay)] = received;
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
         for event in report.into_events().expect("native ownership reports") {

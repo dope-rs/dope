@@ -1,8 +1,8 @@
 use crate::process::{
     STACK, control,
     failure::{
-        bus::{self, Drain, DrainCause, Event, Read, Shutdown, Startup, State},
-        config, execute,
+        bus::{self, Drain, DrainCause, Event, Read, Shutdown, Startup},
+        execute,
     },
     runtime::{
         Builder, Output,
@@ -11,13 +11,15 @@ use crate::process::{
     watch,
 };
 use dope_core::{
-    Errno,
-    dope_sys::thread::signal::Signal as _,
+    Backend, Errno,
+    dope_sys::thread::signal,
     executor::drive::clock,
-    platform::{affinity::Cpu, poll, signal, thread},
+    platform::{affinity::Cpu, poll, thread},
 };
 use o3::{alloc, alloc::VecExt as _, base::time::Positive};
-use std::{convert::Infallible, iter, mem, ops::ControlFlow, os::fd::AsFd as _, time};
+use std::{
+    convert::Infallible, iter, mem, num::NonZeroU32, ops::ControlFlow, os::fd::AsFd as _, time,
+};
 
 pub(super) fn plain<I: Send, E: Entry<I, X>, X: Send>(
     values: Builder<I, E, X>,
@@ -98,7 +100,7 @@ pub(super) fn watched<I: Send, N: watch::Notify, E: Entry<I, X>, X: Send, F>(
 fn unexpected<S, F>(event: Result<Event, Read>, cpu: Cpu) -> execute::Cause<S, F> {
     match execute::Cause::received(event, cpu) {
         Err(error) => error,
-        Ok(event) => execute::Cause::BusState(State::RuntimeEvent { cpu, event }),
+        Ok(event) => execute::Cause::RuntimeEvent { cpu, event },
     }
 }
 
@@ -108,6 +110,14 @@ type Parents<'a, I, E, X> = &'a [thread::Slot<Task<I, E, X>, Output<X>, Parent>]
 struct Buses<'a, I, E, X, const SIGNAL: bool> {
     entries: poll::Set<'a>,
     parents: Parents<'a, I, E, X>,
+}
+
+impl<I, E, X, const SIGNAL: bool> Buses<'_, I, E, X, SIGNAL> {
+    fn workers(&self) -> NonZeroU32 {
+        // A pinned layout has one head and at most u16::MAX other distinct CPUs.
+        let others = (self.parents.len() - 1) as u16;
+        NonZeroU32::MIN.saturating_add(u32::from(others))
+    }
 }
 
 fn main(parent: &Parent) -> &control::Main {
@@ -120,7 +130,7 @@ impl<'a, I, E: Entry<I, X>, X> Buses<'a, I, E, X, true> {
     /// # Safety
     /// Every parent retains its Main throughout this loan.
     unsafe fn running(
-        signal: &'a signal::Source<'_>,
+        signal: &'a signal::Source<'_, Backend>,
         parents: Parents<'a, I, E, X>,
     ) -> Result<Self, alloc::Error> {
         let entries = poll::Set::try_new(
@@ -143,7 +153,10 @@ impl<'a, I, E: Entry<I, X>, X> Buses<'a, I, E, X, true> {
         ))))
     }
 
-    fn ready<S, F>(&mut self, source: &signal::Source<'_>) -> Result<bool, execute::Cause<S, F>> {
+    fn ready<S, F>(
+        &mut self,
+        source: &signal::Source<'_, Backend>,
+    ) -> Result<bool, execute::Cause<S, F>> {
         let count = self.parents.len();
         let mut installs = count;
         let mut ready = if E::GATED { count } else { 0 };
@@ -160,21 +173,24 @@ impl<'a, I, E: Entry<I, X>, X> Buses<'a, I, E, X, true> {
                 Event::Installed if installs != 0 => installs -= 1,
                 Event::Ready if ready != 0 => ready -= 1,
                 event => {
-                    return Err(execute::Cause::BusState(State::StartupEvent(Startup {
+                    return Err(execute::Cause::StartupEvent(Startup {
                         cpu,
                         event,
-                        workers: count,
-                        installed: installs,
-                        ready,
+                        workers: self.workers(),
+                        installed: installs as u32,
+                        ready: ready as u32,
                         gated: E::GATED,
-                    })));
+                    }));
                 }
             }
         }
         Ok(true)
     }
 
-    fn wait<S, F>(mut self, source: &signal::Source<'_>) -> Result<(), execute::Cause<S, F>> {
+    fn wait<S, F>(
+        mut self,
+        source: &signal::Source<'_, Backend>,
+    ) -> Result<(), execute::Cause<S, F>> {
         if !self.ready(source)? {
             return Ok(());
         }
@@ -197,11 +213,11 @@ impl<'a, I, E: Entry<I, X>, X> Buses<'a, I, E, X, true> {
         Err(unexpected(main(parent).recv(), parent.cpu))
     }
 
-    fn watch<N: watch::Notify, F>(
+    fn watch<S, F, H: watch::Heartbeat<S>>(
         self,
-        source: &signal::Source<'_>,
-        notify: N,
-    ) -> Result<Option<Clock<N::Heartbeat>>, execute::Cause<N::Error, F>> {
+        source: &signal::Source<'_, Backend>,
+        notify: impl watch::Notify<Error = S, Heartbeat = H>,
+    ) -> Result<Option<Clock<H>>, execute::Cause<S, F>> {
         let mut clock;
         {
             let mut buses = self;
@@ -265,21 +281,21 @@ impl<'a, I, E: Entry<I, X>, X> Buses<'a, I, E, X, false> {
                 Event::Drain => drained += 1,
                 Event::Done => done += 1,
                 event => {
-                    return Err(execute::Cause::BusState(State::DrainEvent(Drain {
+                    return Err(execute::Cause::Drain(Drain {
                         cause: DrainCause::Event { cpu, event },
-                        workers: count,
-                        drained,
-                        done,
-                    })));
+                        workers: self.workers(),
+                        drained: drained as u32,
+                        done: done as u32,
+                    }));
                 }
             }
             if done == count && drained != count {
-                return Err(execute::Cause::BusState(State::DrainOrder(Drain {
+                return Err(execute::Cause::Drain(Drain {
                     cause: DrainCause::Order,
-                    workers: count,
-                    drained,
-                    done,
-                })));
+                    workers: self.workers(),
+                    drained: drained as u32,
+                    done: done as u32,
+                }));
             }
         }
         clock
@@ -291,12 +307,12 @@ impl<'a, I, E: Entry<I, X>, X> Buses<'a, I, E, X, false> {
             match event {
                 Event::Done => done += 1,
                 event => {
-                    return Err(execute::Cause::BusState(State::ShutdownEvent(Shutdown {
+                    return Err(execute::Cause::ShutdownEvent(Shutdown {
                         cpu,
                         event,
-                        workers: count,
-                        done,
-                    })));
+                        workers: self.workers(),
+                        done: done as u32,
+                    }));
                 }
             }
         }
@@ -348,9 +364,8 @@ impl<H> Clock<H> {
     {
         let period = beat.period();
         let now = time::Instant::now();
-        let next = clock::Range::try_add(now, period.get())
-            .map_err(config::Error::HeartbeatDeadline)
-            .map_err(execute::Cause::Config)?;
+        let next =
+            clock::Range::try_add(now, period.get()).map_err(execute::Cause::HeartbeatDeadline)?;
         Ok(Self {
             heartbeat: beat,
             period,
@@ -380,8 +395,7 @@ impl<H> Clock<H> {
         H: watch::Heartbeat<S>,
     {
         let deadline = clock::Range::try_add(now, self.period.get())
-            .map_err(config::Error::HeartbeatDeadline)
-            .map_err(execute::Cause::Config)?;
+            .map_err(execute::Cause::HeartbeatDeadline)?;
         self.heartbeat.pulse().map_err(execute::Cause::WatchPulse)?;
         self.next = deadline;
         Ok(())

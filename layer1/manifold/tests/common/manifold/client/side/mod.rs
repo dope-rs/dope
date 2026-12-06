@@ -6,7 +6,6 @@ use {
     dope_core::driver::{
         self,
         route::{KeyTag, table::conn::Capacity},
-        schedule::ready,
         settings::{self, claim, errors::Claim},
         storage,
     },
@@ -174,8 +173,6 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd,
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, inline::Bytes<16, u16>>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));

@@ -58,9 +58,8 @@ fn retains_local_reset() {
     socket.nonblock(true);
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
     let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let mut events = Events::default();
             let endpoint = plan
                 .bind(&mut events, core.driver())
@@ -134,7 +133,7 @@ fn retains_local_reset() {
                 })
                 .expect("stream announcement");
                 let live = once(app, bound, WAIT, |Step(mut endpoint, step)| {
-                    let live = assert_live(endpoint.connections(step.now()), server, |mut conn| {
+                    assert_live(endpoint.connections(step.now()), server, |mut conn| {
                         let reset = conn
                             .registry()
                             .resolve_send(reset)
@@ -149,8 +148,7 @@ fn retains_local_reset() {
                             .reset(reset, Code::ZERO, &mut ())
                             .expect("local reset");
                         live.id()
-                    });
-                    live
+                    })
                 })
                 .expect("local reset");
                 let mut frames = vec![frame::TYPE_STOP_SENDING, 0];
@@ -166,14 +164,11 @@ fn retains_local_reset() {
                         "{:?}",
                         endpoint.handler().transmitted
                     );
-                    if endpoint.handler().streams.iter().any(|(owner, event)| {
+                    endpoint.handler().streams.iter().any(|(owner, event)| {
                         *owner == server
                             && matches!(event, Event::Stopped { id, error_code }
                         if *id == reset && *error_code == Code::MAX)
-                    }) {
-                        return true;
-                    }
-                    false
+                    })
                 })
                 .expect("STOP before RESET ACK");
                 let mut reset_at = None;
@@ -245,9 +240,8 @@ fn retains_local_reset() {
             .expect("session retirement");
             assert!(events.error.is_none(), "{:?}", events.error);
             assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     teardown.verify().expect("native retirement");
 }
 
@@ -338,14 +332,13 @@ fn reset_retains_owners() {
             Duration::from_secs(5),
             |app, server, client, bound| {
                 let stream = once(app, bound, WAIT, |mut turn| {
-                    let stream = assert_live(turn.server(), server, |mut conn| {
+                    assert_live(turn.server(), server, |mut conn| {
                         let stream = conn.sender().open_uni().expect("configured send stream");
                         conn.sender()
                             .send(stream, if code == 0x92 { b"waste" } else { b"owned" })
                             .expect("five receive bytes");
                         stream.id()
-                    });
-                    stream
+                    })
                 })
                 .expect("receive owner send");
                 wait_for(app, bound, WAIT, |Step(peers, _)| {

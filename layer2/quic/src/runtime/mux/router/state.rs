@@ -8,14 +8,13 @@ use crate::{
         },
     },
     errors,
-    proto::{cid::Schedule, epoch, path::Peer},
+    proto::{cid::Schedule, path::Peer},
     runtime::{
         endpoint,
         mux::{
             self, auth, builder, handler, manage,
             router::{
                 Binding,
-                initial::Initial,
                 opening::Opening,
                 phase::PhaseGraph,
                 reply::Reply,
@@ -33,9 +32,7 @@ use crate::{
     },
 };
 use dope::core::driver::{self, schedule::clock};
-use dope::runtime::civil;
 use dope_sys::io::socket::route::selector;
-use issuer::Source as _;
 use o3::{
     base::cell::region::Identity,
     buffer::{self, bytes::scope::Owner},
@@ -57,41 +54,36 @@ pub struct State<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::
     pub(in crate::runtime) lifecycle: manage::State,
 }
 
-impl<'d, A, C, const DOMAIN: u8, B> State<'d, A, C, DOMAIN, B>
+impl<'d, A, H, const DOMAIN: u8, B> super::Router<'d, H, DOMAIN, B, A>
 where
     A: auth::Mode<'d, DOMAIN>,
     B: stream::Recv,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
 {
-    pub const fn domain(&self) -> id::Domain<A::Identity, DOMAIN> {
-        self.binding.domain
-    }
-
-    pub(in crate::runtime) fn recv_input<H, I, P, S>(
-        &mut self,
-        handler: pin::Pin<&mut H>,
-        server: Option<&A::Server>,
-        retry: Option<&retry::Key>,
+    pub(in crate::runtime) fn recv_input<I, P>(
+        mut self: pin::Pin<&mut Self>,
         from: net::SocketAddr,
         input: I,
         keep: P,
         now: time::Instant,
-        epoch: epoch::Sample<S>,
     ) -> Result<(), errors::Receive>
     where
-        H: handler::Handler<'d, DOMAIN, B, A::Identity, Connection = C>,
         for<'h, 'peer> pin::Pin<&'h mut H>:
             events::Sink<id::Handle<A::Identity, DOMAIN>, &'peer net::SocketAddr>,
         I: long::Buffer + buffer::raw::Store,
         for<'p> &'p mut I: long::raw::Sequence,
         P: ingress::Policy<I, B>,
         for<'p> P: ingress::Policy<<&'p mut I as long::raw::Sequence>::First, B>,
-        S: civil::Source,
     {
-        if self.lifecycle.shutting_down {
+        let this = self.as_mut().project();
+        let root = this.state;
+        let mut handler = this.handler;
+        let server = this.server.as_ref();
+        if root.lifecycle.shutting_down {
             return Ok(());
         }
         let outer = input.as_ref().len();
-        let (from, input) = match self.binding.route.prefix() {
+        let (from, input) = match root.binding.route.prefix() {
             None => (Peer::from(from), input),
             Some(plan) => Owner::with(input, |owner| {
                 match plan
@@ -112,52 +104,118 @@ where
         if server.is_some()
             && let Some(request) = version::Unsupported::decode(input.as_ref())
         {
-            if Reply::reset(self, server, from, input.as_ref(), now)? {
+            if Reply::reset(root, server, from, input.as_ref(), now)? {
                 return Ok(());
             }
             if long::is_initial_size(input.as_ref().len()) {
-                Reply::version(&mut self.outgoing, from, request)?;
+                Reply::version(&mut root.outgoing, from, request)?;
             }
             return Ok(());
         }
         let header = packets::Header::new(input.as_ref());
         let Some(bytes) = header.dcid::<A::LocalRoute>() else {
-            Reply::reset(self, server, from, input.as_ref(), now)?;
+            Reply::reset(root, server, from, input.as_ref(), now)?;
             return Ok(());
         };
-        let hash = self.table.registry.cids.state().hash(bytes);
-        if let Some((index, local)) = self.table.registry.find_cid(bytes, hash) {
-            let storage = &unsafe { self.table.registry.entries.get_unchecked(index.get()) }.value;
-            let handle = self
+        let hash = root.table.registry.cids.state().hash(bytes);
+        if let Some((index, local)) = root.table.registry.find_cid(bytes, hash) {
+            let storage = &unsafe { root.table.registry.entries.get_unchecked(index.get()) }.value;
+            let handle = root
                 .binding
                 .domain
                 .handle(index.position(), storage.metadata().get());
-            return self.table.receive(
-                &mut self.binding,
-                &mut self.receive_workspace,
-                index,
+            let observer = events::Datagram::new(
+                &mut handler,
                 handle,
-                handler,
+                from.socket_addr(),
+                input.as_ref().len(),
+            );
+            return super::Set::new(root, now).receive_routed(
+                observer,
                 local,
                 from,
                 outer,
                 long::Datagram::protected(input),
                 keep,
-                now,
             );
         }
-        if Reply::reset(self, server, from, input.as_ref(), now)? || !header.is_initial() {
+        if Reply::reset(root, server, from, input.as_ref(), now)? || !header.is_initial() {
             return Ok(());
         }
-        let Some(server) = server else { return Ok(()) };
-        let init = match long::Admission::try_new(input) {
-            Ok(packet) => packet,
-            Err(_) => return Ok(()),
+        self.accept_initial(from, outer, input, hash, keep, now)
+    }
+
+    pub(crate) fn route_in<R, Q>(
+        self: pin::Pin<&mut Self>,
+        scope: Identity<'_>,
+        peer: net::SocketAddr,
+        quota: Q,
+        options: &mut options::Options,
+        route: R,
+        now: time::Instant,
+    ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Connect>
+    where
+        R: PeerRoute,
+        Q: auth::Admission<A::Session, Authority: Deref<Target = clients::Authority>>,
+    {
+        let this = self.project();
+        let (open, client) = Opening::client(this.state, options, route, now)?;
+        let (auth, tls) = quota.reserve()?;
+        let conn = client.try_direct(auth.try_clone()?, route, None)?;
+        open.install(this.handler, scope, conn, tls, peer.into(), None)
+    }
+
+    pub(crate) fn reconnect_in<R, Q>(
+        self: pin::Pin<&mut Self>,
+        scope: Identity<'_>,
+        quota: Q,
+        options: &mut options::Options,
+        again: Reconnect,
+        route: R,
+        now: time::Instant,
+    ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Reconnect>
+    where
+        R: PeerRoute,
+        Q: auth::Admission<A::Session>,
+    {
+        if !quota.matches(again.auth()) {
+            return Err(errors::Reconnect::retained(
+                errors::Preflight::AuthorityMismatch,
+                again,
+            ));
+        }
+        if !again.matches_path(route) {
+            return Err(errors::Reconnect::retained(
+                errors::Preflight::InvalidConfig,
+                again,
+            ));
+        }
+        let tls = match quota.reserve() {
+            Ok((_, tls)) => tls,
+            Err(error) => return Err(errors::Reconnect::retained(error, again)),
         };
-        if init.dcid().len() < 8 || self.lifecycle.admission_closed {
-            return Ok(());
-        }
-        Initial { server, retry }.accept(self, handler, from, outer, init, hash, keep, now, epoch)
+        let this = self.project();
+        let (open, client) = match Opening::client(this.state, options, route, now) {
+            Ok(admitted) => admitted,
+            Err(error) => return Err(errors::Reconnect::retained(error, again)),
+        };
+        let peer = again.peer();
+        let (token, auth) = again.into_parts();
+        let conn = client
+            .try_direct(auth, route, Some(token))
+            .map_err(errors::Reconnect::consumed)?;
+        open.install(this.handler, scope, conn, tls, peer.into(), None)
+            .map_err(errors::Reconnect::consumed)
+    }
+}
+
+impl<'d, A, C, const DOMAIN: u8, B> State<'d, A, C, DOMAIN, B>
+where
+    A: auth::Mode<'d, DOMAIN>,
+    B: stream::Recv,
+{
+    pub const fn domain(&self) -> id::Domain<A::Identity, DOMAIN> {
+        self.binding.domain
     }
 
     pub fn sole(&self) -> Option<id::Handle<A::Identity, DOMAIN>> {
@@ -196,7 +254,7 @@ where
         {
             return ControlFlow::Break(now);
         }
-        let Some(at) = table.deadline() else {
+        let Some(at) = table.registry.deadline() else {
             return ControlFlow::Continue(None);
         };
         if at <= now {
@@ -204,101 +262,6 @@ where
         } else {
             ControlFlow::Continue(Some(at))
         }
-    }
-
-    pub(crate) fn route_in<H, R, Q>(
-        &mut self,
-        handler: pin::Pin<&mut H>,
-        scope: Identity<'_>,
-        peer: net::SocketAddr,
-        quota: Q,
-        options: &mut options::Options,
-        route: R,
-        now: time::Instant,
-    ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Connect>
-    where
-        H: handler::Handler<'d, DOMAIN, B, A::Identity, Connection = C>,
-        R: PeerRoute,
-        Q: auth::Admission<A::Session, Authority: Deref<Target = clients::Authority>>,
-    {
-        let open = Opening::client(self, options)?;
-        let dcid = open
-            .root
-            .binding
-            .issuer
-            .cid(route)
-            .ok_or(errors::Preflight::IdentifierSpaceExhausted)?;
-        let (auth, tls) = quota.reserve()?;
-        open.start(
-            handler,
-            scope,
-            peer,
-            options,
-            dcid,
-            route,
-            auth.try_clone()?,
-            None,
-            tls,
-            now,
-        )
-    }
-
-    pub(crate) fn reconnect_in<H, R, Q>(
-        &mut self,
-        handler: pin::Pin<&mut H>,
-        scope: Identity<'_>,
-        quota: Q,
-        options: &mut options::Options,
-        again: Reconnect,
-        route: R,
-        now: time::Instant,
-    ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Reconnect>
-    where
-        H: handler::Handler<'d, DOMAIN, B, A::Identity, Connection = C>,
-        R: PeerRoute,
-        Q: auth::Admission<A::Session>,
-    {
-        if !quota.matches(again.auth()) {
-            return Err(errors::Reconnect::retained(
-                errors::Preflight::AuthorityMismatch,
-                again,
-            ));
-        }
-        if !again.matches_path(route) {
-            return Err(errors::Reconnect::retained(
-                errors::Preflight::InvalidConfig,
-                again,
-            ));
-        }
-        let tls = match quota.reserve() {
-            Ok((_, tls)) => tls,
-            Err(error) => return Err(errors::Reconnect::retained(error, again)),
-        };
-        let open = match Opening::client(self, options) {
-            Ok(open) => open,
-            Err(error) => return Err(errors::Reconnect::retained(error, again)),
-        };
-        let Some(dcid) = open.root.binding.issuer.cid(route) else {
-            return Err(errors::Reconnect::retained(
-                errors::Preflight::IdentifierSpaceExhausted,
-                again,
-            ));
-        };
-        let peer = again.peer();
-        let (token, auth) = again.into_parts();
-        open.start(
-            handler,
-            scope,
-            peer,
-            options,
-            dcid,
-            route,
-            auth,
-            Some(token),
-            tls,
-            now,
-        )
-        .map_err(errors::Reconnect::consumed)
     }
 
     pub(super) fn activate(
@@ -315,7 +278,7 @@ where
     pub(super) fn lookup(
         &self,
         handle: id::Handle<A::Identity, DOMAIN>,
-    ) -> Option<(links::Index, &routes::Slot<'d, C, DOMAIN, B, A::Session>)> {
+    ) -> Option<(links::Index, &routes::Resident<'d, A, C, DOMAIN, B>)> {
         if !handle.belongs_to(self.binding.domain) {
             return None;
         }

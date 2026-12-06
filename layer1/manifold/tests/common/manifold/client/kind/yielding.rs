@@ -3,7 +3,7 @@ use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, rc::Rc, task::Poll};
 
-use dope_core::driver::{self, route, schedule::ready};
+use dope_core::driver::{self, route};
 use dope_manifold::{
     app::receive::{self, limits::Retention},
     client::{
@@ -71,8 +71,6 @@ impl<'w, 'd: 'w, ID: route::Identity + 'd> Application<'w, 'd, Identity, ID> for
         _: conn::Id<'d, ID>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));

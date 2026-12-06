@@ -8,7 +8,7 @@ use dope_core::executor::{drive, session::Error};
 
 use crate::common::{
     runtime::executor::shutdown::timeouts::*,
-    scenario::{app::Empty, rt::Configured},
+    scenario::{app::Empty, rt::QUIC},
 };
 
 #[test]
@@ -18,8 +18,8 @@ fn timeout_reuses_session() {
     let out = Rc::new(Cell::new(false));
     let mut reports = Events::default();
 
-    ().try_run(
-        Configured::quic::<2, 8>().config(),
+    ().run(
+        QUIC,
         (),
         (),
         &mut reports,
@@ -56,7 +56,7 @@ fn timeout_reuses_session() {
                     error.cause()
                 );
                 if let Error::Quiesce { output, .. } = error {
-                    let output = output.err().expect("callback failure retained");
+                    let output = output.expect_err("callback failure retained");
                     assert!(done.get() && gone.get());
                     assert!(!out.get());
                     assert!(Rc::ptr_eq(&output.0, &out));
@@ -73,13 +73,7 @@ fn timeout_reuses_session() {
                 "forced finalization must leave the session reusable"
             );
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
+        |result| result.expect("executor completion"),
     );
+    reports.assert_empty();
 }

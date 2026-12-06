@@ -37,9 +37,8 @@ fn empty_preserves_flight() {
     let options = option::Set::new(Some(setting), Some(setting), None, None, None, None, None);
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -67,13 +66,9 @@ fn empty_preserves_flight() {
                 Tuned::try_settle(core, target, tuning).expect("matching tuning completion");
             assert_eq!(outcome, Ok(()));
             core.split().1.release(socket);
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclamation: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -83,9 +78,8 @@ fn settled_reuses_flight() {
     let config =
         Config::for_profile::<profile::Datagram<2, 8>>().with_queues(QueueLayout::fixed::<8, 8>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -115,8 +109,8 @@ fn settled_reuses_flight() {
                                 .expect("typed tuning cancellation");
                         }
                         let mut place = MaybeUninit::uninit();
-                        let mut pending = slot::raw::Vacant::new(&mut place).insert(pending);
-                        let [done] = tuning::try_wait(core, [Some(target)])
+                        let pending = slot::raw::Vacant::new(&mut place).insert(pending);
+                        let (mut pending, [done]) = tuning::try_wait(core, [Some(target)], pending)
                             .expect("tuning completion and owner retirement");
                         if round == 1 {
                             let driver = core.split().1;
@@ -147,13 +141,9 @@ fn settled_reuses_flight() {
                 assert_eq!(socket.index(), index);
             }
             core.split().1.release(socket);
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclamation: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -161,16 +151,14 @@ fn failure_reuses_slot() {
     let source = UdpSocket::bind(common::LOCALHOST).expect("source socket");
     let expected =
         <Backend as Source>::set(source.as_fd(), Kind::NoDelay, &Value::from_enabled(true))
-            .err()
-            .expect("TCP option on a UDP socket");
+            .expect_err("TCP option on a UDP socket");
     let setting = option::Buffer::try_from(4096_usize).expect("valid buffer size");
     let options = option::Set::new(Some(setting), None, None, None, None, None, None);
     let invalid = option::Set::new(None, None, Some(option::Switch::On), None, None, None, None);
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -207,7 +195,7 @@ fn failure_reuses_slot() {
                 Ok(tuning) => {
                     let (socket, outcome) = Tuned::try_settle(core, target, tuning)
                         .expect("matching failed tuning completion");
-                    (socket, outcome.err().expect("TCP option on a UDP socket"))
+                    (socket, outcome.expect_err("TCP option on a UDP socket"))
                 }
             };
             assert_eq!(error, expected);
@@ -225,11 +213,7 @@ fn failure_reuses_slot() {
             assert_eq!(outcome, Ok(()));
             assert_eq!(socket.index(), index);
             core.split().1.release(socket);
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclamation: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }

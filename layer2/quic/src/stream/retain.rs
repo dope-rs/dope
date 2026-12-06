@@ -1,5 +1,5 @@
-use o3::mem;
 use crate::errors::detail;
+use o3::mem;
 use std::ops;
 
 use o3::buffer::{
@@ -18,9 +18,11 @@ pub trait Retain<'d> {
     ) -> Result<stream::RecvBuffer<'d, ADAPTIVE>, detail::Retention>;
 }
 
-impl<'d, L: provided::raw::Layout> Retain<'d> for storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>
+impl<'d, L: provided::raw::Layout> Retain<'d>
+    for storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>
 where
-    storage::Shared<resident::State<'d>>: From<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
+    storage::Shared<resident::State<'d>>:
+        From<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
 {
     fn try_get<const ADAPTIVE: bool>(
         &self,
@@ -37,7 +39,8 @@ where
 impl<'d, L: provided::raw::Layout> Retain<'d>
     for bounded::Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>
 where
-    storage::Shared<resident::State<'d>>: From<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
+    storage::Shared<resident::State<'d>>:
+        From<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
 {
     fn try_get<const ADAPTIVE: bool>(
         &self,

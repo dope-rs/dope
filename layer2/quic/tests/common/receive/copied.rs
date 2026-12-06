@@ -1,4 +1,4 @@
-use crate::common::runtime::gso;
+use crate::common::{PooledClient, runtime::gso};
 use dope::{
     core::{driver::schedule::clock, io::datagram::ReceiveError},
     manifold::network::datagram::{RejectCause, send},
@@ -9,15 +9,14 @@ use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
     errors,
-    proto::datagram,
     runtime::{
-        endpoint::{self, Endpoint, owner},
+        endpoint::Endpoint,
         mux::handler::{self, writable},
     },
     stream::{RecvBuffer, release, send::admit},
 };
 use o3::buffer::hold::{self, evidence};
-use std::{pin::Pin};
+use std::pin::Pin;
 
 #[derive(Default)]
 pub struct Capture<'d> {
@@ -64,11 +63,8 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.get_mut().ready = Some(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            self.get_mut().ready = Some(handle);
         }
         Disposition::Accept
     }
@@ -139,13 +135,5 @@ pub struct App<'events, 'd, 'pool> {
     pub server: Endpoint<'d, 0, &'events mut Capture<'d>, RecvBuffer<'d>>,
     #[pin]
     #[app(control)]
-    pub client: Endpoint<
-        'd,
-        1,
-        &'events mut gso::Events<'d, 1>,
-        Vec<u8>,
-        endpoint::Idle,
-        owner::Owned,
-        endpoint::Native<'d, 1, &'events mut gso::Events<'d, 1>, Vec<u8>, datagram::Sealed<'pool>>,
-    >,
+    pub client: PooledClient<'d, 'pool, &'events mut gso::Events<'d, 1>>,
 }

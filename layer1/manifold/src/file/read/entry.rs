@@ -141,7 +141,7 @@ impl<'d, R: Return> Entry<'d, R> {
         unsafe { (*self.index.get()).write(index) };
     }
 
-    pub(super) fn insert<O: Request<R>>(&self, mut request: O)
+    pub(super) fn insert<O: Request<R>>(&self, mut request: O, waiter: Option<wake::Waker<'d>>)
     where
         R::Item: buffer::raw::Target,
     {
@@ -159,6 +159,7 @@ impl<'d, R: Return> Entry<'d, R> {
         // The typed ticket takes the original O; the erased path only submits or drops it.
         unsafe { (*self.input.get()).as_mut_ptr().cast::<O>().write(request) };
         self.kind.set(O::KIND);
+        self.waiter.set(waiter);
         self.reply.set(Reply::Waiting);
         self.phase.set(Phase::Queued);
     }
@@ -246,11 +247,9 @@ impl<'d, R: Return<Item: buffer::raw::Target>> Entry<'d, R> {
                 }
                 read::raw::Kind::Metadata => {
                     let mut scratch = Scratch::acquire(free)?;
-                    let request = fs::Submission::metadata(
-                        (&(*input).metadata).0.as_fd(),
-                        &mut scratch.output,
-                        target,
-                    );
+                    let metadata = &(*input).metadata;
+                    let request =
+                        fs::Submission::metadata(metadata.0.as_fd(), &mut scratch.output, target);
                     match slots.try_file(&mut *driver, request) {
                         Ok(flight) => Ok(Active::Metadata(flight, scratch)),
                         Err(cause) => {

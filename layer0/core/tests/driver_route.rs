@@ -1,5 +1,5 @@
 use dope_core::dope_sys::io::reactor::event::kind::Send;
-use dope_core::driver::Driver;
+use dope_core::driver::life::domain::{Generation, Place};
 use o3::base::num::Epoch;
 
 use crate::common::rt::profile::{Batched, Prompt};
@@ -8,7 +8,7 @@ pub mod common;
 use dope_core::{
     driver::Seed,
     driver::{
-        result::CreateError,
+        result::Refused,
         route::{
             Id, KeyTag, Route, SLOT_MASK, Token,
             indices::{Edge, SlotIndex},
@@ -272,14 +272,15 @@ fn rejects_ready_overflow() {
         ready: u32::MAX,
         maximum: u32::MAX,
     };
+    let mut place = Place::default();
     assert!(matches!(
-        Driver::try_new(config.set_schedule(layout)),
-        Err(CreateError::Plan(actual)) if actual == expected
+        Generation::try_new(config.set_schedule(layout), &mut place),
+        Err(dope_core::executor::Error::Refused(Refused::Plan(actual))) if actual == expected
     ));
     let seed = Seed::acquire().expect("driver seed");
     assert!(matches!(
-        Driver::try_seed(config.set_schedule(layout), seed),
-        Err(CreateError::Plan(actual)) if actual == expected
+        Generation::try_seed(config.set_schedule(layout), seed, &mut place),
+        Err(dope_core::executor::Error::Refused(Refused::Plan(actual))) if actual == expected
     ));
 }
 

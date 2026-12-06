@@ -63,9 +63,8 @@ fn reap_precedes_reuse() {
         let settings =
             Events::settings(16, (serve.as_ref(), dial.as_ref())).expect("native claims");
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        let failures = Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        let failures = Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let mut srv_log = reap::Events::default();
                 let mut cli_log = reap::Events::default();
                 let (server, client, bound) = {
@@ -278,7 +277,7 @@ fn reap_precedes_reuse() {
                                             }
                                             _ => None,
                                         }
-                                    } else if peers.client.len() == 0 && peers.server.len() == 0 {
+                                    } else if peers.client.is_empty() && peers.server.is_empty() {
                                         Some((step.now().into_raw(), step.now().into_raw()))
                                     } else {
                                         None
@@ -320,7 +319,7 @@ fn reap_precedes_reuse() {
                                 );
                             }
                         }
-                        peers.client.len() == 0 && peers.server.len() == 0
+                        peers.client.is_empty() && peers.server.is_empty()
                     })
                     .expect("retirement turn");
                     once(
@@ -366,9 +365,8 @@ fn reap_precedes_reuse() {
                 .expect("session retirement")
                 .expect("native application");
                 (srv_log.failure, cli_log.failure)
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("native retirement");
         assert!(failures.0.is_none(), "{:?}", failures.0);
         assert!(failures.1.is_none(), "{:?}", failures.1);

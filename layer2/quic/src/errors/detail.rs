@@ -27,7 +27,7 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub enum Receive {
-    Access(conn::Error),
+    StreamState,
     Peer {
         number: u64,
         limit: bounded::U64<0, { conn::MAX_STREAM_COUNT }>,
@@ -64,9 +64,45 @@ pub enum Slot {
     Resident,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Access {
+    StreamState,
+    StreamLimit,
+}
+
+impl From<Access> for conn::Error {
+    fn from(error: Access) -> Self {
+        match error {
+            Access::StreamState => Self::StreamState,
+            Access::StreamLimit => Self::StreamLimit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Capacity {
+    pub slot: Slot,
+    pub needed: usize,
+    pub available: usize,
+}
+
+impl Slot {
+    pub(crate) fn check(self, needed: usize, available: usize) -> Result<(), Capacity> {
+        if needed > available {
+            return Err(Capacity {
+                slot: self,
+                needed,
+                available,
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Plan {
-    Access(conn::Error),
+    ProtocolViolation,
+    Access(Access),
     Payload(Payload),
     Receive(Receive),
     Bytes {
@@ -74,11 +110,7 @@ pub enum Plan {
         additional: usize,
         limit: usize,
     },
-    Capacity {
-        slot: Slot,
-        needed: usize,
-        available: usize,
-    },
+    Capacity(Capacity),
     Credit {
         current: u64,
         additional: u64,
@@ -91,9 +123,15 @@ pub enum Plan {
     Flow(Flow),
 }
 
-impl From<conn::Error> for Plan {
-    fn from(error: conn::Error) -> Self {
+impl From<Access> for Plan {
+    fn from(error: Access) -> Self {
         Self::Access(error)
+    }
+}
+
+impl From<Capacity> for Plan {
+    fn from(error: Capacity) -> Self {
+        Self::Capacity(error)
     }
 }
 
@@ -116,32 +154,22 @@ impl From<Flow> for Plan {
 }
 
 impl Plan {
-    pub(crate) fn try_capacity(slot: Slot, needed: usize, free: usize) -> Result<(), Self> {
-        if needed > free {
-            return Err(Self::Capacity {
-                slot,
-                needed,
-                available: free,
-            });
-        }
-        Ok(())
-    }
-
     pub(crate) fn close_code(&self) -> Option<conn::Error> {
         match self {
             Self::Payload(_)
             | Self::Bytes { .. }
-            | Self::Capacity { .. }
+            | Self::Capacity(_)
             | Self::Receive(Receive::Range(_) | Receive::Payload(_) | Receive::Bytes { .. }) => {
                 None
             }
-            Self::Datagram { .. } => Some(conn::Error::ProtocolViolation),
+            Self::ProtocolViolation | Self::Datagram { .. } => Some(conn::Error::ProtocolViolation),
             Self::Receive(Receive::Peer { .. }) => Some(conn::Error::StreamLimit),
             Self::Credit { .. } | Self::Flow(_) | Self::Receive(Receive::Flow { .. }) => {
                 Some(conn::Error::FlowControl)
             }
             Self::Receive(Receive::Final { .. }) => Some(conn::Error::FinalSize),
-            Self::Access(error) | Self::Receive(Receive::Access(error)) => Some(error.clone()),
+            Self::Receive(Receive::StreamState) => Some(conn::Error::StreamState),
+            Self::Access(error) => Some((*error).into()),
         }
     }
 }

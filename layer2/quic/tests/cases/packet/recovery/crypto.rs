@@ -134,9 +134,8 @@ fn recovers_key_phases() {
         let address = socket.local_addr().expect("peer address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).run(
-            &mut teardown,
-            |core| {
+        Executor(source, settings)
+            .try_run(&mut teardown, |core| {
                 let bound: Bound<Span> = Duration::from_secs(30).into();
                 let endpoint = plan
                     .bind(Auth::default(), core.driver())
@@ -187,26 +186,18 @@ fn recovers_key_phases() {
                         journal_pressure(app, &mut flight);
                     }
                     let server = server_recovery(app, &mut flight, &mut cli_peer);
-                    for (peer, handle) in [(&mut srv_peer, client), (&mut cli_peer, server)] {
-                        key_update(
-                            app,
-                            bound,
-                            &socket,
-                            remote,
-                            peer,
-                            handle,
-                            handle == client,
-                            packets == 2,
-                        );
-                    }
+                    let verified = packets == 2;
+                    key_update(app, &mut flight, client, verified);
+                    flight.handle = server;
+                    flight.peer = &mut cli_peer;
+                    key_update(app, &mut flight, client, verified);
                     stop.fire().expect("shutdown");
                     app.run(TIMEOUT).map(|_| ())
                 })
                 .expect("native retirement")
                 .expect("application");
-            },
-            |native| native.expect("driver retirement"),
-        );
+            })
+            .expect("driver retirement");
         teardown.verify().expect("endpoint retirement");
     }
 }
@@ -518,7 +509,7 @@ fn pending_datagram<'d>(app: &mut App<'_, '_, 'd>, flight: &mut Flight<'_, 'd>) 
         if let Some((endpoint, _)) = turn.step() {
             let view = inspect(&endpoint, flight.handle);
             assert!(!view.output().lifecycle.handshake_confirmed);
-            if view.output().datagrams.len() == 0 && count(view, Epoch::Application) != 0 {
+            if view.output().datagrams.is_empty() && count(view, Epoch::Application) != 0 {
                 assert!(view.next_timer().is_none());
                 turn.finish().expect("observe no application PTO");
                 return number;
@@ -610,44 +601,43 @@ fn journal_pressure<'d>(app: &mut App<'_, '_, 'd>, flight: &mut Flight<'_, 'd>) 
     let mut buffer = [0; 2048];
     for expected in [0x31, 0x32] {
         loop {
-            if let Some(wire) = flight.output(&mut buffer).expect("peer datagram") {
-                if let Some(packet) = receive_open(flight.peer, wire, flight.socket, flight.remote)
+            if let Some(wire) = flight.output(&mut buffer).expect("peer datagram")
+                && let Some(packet) = receive_open(flight.peer, wire, flight.socket, flight.remote)
                     .expect("application output")
-                {
-                    let number = packet.number().get();
-                    let mut frames = Frames::new(packet.body());
-                    while matches!(
-                        frames.rest().first(),
-                        Some(&frame::TYPE_PADDING | &frame::TYPE_ACK | &frame::TYPE_ACK_ECN)
-                    ) {
-                        frames
-                            .read()
-                            .expect("native frame")
-                            .expect("acknowledgement or padding");
-                    }
-                    let body = frames.rest();
-                    let datagram = body.first() == Some(&frame::TYPE_DATAGRAM);
-                    if datagram {
-                        assert_eq!(&body[1..], &[expected; 1150]);
-                    }
-                    if datagram && expected == 0x31 {
-                        wait_for(app, flight.bound, WAIT, |Step(endpoint, step)| {
-                            let view = inspect(&endpoint, flight.handle);
-                            assert!(view.output().lifecycle.state.is_ready());
-                            assert_eq!(view.output().datagrams.len(), 1);
-                            assert!((1..=2).contains(&count(view, Epoch::Application)));
-                            endpoint
-                                .deadline(step.now())
-                                .is_none_or(|due| due > step.now().into_raw())
-                        })
-                        .expect("journal pressure");
-                    }
-                    if !body.is_empty() {
-                        ack(flight.peer, flight.socket, flight.remote, number);
-                    }
-                    if datagram {
-                        break;
-                    }
+            {
+                let number = packet.number().get();
+                let mut frames = Frames::new(packet.body());
+                while matches!(
+                    frames.rest().first(),
+                    Some(&frame::TYPE_PADDING | &frame::TYPE_ACK | &frame::TYPE_ACK_ECN)
+                ) {
+                    frames
+                        .read()
+                        .expect("native frame")
+                        .expect("acknowledgement or padding");
+                }
+                let body = frames.rest();
+                let datagram = body.first() == Some(&frame::TYPE_DATAGRAM);
+                if datagram {
+                    assert_eq!(&body[1..], &[expected; 1150]);
+                }
+                if datagram && expected == 0x31 {
+                    wait_for(app, flight.bound, WAIT, |Step(endpoint, step)| {
+                        let view = inspect(&endpoint, flight.handle);
+                        assert!(view.output().lifecycle.state.is_ready());
+                        assert_eq!(view.output().datagrams.len(), 1);
+                        assert!((1..=2).contains(&count(view, Epoch::Application)));
+                        endpoint
+                            .deadline(step.now())
+                            .is_none_or(|due| due > step.now().into_raw())
+                    })
+                    .expect("journal pressure");
+                }
+                if !body.is_empty() {
+                    ack(flight.peer, flight.socket, flight.remote, number);
+                }
+                if datagram {
+                    break;
                 }
             }
             progress(app, flight.bound);
@@ -812,25 +802,26 @@ fn server_recovery<'d>(
 
 fn key_update<'d>(
     app: &mut App<'_, '_, 'd>,
-    bound: Bound<Span>,
-    socket: &Socket<'_>,
-    remote: SocketAddr,
-    peer: &mut Session,
-    handle: Handle<'d>,
-    rotate: bool,
+    flight: &mut Flight<'_, 'd>,
+    client: Handle<'d>,
     verified: bool,
 ) {
+    let peer = &mut *flight.peer;
     let first = peer.packet(&[frame::TYPE_DATAGRAM, 0]).expect("old first");
     let old_low = peer.packet(&[frame::TYPE_DATAGRAM, 1]).expect("old lower");
-    if rotate {
-        once(app, bound, WAIT, |Step(mut endpoint, step)| {
-            assert_live(endpoint.connections(step.now()), handle, |mut link| {
-                link.update_keys(step.now()).expect("first key update");
-                assert!(matches!(
-                    link.update_keys(step.now()),
-                    Err(conn::Error::KeyUpdate)
-                ));
-            });
+    if flight.handle == client {
+        once(app, flight.bound, WAIT, |Step(mut endpoint, step)| {
+            assert_live(
+                endpoint.connections(step.now()),
+                flight.handle,
+                |mut link| {
+                    link.update_keys(step.now()).expect("first key update");
+                    assert!(matches!(
+                        link.update_keys(step.now()),
+                        Err(conn::Error::KeyUpdate)
+                    ));
+                },
+            );
         })
         .expect("local key update");
     }
@@ -842,7 +833,7 @@ fn key_update<'d>(
     let new_high = peer.packet(&[frame::TYPE_DATAGRAM, 4]).expect("new higher");
     let prior = app.inspect().get_ref().handler().errors.len();
     for wire in [first, new_high, new_low, old_low, old_high] {
-        udp::send(socket, remote, &wire).expect("send datagram");
+        udp::send(flight.socket, flight.remote, &wire).expect("send datagram");
     }
     let mut received = Vec::new();
     loop {
@@ -860,18 +851,22 @@ fn key_update<'d>(
                 "{new:?}"
             );
         }
-        let mut turn = app.turn(bound).expect("key phase receive");
+        let mut turn = app.turn(flight.bound).expect("key phase receive");
         if let Some((mut endpoint, step)) = turn.step() {
-            assert_live(endpoint.connections(step.now()), handle, |mut link| {
-                while let Some(bytes) = link.packets().pop_datagram() {
-                    received.push(bytes);
-                }
-                let state = link.view().output();
-                assert!(state.lifecycle.state.is_ready());
-                if verified {
-                    assert!(state.activity.peer_address_validated);
-                }
-            });
+            assert_live(
+                endpoint.connections(step.now()),
+                flight.handle,
+                |mut link| {
+                    while let Some(bytes) = link.packets().pop_datagram() {
+                        received.push(bytes);
+                    }
+                    let state = link.view().output();
+                    assert!(state.lifecycle.state.is_ready());
+                    if verified {
+                        assert!(state.activity.peer_address_validated);
+                    }
+                },
+            );
         }
         if received.len() == 4 && failed {
             assert!(
@@ -884,6 +879,6 @@ fn key_update<'d>(
             return;
         }
         assert!(received.len() <= 4);
-        turn.wait(bound, WAIT).expect("key phase wait");
+        turn.wait(flight.bound, WAIT).expect("key phase wait");
     }
 }

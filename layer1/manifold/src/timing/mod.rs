@@ -5,7 +5,6 @@ pub mod interval;
 pub(crate) mod timer;
 pub mod watchdog;
 
-
 pub trait Policy {
     const CONNECT_DEADLINE: Positive;
     const IDLE_WINDOW: Positive;

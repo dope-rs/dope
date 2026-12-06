@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible, iter, num, task};
+use std::{cell::Cell, convert::Infallible, iter, mem::MaybeUninit, num, task};
 
 use dope_sys::{
     engine::{
@@ -16,7 +16,7 @@ use dope_sys::{
     table::{Retire as _, reclaim},
 };
 use dope_uring::Backend;
-use o3::alloc;
+use o3::{alloc, mem::slot};
 use ready::Ready as _;
 
 use crate::common::{
@@ -101,23 +101,34 @@ impl reclaim::View for View<'_> {
 }
 
 impl Inputs {
-    pub fn with(run: impl FnOnce(&mut Owner)) -> Result<(), Error> {
+    pub fn with(
+        failed: &mut MaybeUninit<Error>,
+        run: impl FnOnce(&mut Owner),
+    ) -> Result<(), slot::Occupied<'_, Error>> {
         use ready::raw::Create as _;
-        let table =
-            Table::try_new(num::NonZero::<u32>::MIN.saturating_add(1)).map_err(Error::Tuning)?;
-        let ring = try_create::<Token, 16, 32>(false).map_err(Error::Ring)?;
+        let failed = slot::raw::Vacant::new(failed);
+        let table = match Table::try_new(num::NonZero::<u32>::MIN.saturating_add(1)) {
+            Ok(table) => table,
+            Err(error) => return Err(failed.insert(Error::Tuning(error))),
+        };
+        let ring = match try_create::<Token, 16, 32>(false) {
+            Ok(ring) => ring,
+            Err(error) => return Err(failed.insert(Error::Ring(error))),
+        };
         let storage = match Storage::new(Layout::fixed::<2, 64>()) {
             Ok(storage) => storage,
-            Err(error) => return Err(Error::Storage(error, ring)),
+            Err(error) => return Err(failed.insert(Error::Storage(error, ring))),
         };
         // SAFETY: storage remains owned until this backend completes native shutdown.
         let ready = match unsafe { Ready::new(ring, &storage) } {
             Ok(ready) => ready,
-            Err(error) => return Err(Error::Ready(error, storage)),
+            Err(error) => return Err(failed.insert(Error::Ready(error, storage))),
         };
         let mut backend = Owner::new(ready, table);
         run(&mut backend);
-        backend.try_shutdown(storage).map_err(Error::Shutdown)
+        backend
+            .try_shutdown(storage)
+            .map_err(|state| failed.insert(Error::Shutdown(state)))
     }
 }
 

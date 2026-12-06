@@ -34,12 +34,12 @@ use crate::{
                 credit,
                 storage::{Entry, Lease},
             },
-            pool::{pending, send::submit_queue},
+            pool::{pending, send},
             slot::transmit::{self, outcome},
         },
         wire::{
             self,
-            send::reclaim::{self, Policy as _},
+            send::reclaim::{self, Proof as _},
         },
     },
     timing,
@@ -54,13 +54,11 @@ where
     W: wire::Spec + 'd,
     N: app::Application<'w, 'd, W, ID, Requests = Self>,
 {
-    fn drain<E, X>(
+    fn drain<E, X, S, F>(
         self,
-        _: &mut N,
+        _: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
         _: &mut engine::Slot<'w, 'd, ID, N, W>,
-        _: pending::Handle<'_, 'd, ID>,
-        _: engine::Queue<'_, 'd, N::Send>,
-        _: &mut liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
+        _: (pending::Handle<'_, 'd, ID>, engine::Queue<'_, 'd, N::Send>),
         _: ready::Target<'d>,
         _: schedule::Turn<'_, 'd>,
         _: &mut driver::Local<'d>,
@@ -69,14 +67,18 @@ where
         X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>;
 }
 
+type Submission<'a, 'd, ID, B> = (
+    pending::Handle<'a, 'd, ID>,
+    &'a mut Option<Lease<'d, { client::IOV_CAP }>>,
+    engine::Queue<'a, 'd, B>,
+    &'a recycle::Store<Entry<{ client::IOV_CAP }>>,
+    &'a flight::raw::Slots<'d, ID>,
+);
+
 pub(in crate::client::conn::engine) fn submit<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F, W>(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
     slot: &mut engine::Slot<'w, 'd, ID, N, W>,
-    handle: pending::Handle<'_, 'd, ID>,
-    lane: &mut Option<Lease<'d, { client::IOV_CAP }>>,
-    queue: engine::Queue<'_, 'd, N::Send>,
-    slots: &recycle::Store<Entry<{ client::IOV_CAP }>>,
-    flights: &flight::raw::Slots<'d, ID>,
+    (handle, lane, queue, slots, flights): Submission<'_, 'd, ID, N::Send>,
     target: ready::Target<'d>,
     queued: bool,
     turn: schedule::Turn<'_, 'd>,
@@ -116,7 +118,10 @@ pub(in crate::client::conn::engine) fn submit<'w, 'd: 'w, ID: Identity + 'd, N, 
                 input,
             });
         }
-        (true, gate::take_urgency(&mut slot.control, &mut slot.state.closing))
+        (
+            true,
+            gate::take_urgency(&mut slot.control, &mut slot.state.closing),
+        )
     } else {
         (false, claim::Urgency::Deferred)
     };
@@ -131,7 +136,8 @@ pub(in crate::client::conn::engine) fn submit<'w, 'd: 'w, ID: Identity + 'd, N, 
         handle.wake();
     }
     let armed = slot.send_status().is_inflight();
-    let done = match submit_queue(&mut slot.control, lane, queue, slots, flights, driver) {
+    let done = match send::raw::submit_queue(&mut slot.control, lane, queue, slots, flights, driver)
+    {
         ControlFlow::Break(done) => done,
         ControlFlow::Continue((advance, head, bytes)) => {
             release(queue, head, bytes, driver);
@@ -217,7 +223,10 @@ pub(in crate::client::conn::engine) fn submit<'w, 'd: 'w, ID: Identity + 'd, N, 
         driver.driver_ref().clock().now(),
         <E::Timing as timing::Policy>::SEND_DEADLINE,
     );
-    if bound && !W::Reclaim::RETAINS_DIRECT_INPUT && matches!(advance, reclaim::Advance::Ready) {
+    if bound
+        && !W::SendStorage::<'w>::RETAINS_DIRECT_INPUT
+        && matches!(advance, reclaim::Advance::Ready)
+    {
         state.drain(slot, handle, queue, target, turn.reborrow(), driver);
     }
 
@@ -252,13 +261,11 @@ where
     W: wire::Spec + 'd,
     N: app::Requests<'w, 'd, W, ID>,
 {
-    fn drain<E, X>(
+    fn drain<E, X, S, F>(
         self,
-        app: &mut N,
+        state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
         slot: &mut engine::Slot<'w, 'd, ID, N, W>,
-        handle: pending::Handle<'_, 'd, ID>,
-        queue: engine::Queue<'_, 'd, N::Send>,
-        liveness: &mut liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
+        (handle, queue): (pending::Handle<'_, 'd, ID>, engine::Queue<'_, 'd, N::Send>),
         target: ready::Target<'d>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Local<'d>,
@@ -266,6 +273,8 @@ where
         E: env::Spec<Wire = W>,
         X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     {
+        let app = &mut state.app;
+        let liveness = &mut state.liveness;
         let key = slot.key();
         match slot.state.closing.status() {
             conn::CloseStatus::Closing(
@@ -371,13 +380,11 @@ where
     W: wire::Spec + 'd,
     N: app::Application<'w, 'd, W, ID, Requests = request::Disabled>,
 {
-    fn drain<E, X>(
+    fn drain<E, X, S, F>(
         self,
-        _: &mut N,
+        _: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
         _: &mut engine::Slot<'w, 'd, ID, N, W>,
-        _: pending::Handle<'_, 'd, ID>,
-        _: engine::Queue<'_, 'd, N::Send>,
-        _: &mut liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
+        _: (pending::Handle<'_, 'd, ID>, engine::Queue<'_, 'd, N::Send>),
         _: ready::Target<'d>,
         _: schedule::Turn<'_, 'd>,
         _: &mut driver::Local<'d>,

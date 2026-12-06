@@ -119,7 +119,7 @@ fn retires_lossy_datagrams() {
                         );
                         let (_, _, view) = endpoint.inspect(handle).expect("server");
                         assert!(view.output().lifecycle.state.is_ready());
-                        if view.output().datagrams.len() == 0
+                        if view.output().datagrams.is_empty()
                             && view
                                 .output()
                                 .recovery
@@ -137,7 +137,7 @@ fn retires_lossy_datagrams() {
                         .expect("datagram progress wait");
                 }
                 if loss == 0 {
-                    assert!(received >= 950 && received <= 1000);
+                    assert!((950..=1000).contains(&received));
                     assert_eq!(discard, 0);
                     assert_eq!(withheld, 0);
                 } else {

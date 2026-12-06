@@ -24,6 +24,25 @@ mod writer;
 use claim::Claim;
 use writer::Writer;
 
+type Slot<
+    'out,
+    'a,
+    'w,
+    'd,
+    ID,
+    W,
+    B,
+    K,
+    M,
+    Q,
+    G,
+    const OWNED: bool = false,
+    const MEASURED: bool = false,
+    S = MaybeUninit<Charge>,
+> = slot::Occupied<'out, Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, OWNED, MEASURED, S>>;
+
+type Measured<'out, T> = (slot::Occupied<'out, T>, usize, hold::Charge);
+
 #[repr(C)]
 pub struct Output<
     'a,
@@ -234,8 +253,7 @@ impl<
 
     unsafe fn transition<'out, const NEXT_OWNED: bool, const NEXT_MEASURED: bool>(
         mut backing: slot::raw::Vacant<'out, Self>,
-    ) -> slot::Occupied<'out, Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, NEXT_OWNED, NEXT_MEASURED, S>>
-    {
+    ) -> Slot<'out, 'a, 'w, 'd, ID, W, B, K, M, Q, G, NEXT_OWNED, NEXT_MEASURED, S> {
         // SAFETY: the caller has changed custody in place. Both repr(C) types
         // have the same fields; only the two compile-time phase proofs change.
         let pointer = backing.get_mut().as_mut_ptr().cast();
@@ -285,10 +303,7 @@ impl<
     pub fn stage<'out, T: mem::raw::Convert<B>>(
         output: slot::Occupied<'out, Self>,
         body: T,
-    ) -> slot::Occupied<
-        'out,
-        Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true>,
-    > {
+    ) -> Slot<'out, 'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true> {
         let mut backing = output.into_uninit();
         let this = unsafe { backing.get_mut().assume_init_mut() };
         this.reservation.stage(this.writer.driver, body);
@@ -311,14 +326,10 @@ impl<
 {
     pub fn measure<'out>(
         mut output: slot::Occupied<'out, Self>,
-    ) -> (
-        slot::Occupied<
-            'out,
-            Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true, true>,
-        >,
-        usize,
-        hold::Charge,
-    ) {
+    ) -> Measured<
+        'out,
+        Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true, true>,
+    > {
         use data::raw::Payload;
 
         let this = output.get_mut();
@@ -366,10 +377,7 @@ impl<
 {
     pub fn clear<'out>(
         output: slot::Occupied<'out, Self>,
-    ) -> slot::Occupied<
-        'out,
-        Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G>,
-    > {
+    ) -> Slot<'out, 'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G> {
         let mut backing = output.into_uninit();
         let this = unsafe { backing.get_mut().assume_init_mut() };
         // SAFETY: this phase owns the initialized payload; clearing releases it once.
@@ -467,24 +475,5 @@ impl<
         };
         Self::publish(output, written, geometry, total, tag, end);
         Ok(())
-    }
-
-    fn publish(
-        output: slot::Occupied<'_, Self>,
-        written: memory::Len,
-        geometry: Geometry,
-        total: transfer::NonZero,
-        tag: K,
-        end: End,
-    ) {
-        let mut backing = output.into_uninit();
-        // SAFETY: the occupied owner transferred its initialized backing and sole work lease.
-        let this = unsafe { backing.get_mut().assume_init_mut() };
-        let work = unsafe { ptr::read(&this.work) };
-        // SAFETY: the staged body and complete length have been admitted.
-        unsafe {
-            this.reservation
-                .publish(&mut this.writer, work, written, geometry, total, tag, end)
-        };
     }
 }

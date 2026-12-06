@@ -35,11 +35,11 @@ fn rollback_reuses() {
             assert!(matches!(queue.try_enqueue(&mut token, A), Ok(())));
             let plan = batch::Plan::new(egress::Entries::new(2), egress::Resident::new(0));
             let plan = (plan).expect("required fixture outcome");
-            let b = NonEmpty::try_new(B).ok().expect("nonempty B");
-            let c = NonEmpty::try_new(C).ok().expect("nonempty C");
+            let b = NonEmpty::try_new(B).expect("nonempty B");
+            let c = NonEmpty::try_new(C).expect("nonempty C");
             let mut sink = batch::Draft::try_new(queue, &mut token, plan).expect("batch admission");
-            sink.try_push(b).ok().expect("first payload");
-            sink.try_push(c).ok().expect("second payload");
+            sink.try_push(b).expect("first payload");
+            sink.try_push(c).expect("second payload");
             assert!(sink.publish().is_ok());
             for want in [A, B, C] {
                 let front = queue.take_front(&mut token).expect("published owner");
@@ -52,7 +52,7 @@ fn rollback_reuses() {
             let plan = (plan).expect("required fixture outcome");
             let mut sink = batch::Draft::try_new(queue, &mut token, plan).expect("batch admission");
             for value in [A, B] {
-                let load = NonEmpty::try_new(value).ok().expect("nonempty owner");
+                let load = NonEmpty::try_new(value).expect("nonempty owner");
                 assert!(sink.try_push(load).is_ok());
             }
             let rolled = sink.publish();

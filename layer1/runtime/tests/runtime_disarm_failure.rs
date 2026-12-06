@@ -26,67 +26,75 @@ use crate::common::runtime::{
 #[test]
 fn install_retains_disarm() {
     let mut reports = Reports::new::<route::Route>(PROFILE_CONFIG, []);
-    ().try_run(PROFILE_CONFIG, (), (), &mut reports, |_, _, session| {
-        let events = Cell::new(0);
-        let cause = Errno::try_from(libc::EPERM).expect("permission errno");
-        let mut called = false;
-        let app = Observer::<{ schedule::LIMIT + 1 }> {
-            events: &events,
-            stalled: false,
-            cause,
-        };
-        let result = Session::run(session, app, |_| called = true);
-        assert!(
-            matches!(&result, Err(Error::Install {
+    ().run(
+        PROFILE_CONFIG,
+        (),
+        (),
+        &mut reports,
+        |_, _, session| {
+            let events = Cell::new(0);
+            let cause = Errno::try_from(libc::EPERM).expect("permission errno");
+            let mut called = false;
+            let app = Observer::<{ schedule::LIMIT + 1 }> {
+                events: &events,
+                stalled: false,
+                cause,
+            };
+            let result = Session::run(session, app, |_| called = true);
+            assert!(
+                matches!(&result, Err(Error::Install {
                             cause: InstallError::Coordinators { count, limit },
                             disarm: Some(error),
                         }) if count.get() == schedule::LIMIT + 1
                             && *limit == schedule::LIMIT && *error == cause),
-            "{result:?}"
-        );
-        assert!(!called);
-        assert_eq!(events.get(), 0x1234);
-    })
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
+                "{result:?}"
+            );
+            assert!(!called);
+            assert_eq!(events.get(), 0x1234);
+        },
+        |result| result.expect("executor completion"),
+    );
     reports.events().expect("valid reclaim observations");
 }
 
 #[test]
 fn quiesce_disarm_output() {
     let mut reports = Reports::new::<route::Route>(PROFILE_CONFIG, []);
-    ().try_run(PROFILE_CONFIG, (), (), &mut reports, |_, _, session| {
-        let events = Cell::new(0);
-        let out = Cell::new(false);
-        let cause = Errno::try_from(libc::EPERM).expect("permission errno");
-        let app = Observer::<0> {
-            events: &events,
-            stalled: true,
-            cause,
-        };
-        {
-            let error =
-                Session::run_for(session, app, Duration::ZERO, |_| Err::<(), _>(Output(&out)))
-                    .err()
-                    .expect("retained output and cleanup failures");
-            assert!(
-                matches!(&error, Error::Quiesce {
+    ().run(
+        PROFILE_CONFIG,
+        (),
+        (),
+        &mut reports,
+        |_, _, session| {
+            let events = Cell::new(0);
+            let out = Cell::new(false);
+            let cause = Errno::try_from(libc::EPERM).expect("permission errno");
+            let app = Observer::<0> {
+                events: &events,
+                stalled: true,
+                cause,
+            };
+            {
+                let error =
+                    Session::run_for(session, app, Duration::ZERO, |_| Err::<(), _>(Output(&out)))
+                        .err()
+                        .expect("retained output and cleanup failures");
+                assert!(
+                    matches!(&error, Error::Quiesce {
                                 output: Err(output),
                                 drive: drive::Error::QuiescenceTimeout,
                                 disarm: Some(error),
                             } if *error == cause && ptr::eq(output.0, &out)),
-                "{:?}",
-                error.cause()
-            );
-            assert_eq!(events.get(), 0x1234);
-            assert!(!out.get(), "callback output remains owned by its caller");
-        }
-        assert!(out.get());
-    })
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("executor completion");
+                    "{:?}",
+                    error.cause()
+                );
+                assert_eq!(events.get(), 0x1234);
+                assert!(!out.get(), "callback output remains owned by its caller");
+            }
+            assert!(out.get());
+        },
+        |result| result.expect("executor completion"),
+    );
     reports.events().expect("valid reclaim observations");
 }
 
@@ -97,8 +105,12 @@ fn lending_disarm_drop() {
     let cause = Errno::try_from(libc::EPERM).expect("permission errno");
     let (source, trigger) = shutdown::Pair::new().expect("shutdown source").split();
     trigger.fire().expect("request shutdown");
-    source
-        .try_run(PROFILE_CONFIG, (), (), &mut reports, |_, _, session| {
+    source.run(
+        PROFILE_CONFIG,
+        (),
+        (),
+        &mut reports,
+        |_, _, session| {
             let owner = Observer::<0> {
                 events: &events,
                 stalled: false,
@@ -133,9 +145,8 @@ fn lending_disarm_drop() {
                 error.cause()
             );
             assert_eq!(events.get(), 0x162534, "client precedes provider cleanup");
-        })
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("lifecycle domain");
+        },
+        |result| result.expect("lifecycle domain"),
+    );
     reports.events().expect("valid reclaim observations");
 }

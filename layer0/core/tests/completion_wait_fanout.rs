@@ -17,9 +17,8 @@ use dope_test::reclaim::Events;
 fn reuse_is_bounded() {
     let mut reports = Events(Vec::new());
 
-    Executor((), settings::Config::default()).run(
-        &mut reports,
-        |core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut reports, |core| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();
@@ -73,8 +72,7 @@ fn reuse_is_bounded() {
             assert!(matches!(slot_a.take(), Readiness::Ready));
             assert!(matches!(slot_b.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }

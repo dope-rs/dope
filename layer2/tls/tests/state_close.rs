@@ -156,13 +156,7 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(
-        reports
-            .events()
-            .expect("reclamation observations")
-            .is_empty(),
-        "unexpected reclaimed completions: {reports:?}"
-    );
+    reports.assert_empty();
     let fault = fault.into_inner();
     assert!(fault.is_none(), "unexpected TLS event");
     assert!(

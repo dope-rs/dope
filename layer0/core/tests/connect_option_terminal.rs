@@ -33,9 +33,8 @@ fn completed_connect_cancel() {
     let options = option::Set::new(Some(buffer), Some(buffer), None, None, None, None, None);
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -60,8 +59,9 @@ fn completed_connect_cancel() {
             // SAFETY: the exact descriptor and fixed address outlive native completion.
             let flight = unsafe { flights.try_connect(driver, target, &fd, &options, &address) }
                 .expect("connect submission");
+            fd.into_uninit();
             // SAFETY: the same full backing owns the matching descriptor and flight.
-            let pending = unsafe { pending::raw::Owner::install(fd, flight) };
+            let pending = unsafe { pending::raw::Owner::install(&mut place, flight) };
             let mut pending = [Some(pending)];
             let mut done = Ok([None]);
             let count = Cell::new(0);
@@ -104,13 +104,9 @@ fn completed_connect_cancel() {
             assert_eq!(outcome, Ok(()));
             assert_eq!(source.peer_addr().expect("connected source"), peer);
             core.split().1.release(socket);
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -124,9 +120,8 @@ fn matches_native_flight() {
     let options = option::Set::default();
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -157,8 +152,9 @@ fn matches_native_flight() {
                 let flight =
                     unsafe { flights.try_connect(driver, target, &fd, &options, &address) }
                         .expect("connect submission");
+                fd.into_uninit();
                 // SAFETY: the supplied flight belongs to this exact initialized prefix.
-                pending[index] = Some(unsafe { pending::raw::Owner::install(fd, flight) });
+                pending[index] = Some(unsafe { pending::raw::Owner::install(place, flight) });
                 Session::run(
                     core,
                     Connected {
@@ -219,11 +215,7 @@ fn matches_native_flight() {
                 rejected,
                 "same-target completion from another native flight was accepted"
             );
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }

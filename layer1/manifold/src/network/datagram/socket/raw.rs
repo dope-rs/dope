@@ -22,7 +22,7 @@ use o3::{
 use send::{flights, owners};
 
 use crate::network::datagram::{
-    Rejected, packet, send,
+    Delivery, Rejected, Tag, packet, send,
     socket::{Receive, Sender, Step},
 };
 
@@ -31,8 +31,7 @@ pub struct State<'d, ID: Identity, B = pool::Cursor, M: send::Mode = send::Plain
     #[pin]
     pub(in crate::network::datagram) receive: Receive<'d, ID>,
     pub(in crate::network::datagram) retention: packet::Retainer<'d>,
-    pub(in crate::network::datagram) recv_flights:
-        flight::raw::Slots<'d, <ID as route::Materialize<kind::Recv>>::With>,
+    pub(in crate::network::datagram) recv_flights: flight::raw::Slots<'d, Tag<ID, kind::Recv>>,
     pub(in crate::network::datagram) sender: Sender<'d, ID, B, M>,
     pub(in crate::network::datagram) binding: lease::Owner<'d, ID, handles::Datagram<'d>>,
     pub(in crate::network::datagram) bound_addr: SocketAddr,
@@ -120,10 +119,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> State<'d, ID, B, M
     pub fn settle<'slot, 'event>(
         self: pin::Pin<&'slot mut Self>,
         done: event::Member<'event, 'd, Owned<'d>, PhantomData<ID>>,
-    ) -> ops::ControlFlow<
-        event::Dispatch<'event, 'd, PhantomData<ID>>,
-        Option<(send::Outcome, slot::Occupied<'slot, send::Payload<B>>)>,
-    > {
+    ) -> Delivery<'event, 'd, ID, (send::Outcome, slot::Occupied<'slot, send::Payload<B>>)> {
         let outcome = done.get().outcome().into();
         let sender = self.project().sender;
         let entry = match sender.flights.complete(done) {
@@ -182,7 +178,8 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> State<'d, ID, B, M
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<Option<send::Transfer<'d, ID>>, result::SubmitError> {
         let this = self.as_mut().project();
-        let result = this.sender.send(this.binding, work, driver.context());
+        // SAFETY: the installed socket owns this sender and its bound descriptor.
+        let result = unsafe { this.sender.send(this.binding, work, driver.context()) };
         if let Err(error) = result {
             self.fail(error, &mut *driver);
         }

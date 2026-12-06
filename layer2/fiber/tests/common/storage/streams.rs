@@ -10,6 +10,8 @@ use dope::core::executor::task::{
 #[derive(Debug, Eq, PartialEq)]
 pub struct Failure(pub u8);
 
+type Item = Result<u8, Failure>;
+
 pub enum Done {
     Fixed,
     Stream,
@@ -27,7 +29,7 @@ pub struct State<'d> {
 pub struct Producer<'a, 'd> {
     state: &'a State<'d>,
     pending: bool,
-    next: Option<Result<u8, Failure>>,
+    next: Option<Item>,
 }
 
 impl<'a, 'd> Producer<'a, 'd> {
@@ -39,7 +41,7 @@ impl<'a, 'd> Producer<'a, 'd> {
         }
     }
 
-    pub fn update(self: Pin<&mut Self>, value: Result<u8, Failure>) {
+    pub fn update(self: Pin<&mut Self>, value: Item) {
         self.as_ref().observe();
         *self.project().next = Some(value);
     }
@@ -56,7 +58,7 @@ impl<'a, 'd> Producer<'a, 'd> {
 }
 
 impl<'d> Stream<'d> for Producer<'_, 'd> {
-    type Item = Result<u8, Failure>;
+    type Item = Item;
 
     fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
         let (stream, context) = call.into_parts();
@@ -103,7 +105,7 @@ impl<'a, 'd> Mixed<'a, 'd> {
     pub fn step<'plane, 'turn, T: Copy, Source: 'plane>(
         selected: schedule::raw::Item<'plane, 'turn, 'd, Self, T, Source>,
         driver: &mut driver::Local<'d>,
-    ) -> (T, Poll<ControlFlow<Done, Result<u8, Failure>>>) {
+    ) -> (T, Poll<ControlFlow<Done, Item>>) {
         let (mut state, context, permit) = selected.into_parts(driver);
         let (result, requeue) = {
             let mut context = context;

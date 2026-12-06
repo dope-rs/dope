@@ -14,7 +14,7 @@ use o3::{
     alloc,
     depot::{
         self,
-        map::{self, Plan, flat},
+        map::{self, Plan},
         queue::indexed::fifo,
     },
 };
@@ -27,8 +27,8 @@ use crate::{
 };
 
 pub struct Registry<C: read::Context> {
-    slots: flat::Table<Slot<C>>,
-    by_fd: flat::Table<(usize, Id)>,
+    slots: map::raw::Flat<Slot<C>>,
+    by_fd: map::raw::Flat<(usize, Id)>,
     resume: fifo::List<Id>,
 }
 
@@ -45,8 +45,8 @@ impl<C: read::Context> registry::State<C::Slots, Slot<C>> for Registry<C> {
 
     fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
-            slots: flat::Table::try_new(plan)?,
-            by_fd: flat::Table::try_new(plan)?,
+            slots: map::raw::Flat::try_new(plan)?,
+            by_fd: map::raw::Flat::try_new(plan)?,
             resume: fifo::List::try_count(plan.capacity())?,
         })
     }
@@ -69,7 +69,7 @@ impl<C: read::Context> registry::State<C::Slots, Slot<C>> for Registry<C> {
         // SAFETY: both indices have the same capacity and change together. The
         // retained primary vacancy proves one spare entry in the fd index.
         let source = unsafe { depot::raw::Proof::new((&mut self.by_fd, vacant)) };
-        let (fd, vacant) = flat::Table::admit(source, hash(raw), |entry| entry.0 == raw);
+        let (fd, vacant) = source.admit(hash(raw), |entry| entry.0 == raw);
         let fd = match fd {
             map::Entry::Vacant(fd) => fd,
             map::Entry::Occupied(_) => return Err((slot, Failure::FileOccupied)),
@@ -120,7 +120,7 @@ impl<C: read::Context> registry::State<C::Slots, Slot<C>> for Registry<C> {
                 |slot: &Slot<C>| slot.file().fd() == raw,
             ))
         };
-        let (slot, fd) = flat::Table::member(source);
+        let (slot, fd) = source.member();
         let interest = owner.read(slot.get().file())?;
         let slot = Occupied {
             slot,

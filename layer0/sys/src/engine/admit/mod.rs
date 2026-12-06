@@ -9,6 +9,16 @@ use std::fmt::Debug;
 
 use crate::io::{reactor::Full, request};
 
+pub type Cancellation<C> = Result<
+    Cancelled,
+    Error<
+        <<C as Context>::Native as Native>::Error<(
+            <C as Context>::Key,
+            Cause<<C as Context>::Failure>,
+        )>,
+    >,
+>;
+
 /// Reserves native capacity without consuming the host's operation ownership.
 pub trait Admit<C: Context>: Sized {
     type Admission<'a>: Guard<C> + raw::Retain<C>
@@ -24,7 +34,7 @@ pub trait Backend<C: Context>: Sized {
         key: C::Key,
         pending: bool,
         slot: Option<&<C::Inputs as request::Context>::Target>,
-    ) -> Result<Cancelled, Error<<C::Native as Native>::Error<(C::Key, Cause<C::Failure>)>>>;
+    ) -> Cancellation<C>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

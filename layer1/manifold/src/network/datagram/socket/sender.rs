@@ -16,7 +16,7 @@ use dope_core::{
         self,
         life::finish,
         result, retained,
-        route::{self, Identity, table},
+        route::{self, Identity, indices::SlotIndex, lease, table},
         schedule::{self, app, maint},
     },
     io::{datagram, event, fd::handles, socket},
@@ -29,7 +29,7 @@ use o3::{
 };
 use send::{flights, owners, pending};
 
-use crate::network::datagram::{RejectCause, Rejected, group, send, socket::Drain};
+use crate::network::datagram::{Delivery, RejectCause, Rejected, Tag, group, send, socket::Drain};
 
 pub struct Sender<'d, ID: Identity, B = pool::Cursor, M: send::Mode = send::Plain> {
     pub(in crate::network::datagram) pending: pending::Pending<'d, ID, B, M>,
@@ -37,13 +37,9 @@ pub struct Sender<'d, ID: Identity, B = pool::Cursor, M: send::Mode = send::Plai
     pub(in crate::network::datagram) live: u32,
     capacity: table::Capacity,
     receive_slot: NonZero<usize>,
-    pub(in crate::network::datagram) flights: flight::raw::Backing<
-        'd,
-        <ID as route::Materialize<Send>>::With,
-        flights::Backing<'d, B, M>,
-    >,
-    pub(in crate::network::datagram) space:
-        route::Space<'d, <ID as route::Materialize<Send>>::With>,
+    pub(in crate::network::datagram) flights:
+        flight::raw::Backing<'d, Tag<ID, Send>, flights::Backing<'d, B, M>>,
+    pub(in crate::network::datagram) space: route::Space<'d, Tag<ID, Send>>,
     pub(in crate::network::datagram) phase: send::Phase,
 }
 
@@ -61,12 +57,8 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Sender<'d, ID, B, 
         mut pending: pending::Pending<'d, ID, B, M>,
         capacity: table::Capacity,
         bytes: NonZero<usize>,
-        space: route::Space<'d, <ID as route::Materialize<Send>>::With>,
-        flights: flight::raw::Backing<
-            'd,
-            <ID as route::Materialize<Send>>::With,
-            flights::Backing<'d, B, M>,
-        >,
+        space: route::Space<'d, Tag<ID, Send>>,
+        flights: flight::raw::Backing<'d, Tag<ID, Send>, flights::Backing<'d, B, M>>,
         floor: Option<Epoch>,
     ) -> Self {
         pending.advance_to(floor);
@@ -151,7 +143,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Sender<'d, ID, B, 
     pub fn complete<'event>(
         &mut self,
         done: event::Member<'event, 'd, Owned<'d>, PhantomData<ID>>,
-    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<send::Outcome>> {
+    ) -> Delivery<'event, 'd, ID, send::Outcome> {
         let outcome = done.get().outcome().into();
         let entry = match self.flights.complete(done) {
             Ok(Some(entry)) => entry,
@@ -244,143 +236,109 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Sender<'d, ID, B, 
         Ok(())
     }
 
-    pub(in crate::network::datagram) fn send(
+    /// # Safety
+    /// Keep the installed sender and its original sockets alive through native completion.
+    pub(in crate::network::datagram) unsafe fn send(
         &mut self,
-        fd: &handles::Datagram<'d>,
+        sockets: &(impl Resolve<'d, M::Queued> + ?Sized),
         work: app::Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Option<send::Transfer<'d, ID>>, result::SubmitError> {
         let Some(front) = self.pending.front() else {
             return Ok(None);
         };
-        submit(
-            front,
-            &mut self.next,
-            &mut self.live,
-            self.capacity,
-            &mut self.flights,
-            self.space,
-            &mut self.phase,
-            fd,
-            work,
-            driver,
-        )
-    }
-}
-
-impl<'d, ID: Identity, B: buffer::raw::Source> Sender<'d, ID, B, send::Routed> {
-    pub(in crate::network::datagram) fn send_routed(
-        &mut self,
-        members: &[group::Member<'d, ID>],
-        work: app::Work<'_, 'd>,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<Option<send::Transfer<'d, ID>>, result::SubmitError> {
-        let Some(front) = self.pending.front() else {
-            return Ok(None);
-        };
-        // SAFETY: group admission checked this fixed member domain before
-        // storing the slot; the group retains that same member array.
-        let fd = &unsafe { members.get_unchecked(front.control().index().get() as usize) }.fd;
-        submit(
-            front,
-            &mut self.next,
-            &mut self.live,
-            self.capacity,
-            &mut self.flights,
-            self.space,
-            &mut self.phase,
-            fd,
-            work,
-            driver,
-        )
-    }
-}
-
-fn submit<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode>(
-    front: pending::Front<'_, 'd, ID, B, M>,
-    next: &mut Option<Epoch>,
-    live: &mut u32,
-    capacity: table::Capacity,
-    ops: &mut flight::raw::Backing<
-        'd,
-        <ID as route::Materialize<Send>>::With,
-        flights::Backing<'d, B, M>,
-    >,
-    space: route::Space<'d, <ID as route::Materialize<Send>>::With>,
-    phase: &mut send::Phase,
-    fd: &handles::Datagram<'d>,
-    work: app::Work<'_, 'd>,
-    driver: &mut driver::Local<'d>,
-) -> Result<Option<send::Transfer<'d, ID>>, result::SubmitError> {
-    match phase {
-        send::Phase::Ready => {}
-        send::Phase::Deferred => *phase = send::Phase::Ready,
-        send::Phase::Failed(_) | send::Phase::Stopped => return Ok(None),
-    }
-    let Some(credit) = work.lease() else {
-        return Ok(None);
-    };
-    let Some(epoch) = *next else {
-        let _permit = credit.commit();
-        let error = result::SubmitError::from(Vacancy::IdentityExhausted);
-        *phase = send::Phase::Failed(error);
-        return Err(error);
-    };
-    if *live == capacity.count().raw() {
-        return Ok(None);
-    }
-    *next = epoch.checked_add(1);
-    let _permit = credit.commit();
-    let mut slot = match ops.front() {
-        Ok(slot) => slot,
-        Err(Vacancy::Full) => {
-            *phase = send::Phase::Deferred;
-            return Ok(None);
+        match self.phase {
+            send::Phase::Ready => {}
+            send::Phase::Deferred => self.phase = send::Phase::Ready,
+            send::Phase::Failed(_) | send::Phase::Stopped => return Ok(None),
         }
-        Err(error) => {
-            let error = result::SubmitError::from(error);
-            *phase = send::Phase::Failed(error);
+        let Some(credit) = work.lease() else {
+            return Ok(None);
+        };
+        let Some(epoch) = self.next else {
+            let _permit = credit.commit();
+            let error = result::SubmitError::from(Vacancy::IdentityExhausted);
+            self.phase = send::Phase::Failed(error);
             return Err(error);
-        }
-    };
-    let target = space.bind(slot.slot(), epoch).operation::<Send>();
-    let native = match retained::raw::Admission::try_new(&mut *driver) {
-        Ok(native) => native,
-        Err(_) => {
-            *phase = send::Phase::Deferred;
+        };
+        if self.live == self.capacity.count().raw() {
             return Ok(None);
         }
-    };
-    let (queued, value) = front.pop();
-    let mut value = value.into_uninit();
-    let pointer = value.get_mut().as_mut_ptr();
-    // SAFETY: the detached Queued owns this control, consumed once before B initialization.
-    let control = M::prepare(unsafe { ptr::addr_of!((*pointer).control).read() });
-    let backing = slot.as_mut_ptr();
-    // SAFETY: the admitted front owns this exact uninitialized native B.
-    // Pop consumed the original Queued; all fields are initialized before publication.
-    let mut owned = unsafe {
-        socket::Inet::from_std(
-            &(*pointer).payload.destination,
-            &mut *ptr::addr_of_mut!((*backing).addr).cast::<MaybeUninit<socket::Inet>>(),
-        );
-        ptr::addr_of_mut!((*backing).payload).write(ptr::addr_of!((*pointer).payload).read());
-        ptr::addr_of_mut!((*backing).charge).write(ptr::addr_of!((*pointer).charge).read());
-        ptr::addr_of_mut!((*backing).iovs).write(MaybeUninit::uninit());
-        ptr::addr_of_mut!((*backing).msg).write(MaybeUninit::uninit());
-        ptr::addr_of_mut!((*backing).control).write(control);
-        slot.occupy(target)
-    };
-    let echo = owned.echo();
-    let message = owned.get_mut().backing().fill_message();
-    // SAFETY: the typed cell now owns the complete immutable message graph.
-    // This exact Socket/Group retains its descriptor and typed tail until
-    // terminal CQ or quiescence; native publication has no failure return.
-    unsafe { native.send_msg(fd, message, echo) };
-    let _ = owned.into_uninit();
-    *live += 1;
-    Ok(Some(send::Transfer {
-        queued,
-        flight: target,
-    }))
+        self.next = epoch.checked_add(1);
+        let _permit = credit.commit();
+        let mut slot = match self.flights.front() {
+            Ok(slot) => slot,
+            Err(Vacancy::Full) => {
+                self.phase = send::Phase::Deferred;
+                return Ok(None);
+            }
+            Err(error) => {
+                let error = result::SubmitError::from(error);
+                self.phase = send::Phase::Failed(error);
+                return Err(error);
+            }
+        };
+        let target = self.space.bind(slot.slot(), epoch).operation::<Send>();
+        let native = match retained::raw::Admission::try_new(&mut *driver) {
+            Ok(native) => native,
+            Err(_) => {
+                self.phase = send::Phase::Deferred;
+                return Ok(None);
+            }
+        };
+        let (queued, value) = front.pop();
+        let mut value = value.into_uninit();
+        let pointer = value.get_mut().as_mut_ptr();
+        // SAFETY: the detached Queued owns this control, consumed once before B initialization.
+        let control = unsafe { ptr::addr_of!((*pointer).control).read() };
+        // SAFETY: the installed sender and its sockets share this admitted control domain.
+        let fd = unsafe { sockets.socket(&control) };
+        let control = M::prepare(control);
+        let backing = slot.as_mut_ptr();
+        // SAFETY: the admitted front owns this exact uninitialized native B.
+        // Pop consumed the original Queued; all fields are initialized before publication.
+        let mut owned = unsafe {
+            socket::Inet::from_std(
+                &(*pointer).payload.destination,
+                &mut *ptr::addr_of_mut!((*backing).addr).cast::<MaybeUninit<socket::Inet>>(),
+            );
+            ptr::addr_of_mut!((*backing).payload).write(ptr::addr_of!((*pointer).payload).read());
+            ptr::addr_of_mut!((*backing).charge).write(ptr::addr_of!((*pointer).charge).read());
+            ptr::addr_of_mut!((*backing).iovs).write(MaybeUninit::uninit());
+            ptr::addr_of_mut!((*backing).msg).write(MaybeUninit::uninit());
+            ptr::addr_of_mut!((*backing).control).write(control);
+            slot.occupy(target)
+        };
+        let echo = owned.echo();
+        let message = owned.get_mut().backing().fill_message();
+        // SAFETY: the typed cell now owns the complete immutable message graph.
+        // This exact Socket/Group retains its descriptor and typed tail until
+        // terminal CQ or quiescence; native publication has no failure return.
+        unsafe { native.send_msg(fd, message, echo) };
+        let _ = owned.into_uninit();
+        self.live += 1;
+        Ok(Some(send::Transfer {
+            queued,
+            flight: target,
+        }))
+    }
+}
+
+pub(in crate::network::datagram) trait Resolve<'d, C> {
+    /// # Safety
+    /// The queued control was admitted by this socket or this exact member array.
+    unsafe fn socket(&self, control: &C) -> &handles::Datagram<'d>;
+}
+
+impl<'d, ID: Identity, C> Resolve<'d, C> for lease::Owner<'d, ID, handles::Datagram<'d>> {
+    unsafe fn socket(&self, _: &C) -> &handles::Datagram<'d> {
+        self
+    }
+}
+
+impl<'d, ID: Identity> Resolve<'d, SlotIndex> for [group::Member<'d, ID>] {
+    unsafe fn socket(&self, slot: &SlotIndex) -> &handles::Datagram<'d> {
+        // SAFETY: group admission selected this slot from this fixed member array.
+        &unsafe { self.get_unchecked(slot.index().get() as usize) }.fd
+    }
 }

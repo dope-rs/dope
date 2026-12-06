@@ -159,22 +159,21 @@ unsafe impl<'d> executor::raw::App<'d> for Handler<'_, 'd> {
             Selected::SendOwned(member) => {
                 let op = member.operation();
                 let now = driver.driver_ref().clock().now();
-                if let Some((outcome, payload)) = this.socket.settle(member)? {
-                    if let Err(error) =
+                if let Some((outcome, payload)) = this.socket.settle(member)?
+                    && let Err(error) =
                         this.state
                             .settle(send::Owner::Flight(op), outcome, payload, now)
-                    {
-                        this.errors.push(error);
-                    }
+                {
+                    this.errors.push(error);
                 }
                 return ControlFlow::Continue(());
             }
             other => return ControlFlow::Break(other.dispatch()),
         };
-        if let Some(received) = received {
-            if let Err(error) = this.state.packet(received, this.socket) {
-                this.errors.push(error);
-            }
+        if let Some(received) = received
+            && let Err(error) = this.state.packet(received, this.socket)
+        {
+            this.errors.push(error);
         }
         ControlFlow::Continue(())
     }
@@ -296,12 +295,11 @@ unsafe impl<'d> executor::raw::App<'d> for Handler<'_, 'd> {
         let mut this = owner.project();
         let mut sends = this.socket.as_mut().sender_mut().finish(proof);
         let now = proof.clock().now();
-        while let Some((owner, outcome, payload)) = sends.next() {
+        while let Some((owner, outcome, payload)) = sends.pop() {
             if let Err(error) = this.state.settle(owner, outcome, payload, now) {
                 this.errors.push(error);
             }
         }
-        drop(sends);
         this.socket.receive().finish(proof);
     }
 }
@@ -551,15 +549,15 @@ impl<'d> State<'_, 'd> {
                 assert!(this.active.queued.replace(owner).is_none());
                 assert!(this.prior.queued.replace(owner) != Some(owner));
             }
-            Self::Reinstallation(this) => {
-                if this.current.queued.is_none() && this.current.flight.is_none() {
-                    let owner = socket
-                        .queue_to(vec![3], this.addr)
-                        .map_err(|error| Error::Rejected(error.cause()))?;
-                    assert!(!this.queued.contains(&owner), "queued identity reused");
-                    this.queued.push(owner);
-                    this.current.queued = Some(owner);
-                }
+            Self::Reinstallation(this)
+                if this.current.queued.is_none() && this.current.flight.is_none() =>
+            {
+                let owner = socket
+                    .queue_to(vec![3], this.addr)
+                    .map_err(|error| Error::Rejected(error.cause()))?;
+                assert!(!this.queued.contains(&owner), "queued identity reused");
+                this.queued.push(owner);
+                this.current.queued = Some(owner);
             }
             _ => {}
         }

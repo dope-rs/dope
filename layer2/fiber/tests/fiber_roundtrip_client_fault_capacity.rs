@@ -18,7 +18,7 @@ use dope_fiber::net::{
     read::Config,
 };
 use dope_test::{fibers, reclaim::Reports};
-use o3::buffer::Source as _;
+use o3::buffer::write::consume::Consume as _;
 
 use crate::common::network::rounds::client::fault::{
     Error,
@@ -124,13 +124,7 @@ fn retains_both_failures() {
                 },
                 |result| result.expect("driver lifecycle"),
             );
-            assert!(
-                reports
-                    .events()
-                    .expect("reclamation observations")
-                    .is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
+            reports.assert_empty();
         },
     )
     .expect("capacity server must start");

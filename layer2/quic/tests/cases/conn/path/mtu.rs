@@ -133,9 +133,8 @@ fn connect(case: Case) {
     let address = socket.local_addr().expect("server address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = Teardown::new([route::Id::fixed::<0>()]);
-    Executor(source, settings).run(
-        &mut teardown,
-        |core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -267,9 +266,8 @@ fn connect(case: Case) {
             })
             .expect("session retirement")
             .expect("client application");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("endpoint retirement");
 }
 
@@ -341,9 +339,10 @@ fn foreign_path<'d>(
         if let Some((mut endpoint, step)) = turn.step() {
             assert!(!peer.deadline.is_due(step.now()));
             if let Some(error) = endpoint.handler().errors.first() {
-                assert!(matches!(error, errors::Receive::Packet(conn::Error::Path(
-                    conn::wire::path::Error::Policy {active: past, source: received}))
-                    if past.addr() == active && received.addr() == source));
+                assert!(
+                    matches!(error, errors::Receive::Migration {active: past, source: received}
+                    if past.addr() == active && received.addr() == source)
+                );
                 assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
                     assert_eq!(
                         conn.view().path().ingress().peer().map(Peer::addr),
@@ -430,7 +429,7 @@ fn loss<'d>(
 ) -> (u64, usize) {
     let window = once(app, (), WAIT, |Step(mut endpoint, step)| {
         assert!(!peer.deadline.is_due(step.now()));
-        let window = assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
+        assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
             let view = conn.view();
             let out = view.output();
             assert_eq!(out.cc.metrics().current_mtu(), 1_200);
@@ -442,8 +441,7 @@ fn loss<'d>(
                     .expect("original DATAGRAM input");
             }
             window
-        });
-        window
+        })
     })
     .expect("feedback admission");
 

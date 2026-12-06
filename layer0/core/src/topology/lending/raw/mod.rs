@@ -156,6 +156,8 @@ pub unsafe trait Head<'d>: Sized {
 
     fn join<T: executor::raw::App<'d>>(self, tail: T) -> Self::Joined<T>;
 
+    /// # Safety
+    /// Retire this installed root once after native quiescence, with its own install and park plan.
     unsafe fn retire<T, C: Copy>(
         app: pin::Pin<&mut Self::Joined<T>>,
         install: life::Install<'_, 'd>,

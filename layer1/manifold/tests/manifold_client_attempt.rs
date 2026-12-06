@@ -50,9 +50,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn reserves_independently() {
     {
         let mut events = Events(Vec::new());
-        Executor((), settings::Config::for_profile::<Throughput>()).run(
-            &mut events,
-            |scope| {
+        Executor((), settings::Config::for_profile::<Throughput>())
+            .try_run(&mut events, |scope| {
                 let queue = mailbox::Domain::<Tcp, (), ()>::try_new(
                     capacity::Count::new(2),
                     &mut scope.driver().storage(),
@@ -84,9 +83,8 @@ fn reserves_independently() {
                     drop(next);
                 });
                 assert_eq!(alloc, (0, 0));
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             events.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -101,9 +99,8 @@ fn capacity_mismatch() {
     let trace = Rc::new(Trace::default());
     {
         let mut events = Events(Vec::new());
-        Executor((), settings::Config::for_profile::<Throughput>()).run(
-            &mut events,
-            |scope| {
+        Executor((), settings::Config::for_profile::<Throughput>())
+            .try_run(&mut events, |scope| {
                 let source = mailbox::Domain::<Tcp, (), ()>::try_new(
                     capacity::Count::new(1),
                     &mut scope.driver().storage(),
@@ -111,17 +108,21 @@ fn capacity_mismatch() {
                 .expect("attempt source");
                 let result = engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>>::prepare(
                     Identity,
-                    (),
-                    failures::Root,
-                    Empty {
-                        audit: Rc::clone(&audit),
-                        trace: Rc::clone(&trace),
-                    },
+                    (
+                        (),
+                        failures::Root,
+                        Empty {
+                            audit: Rc::clone(&audit),
+                            trace: Rc::clone(&trace),
+                        },
+                    ),
                     &source,
                     side::Disabled,
-                    side::Capacities::standard(Capacity::fixed::<2>()),
-                    Default::default(),
-                    None,
+                    (
+                        side::Capacities::standard(Capacity::fixed::<2>()),
+                        Default::default(),
+                        None,
+                    ),
                     scope.driver(),
                 );
                 let (error,) = match result {
@@ -131,9 +132,8 @@ fn capacity_mismatch() {
                 .expect("attempt capacity error");
                 assert!((error.requested()) == (capacity::Count::new(2)));
                 assert!((error.available()) == (capacity::Count::new(1)));
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             events.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -180,26 +180,29 @@ fn cancel_before_reuse() {
             {
                 let core = engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>>::prepare(
                     Identity,
-                    (),
-                    failures::Root,
-                    Empty {
-                        audit: Rc::clone(&audit),
-                        trace: Rc::clone(&trace),
-                    },
+                    (
+                        (),
+                        failures::Root,
+                        Empty {
+                            audit: Rc::clone(&audit),
+                            trace: Rc::clone(&trace),
+                        },
+                    ),
                     source,
                     side::Disabled,
-                    side::Capacities::standard(Capacity::fixed::<1>()),
-                    Default::default(),
-                    None,
+                    (
+                        side::Capacities::standard(Capacity::fixed::<1>()),
+                        Default::default(),
+                        None,
+                    ),
                     sess.driver(),
                 )
                 .expect("connector construction");
 
                 let start = clock::Deadline::from(sess.driver().driver_ref().clock().now());
                 let result = Session::run_at(sess, core, start, Duration::from_secs(2), |app| {
-                    let fixed = app.drive_on(start, Cancellation { lease: Some(lease) });
-                    let fixed = (fixed).expect("cancellation drive");
-                    let () = fixed;
+                    app.drive_on(start, Cancellation { lease: Some(lease) })
+                        .expect("cancellation drive");
                     assert!(source.has_room(), "cancelled generation must retire");
                     let next = (source.try_reserve()).expect("reused attempt capacity");
                     let next = next.start(
@@ -214,7 +217,7 @@ fn cancel_before_reuse() {
         |native| native.expect("native lifecycle"),
     );
 
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+    reports.assert_empty();
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
     ));
@@ -257,17 +260,21 @@ fn cancel_retires_connected() {
                 let engine =
                     engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>>::prepare(
                         Identity,
-                        (),
-                        failures::Root,
-                        Empty {
-                            audit: Rc::clone(&audit),
-                            trace: Rc::clone(&trace),
-                        },
+                        (
+                            (),
+                            failures::Root,
+                            Empty {
+                                audit: Rc::clone(&audit),
+                                trace: Rc::clone(&trace),
+                            },
+                        ),
                         source,
                         side::Disabled,
-                        side::Capacities::standard(Capacity::fixed::<1>()),
-                        Default::default(),
-                        None,
+                        (
+                            side::Capacities::standard(Capacity::fixed::<1>()),
+                            Default::default(),
+                            None,
+                        ),
                         session.driver(),
                     )
                     .expect("connector construction");
@@ -293,10 +300,7 @@ fn cancel_retires_connected() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(
-        matches!(reports.events(), Ok(events) if events.is_empty()),
-        "unexpected reclamation: {reports:?}"
-    );
+    reports.assert_empty();
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
     ));
@@ -327,9 +331,8 @@ fn late_connect_retires() {
         let runtime = settings::Config::for_profile::<Throughput>();
         let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-        Executor((), runtime).run(
-            &mut reports,
-            |session| {
+        Executor((), runtime)
+            .try_run(&mut reports, |session| {
                 let source = mailbox::Domain::<Tcp, (), ()>::try_new(
                     capacity::Count::new(1),
                     &mut session.driver().storage(),
@@ -343,17 +346,21 @@ fn late_connect_retires() {
                     let engine =
                         engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>>::prepare(
                             Identity,
-                            (),
-                            failures::Root,
-                            Empty {
-                                audit: Rc::clone(&audit),
-                                trace: Rc::clone(&trace),
-                            },
+                            (
+                                (),
+                                failures::Root,
+                                Empty {
+                                    audit: Rc::clone(&audit),
+                                    trace: Rc::clone(&trace),
+                                },
+                            ),
                             &source,
                             side::Disabled,
-                            side::Capacities::standard(Capacity::fixed::<1>()),
-                            Default::default(),
-                            None,
+                            (
+                                side::Capacities::standard(Capacity::fixed::<1>()),
+                                Default::default(),
+                                None,
+                            ),
                             session.driver(),
                         )
                         .expect("client machine");
@@ -415,9 +422,8 @@ fn late_connect_retires() {
                         .expect("client teardown");
                 };
                 assert!(source.has_room());
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(matches!(
             (shutdown, trace.failed.values().as_deref()),
             (false, Ok([ConnectFault::ConnectTimeout]))
@@ -427,9 +433,6 @@ fn late_connect_retires() {
         assert!(matches!(audit.values(),
             Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
         ));
-        assert!(
-            matches!(reports.events(), Ok(events) if events.is_empty()),
-            "unexpected reclamation: {reports:?}"
-        );
+        reports.assert_empty();
     }
 }

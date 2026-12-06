@@ -56,7 +56,7 @@ fn retained_input_progress() {
     let conn = Gate::new();
     let events = Rc::new(Trace::new());
     let burst = Burst {
-        body: [b'x'],
+        body: *b"x",
         ..Burst::default()
     };
     let client = Plaintext {
@@ -67,9 +67,8 @@ fn retained_input_progress() {
         closed: Gate::new(),
     };
     let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-    let stream = Executor((), config).run(
-        &mut reports,
-        |core| {
+    let stream = Executor((), config)
+        .try_run(&mut reports, |core| {
             let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                 plan,
                 catalog,
@@ -95,10 +94,9 @@ fn retained_input_progress() {
                 stream
             })
             .expect("application lifecycle")
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
     let events = events.values().expect("events");
     assert!(
         matches!(&*events, [Event::Head(b'x'), Event::Settled { byte: b'x', closing: false, .. }, rest @ ..]
@@ -208,14 +206,10 @@ fn exhaustion_keeps_timeout() {
                 let engine =
                     engine::Machine::<_, _, _, Bundle<Tcp, First, Throughput>, _, _>::prepare(
                         Local::new(Opening(true)),
-                        ingress,
-                        failures::Root,
-                        app,
+                        (ingress, failures::Root, app),
                         source,
                         side::Disabled,
-                        side::Capacities::standard(Capacity::fixed::<{ schedule::LIMIT + 1 }>()),
-                        Default::default(),
-                        None,
+                        (side::Capacities::standard(Capacity::fixed::<{ schedule::LIMIT + 1 }>()), Default::default(), None),
                         core.driver(),
                     )
                     .expect("connector installation");
@@ -227,7 +221,7 @@ fn exhaustion_keeps_timeout() {
                     )
                     .expect("primary connected");
                     refill();
-                    let _ = ready.get().expect("connection wake").wake();
+                    ready.get().expect("connection wake").wake();
                     let result = app.drive_on(
                         (
                             now.clamp_add(Duration::from_millis(20)),
@@ -258,7 +252,7 @@ fn exhaustion_keeps_timeout() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
+    reports.assert_empty();
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
     ));
@@ -306,9 +300,8 @@ fn exhaustion_waits() {
             .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare two live connections");
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        Executor((), config).run(
-            &mut reports,
-            |session| {
+        Executor((), config)
+            .try_run(&mut reports, |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                     layout,
                     catalog,
@@ -342,10 +335,9 @@ fn exhaustion_waits() {
                         .expect("observe terminal admission");
                 })
                 .expect("application lifecycle")
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
         assert!(matches!(audit.faults.values().as_deref(), Ok([])));
         assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 2, 1));
         assert_eq!(
@@ -387,9 +379,8 @@ fn close_controls_redial() {
             .expect("prepare actual client layout");
 
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        Executor((), config).run(
-            &mut reports,
-            |session| {
+        Executor((), config)
+            .try_run(&mut reports, |session| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                     layout,
                     catalog,
@@ -421,10 +412,9 @@ fn close_controls_redial() {
                     }
                 })
                 .expect("application lifecycle")
-            },
-            |native| native.expect("native lifecycle"),
-        );
-        assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+            })
+            .expect("native lifecycle");
+        reports.assert_empty();
 
         let expected = usize::from(matches!(kind, Mode::Reconnect)) + 1;
         let accepts = held.iter().flatten().count();
@@ -490,14 +480,14 @@ fn quiesce_before_retire() {
             let engine =
                 engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>, _, _>::prepare(
                     Identity,
-                    (),
-                    failures::Root,
-                    app,
+                    ((), failures::Root, app),
                     source,
                     side::Disabled,
-                    side::Capacities::standard(Capacity::fixed::<1>()),
-                    Default::default(),
-                    None,
+                    (
+                        side::Capacities::standard(Capacity::fixed::<1>()),
+                        Default::default(),
+                        None,
+                    ),
                     core.driver(),
                 )
                 .expect("connector installation");
@@ -513,7 +503,7 @@ fn quiesce_before_retire() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(matches!(reports.events(), Ok([])), "{reports:?}");
+    reports.assert_empty();
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
     ));

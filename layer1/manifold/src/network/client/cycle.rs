@@ -48,8 +48,8 @@ pub(crate) trait Cycle<'d> {
     );
 }
 
-impl<'source, 'w, 'd: 'w, ID: Identity + 'd, N, E, X, H, C, O> Cycle<'d>
-    for engine::Machine<'w, 'd, ID, N, &'source Domain<'d, E::Transport, C, O, ID>, E, X, H>
+impl<'w, 'd: 'w, ID: Identity + 'd, N, E, X, H, C, O> Cycle<'d>
+    for engine::Machine<'w, 'd, ID, N, &Domain<'d, E::Transport, C, O, ID>, E, X, H>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
@@ -70,16 +70,7 @@ where
 
 impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, X, const ENDPOINTS: usize, const MAX: usize, H>
     Cycle<'d>
-    for engine::Machine<
-        'w,
-        'd,
-        ID,
-        N,
-        service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, discover::Silent<MAX>>,
-        E,
-        X,
-        H,
-    >
+    for super::config::Pooled<'w, 'd, ID, N, E, R, I, ENDPOINTS, discover::Silent<MAX>, X, H>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
@@ -101,13 +92,16 @@ where
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, const ENDPOINTS: usize, S, H> Cycle<'d>
-    for engine::Machine<
+    for super::config::Pooled<
         'w,
         'd,
         ID,
         N,
-        service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, discover::Watched<S>>,
         E,
+        R,
+        I,
+        ENDPOINTS,
+        discover::Watched<S>,
         side::Disabled,
         H,
     >
@@ -204,21 +198,16 @@ where
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H> Cycle<'d>
-    for engine::Machine<
+    for super::config::Pooled<
         'w,
         'd,
         ID,
         N,
-        service::Pool<
-            'd,
-            ID,
-            <E as env::Spec>::Transport,
-            R,
-            I,
-            ENDPOINTS,
-            discover::Refreshing<'d, S, O>,
-        >,
         E,
+        R,
+        I,
+        ENDPOINTS,
+        discover::Refreshing<'d, S, O>,
         side::Disabled,
         H,
     >
@@ -269,8 +258,7 @@ where
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         let this = self.project_ref();
-        if this.peers.state.controller.feedback.is_ready()
-            || this.discovery.source.is_ready(token)
+        if this.peers.state.controller.feedback.is_ready() || this.discovery.source.is_ready(token)
         {
             return ControlFlow::Break(());
         }
@@ -343,7 +331,7 @@ where
                                 &snapshot,
                                 &metadata,
                             );
-                            reconcile(self.as_mut(), snapshot, revision, poll_at);
+                            self.as_mut().reconcile(snapshot, revision, poll_at);
                         }
                         discover::Action::Stale { revision, poll_at } => {
                             let this = self.as_mut().project();
@@ -365,7 +353,7 @@ where
                             this.discovery
                                 .observer
                                 .expired(&this.discovery.source, revision);
-                            reconcile(self.as_mut(), snapshot, revision, poll_at);
+                            self.as_mut().reconcile(snapshot, revision, poll_at);
                         }
                         discover::Action::Failed { error, poll_at } => {
                             let this = self.as_mut().project();
@@ -407,31 +395,21 @@ where
     }
 }
 
-fn reconcile<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H>(
-    engine: pin::Pin<
-        &mut engine::Machine<
-            'w,
-            'd,
-            ID,
-            N,
-            service::Pool<
-                'd,
-                ID,
-                <E as env::Spec>::Transport,
-                R,
-                I,
-                ENDPOINTS,
-                discover::Refreshing<'d, S, O>,
-            >,
-            E,
-            side::Disabled,
-            H,
-        >,
-    >,
-    snapshot: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
-    revision: service::Revision,
-    poll_at: Option<clock::Deadline<'d>>,
-) where
+impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H>
+    super::config::Pooled<
+        'w,
+        'd,
+        ID,
+        N,
+        E,
+        R,
+        I,
+        ENDPOINTS,
+        discover::Refreshing<'d, S, O>,
+        side::Disabled,
+        H,
+    >
+where
     N: session::Parser<'w, 'd, E::Wire, ID>,
     S: discover::Output,
     R: sync::Policy,
@@ -442,21 +420,32 @@ fn reconcile<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usiz
     O: observe::Audit<'d, I, <E::Transport as Transport>::Addr, S, ENDPOINTS>
         + observe::Failure<'d, I, <E::Transport as Transport>::Addr, S, ENDPOINTS>,
 {
-    let this = engine.project();
-    let cap = this.peers.links.pool.slab.capacity();
-    let result = this.peers.state.controller.try_sync(snapshot, cap);
-    if result.is_ok() {
-        this.drive.activate();
-    }
-    this.discovery.poll_at = poll_at;
-    match result {
-        Ok(change) => this
-            .discovery
-            .observer
-            .reconciled(&this.discovery.source, revision, change),
-        Err(error) => this
-            .discovery
-            .observer
-            .rejected(&this.discovery.source, error),
+    fn reconcile(
+        self: pin::Pin<&mut Self>,
+        snapshot: service::Snapshot<
+            service::Endpoint<I, <E::Transport as Transport>::Addr>,
+            ENDPOINTS,
+        >,
+        revision: service::Revision,
+        poll_at: Option<clock::Deadline<'d>>,
+    ) {
+        let this = self.project();
+        let cap = this.peers.links.pool.slab.capacity();
+        let result = this.peers.state.controller.try_sync(snapshot, cap);
+        if result.is_ok() {
+            this.drive.activate();
+        }
+        this.discovery.poll_at = poll_at;
+        match result {
+            Ok(change) => {
+                this.discovery
+                    .observer
+                    .reconciled(&this.discovery.source, revision, change)
+            }
+            Err(error) => this
+                .discovery
+                .observer
+                .rejected(&this.discovery.source, error),
+        }
     }
 }

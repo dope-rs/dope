@@ -1,15 +1,11 @@
 use dope_core::executor;
 use dope_core::{
-    driver::{
-        Driver,
-        life::domain,
-        settings,
-    },
-    platform::{affinity, affinity::Binding},
     driver::Seed,
+    driver::{life::domain, settings},
+    platform::{affinity, affinity::Binding},
 };
 
-use crate::process::{self, gate, control};
+use crate::process::{self, control, gate};
 
 pub struct Context<'run> {
     affinity: Binding,
@@ -43,14 +39,21 @@ impl<'run> Context<'run> {
 impl<'run> executor::Build for Context<'run> {
     type Shutdown = process::Shutdown<'run>;
 
-    fn try_build(
+    fn try_build<'p>(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, executor::Error> {
-        self.shutdown.attach(
-            Driver::try_seed(config, self.seed)
-                .map(domain::Generation::new)
-                .map_err(executor::Error::from),
+        place: &'p mut domain::Place<Self::Shutdown>,
+    ) -> Result<domain::Generation<'p, Self::Shutdown>, executor::Error<'p>> {
+        let terminal = self.terminal();
+        domain::Generation::try_registered_seed(
+            config,
+            self.seed,
+            self.shutdown,
+            <Self::Shutdown as executor::Startup>::INTEREST,
+            place,
         )
+        .inspect_err(|_| {
+            let _ = terminal.fail();
+        })
     }
 }

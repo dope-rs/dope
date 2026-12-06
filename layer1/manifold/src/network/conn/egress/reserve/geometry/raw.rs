@@ -2,9 +2,7 @@ use dope_net::link::egress::{self, data::position};
 use o3::base::cell::region;
 
 use crate::network::conn::egress::{
-    credit, metadata,
-    metadata::pool::store::index::Index,
-    reserve::demand,
+    credit, metadata, metadata::pool::store::index::Index, reserve::demand,
 };
 
 pub trait Slots: Copy {

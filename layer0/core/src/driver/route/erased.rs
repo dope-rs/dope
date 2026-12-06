@@ -35,10 +35,6 @@ impl<'d, C, S: Selection> Erased<'d, C, S> {
         self.token == target.token
     }
 
-    pub(crate) fn is_flight(self, target: Erased<'d, C, impl Selection>) -> bool {
-        self.flight.is_some() && self.flight == target.flight
-    }
-
     pub const fn route(self) -> Route {
         match S::FIXED {
             Some(route) => route,

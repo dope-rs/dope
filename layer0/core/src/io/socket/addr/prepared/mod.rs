@@ -1,6 +1,6 @@
-use std::net;
+use std::{net, os::fd};
 
-use dope_sys::io::socket::addr;
+use dope_sys::{Errno, io::socket::addr};
 
 mod sealed;
 
@@ -19,6 +19,14 @@ pub trait Prepared: Sealed + Copy {
 pub struct View<'a>(pub(crate) addr::Addr<'a>);
 
 impl<'a> View<'a> {
+    /// Reads the local address into the caller's storage.
+    pub fn local(
+        fd: fd::BorrowedFd<'_>,
+        storage: &'a mut addr::Storage,
+    ) -> Result<Self, addr::Local<Errno>> {
+        addr::Addr::local::<crate::Backend, Errno>(fd, storage).map(Self)
+    }
+
     pub fn into_std(self) -> Result<net::SocketAddr, socket::Error> {
         self.0.into_std().map_err(socket::Error::from)
     }

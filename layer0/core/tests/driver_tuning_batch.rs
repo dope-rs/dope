@@ -32,9 +32,8 @@ fn tracks_fixed_slots() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<0, 2>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -75,7 +74,8 @@ fn tracks_fixed_slots() {
                     Tuning::Pending(pending) => Some(slot::raw::Vacant::new(place).insert(pending)),
                 }
             });
-            let done = tuning::try_wait(core, targets).expect("fixed tuning completions");
+            let (pending, done) =
+                tuning::try_wait(core, targets, pending).expect("fixed tuning completions");
             for ((pending, done), index) in pending.into_iter().zip(done).zip(indices) {
                 if let Some(pending) = pending {
                     assert_eq!(pending.fd().index(), index);
@@ -86,11 +86,7 @@ fn tracks_fixed_slots() {
                     core.split().1.release(socket);
                 }
             }
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclamation: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }

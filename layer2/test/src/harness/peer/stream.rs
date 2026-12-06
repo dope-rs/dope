@@ -17,7 +17,10 @@ use dope_runtime::process::control::Control;
 use fd::AsFd as _;
 use o3::{base::marker::ThreadBound, depot::array};
 
-use crate::harness::{GUARD, peer::{Error, IO_TIMEOUT, scripts}};
+use crate::harness::{
+    GUARD,
+    peer::{Error, IO_TIMEOUT, scripts},
+};
 
 /// An owned socket whose blocking operations also observe its worker's cancellation.
 #[derive(Debug)]
@@ -38,7 +41,8 @@ impl<'a> Stream<'a> {
     ) -> Result<Self, Error> {
         scripts::check(control)?;
         let address = addr::Internet::from_std::<Backend>(&address);
-        let socket = Backend::open(address.domain(), socket::Kind::Stream).map_err(Error::Create)?;
+        let socket =
+            Backend::open(address.domain(), socket::Kind::Stream).map_err(Error::Create)?;
         let stream = Self::new(Backend::into_fd(socket), control)?;
         if let Some(source) = source {
             addr::Internet::from_std::<Backend>(&source)
@@ -60,7 +64,9 @@ impl<'a> Stream<'a> {
                 .ok_or(Error::TimedOut)?;
                 let error = Backend::get_option::<{ libc::SO_ERROR }, Errno>(stream.as_fd())?;
                 // SAFETY: SO_ERROR returns exactly zero or a positive native error code.
-                if let Some(error) = unsafe { kernel::raw::Code::from_native(error as libc::intptr_t) } {
+                if let Some(error) =
+                    unsafe { kernel::raw::Code::from_native(error as libc::intptr_t) }
+                {
                     return Err(Error::Syscall(error.into()));
                 }
                 if ready & (libc::POLLHUP | libc::POLLERR) != 0 {
@@ -152,7 +158,10 @@ impl<'a> Stream<'a> {
         self.io(
             poll::Entry::readable(self.socket.as_fd()),
             self.read.get(),
-            || Backend::recv::<{ libc::MSG_PEEK }, Errno>(self.socket.as_fd(), output).map(|bytes| bytes.len()),
+            || {
+                Backend::recv::<{ libc::MSG_PEEK }, Errno>(self.socket.as_fd(), output)
+                    .map(|bytes| bytes.len())
+            },
         )
     }
 

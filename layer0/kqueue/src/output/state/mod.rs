@@ -8,7 +8,7 @@ use o3::{
     alloc,
     depot::{
         self,
-        map::{self, Plan, flat},
+        map::{self, Plan},
     },
 };
 
@@ -18,8 +18,8 @@ use crate::{
 };
 
 pub struct State<E: retry::Entry> {
-    by_target: flat::Table<(usize, E::Record)>,
-    by_fd: flat::Table<(usize, E::Target)>,
+    by_target: map::raw::Flat<(usize, E::Record)>,
+    by_fd: map::raw::Flat<(usize, E::Target)>,
 }
 
 impl<E: retry::Entry> retry::State<E> for State<E> {
@@ -36,13 +36,13 @@ impl<E: retry::Entry> retry::State<E> for State<E> {
         const {
             assert!(
                 mem::size_of::<Self>()
-                    == mem::size_of::<flat::Table<(usize, E::Record)>>()
-                        + mem::size_of::<flat::Table<(usize, E::Target)>>()
+                    == mem::size_of::<map::raw::Flat<(usize, E::Record)>>()
+                        + mem::size_of::<map::raw::Flat<(usize, E::Target)>>()
             );
         }
         Ok(Self {
-            by_target: flat::Table::try_new(plan)?,
-            by_fd: flat::Table::try_new(plan)?,
+            by_target: map::raw::Flat::try_new(plan)?,
+            by_fd: map::raw::Flat::try_new(plan)?,
         })
     }
 
@@ -57,7 +57,7 @@ impl<E: retry::Entry> retry::State<E> for State<E> {
         // SAFETY: identical plans and paired commit/remove/clear keep both lengths
         // equal. The retained primary vacancy proves spare secondary capacity.
         let source = unsafe { depot::raw::Proof::new((&mut self.by_fd, task)) };
-        let (fd, task) = flat::Table::admit(source, hash(raw), |entry| entry.0 == raw);
+        let (fd, task) = source.admit(hash(raw), |entry| entry.0 == raw);
         let map::Entry::Vacant(fd) = fd else {
             return Err(pending);
         };

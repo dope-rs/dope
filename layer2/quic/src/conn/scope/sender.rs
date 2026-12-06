@@ -22,11 +22,11 @@ pub struct Sender<'a, 'conn, 'd, B: Recv, const TRACKED: usize> {
 pub(super) fn can_send<const DOMAIN: u8, B: Recv, const TRACKED: usize>(
     machine: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> bool {
-    match machine.egress.lifecycle.state {
+    match machine.protocol.egress.lifecycle.state {
         conn::State::Established => true,
         conn::State::Handshaking => {
             matches!(machine.peer.local, Initiator::Client)
-                && machine.handshake.keys.long.early().is_some()
+                && machine.protocol.handshake.keys.long.early().is_some()
                 && machine.peer.transport_params.is_some()
         }
         conn::State::Closing | conn::State::Draining | conn::State::Closed => false,
@@ -187,38 +187,34 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize> Sender<'a, 'conn, 'd, B, TRAC
         let impact = streams
             .state
             .plan_stop(id)
-            .map_err(|error| abandon::Error::Plan(error.into()))?;
+            .map_err(abandon::Error::Access)?;
         if impact.active {
-            detail::Plan::try_capacity(
-                detail::Slot::Send,
-                impact.stream_slots,
-                streams.state.transmit.map.vacancy(),
-            )
-            .map_err(abandon::Error::Plan)?;
-            detail::Plan::try_capacity(
-                detail::Slot::Resident,
-                usize::from(impact.key.is_none()),
-                streams.state.resident.available(),
-            )
-            .map_err(abandon::Error::Plan)?;
+            detail::Slot::Send
+                .check(impact.stream_slots, streams.state.transmit.map.vacancy())
+                .map_err(abandon::Error::Capacity)?;
+            detail::Slot::Resident
+                .check(
+                    usize::from(impact.key.is_none()),
+                    streams.state.resident.available(),
+                )
+                .map_err(abandon::Error::Capacity)?;
             let mut events = streams
                 .events
                 .try_reserve(impact.event_slots)
                 .map_err(abandon::Error::Events)?;
-            streams
-                .state
-                .try_stop(
-                    impact.key,
-                    id,
-                    code,
-                    peer.transport_params.as_ref(),
-                    control,
-                    &mut events,
-                    &mut peer.reconcile,
-                    sink,
-                    (),
-                )
-                .map_err(abandon::Error::Stream)?;
+            conn::stream::state::Stop {
+                code,
+                key: impact.key,
+            }
+            .apply(
+                id,
+                &mut streams.state,
+                control,
+                &mut events,
+                peer,
+                &mut release::Bound::new(sink, ()),
+            )
+            .map_err(abandon::Error::Stream)?;
         }
         peer.reconcile.insert(conn::Effects::STREAMS);
         Ok(())

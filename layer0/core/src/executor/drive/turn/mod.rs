@@ -1,20 +1,12 @@
 use std::mem;
 
-use dope_sys::io::reactor::event;
-
-use crate::driver::retained::flight;
+use crate::io::event::Output;
 
 pub mod modes;
 pub(crate) mod routes;
 pub mod scope;
 
 const _: () = {
-    assert!(
-        mem::size_of::<Option<event::raw::Completion<'static, flight::Complete<'static>>>>()
-            == mem::size_of::<event::raw::Completion<'static, flight::Complete<'static>>>()
-    );
-    assert!(
-        mem::align_of::<Option<event::raw::Completion<'static, flight::Complete<'static>>>>()
-            == mem::align_of::<event::raw::Completion<'static, flight::Complete<'static>>>()
-    );
+    assert!(mem::size_of::<Option<Output<'static>>>() == mem::size_of::<Output<'static>>());
+    assert!(mem::align_of::<Option<Output<'static>>>() == mem::align_of::<Output<'static>>());
 };

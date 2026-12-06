@@ -10,6 +10,7 @@ use dope::core::driver::{
     storage,
 };
 use dope::core::executor::{Build as _, session::Session};
+use dope::core::io::transfer::Length as _;
 use dope::manifold::network::wire::{open, terminal};
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
@@ -23,11 +24,11 @@ use dope_tls::{
     rustls,
     tls::{Tls, endpoint},
 };
-use o3::buffer::{Source as _, write::consume::Consume as _};
+use o3::buffer::write::consume::Consume as _;
 
 pub mod common;
 use common::{
-    fiber::client::{ACK, Client, KEY_SEED, PING, PONG},
+    fiber::client::{ACK, KEY_SEED, PING, PONG},
     native, state,
 };
 
@@ -96,7 +97,7 @@ fn reconnects() {
                         let store = plan.try_build(core.driver().storage()).expect("client port storage");
                         let handle = store.handle();
                         let machine = store.machine_in(wire, core.driver()).expect("TLS machine");
-                        let result = Session::run_for(core, Client { machine }, TIMEOUT, |app| {
+                        let result = Session::run_for(core, machine, TIMEOUT, |app| {
                                 for _ in 0..2 {
                                     let stream = app.drive(dope_fiber::fiber!('_ => async move {
                                         handle.connect(addr).await
@@ -137,8 +138,7 @@ fn reconnects() {
                         });
                         assert!(result.is_ok(), "client machine and shutdown");
                     }, |native| native.expect("client route"));
-                    assert!(reports.events().expect("reclamation observations").is_empty(),
-                        "unexpected reclaimed completions: {reports:?}");
+                    reports.assert_empty();
                 server.finish().expect("join native TLS peer").expect("native TLS peer");
             },
         )

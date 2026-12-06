@@ -1,10 +1,7 @@
 use std::{net, num};
 
 use dope_core::driver::route::{Identity, table::Capacity};
-use o3::depot::{
-    self,
-    map::{self, flat},
-};
+use o3::depot::{self, map};
 
 use crate::{app::creation, network::listener::runtime::accept::peers};
 
@@ -14,7 +11,7 @@ struct Peer {
 }
 
 pub(super) struct Table {
-    inner: flat::Table<Peer>,
+    inner: map::raw::Flat<Peer>,
 }
 
 impl Table {
@@ -23,7 +20,7 @@ impl Table {
             creation::Error::Config(crate::ConfigError::ListenerPeerCapacity(cause))
         })?;
         Ok(Self {
-            inner: flat::Table::try_new(plan).map_err(creation::Error::Allocation)?,
+            inner: map::raw::Flat::try_new(plan).map_err(creation::Error::Allocation)?,
         })
     }
 
@@ -39,7 +36,7 @@ impl Table {
         let source = unsafe {
             depot::raw::Proof::new((&mut self.inner, admit, hash, |peer: &Peer| peer.ip == ip))
         };
-        let (mut entry, _) = flat::Table::member(source);
+        let (mut entry, _) = source.member();
         match num::NonZero::new(entry.get().connections.get() - 1) {
             Some(count) => entry.get_mut().connections = count,
             None => entry.discard(),

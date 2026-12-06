@@ -77,9 +77,8 @@ fn rejects_initial_pool() {
         .expect("native receive capacity");
     let socket = Socket::bind(BIND).expect("client socket");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout) = {
                 let driver = core.driver();
@@ -164,9 +163,8 @@ fn rejects_initial_pool() {
                 "{:?}",
                 relaylog.received
             );
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("endpoint retirement");
 }
 
@@ -199,9 +197,8 @@ fn returns_client_lease() {
     socket.nonblock(true);
     let peer = socket.local_addr().expect("server address");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -293,9 +290,8 @@ fn returns_client_lease() {
                 .expect("client retirement turn")
             })
             .expect("native retirement");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("endpoint retirement");
 }
 
@@ -330,9 +326,8 @@ fn returns_server_lease() {
     let settings = Events::settings(32, &plan).expect("endpoint claim");
     let socket = Socket::bind(BIND).expect("client socket");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout, started) = {
                 let driver = core.driver();
@@ -406,8 +401,7 @@ fn returns_server_lease() {
                 relaylog.socket_failures
             );
             assert!(relaylog.received.is_empty(), "{:?}", relaylog.received);
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown.verify().expect("endpoint retirement");
 }

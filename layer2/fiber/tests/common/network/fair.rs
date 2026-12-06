@@ -4,7 +4,6 @@ use dope::core::io::transfer;
 use dope::core::io::transfer::Len;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
-use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{domain, failure, open, receive, terminal};
 use dope::net;
@@ -136,10 +135,7 @@ impl Ingress {
         end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
     ) -> Option<storage::Shared> {
         match chunk {
-            Ok(chunk) => {
-                drop(end);
-                chunk
-            }
+            Ok(chunk) => chunk,
             Err(cause) => {
                 end.terminal(Terminal::Failed(terminal::Error::from_cause(cause)));
                 None
@@ -219,7 +215,6 @@ impl wire::Spec for PooledWire {
 
     type Bootstrap = Bootstrap;
     type Receive = Ingress;
-    type Reclaim = reclaim::OnComplete;
 }
 
 impl<ID: Identity> domain::Plan<PooledWire, ID> for () {

@@ -4,22 +4,21 @@ use dope_sys::{
     io::{Close, Retry},
     memory,
     memory::{Error, Failure, buffer::provided},
-    probe::Stopped,
 };
 use o3::mem::Rejected;
 
-use crate::reactor::{
-    buffers::{self, Producer},
-    mappings,
-};
+use crate::reactor::{buffers, mappings};
 
 #[derive(Debug)]
-pub struct Cleanup<L: memory::raw::Receive>(Rejected<Pending<L>, Error>);
+pub struct Cleanup {
+    current: mappings::Unmap,
+    context: Option<mappings::Region>,
+}
 
 #[derive(Debug)]
-pub enum Create<L: memory::raw::Receive> {
-    Failure(Error),
-    Cleanup { primary: Error, cleanup: Cleanup<L> },
+pub struct Create {
+    primary: Error,
+    cleanup: Option<Cleanup>,
 }
 
 #[derive(Debug)]
@@ -30,38 +29,35 @@ pub struct Open<L> {
 
 /// Live mappings after a failure has been returned to their owning caller.
 #[derive(Debug)]
-pub struct Pending<L: memory::raw::Receive> {
-    current: mappings::Region,
-    context: Option<buffers::raw::Context<L>>,
+pub struct Pending {
+    pub(super) current: mappings::Region,
+    pub(super) context: Option<mappings::Region>,
 }
 
-impl<L: memory::raw::Receive>
-    From<Stopped<buffers::raw::Context<L>, <mappings::Region as Close>::State>> for Cleanup<L>
-{
-    fn from(
-        stopped: Stopped<buffers::raw::Context<L>, <mappings::Region as Close>::State>,
-    ) -> Self {
-        Self::with_region(stopped.cause, stopped.state)
-    }
-}
-
-impl<L: memory::raw::Receive> Failure for Cleanup<L> {
+impl Failure for Cleanup {
     fn failure(&self) -> Error {
-        *self.0.error()
+        self.current.failure()
     }
 }
 
-impl<L: memory::raw::Receive> Retry for Cleanup<L> {
+impl Retry for Cleanup {
     type Failure = Error;
-    type Owner = Pending<L>;
+    type Owner = Pending;
 
     fn recover(self) -> Rejected<Self::Owner, Error> {
-        self.0
+        let (current, cause) = self.current.recover().into_parts();
+        Rejected::new(
+            Pending {
+                current,
+                context: self.context,
+            },
+            cause,
+        )
     }
 }
 
-impl<L: memory::raw::Receive> Close for Pending<L> {
-    type State = Cleanup<L>;
+impl Close for Pending {
+    type State = Cleanup;
 
     fn try_close(self) -> Result<(), Self::State> {
         let Self { current, context } = self;
@@ -70,46 +66,17 @@ impl<L: memory::raw::Receive> Close for Pending<L> {
                 Some(context) => context.try_close().map_err(Cleanup::region),
                 None => Ok(()),
             },
-            Err(current) => {
-                let (current, cause) = current.into_parts();
-                Err(Cleanup(Rejected::new(Self { current, context }, cause)))
-            }
+            Err(current) => Err(Cleanup { current, context }),
         }
     }
 }
 
-impl<L: memory::raw::Receive> Cleanup<L> {
-    pub(in crate::reactor) fn region(current: <mappings::Region as Close>::State) -> Self {
-        let (current, cause) = current.into_parts();
-        Self(Rejected::new(
-            Pending {
-                current,
-                context: None,
-            },
-            cause,
-        ))
-    }
-
-    fn with_region(
-        current: <mappings::Region as Close>::State,
-        context: buffers::raw::Context<L>,
-    ) -> Self {
-        let (current, cause) = current.into_parts();
-        Self(Rejected::new(
-            Pending {
-                current,
-                context: Some(context),
-            },
-            cause,
-        ))
-    }
-
-    pub(super) fn close(
-        producer: Producer<L>,
-        context: buffers::raw::Context<L>,
-    ) -> Result<(), Self> {
-        let (context, ()) = Stopped::attach(context, producer.try_close())?;
-        context.try_close().map_err(Self::region)
+impl Cleanup {
+    pub(in crate::reactor) fn region(current: mappings::Unmap) -> Self {
+        Self {
+            current,
+            context: None,
+        }
     }
 }
 
@@ -123,63 +90,53 @@ impl<L> From<mappings::Open> for Open<L> {
 }
 
 impl<L: memory::raw::Receive> provided::Failure for Open<L> {
-    type Cleanup = Cleanup<L>;
+    type Cleanup = Cleanup;
 
     fn into_parts(self) -> (Error, Option<Self::Cleanup>) {
-        match self.state {
-            mappings::Open::Failure(primary) => (primary, None),
-            mappings::Open::Cleanup { primary, current } => {
-                (primary, Some(Cleanup::region(current)))
-            }
-        }
+        provided::Failure::into_parts(Create::from(self.state))
     }
 }
 
 impl<L: memory::raw::Receive> provided::Open for Open<L> {
     type Context = buffers::raw::Context<L>;
 
-    fn close(self, context: buffers::raw::Context<L>) -> Create<L> {
+    fn close(self, context: buffers::raw::Context<L>) -> Create {
+        let context = context.into_region();
         match self.state {
-            mappings::Open::Failure(primary) => match context.try_close() {
-                Ok(()) => Create::Failure(primary),
-                Err(current) => Create::Cleanup {
-                    primary,
-                    cleanup: Cleanup::region(current),
-                },
-            },
-            mappings::Open::Cleanup { primary, current } => Create::Cleanup {
+            mappings::Open::Failure(primary) => Create {
                 primary,
-                cleanup: Cleanup::with_region(current, context),
+                cleanup: context.try_close().err().map(Cleanup::region),
+            },
+            mappings::Open::Cleanup { primary, current } => Create {
+                primary,
+                cleanup: Some(Cleanup {
+                    current,
+                    context: Some(context),
+                }),
             },
         }
     }
 }
 
-impl<L: memory::raw::Receive> From<Open<L>> for Create<L> {
-    fn from(state: Open<L>) -> Self {
-        Self::from(state.state)
-    }
-}
-
-impl<L: memory::raw::Receive> From<mappings::Open> for Create<L> {
+impl From<mappings::Open> for Create {
     fn from(state: mappings::Open) -> Self {
         match state {
-            mappings::Open::Failure(primary) => Self::Failure(primary),
-            mappings::Open::Cleanup { primary, current } => Self::Cleanup {
+            mappings::Open::Failure(primary) => Self {
                 primary,
-                cleanup: Cleanup::region(current),
+                cleanup: None,
+            },
+            mappings::Open::Cleanup { primary, current } => Self {
+                primary,
+                cleanup: Some(Cleanup::region(current)),
             },
         }
     }
 }
 
-impl<L: memory::raw::Receive> provided::Failure for Create<L> {
-    type Cleanup = Cleanup<L>;
+impl provided::Failure for Create {
+    type Cleanup = Cleanup;
 
-    fn into_parts(self) -> (Error, Option<Cleanup<L>>) {
-        match self {
-            Self::Failure(primary) => (primary, None),
-            Self::Cleanup { primary, cleanup } => (primary, Some(cleanup)),
-        }
+    fn into_parts(self) -> (Error, Option<Cleanup>) {
+        (self.primary, self.cleanup)
     }
 }

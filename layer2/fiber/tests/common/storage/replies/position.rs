@@ -3,7 +3,6 @@ use dope::manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, num::NonZero};
 
 use dope::core::driver::route::KeyTag;
-use dope::core::driver::schedule::ready;
 use dope::core::{Errno, driver};
 use dope::manifold::app::receive::{self, limits::Retention};
 use dope::manifold::client::app::{self, connect, failure, request, resume};
@@ -74,8 +73,6 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_, 'd> {
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Error::Receive(error));
@@ -90,7 +87,6 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Session<'_, 'd> {
     ) -> close::Policy {
         close::Policy::ImmediatePermanent
     }
-
 }
 
 impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Session<'_, 'd> {

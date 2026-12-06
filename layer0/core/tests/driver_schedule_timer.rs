@@ -37,14 +37,11 @@ fn preserves_nofile_limit() {
         (),
         Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE),
     )
-    .run(
-        &mut reports,
-        |_| {
-            let after = Backend::try_limit().expect("query open-file limit");
-            assert_eq!(after, before);
-        },
-        |native| native.expect("driver creation and retirement"),
-    );
+    .try_run(&mut reports, |_| {
+        let after = Backend::try_limit().expect("query open-file limit");
+        assert_eq!(after, before);
+    })
+    .expect("driver creation and retirement");
 }
 
 #[test]
@@ -56,9 +53,8 @@ fn outlives_scope_drop() {
         Slots::fixed::<3>(),
     )));
     let mut reports = Events::default();
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let timer = {
                 let mut scope = Session::admit::<(), (), ()>(core, (), None)
                     .map_err(session::Completed::finish)
@@ -68,9 +64,8 @@ fn outlives_scope_drop() {
             let alarms = [(); 3].map(|()| timer.try_alarm());
             assert!(alarms.iter().all(Result::is_ok));
             assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     let reports = reports.0;
     assert!(
         reports.is_empty(),
@@ -88,9 +83,8 @@ fn due_work_spends_budget() {
     )));
 
     let mut reports = Events::default();
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (_, context, turn) = core.split();
             let timer = context.driver_ref().timer();
             let driver = context.driver_ref();
@@ -138,9 +132,8 @@ fn due_work_spends_budget() {
             let mut active = turn.begin();
             active.expire();
             assert!(!active.is_exhausted());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
 }
 
 #[test]
@@ -153,14 +146,12 @@ fn zero_capacity_rejects() {
     )));
 
     let mut reports = Events::default();
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let timer = core.driver_ref().timer();
             assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
 }
 
 #[test]
@@ -173,9 +164,8 @@ fn lease_gates_slot_reuse() {
     )));
 
     let mut reports = Events::default();
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (_, context, turn) = core.split();
             let timer = context.driver_ref().timer();
             let driver = context.driver_ref();
@@ -236,9 +226,8 @@ fn lease_gates_slot_reuse() {
             let reused = (timer.try_alarm()).expect("released timer slot");
             assert!(!reused.is_armed());
             assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
 }
 
 #[test]
@@ -251,9 +240,8 @@ fn rearm_replaces_delivery() {
     )));
 
     let mut reports = Events::default();
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (_, context, turn) = core.split();
             let timer = context.driver_ref().timer();
             let driver = context.driver_ref();
@@ -336,7 +324,6 @@ fn rearm_replaces_delivery() {
                     .is_ready()
             );
             assert_eq!(timer.earliest(), None);
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
 }

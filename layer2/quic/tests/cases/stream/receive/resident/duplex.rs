@@ -38,7 +38,10 @@ pub(super) fn directions<'case: 'd, 'd>(
                 _ => panic!("request event"),
             }
         }
-        let received = conn.registry().resolve_recv(request).expect("request direction");
+        let received = conn
+            .registry()
+            .resolve_recv(request)
+            .expect("request direction");
         let fin = conn.registry().is_recv_eof(received);
         let otherfin = {
             while let Some(event) = sender.receiver().poll_event() {
@@ -57,7 +60,10 @@ pub(super) fn directions<'case: 'd, 'd>(
                     _ => panic!("reverse event"),
                 }
             }
-            let received = sender.registry().resolve_recv(reverse).expect("reverse direction");
+            let received = sender
+                .registry()
+                .resolve_recv(reverse)
+                .expect("reverse direction");
             sender.registry().is_recv_eof(received)
         };
         if !fin || !otherfin {
@@ -65,8 +71,12 @@ pub(super) fn directions<'case: 'd, 'd>(
         }
         assert_eq!(inbound, b"request".len());
         assert_eq!(outbound, b"frame-body".len());
-        let send = conn.registry().resolve_send(request).expect("live opposite half");
-        conn.sender().send(send, b"response")
+        let send = conn
+            .registry()
+            .resolve_send(request)
+            .expect("live opposite half");
+        conn.sender()
+            .send(send, b"response")
             .expect("retired receive leaves send open");
         conn.sender().finish(send).expect("response FIN");
         ControlFlow::Break(())
@@ -90,7 +100,10 @@ pub(super) fn directions<'case: 'd, 'd>(
                     _ => panic!("response event"),
                 }
             }
-            let receive = sender.registry().resolve_recv(request).expect("response direction");
+            let receive = sender
+                .registry()
+                .resolve_recv(request)
+                .expect("response direction");
             sender.registry().is_recv_eof(receive) && sender.view().try_done(request) == Ok(true)
         };
         if !received
@@ -100,7 +113,10 @@ pub(super) fn directions<'case: 'd, 'd>(
             return ControlFlow::Continue(());
         }
         assert_eq!(read, b"response".len());
-        let send = conn.registry().resolve_send(request).expect("retired peer Bidi");
+        let send = conn
+            .registry()
+            .resolve_send(request)
+            .expect("retired peer Bidi");
         let late = (
             send::Buffer::Owned(vec![0x7e; 33]),
             None,
@@ -118,7 +134,8 @@ pub(super) fn directions<'case: 'd, 'd>(
         while conn.receiver().poll_event().is_some() {}
         let stream = sender.sender().open_bidi().expect("unread stream");
         sender
-            .sender().send(stream.send(), b"partial")
+            .sender()
+            .send(stream.send(), b"partial")
             .expect("unread payload");
         ControlFlow::Break(stream.id())
     })?;
@@ -127,9 +144,13 @@ pub(super) fn directions<'case: 'd, 'd>(
         if !conn.view().has_events() {
             return ControlFlow::Continue(());
         }
-        let stream = sender.registry().resolve_send(id).expect("unread send direction");
+        let stream = sender
+            .registry()
+            .resolve_send(id)
+            .expect("unread send direction");
         sender
-            .sender().reset(stream, Code::from_u8(0x51), &mut ())
+            .sender()
+            .reset(stream, Code::from_u8(0x51), &mut ())
             .expect("reset unread payload");
         ControlFlow::Break(())
     })?;
@@ -151,10 +172,12 @@ pub(super) fn directions<'case: 'd, 'd>(
             let first = sender.sender().open_bidi().expect("stopped stream");
             let other = sender.sender().open_bidi().expect("unrelated stream");
             sender
-                .sender().stop(first.receive(), Code::from_u8(0x95))
+                .sender()
+                .stop(first.receive(), Code::from_u8(0x95))
                 .expect("STOP before peer data");
             sender
-                .sender().send(other.send(), b"live")
+                .sender()
+                .send(other.send(), b"live")
                 .expect("unrelated payload");
             assert_eq!(sender.view().try_open(first.id()), Ok(true));
             (first.id(), other.id())
@@ -194,19 +217,24 @@ pub(super) fn directions<'case: 'd, 'd>(
             }
         }
         assert_eq!(stopped, 1);
-        let send = conn.registry().resolve_send(id).expect("retired stopped direction");
+        let send = conn
+            .registry()
+            .resolve_send(id)
+            .expect("retired stopped direction");
         assert_eq!(
             conn.sender().send(send, b"late"),
             Err(Error::Discarded(admit::Cause::PeerRetired))
         );
         assert_eq!(conn.sender().send(send, &[]), Ok(()));
         conn.sender().finish(send).expect("retired finish is inert");
-        conn.sender().reset(send, Code::from_u8(0x95), &mut ())
+        conn.sender()
+            .reset(send, Code::from_u8(0x95), &mut ())
             .expect("retired reset is inert");
         assert_eq!(conn.view().try_stopped(id), Ok(None));
         assert_eq!(conn.view().try_open(id), Ok(false));
         let recv = conn
-            .registry().resolve_recv(id)
+            .registry()
+            .resolve_recv(id)
             .expect("independent receive direction");
         assert!(!conn.registry().is_recv_eof(recv));
         while sender.receiver().poll_event().is_some() {}
@@ -237,7 +265,8 @@ pub(super) fn directions<'case: 'd, 'd>(
         assert_eq!(conn.view().try_open(id), Ok(true));
         assert_eq!(conn.view().try_done(id), Ok(false));
         let stream = conn.sender().open_bidi().expect("unwanted stream");
-        conn.sender().send(stream.send(), b"unwanted")
+        conn.sender()
+            .send(stream.send(), b"unwanted")
             .expect("unwanted payload");
         ControlFlow::Break(stream.id())
     })?;
@@ -248,7 +277,8 @@ pub(super) fn directions<'case: 'd, 'd>(
                 event::Item::Readable { id: actual } => {
                     assert_eq!(actual.id(), id);
                     sender
-                        .sender().stop(actual, Code::from_u8(0x99))
+                        .sender()
+                        .stop(actual, Code::from_u8(0x99))
                         .expect("STOP received payload");
                     return ControlFlow::Break(());
                 }
@@ -272,11 +302,15 @@ pub(super) fn directions<'case: 'd, 'd>(
             Some(event::Item::Reset { id: actual, error_code: code })
                 if actual.id() == id && code == Code::from_u8(0x99)
         ));
-        let receive = sender.registry().resolve_recv(id).expect("reset receive direction");
+        let receive = sender
+            .registry()
+            .resolve_recv(id)
+            .expect("reset receive direction");
         assert!(sender.registry().is_recv_eof(receive));
         let stream = sender.sender().open_bidi().expect("stream before close");
         sender
-            .sender().send(stream.send(), b"held")
+            .sender()
+            .send(stream.send(), b"held")
             .expect("outside held payload");
         ControlFlow::Break(stream.id())
     })?;

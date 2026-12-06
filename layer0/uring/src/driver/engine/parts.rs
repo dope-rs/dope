@@ -27,11 +27,9 @@ use dope_sys::{
 
 use crate::{
     Observed,
-    driver::{
-        engine::{
-            NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot, Subject, Violation,
-        },
-        tuning::{Occupied, Table},
+    driver::engine::{
+        Decoded, NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot, Subject,
+        Violation,
     },
 };
 
@@ -98,7 +96,7 @@ where
         )
     }
 
-    pub(super) fn bytes(&self) -> Result<Result<F::Length, Errno>, Violation<C, F, S, N, H, J>> {
+    pub(super) fn bytes(&self) -> Decoded<F::Length, C, F, S, N, H, J> {
         self.plain()?;
         Ok(self
             .raw
@@ -108,7 +106,7 @@ where
             .map(F::Length::from))
     }
 
-    pub(super) fn unit(&self) -> Result<Result<(), Errno>, Violation<C, F, S, N, H, J>> {
+    pub(super) fn unit(&self) -> Decoded<(), C, F, S, N, H, J> {
         self.plain()?;
         self.raw.outcome.unit().map_err(fault::Violation::Outcome)
     }
@@ -122,7 +120,7 @@ where
 
     pub(super) fn tuning_value<const OPTIONS: usize>(
         &self,
-        state: &Occupied<'_, NativeKey<C>, OPTIONS>,
+        state: &crate::driver::raw::Occupied<'_, NativeKey<C>, OPTIONS>,
         control: NativeControl<C>,
     ) -> Result<Result<u32, Errno>, F::Fault> {
         let (expected, value) = state.output();
@@ -140,10 +138,10 @@ where
 
     pub(super) fn advance<'a, const OPTIONS: usize>(
         &mut self,
-        table: &'a mut Table<NativeKey<C>, OPTIONS>,
+        table: &'a mut crate::driver::raw::Table<NativeKey<C>, OPTIONS>,
         tune: Tune<C>,
         control: NativeControl<C>,
-    ) -> Result<Option<Occupied<'a, NativeKey<C>, OPTIONS>>, F::Fault> {
+    ) -> Result<Option<crate::driver::raw::Occupied<'a, NativeKey<C>, OPTIONS>>, F::Fault> {
         let slot: num::NonZero<u32> = tune.slot().into();
         match table.complete(slot.get() - 1, &mut self.raw.outcome) {
             Ok(state) => Ok(state),
@@ -218,7 +216,7 @@ where
 
     pub(super) fn cancel<const OPTIONS: usize>(
         &self,
-        state: &mut Table<NativeKey<C>, OPTIONS>,
+        state: &mut crate::driver::raw::Table<NativeKey<C>, OPTIONS>,
         cancel: host::Cancel<NativeKey<C>, Tune<C>>,
     ) -> Result<(), F::Fault> {
         let subject = match &cancel {

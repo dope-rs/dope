@@ -274,7 +274,7 @@ fn keeps_shutdown_mask() {
         -libc::ECANCELED,
     ] {
         let value = i32::native(raw);
-        let returned = value.shutdown().err().expect("invalid shutdown completion");
+        let returned = value.shutdown().expect_err("invalid shutdown completion");
         assert_eq!(returned.word(), raw);
         assert_eq!(value.stopped().is_ok(), raw == -libc::ECANCELED);
         if let Err(returned) = value.stopped() {

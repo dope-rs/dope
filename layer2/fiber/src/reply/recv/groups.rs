@@ -133,10 +133,10 @@ pub struct Admitted<L, T> {
     pub(in crate::reply) token: T,
 }
 
-impl<'l, 's, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     Admitted<
         reply::raw::Lane<'s, 'd, D, A, E, K, ONE, KINDS>,
-        &'l mut region::Token<region::Identity<'d>>,
+        &mut region::Token<region::Identity<'d>>,
     >
 {
     pub fn register(

@@ -32,9 +32,8 @@ use dope::core::executor::task::{
 fn exact_moves_to_back() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<profile::Tasks>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<profile::Tasks>())
+            .try_run(&mut reports, |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -88,9 +87,8 @@ fn exact_moves_to_back() {
                         let _ = policies::poll(entry, &mut *driver);
                     }
                 });
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",

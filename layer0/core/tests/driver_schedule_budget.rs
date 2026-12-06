@@ -40,9 +40,8 @@ fn resume_refunds_delivery() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_queues(settings::QueueLayout::fixed::<256, 256>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind shutdown peer");
             let address = peer.local_addr().expect("shutdown peer address");
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind shutdown socket");
@@ -100,13 +99,9 @@ fn resume_refunds_delivery() {
             .expect("shutdown owner retirement");
             assert_eq!(total.get(), COUNT);
             assert!(seen.into_iter().all(|seen| seen));
-        },
-        |native| native.expect("native retirement"),
-    );
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        })
+        .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
@@ -115,9 +110,8 @@ fn reserve_is_atomic() {
         .with_domains(settings::Domain::ONE);
 
     let mut reports = Events(Vec::new());
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             {
                 let (_, _, turn) = core.split();
                 {
@@ -205,9 +199,8 @@ fn reserve_is_atomic() {
                     }
                 }
             };
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -217,9 +210,8 @@ fn maint_share_is_nested() {
         .with_domains(settings::Domain::ONE);
 
     let mut reports = Events(Vec::new());
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (_, _, turn) = core.split();
             let active = turn.begin();
             let work = active.turn().maint();
@@ -254,9 +246,8 @@ fn maint_share_is_nested() {
                 assert!(work.permit().is_some());
             }
             assert_eq!(work.remaining(), schedule::LIMIT - 4);
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }
 
@@ -266,9 +257,8 @@ fn app_share_returns_unused() {
         .with_domains(settings::Domain::ONE);
 
     let mut reports = Events(Vec::new());
-    Executor((), config).run(
-        &mut reports,
-        |core| {
+    Executor((), config)
+        .try_run(&mut reports, |core| {
             let (_, _, turn) = core.split();
             let active = turn.begin();
             let work = active.turn().app();
@@ -293,8 +283,7 @@ fn app_share_returns_unused() {
             }
             assert_eq!(work.remaining(), schedule::LIMIT - 2);
             assert!(!active.is_exhausted());
-        },
-        |native| native.expect("native retirement"),
-    );
+        })
+        .expect("native retirement");
     reports.assert_empty();
 }

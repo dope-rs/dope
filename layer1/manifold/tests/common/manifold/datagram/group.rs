@@ -112,16 +112,15 @@ pub struct Handler<'a, 'd> {
 impl<'a, 'd> Handler<'a, 'd> {
     pub fn bind(
         plan: group::Plan<KeyTag<0>>,
-        first: net::SocketAddr,
-        members: net::SocketAddr,
         state: State<'a>,
         case: Case<'a>,
         sent: Gate,
         dropped: Gate,
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, creation::Error> {
+        let bind = (net::Ipv4Addr::LOCALHOST, 0).into();
         Ok(Self {
-            sockets: plan.bind(first, members, driver)?,
+            sockets: plan.bind(bind, bind, driver)?,
             state,
             case,
             sent,
@@ -446,7 +445,6 @@ unsafe impl<'d> executor::raw::App<'d> for Handler<'_, 'd> {
                 Self::sent(this.case, this.sent, outcome);
             }
         }
-        drop(sends);
         this.sockets.finish(proof);
     }
 }

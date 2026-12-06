@@ -165,9 +165,8 @@ fn releases_final_size_hold() {
     let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
     let mut events = Events(None);
     let mut driven = Ok(());
-    Executor((), settings).run(
-        &mut teardown,
-        |core| {
+    Executor((), settings)
+        .try_run(&mut teardown, |core| {
             let server = plan
                 .bind(&mut events, core.driver())
                 .expect("receiver endpoint");
@@ -182,20 +181,18 @@ fn releases_final_size_hold() {
                     );
                     loop {
                         let mut turn = app.turn(bound)?;
-                        if let Some((endpoint, _)) = turn.step() {
-                            if matches!(&endpoint.handler().0, Some(Err(_))) {
-                                break 'input;
-                            }
+                        if let Some((endpoint, _)) = turn.step()
+                            && matches!(&endpoint.handler().0, Some(Err(_)))
+                        {
+                            break 'input;
                         }
                         if let Some(wire) =
                             recv(&socket, remote, &mut buffer).expect("native TLS output")
-                        {
-                            if let Some(wire) = peer
+                            && let Some(wire) = peer
                                 .receive(wire, &socket, remote, None)
                                 .expect("TLS flight")
-                            {
-                                peer.open(wire).expect("native application protection");
-                            }
+                        {
+                            peer.open(wire).expect("native application protection");
                         }
                         if !peer.tls.is_handshaking() {
                             let _ = turn.finish()?;
@@ -310,10 +307,10 @@ fn releases_final_size_hold() {
                     );
                     loop {
                         let mut turn = app.turn(bound)?;
-                        if let Some((endpoint, _)) = turn.step() {
-                            if matches!(&endpoint.handler().0, Some(Err(_))) {
-                                break 'input;
-                            }
+                        if let Some((endpoint, _)) = turn.step()
+                            && matches!(&endpoint.handler().0, Some(Err(_)))
+                        {
+                            break 'input;
                         }
                         let mut acked = None;
                         if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
@@ -384,9 +381,8 @@ fn releases_final_size_hold() {
                 Ok::<(), drive::Error>(())
             })
             .expect("native terminal session retirement");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     teardown
         .verify()
         .expect("native output and receive reclamation");

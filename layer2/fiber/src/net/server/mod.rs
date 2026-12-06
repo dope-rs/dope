@@ -1,4 +1,3 @@
-use dope::manifold::app::{Maintain, Park};
 use crate::core::driver;
 use crate::core::driver::schedule::app;
 use crate::manifold::app::creation;
@@ -25,6 +24,7 @@ use dope::core::driver::schedule;
 use dope::core::driver::settings;
 use dope::core::executor;
 use dope::core::io::event::Dispatch;
+use dope::manifold::app::{Maintain, Park};
 use dope::manifold::network::conn::egress::exec::Fallible;
 use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::wire;

@@ -36,9 +36,8 @@ fn connection_selects_lane() {
             let checked = Cell::new(false);
             let setup = Config::for_profile::<Balanced>();
             let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-            Executor((), setup).run(
-                &mut reports,
-                |session| {
+            Executor((), setup)
+                .try_run(&mut reports, |session| {
                     let errors = Trace::new();
                     let source = Domain::<Tcp, (), (), KeyTag<0>>::try_new(
                         capacity::Count::new(2),
@@ -54,18 +53,22 @@ fn connection_selects_lane() {
                     let client =
                         engine::Machine::<_, _, _, Bundle<Tcp, Identity, Balanced>>::prepare(
                             Identity,
-                            (),
-                            failures::Root,
-                            position::Session {
-                                connected: &ready,
-                                checked: &checked,
-                                errors: &errors,
-                            },
+                            (
+                                (),
+                                failures::Root,
+                                position::Session {
+                                    connected: &ready,
+                                    checked: &checked,
+                                    errors: &errors,
+                                },
+                            ),
                             &source,
                             side::Disabled,
-                            side::Capacities::standard(Capacity::fixed::<2>()),
-                            Default::default(),
-                            None,
+                            (
+                                side::Capacities::standard(Capacity::fixed::<2>()),
+                                Default::default(),
+                                None,
+                            ),
                             session.driver(),
                         )
                         .expect("client machine");
@@ -81,13 +84,9 @@ fn connection_selects_lane() {
                     }
                     let faults = errors.values().expect("client observations");
                     assert!(faults.is_empty(), "{faults:?}");
-                },
-                |native| native.expect("driver lifecycle"),
-            );
-            assert!(
-                reports.events().expect("native reclamation").is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
+                })
+                .expect("driver lifecycle");
+            reports.assert_empty();
             server.finish().expect("connected peers");
         },
     )

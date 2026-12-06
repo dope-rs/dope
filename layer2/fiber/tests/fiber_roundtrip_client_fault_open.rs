@@ -3,7 +3,7 @@ use dope::core::{
     executor::{Build as _, session::Session, task::Task},
 };
 use dope::manifold::client::attempt::queue::mailbox::Error;
-use dope::manifold::network::conn::pool::change::opening::Failure;
+use dope::manifold::client::conn::open::Failure;
 use dope_test::harness::scenario;
 
 pub mod common;
@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use dope::{
     core::driver::route::{Id, table::conn::Capacity},
     core::executor::drive,
-    manifold::{app::Host, timing::Balanced},
+    manifold::timing::Balanced,
     net::tcp::Tcp,
 };
 use dope_fiber::net::client::{ConnectError, Plan};
@@ -48,8 +48,7 @@ fn returns_owned_error() {
                     .expect("the open-failure connector must build from its storage");
                 let handle = store.handle();
 
-                let app = Host::new(port);
-                (((Session::run_for(sess, app, scenario::TIMEOUT, |app| {
+                Session::run_for(sess, port, scenario::TIMEOUT, |app| {
                     let outcome = app.drive(handle.connect(addr))?;
                     let error = outcome.err().expect("wire open must fail");
                     assert!(matches!(
@@ -58,20 +57,14 @@ fn returns_owned_error() {
                             if error.cause().0 == "permanent fiber wire open failure"
                     ));
                     Ok::<(), drive::Error>(())
-                }))
-                .expect("the owned-open-error application must tear down cleanly"))
-                .expect("owned-open-error fiber stalled"));
+                })
+                .expect("the owned-open-error application must tear down cleanly")
+                .expect("owned-open-error fiber stalled");
             }
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(
-        reports
-            .events()
-            .expect("reclamation observations")
-            .is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }
 
 #[test]
@@ -99,15 +92,13 @@ fn keeps_unread_error() {
                     .machine(sess.driver())
                     .expect("the open-failure connector must build from its storage");
                 let handle = store.handle();
-                let app = Host::new(port);
-
-                let exchange = (Session::run_for(sess, app, scenario::TIMEOUT, |app| {
+                let exchange = Session::run_for(sess, port, scenario::TIMEOUT, |app| {
                     app.drive(Reuse {
                         first: Task::new(handle.connect(addr)),
                         second: Task::new(handle.connect(addr)),
                         phase: Phase::Start,
                     })
-                }))
+                })
                 .ok()
                 .expect("the unread-error application must tear down cleanly");
                 let (first, second) = exchange
@@ -134,11 +125,5 @@ fn keeps_unread_error() {
         },
         |native| native.expect("native lifecycle"),
     );
-    assert!(
-        reports
-            .events()
-            .expect("reclamation observations")
-            .is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+    reports.assert_empty();
 }

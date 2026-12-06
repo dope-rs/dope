@@ -60,9 +60,11 @@ impl Phase {
             let phase = cursor.take();
             let driven = match phase {
                 Phase::Notify => table.notify(binding, handler.as_mut(), at),
-                Phase::Deadline => table.promote(now),
+                Phase::Deadline => table.registry.promote(now),
                 Phase::Reap => table.reap_one(binding, handler.as_mut(), now)?,
-                Phase::Flush if seen <= 2 && table.promote(now).is_driven() => Step::Driven,
+                Phase::Flush if seen <= 2 && table.registry.promote(now).is_driven() => {
+                    Step::Driven
+                }
                 Phase::Flush
                     if seen == 1 && table.reap_one(binding, handler.as_mut(), now)?.is_driven() =>
                 {

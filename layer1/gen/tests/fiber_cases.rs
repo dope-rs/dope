@@ -77,7 +77,7 @@ fn nested_await_completes() {
                 app.drive(fiber)
             });
             assert_eq!(Rc::strong_count(&retained), 1);
-            result
+            result.map_err(|cause| format!("{cause:?}"))
         },
         |result| {
             assert!(
@@ -115,11 +115,12 @@ fn std_macros_lower() {
             Session::run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
                 app.drive(fiber)
             })
+            .map_err(|cause| format!("{cause:?}"))
         },
         |result| {
             assert!(
                 matches!(&result, Ok(Ok(Ok((values, text, matched))))
-                if values.as_slice() == &[1, 2, 3] && text == "7" && *matched),
+                if values.as_slice() == [1, 2, 3] && text == "7" && *matched),
                 "{:?}",
                 result,
             );
@@ -146,6 +147,7 @@ fn clone_keeps_local_owned() {
             Session::run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
                 app.drive(fiber)
             })
+            .map_err(|cause| format!("{cause:?}"))
         },
         |result| {
             assert!(

@@ -44,21 +44,9 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
-    let mut this = listener.project();
-    let listener::Owner {
-        pool,
-        deadlines: timers,
-        writes,
-    } = this.owner;
-    let mut app = this.app;
-    let pool::Connections {
-        keys,
-        flights,
-        slab,
-        egress,
-        runtime,
-        pending,
-    } = &mut **pool;
+    let this = listener.project();
+    let keys = *this.owner.pool.keys;
+    let (slab, egress, mut call) = this.parts(turn);
     let key = match keys.parse(token) {
         Ok(parsed) => parsed.connection(),
         Err(_) => return,
@@ -85,7 +73,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
             unsafe {
                 send::raw::complete(
                     control,
-                    flights,
+                    call.writer.flights,
                     &mut output.send.descriptor,
                     active.retire(),
                     result,
@@ -99,22 +87,24 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
             // SAFETY: complete_send validated this lane's terminal native prefix.
             let prefix = unsafe { lease.release() };
             acknowledge(
-                app.as_mut(),
+                call.app.as_mut(),
                 key,
                 queue,
                 prefix,
-                &writes.headers,
+                &call.writer.writes.headers,
                 driver.context(),
             );
         }
-        pending
+        call.writer
+            .pending
             .bound(key)
             .wait_send(resident.get().send_status().is_waiting());
         <<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve::release::<ID>(
-            space, runtime,
+            space,
+            call.runtime,
         );
         if space == Availability::Released {
-            pending.release_send();
+            call.writer.pending.release_send();
         }
         'complete: {
             let observed = 'observe: {
@@ -127,16 +117,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                         conn: app_conn,
                         admission: _,
                     } = state;
-                    let mut scope = conn::Ctx {
-                        schedule: source.io().has_owner().then_some(&mut *timers),
-                        source,
-                        state: &mut *output,
-                        writes: &mut *writes,
-                        slots: flights,
-                        pending: pending.bound(key),
-                        queue,
-                        work: turn.reborrow().app(),
-                    };
+                    let mut scope = call.writer.scope(source, output, key, queue);
                     let (kind, body) = 'retire: {
                         let failure = match outcome {
                             SendOutcome::Pending => return,
@@ -155,7 +136,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                                     Some(handler::Disposition::Closed) => None,
                                     None => {
                                         if let Some(timer) = scope.schedule.as_deref_mut() {
-                                            timer.roots.cancel(scope.source.key(), Kind::Send);
+                                            timer.cancel(scope.source, Kind::Send);
                                         };
                                         break 'advance;
                                     }
@@ -163,11 +144,11 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                             }
                             SendOutcome::Queued | SendOutcome::WriteShutdown => {
                                 if let Some(timer) = scope.schedule.as_deref_mut() {
-                                    timer.roots.cancel(scope.source.key(), Kind::Send);
+                                    timer.cancel(scope.source, Kind::Send);
                                 };
                                 if A::NOTIFY {
                                     events::Wake::Sent.dispatch::<ID, A>(
-                                        app.as_mut(),
+                                        call.app.as_mut(),
                                         app_conn,
                                         scope,
                                         driver.context(),
@@ -177,9 +158,9 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                             }
                             SendOutcome::Terminal => {
                                 if let Some(timer) = scope.schedule.as_deref_mut() {
-                                    timer.roots.cancel(scope.source.key(), Kind::Send);
+                                    timer.cancel(scope.source, Kind::Send);
                                 };
-                                phase::commit_end(app.as_mut(), scope, driver.context());
+                                phase::commit_end(call.app.as_mut(), scope, driver.context());
                                 break 'observe None;
                             }
                             SendOutcome::DirectClosed => None,
@@ -198,15 +179,15 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                         )
                     };
                     if let Some(schedule) = scope.schedule.as_deref_mut() {
-                        schedule.roots.cancel(scope.source.key(), Kind::Send);
+                        schedule.cancel(scope.source, Kind::Send);
                     }
-                    writer::release(app.as_mut(), key, body, kind);
+                    writer::release(call.app.as_mut(), key, body, kind);
                     if kind == handler::Disposition::Closed {
                         break 'complete true;
                     }
                     if A::NOTIFY {
                         events::Wake::Sent.dispatch::<ID, A>(
-                            app.as_mut(),
+                            call.app.as_mut(),
                             app_conn,
                             scope,
                             driver.context(),
@@ -222,18 +203,9 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                     conn: app_conn,
                     admission: _,
                 } = state;
-                let scope = conn::Ctx {
-                    schedule: source.io().has_owner().then_some(&mut *timers),
-                    source,
-                    state: &mut *output,
-                    writes: &mut *writes,
-                    slots: flights,
-                    pending: pending.bound(key),
-                    queue,
-                    work: turn.reborrow().app(),
-                };
+                let scope = call.writer.scope(source, output, key, queue);
                 phase::Wake::Io.advance(
-                    app.as_mut(),
+                    call.app.as_mut(),
                     app_conn,
                     scope,
                     &egress.flights,
@@ -243,10 +215,10 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
             phase::current(
                 &mut resident,
                 &mut recv,
-                app.as_ref(),
+                call.app.as_ref(),
                 &output.send,
                 queue,
-                pending.bound(key),
+                call.writer.pending.bound(key),
                 observed,
             ) == Readiness::Due
         }
@@ -255,18 +227,10 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
         let _ = writer::finish::<false, ID, A>(
             resident,
             recv,
-            ControlFlow::Break(true),
-            false,
-            app,
-            this.accept.as_mut(),
-            timers,
-            writes,
-            flights,
+            (ControlFlow::Break(true), false),
+            &mut call,
             output,
             queue,
-            runtime,
-            pending,
-            turn,
             driver,
         );
     }

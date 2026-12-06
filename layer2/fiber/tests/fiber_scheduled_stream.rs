@@ -43,9 +43,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn resumes_held_items() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<profile::Tasks>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<profile::Tasks>())
+            .try_run(&mut reports, |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -249,9 +248,8 @@ fn resumes_held_items() {
                     assert_eq!(allocs, (0, 0));
                 });
                 assert_eq!(state.drops.get(), 1);
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",
@@ -264,9 +262,8 @@ fn resumes_held_items() {
 fn retains_stream_owner() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<profile::Tasks>()).run(
-            &mut reports,
-            |core| {
+        Executor((), Config::for_profile::<profile::Tasks>())
+            .try_run(&mut reports, |core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -354,9 +351,8 @@ fn retains_stream_owner() {
                     assert_eq!(allocs, (0, 0));
                 });
                 assert_eq!([states[0].drops.get(), states[1].drops.get()], [1, 1]);
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",

@@ -36,15 +36,14 @@ fn lane_reject_keeps_owner() {
         let charge = Charge::of(&value);
 
         let ((), alloc) = Tracker::usage(|| {
-            let denied = queue.try_enqueue(&mut token, value);
-            assert!(matches!(denied, Err(_)));
-            if let Err(denied) = denied {
-                assert!(matches!(
-                    *denied.error(),
-                    Rejection::LaneCapacity { charge: got } if got == charge
-                ));
-                assert_eq!(denied.into_parts().0.as_ref(), D);
-            }
+            let denied = queue
+                .try_enqueue(&mut token, value)
+                .expect_err("lane capacity");
+            assert!(matches!(
+                *denied.error(),
+                Rejection::LaneCapacity { charge: got } if got == charge
+            ));
+            assert_eq!(denied.into_parts().0.as_ref(), D);
         });
 
         assert_eq!(alloc, (0, 0));
@@ -64,15 +63,9 @@ fn branch_keeps_owner() {
         let lane = LANE;
         let slot = (arena.get(lane)).expect("metadata lane must exist");
         let queue = slot.queue();
-        let first = egress::NonEmpty::try_new(B)
-            .ok()
-            .expect("nonempty first input");
-        let left = egress::NonEmpty::try_new(REJECTED)
-            .ok()
-            .expect("nonempty left input");
-        let right = egress::NonEmpty::try_new(REJECTED)
-            .ok()
-            .expect("nonempty right input");
+        let first = egress::NonEmpty::try_new(B).expect("nonempty first input");
+        let left = egress::NonEmpty::try_new(REJECTED).expect("nonempty left input");
+        let right = egress::NonEmpty::try_new(REJECTED).expect("nonempty right input");
 
         let ((), alloc) = Tracker::usage(|| {
             assert!(
@@ -81,7 +74,7 @@ fn branch_keeps_owner() {
                     .is_ok()
             );
             let denied = queue.try_insert(&mut token, left.into_left::<&'static [u8]>());
-            let denied = denied.err().expect("occupied branch must reject");
+            let denied = denied.expect_err("occupied branch must reject");
             assert!(
                 denied.cause
                     == Admission::Storage {
@@ -107,7 +100,7 @@ fn branch_keeps_owner() {
                     .is_ok()
             );
             let denied = queue.try_insert(&mut token, right.into_right::<&'static [u8]>());
-            let denied = denied.err().expect("occupied branch must reject");
+            let denied = denied.expect_err("occupied branch must reject");
             assert!(
                 denied.cause
                     == Admission::Storage {

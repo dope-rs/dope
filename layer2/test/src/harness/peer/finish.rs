@@ -1,5 +1,5 @@
 use dope_core::Errno;
-use dope_runtime::process::{failure::bus, control::WaitError};
+use dope_runtime::process::{control::WaitError, failure::bus};
 
 use crate::harness::peer::Error;
 

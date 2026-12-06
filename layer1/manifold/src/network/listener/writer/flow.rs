@@ -5,7 +5,7 @@ use crate::network::wire;
 use crate::network::wire::send;
 use dope_core::driver::route::Identity;
 use dope_net::link::egress::data;
-use send::reclaim::Policy as _;
+use send::reclaim::Proof as _;
 
 use crate::network::listener::writer::{memory::direct::Motion, state};
 
@@ -55,7 +55,7 @@ pub(in crate::network::listener) fn current<
     match send.motion() {
         Motion::Done => Flow::Done,
         Motion::Consumed => Flow::Plain,
-        Motion::Ready if W::Reclaim::RETAINS_DIRECT_INPUT => Flow::Plain,
+        Motion::Ready if W::SendStorage::<'w>::RETAINS_DIRECT_INPUT => Flow::Plain,
         Motion::Waiting | Motion::Ready => match sending.retention() {
             outcome::Retention::Held => Flow::Plain,
             outcome::Retention::Clear => Flow::Stalled,

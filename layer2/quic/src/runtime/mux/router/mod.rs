@@ -8,7 +8,7 @@ use crate::{
         wire::{ingress::events, path::local::routes},
     },
     errors,
-    proto::{datagram::Size, epoch},
+    proto::datagram::Size,
     runtime::{
         mux::{self, app::BATCH_QUANTUM, auth, handler, output::Flight},
         receive,
@@ -37,6 +37,7 @@ use std::{net, pin, time};
 
 mod initial;
 mod opening;
+pub(crate) use opening::Opening;
 mod owned;
 mod phase;
 mod reply;
@@ -49,6 +50,14 @@ use crate::runtime::mux::router::{phase::Phase, routing::issuer::Source as _};
 pub use owned::Owned;
 pub use set::Set;
 pub use state::State;
+
+pub(crate) type HandlerState<'d, A, H, const ID: u8, B> = State<
+    'd,
+    A,
+    <H as handler::Handler<'d, ID, B, <A as auth::Mode<'d, ID>>::Identity>>::Connection,
+    ID,
+    B,
+>;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Step {
@@ -130,7 +139,7 @@ pub struct Router<
 > where
     H: handler::Handler<'d, DOMAIN, B, A::Identity>,
 {
-    pub(crate) state: State<'d, A, H::Connection, DOMAIN, B>,
+    pub(crate) state: HandlerState<'d, A, H, DOMAIN, B>,
     pub(in crate::runtime) server: Option<A::Server>,
     pub(in crate::runtime) retry: Option<retry::Key>,
     #[pin]
@@ -174,21 +183,13 @@ impl<
             return Err(errors::Connect::InvalidConfig);
         }
         let mux = self.project();
-        let open = opening::Opening::client(mux.state, options)?;
+        let open = Opening::preflight(mux.state, options, now.into_raw())?;
         let (auth, tls) = quota.reserve()?;
         Identity::scope(|scope| {
-            open.start(
-                mux.handler,
-                scope,
-                peer,
-                options,
-                dcid,
-                Plain,
-                auth.try_clone()?,
-                None,
-                tls,
-                now.into_raw(),
-            )
+            let conn = open
+                .request(dcid, options)
+                .try_direct(auth.try_clone()?, Plain, None)?;
+            open.install(mux.handler, scope, conn, tls, peer.into(), None)
         })
     }
 
@@ -364,10 +365,10 @@ where
         keep: Retainer<'d>,
     ) {
         let len = input.len();
-        if let Err(error) = B::recv(self.as_mut(), from, input, keep, now) {
-            if let Some(observer) = H::observer(self.handler_mut(), handler::Interest::Transport) {
-                observer.observe(SocketEvent::Packet(from, error, len));
-            }
+        if let Err(error) = B::recv(self.as_mut(), from, input, keep, now)
+            && let Some(observer) = H::observer(self.handler_mut(), handler::Interest::Transport)
+        {
+            observer.observe(SocketEvent::Packet(from, error, len));
         }
     }
 }
@@ -376,7 +377,8 @@ impl<'d, H, const ID: u8, M> Router<'d, H, ID, Vec<u8>, M>
 where
     M: auth::Mode<'d, ID>,
     H: handler::Handler<'d, ID, Vec<u8>, M::Identity>,
-    for<'h, 'peer> pin::Pin<&'h mut H>: events::Sink<id::Handle<M::Identity, ID>, &'peer net::SocketAddr>,
+    for<'h, 'peer> pin::Pin<&'h mut H>:
+        events::Sink<id::Handle<M::Identity, ID>, &'peer net::SocketAddr>,
 {
     pub(in crate::runtime) fn recv(
         self: pin::Pin<&mut Self>,
@@ -384,16 +386,6 @@ where
         addr: net::SocketAddr,
         packet: &mut [u8],
     ) -> Result<(), errors::Receive> {
-        let mux = self.project();
-        mux.state.recv_input(
-            mux.handler,
-            mux.server.as_ref(),
-            mux.retry.as_ref(),
-            addr,
-            packet,
-            (),
-            now.into_raw(),
-            epoch::WALL_CLOCK,
-        )
+        self.recv_input(addr, packet, (), now.into_raw())
     }
 }

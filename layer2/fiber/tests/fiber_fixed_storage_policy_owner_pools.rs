@@ -40,9 +40,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn transfer_rearms_parent() {
     {
         let mut reports = Events(Vec::new());
-        Executor((), Config::for_profile::<profile::Tasks>()).run(
-            &mut reports,
-            |session| {
+        Executor((), Config::for_profile::<profile::Tasks>())
+            .try_run(&mut reports, |session| {
                 let view = session.driver().driver_ref();
                 let targets = view.targets::<KeyTag<0>>();
                 let routes = [0, 1].map(|index| {
@@ -141,9 +140,8 @@ fn transfer_rearms_parent() {
                         );
                     }
                 });
-            },
-            |native| native.expect("native lifecycle"),
-        );
+            })
+            .expect("native lifecycle");
         assert!(
             reports.0.is_empty(),
             "unexpected reclaimed operations: {:?}",

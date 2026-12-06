@@ -1,5 +1,5 @@
-use dope_quic::conn::Packets;
 use crate::common::peer::{self, Config, Connections};
+use dope_quic::conn::Packets;
 use dope_quic::{conn::Epoch, wire::packet::cid};
 use dope_test::alloc::Tracker;
 use std::time::{Duration, Instant};
@@ -22,13 +22,15 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
         let (packets, result) = Packets::new(&mut client).send(now);
         result.expect("client settling output");
         for mut packet in packets {
-            Packets::new(&mut server).recv(&mut work, packet.as_mut(), now)
+            Packets::new(&mut server)
+                .recv(&mut work, packet.as_mut(), now)
                 .expect("server settling input");
         }
         let (packets, result) = Packets::new(&mut server).send(now);
         result.expect("server settling output");
         for mut packet in packets {
-            Packets::new(&mut client).recv(&mut work, packet.as_mut(), now)
+            Packets::new(&mut client)
+                .recv(&mut work, packet.as_mut(), now)
                 .expect("client settling input");
         }
     }
@@ -53,13 +55,15 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
     now += Duration::from_secs(1);
 
     for byte in 0..128_u8 {
-        Packets::new(&mut client).try_datagram(vec![byte; 1_100])
+        Packets::new(&mut client)
+            .try_datagram(vec![byte; 1_100])
             .expect("pending datagram");
     }
     let mut bytes = Vec::new();
     let mut ranges = Vec::new();
     for _ in 0..64 {
-        let (packets, result) = Packets::new(&mut client).send_into(&mut bytes, &mut ranges, now, 64, 1_200);
+        let (packets, result) =
+            Packets::new(&mut client).send_into(&mut bytes, &mut ranges, now, 64, 1_200);
         result.expect("congestion output");
         assert!(
             client.view().output().recovery.packet_journals.flight()
@@ -80,8 +84,11 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
         client.view().output().cc.metrics().window(),
     );
 
-    Packets::new(&mut server).try_datagram(vec![0x7a]).expect("ACK stimulus");
-    let (packets, result) = Packets::new(&mut server).send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+    Packets::new(&mut server)
+        .try_datagram(vec![0x7a])
+        .expect("ACK stimulus");
+    let (packets, result) =
+        Packets::new(&mut server).send_into(&mut bytes, &mut ranges, now, 1, 1_200);
     result.expect("ACK stimulus output");
     assert_eq!(packets.len(), 1);
     assert_eq!(
@@ -94,13 +101,15 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
         1
     );
     for packet in packets {
-        Packets::new(&mut client).recv(&mut work, packet, now)
+        Packets::new(&mut client)
+            .recv(&mut work, packet, now)
             .expect("ACK stimulus input");
     }
 
     let ack_at = now + Duration::from_millis(25);
     {
-        let (packets, result) = Packets::new(&mut client).send_into(&mut bytes, &mut ranges, ack_at, 1, 1);
+        let (packets, result) =
+            Packets::new(&mut client).send_into(&mut bytes, &mut ranges, ack_at, 1, 1);
         result.expect("no-fit output");
         assert_eq!(packets.len(), 0);
     }
@@ -119,7 +128,8 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
     );
 
     let measure = Tracker::begin();
-    let (packets, result) = Packets::new(&mut client).send_into(&mut bytes, &mut ranges, ack_at, 1, 1_200);
+    let (packets, result) =
+        Packets::new(&mut client).send_into(&mut bytes, &mut ranges, ack_at, 1, 1_200);
     result.expect("retained ACK output");
     let activity = measure.finish();
     assert_eq!(packets.len(), 1, "due ACK bypasses congestion and pacing");
@@ -130,7 +140,9 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
         "ACK carries no pending eliciting work"
     );
     for packet in packets {
-        Packets::new(&mut server).recv(&mut work, packet, ack_at).expect("ACK input");
+        Packets::new(&mut server)
+            .recv(&mut work, packet, ack_at)
+            .expect("ACK input");
     }
     assert_eq!(
         server

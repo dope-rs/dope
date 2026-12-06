@@ -116,10 +116,7 @@ impl usage::Footprint for Counted<'_> {
     type Amount = usage::Usage;
 
     fn footprint(&self) -> usage::Usage {
-        Usage::new(
-            Bytes::new(self.bytes),
-            usize::from(self.failure.is_none()),
-        )
+        Usage::new(Bytes::new(self.bytes), usize::from(self.failure.is_none()))
     }
 }
 

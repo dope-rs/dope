@@ -19,10 +19,7 @@ use dope_core::{
     executor,
     io::{event::Selected, fd::handles::Descriptor},
 };
-use o3::buffer::{
-    bytes::bounded::Value,
-    storage::provided,
-};
+use o3::buffer::{bytes::bounded::Value, storage::provided};
 
 pub struct Source<'a> {
     pub reader: UnixStream,
@@ -51,11 +48,13 @@ impl executor::Startup for Source<'_> {
     }
 }
 
+type Delivery = (usize, Option<u8>, *const u8);
+
 pub struct Receiving<'a, 'd> {
     pub sockets: [Descriptor<'d>; 2],
     pub held: &'a [Cell<Option<Received<'d>>>; 2],
     pub received: &'a Cell<usize>,
-    pub tail: &'a [Cell<Option<(usize, Option<u8>, *const u8)>>; 2],
+    pub tail: &'a [Cell<Option<Delivery>>; 2],
 }
 
 impl<'d> executor::raw::Layout<'d> for Receiving<'_, 'd> {

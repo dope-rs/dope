@@ -32,10 +32,7 @@ pub(crate) fn receive<
     mut packet: long::Datagram<P>,
     policy: S,
     now: time::Instant,
-    sink: &mut E,
-    identity: J,
-    from: F,
-    wire_len: usize,
+    mut observer: events::Datagram<'_, J, F, E>,
 ) -> (Result<(), conn::Error>, Option<reset::Token>)
 where
     P: long::Buffer,
@@ -52,8 +49,8 @@ where
         token = reset::Token::from_tail(packet.as_ref());
         if terminal {
             input.mark(conn::Effects::LIFECYCLE);
-            if input.egress.lifecycle.state != conn::State::Closing
-                || !input.path.ingress().is_active()
+            if input.protocol.egress.lifecycle.state != conn::State::Closing
+                || !input.protocol.path.ingress().is_active()
             {
                 break 'receive Ok(());
             }
@@ -67,22 +64,24 @@ where
             token = None;
             break 'receive Err(conn::Error::PacketCeiling);
         }
-        if !input.egress.activity.peer_address_validated
-            && let Some(credit) = input.path.ingress().credit(len)
+        if !input.protocol.egress.activity.peer_address_validated
+            && let Some(credit) = input.protocol.path.ingress().credit(len)
         {
             let received = input
+                .protocol
                 .egress
                 .activity
                 .amplification_received
                 .checked_add(credit.bytes() as u64);
             let outer = input
+                .protocol
                 .egress
                 .activity
                 .outer_amplification_received
                 .checked_add(credit.outer_bytes() as u64);
             if let (Some(received), Some(outer)) = (received, outer) {
-                input.egress.activity.amplification_received = received;
-                input.egress.activity.outer_amplification_received = outer;
+                input.protocol.egress.activity.amplification_received = received;
+                input.protocol.egress.activity.outer_amplification_received = outer;
             }
             input.mark(conn::Effects::TRANSMIT);
         }
@@ -102,10 +101,7 @@ where
                 input,
                 work,
                 route,
-                sink,
-                identity,
-                from,
-                wire_len,
+                &mut observer,
             ) {
                 break 'receive Err(error);
             }
@@ -114,12 +110,12 @@ where
         let mut prior = Ok(());
         while let Some(&first) = packet.as_ref().first() {
             if matches!(
-                input.egress.lifecycle.state,
+                input.protocol.egress.lifecycle.state,
                 conn::State::Draining | conn::State::Closed
             ) {
                 break;
             }
-            let closing = input.egress.lifecycle.state.is_closing();
+            let closing = input.protocol.egress.lifecycle.state.is_closing();
             if first & 0x80 == 0 {
                 if first & 0x40 == 0 {
                     break;
@@ -130,12 +126,12 @@ where
                         break 'receive fail_packet(input, &mut token, error.into());
                     }
                 };
-                let cid = input.path.local.id();
+                let cid = input.protocol.path.local.id();
                 let width = cid.as_ref_id().length();
                 let next = conn::Epoch::Application
                     .bind(&input.receive.packet_numbers.spaces)
                     .expected_pn();
-                let Some(key) = input.handshake.keys.read() else {
+                let Some(key) = input.protocol.handshake.keys.read() else {
                     break;
                 };
                 let sealed = match short::Protected::parse(packet, width) {
@@ -153,7 +149,7 @@ where
                     }
                 };
                 if !closing {
-                    input.handshake.keys.drop_early();
+                    input.protocol.handshake.keys.drop_early();
                 }
                 token = None;
                 if let Err(error) = policy.try_process(
@@ -161,10 +157,7 @@ where
                     input,
                     work,
                     route,
-                    sink,
-                    identity,
-                    from,
-                    wire_len,
+                    &mut observer,
                 ) {
                     break 'receive Err(error);
                 }
@@ -195,6 +188,7 @@ where
             if (matches!(input.peer.local, Initiator::Client)
                 || matches!(&long, long::Parsed::Initial(_)))
                 && input
+                    .protocol
                     .path
                     .origin
                     .peer_first_scid
@@ -207,12 +201,12 @@ where
             let result = policy.try_process(
                 match long {
                     long::Parsed::Initial(long) if accept => {
-                        let Some(key) = input.handshake.keys.initial() else {
+                        let Some(key) = input.protocol.handshake.keys.initial() else {
                             continue;
                         };
                         let peer = (!closing
                             && matches!(input.peer.local, Initiator::Client)
-                            && input.path.origin.peer_first_scid.is_none())
+                            && input.protocol.path.origin.peer_first_scid.is_none())
                         .then(|| long.scid());
                         let next = conn::Epoch::Initial.bind(spaces).expected_pn();
                         let open = match key.decrypt(long, next) {
@@ -229,7 +223,7 @@ where
                             }
                         };
                         if let Some(cid) = peer {
-                            if let Err(error) = input.path.set_peer(cid) {
+                            if let Err(error) = input.protocol.path.set_peer(cid) {
                                 token = None;
                                 break 'receive Err(error);
                             }
@@ -239,7 +233,7 @@ where
                     }
                     long::Parsed::Initial(_) => continue,
                     long::Parsed::ZeroRtt(long) => {
-                        let Some(key) = input.handshake.keys.early() else {
+                        let Some(key) = input.protocol.handshake.keys.early() else {
                             continue;
                         };
                         let next = conn::Epoch::Application.bind(spaces).expected_pn();
@@ -258,7 +252,7 @@ where
                         }
                     }
                     long::Parsed::Handshake(long) => {
-                        let Some(key) = input.handshake.keys.handshake() else {
+                        let Some(key) = input.protocol.handshake.keys.handshake() else {
                             continue;
                         };
                         let next = conn::Epoch::Handshake.bind(spaces).expected_pn();
@@ -275,8 +269,8 @@ where
                                 break 'receive fail_packet(input, &mut token, fatal.into());
                             }
                         };
-                        if !closing && !input.egress.activity.peer_address_validated {
-                            input.egress.activity.peer_address_validated = true;
+                        if !closing && !input.protocol.egress.activity.peer_address_validated {
+                            input.protocol.egress.activity.peer_address_validated = true;
                             input.mark(conn::Effects::TRANSMIT);
                         }
                         bodies::Packet::long(open, now)
@@ -285,10 +279,7 @@ where
                 input,
                 work,
                 route,
-                sink,
-                identity,
-                from,
-                wire_len,
+                &mut observer,
             );
             token = None;
             if let Err(error) = result {

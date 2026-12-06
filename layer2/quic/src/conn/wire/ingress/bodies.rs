@@ -6,7 +6,7 @@ use std::{mem, ops, time};
 use crate::wire::packet::{cid, kind, long};
 use crate::{conn, security::crypto, stream};
 use conn::wire::{ingress, path::local};
-use frames::record::{commit, sources};
+use frames::record::sources;
 use ingress::{events, frames};
 use stream::retain;
 
@@ -39,7 +39,7 @@ pub(in crate::conn::wire::ingress) enum Cid {
 #[must_use = "an authenticated packet body must be committed or deliberately dropped"]
 pub(crate) struct Packet<P: buffer::raw::Source> {
     packet: P,
-    meta: frames::PacketMeta,
+    pub(super) meta: frames::PacketMeta,
     body: ops::Range<usize>,
     cid: Cid,
 }
@@ -90,31 +90,6 @@ impl<P: buffer::raw::Source> Packet<P> {
     pub(in crate::conn::wire::ingress) fn parts(&self) -> (&[u8], Cid, ops::Range<usize>) {
         (self.packet.as_ref(), self.cid, self.body.clone())
     }
-
-    fn ingest<
-        'source,
-        const DOMAIN: u8,
-        B: stream::Recv,
-        const TRACKED: usize,
-        J: Copy,
-        F: Copy,
-        E: events::Sink<J, F>,
-    >(
-        &self,
-        input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
-        work: &mut conn::Workspace,
-        route: Option<local::Key>,
-        source: impl sources::Source<B>,
-        hooks: &mut E,
-        identity: J,
-        from: F,
-        wire_len: usize,
-    ) -> Result<(), conn::Error> {
-        let (cid, body) = sources::raw::project(self, route);
-        commit::process(
-            input, work, self.meta, cid, body, source, hooks, identity, from, wire_len,
-        )
-    }
 }
 
 /// Static authenticated-owner projection into the frame source used by commit.
@@ -132,10 +107,7 @@ pub(crate) trait Policy<P: long::Buffer, B: stream::Recv>: Copy {
         input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
         work: &mut conn::Workspace,
         route: Option<local::Key>,
-        hooks: &mut E,
-        identity: J,
-        from: F,
-        wire_len: usize,
+        observer: &mut events::Datagram<'_, J, F, E>,
     ) -> Result<(), conn::Error>;
 }
 
@@ -153,21 +125,9 @@ impl<'a, B: stream::Recv> Policy<&'a mut [u8], B> for () {
         input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
         work: &mut conn::Workspace,
         route: Option<local::Key>,
-        hooks: &mut E,
-        identity: J,
-        from: F,
-        wire_len: usize,
+        observer: &mut events::Datagram<'_, J, F, E>,
     ) -> Result<(), conn::Error> {
-        auth.ingest(
-            input,
-            work,
-            route,
-            sources::Copied::<B>::new(),
-            hooks,
-            identity,
-            from,
-            wire_len,
-        )
+        auth.ingest(input, work, route, sources::Copied::<B>::new(), observer)
     }
 }
 
@@ -189,14 +149,11 @@ where
         input: &mut conn::Machine<'source, DOMAIN, stream::RecvBuffer<'d, ADAPTIVE>, TRACKED>,
         work: &mut conn::Workspace,
         route: Option<local::Key>,
-        hooks: &mut E,
-        identity: J,
-        from: F,
-        wire_len: usize,
+        observer: &mut events::Datagram<'_, J, F, E>,
     ) -> Result<(), conn::Error> {
         let auth = auth.freeze();
         let source = sources::Retained::new(&auth.packet, self, auth.body.start);
-        auth.ingest(input, work, route, source, hooks, identity, from, wire_len)
+        auth.ingest(input, work, route, source, observer)
     }
 }
 

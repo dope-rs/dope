@@ -4,7 +4,7 @@ use crate::process::control::{self, Main};
 use dope_core::{
     Errno,
     dope_sys::io::socket::record,
-    driver::{Driver, life::domain, settings},
+    driver::{life::domain, settings},
     executor,
 };
 
@@ -65,13 +65,17 @@ impl Pair {
 impl executor::Build for Source {
     type Shutdown = Source;
 
-    fn try_build(
+    fn try_build<'p>(
         self,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, executor::Error> {
-        domain::Generation::new(Driver::try_new(config)?)
-            .poll(self, <Self as executor::Startup>::INTEREST)
-            .map_err(executor::Error::from)
+        place: &'p mut domain::Place<Self::Shutdown>,
+    ) -> Result<domain::Generation<'p, Self::Shutdown>, executor::Error<'p>> {
+        domain::Generation::try_registered(
+            config,
+            self,
+            <Self as executor::Startup>::INTEREST,
+            place,
+        )
     }
 }
 

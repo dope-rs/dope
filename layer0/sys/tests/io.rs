@@ -26,14 +26,14 @@ fn prefix_borrows() {
             packet[31] = first;
             let pointer = packet.as_ptr();
             let body = scope::Owner::with(packet.as_mut_slice(), |owner| {
-                let Frame::Prefixed { prefix, rest } =
+                let Frame::Prefixed { prefix, remaining } =
                     plan.try_parse(owner.view()).expect("valid prefix rejected")
                 else {
                     panic!("prefix classified as direct");
                 };
                 assert_eq!(prefix.as_ptr(), pointer);
                 assert_eq!(prefix.len(), 31);
-                owner.project(rest)
+                owner.project(remaining)
             });
             assert_eq!(body.as_ptr(), pointer.wrapping_add(31));
             assert_eq!(body, &[first]);

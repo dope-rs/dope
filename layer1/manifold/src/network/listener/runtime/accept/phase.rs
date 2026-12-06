@@ -1,6 +1,6 @@
 use dope_core::dope_sys::io::reactor::{
     complete::flags::Flow,
-    event::{Entry, Item, Report, kind},
+    event::{Accepted, Entry, Report, kind},
 };
 use std::{mem::ManuallyDrop, ops::ControlFlow, pin, task::Poll};
 
@@ -28,11 +28,7 @@ use o3::{
 use crate::{
     app::env,
     network::{
-        conn::{
-            pool::{self, recv::storage::tail},
-            setup,
-            slot::types,
-        },
+        conn::{pool::recv::storage::tail, setup, slot::types},
         listener::{
             self,
             conn::{self, Control},
@@ -46,14 +42,7 @@ use crate::{
 
 pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>(
     mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    done: slot::Occupied<
-        'event,
-        Entry<
-            flight::Complete<'d>,
-            kind::Accept,
-            Item<Result<handles::Descriptor<'d>, accept::Failure>>,
-        >,
-    >,
+    done: slot::Occupied<'event, Accepted<flight::Complete<'d>>>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
@@ -155,28 +144,20 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
             driver.release(fd);
             return;
         }
-        let mut accept = this.accept.as_mut();
         let seed = driver.driver_ref().random_seed();
-        let listener::Owner {
-            pool,
-            writes,
-            deadlines: timers,
-        } = this.owner;
-        let pool::Connections {
-            keys,
-            flights,
-            slab,
-            egress,
-            runtime,
-            pending,
-        } = &mut **pool;
+        let keys = *this.owner.pool.keys;
+        let (slab, egress, mut call) = this.parts(turn);
         let result = 'install: {
             let tail::Table {
                 slab: nodes,
                 tail,
                 storage,
             } = slab;
-            let lease = match pending.reserve(nodes, accept.as_ref().get_ref().capacity) {
+            let lease = match call
+                .writer
+                .pending
+                .reserve(nodes, call.accept.as_ref().get_ref().capacity)
+            {
                 Ok(lease) => lease,
                 Err(slab::Vacancy::Full) => {
                     driver.release(fd);
@@ -187,7 +168,7 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                     break 'install Ok(Rejection::IdentityExhausted);
                 }
             };
-            let (wire, send) = match runtime.try_open() {
+            let (wire, send) = match call.runtime.try_open() {
                 Ok(Some(opened)) => opened,
                 Ok(None) => {
                     drop(lease);
@@ -200,34 +181,34 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                     break 'install Err(error);
                 }
             };
-            let key = (**keys).bind_table(lease.key());
+            let key = keys.bind_table(lease.key());
             let admit = match peer {
-                Some(ip) => match accept.as_mut().admit(key, ip) {
+                Some(ip) => match call.accept.as_mut().admit(key, ip) {
                     Ok(admit) => admit,
                     Err(error) => {
                         driver.release(fd);
                         drop(lease);
-                        runtime.retry(wire, send);
+                        call.runtime.retry(wire, send);
                         break 'install Ok(Rejection::Peer(error));
                     }
                 },
                 None => None,
             };
             let source = if A::PEER_ADDRESS { peer.as_ref() } else { None };
-            let app_conn = match this.app.as_ref().connection(seed, source) {
+            let app_conn = match call.app.as_ref().connection(seed, source) {
                 Ok(conn) => conn,
                 Err(error) => {
                     if let Some(admit) = admit {
-                        accept.as_mut().release(admit);
+                        call.accept.as_mut().release(admit);
                     }
                     driver.release(fd);
                     drop(lease);
-                    runtime.retry(wire, send);
+                    call.runtime.retry(wire, send);
                     break 'install Ok(Rejection::Application(error));
                 }
             };
             // SAFETY: this vacancy belongs to the fixed extent used to construct writes.
-            let home = unsafe { writes.home(key) };
+            let home = unsafe { call.writer.writes.home(key) };
             let state = conn::State {
                 conn: app_conn,
                 admission: admit,
@@ -239,10 +220,10 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
             };
             let (setup, outcome) = match option::Tuning::try_new(
                 driver.context(),
-                flights,
+                call.writer.flights,
                 key.target(),
                 fd.into_inner(),
-                accept.as_ref().options(),
+                call.accept.as_ref().options(),
             ) {
                 Ok(option::Tuning::Applied(fd)) => {
                     (setup::Setup::connected(fd), Poll::Ready(Ok(())))
@@ -259,7 +240,7 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                 )))
                 .publish();
             if entry.is_full() {
-                accept.as_mut().pause(driver);
+                call.accept.as_mut().pause(driver);
             }
             match outcome {
                 Poll::Pending => {}
@@ -268,20 +249,7 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                     // SAFETY: the published slot and receive table have the same admitted domain.
                     let recv = unsafe { depot::raw::Proof::new((storage, key)) }.into();
                     match result {
-                        Ok(()) => open::finish(
-                            resident,
-                            recv,
-                            writes,
-                            this.app.as_mut(),
-                            accept,
-                            timers,
-                            flights,
-                            egress,
-                            runtime,
-                            pending,
-                            turn,
-                            driver,
-                        ),
+                        Ok(()) => open::finish(resident, recv, &mut call, egress, driver),
                         Err(cause) => {
                             let conn = &mut **resident.get_mut();
                             match cause {
@@ -296,18 +264,10 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
                             let _ = writer::finish::<false, ID, A>(
                                 resident,
                                 recv,
-                                ControlFlow::Break(true),
-                                false,
-                                this.app.as_mut(),
-                                accept,
-                                timers,
-                                writes,
-                                flights,
+                                (ControlFlow::Break(true), false),
+                                &mut call,
                                 output,
                                 queue,
-                                runtime,
-                                pending,
-                                turn,
                                 driver,
                             );
                         }
@@ -317,7 +277,7 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
             return;
         };
         if slab.available() == capacity::Count::EMPTY {
-            accept.pause(driver);
+            call.accept.pause(driver);
         }
         result
     };

@@ -53,22 +53,23 @@ pub(super) struct Writer<
 impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy>
     Writer<'a, 'w, 'd, ID, W, B, K>
 {
-    pub(super) fn reserve<M: exec::Mode, Q: reserve::Geometry, G: bound::Bound>(
+    pub(super) fn reserve<M: exec::Mode, Q, G: bound::Bound>(
         &mut self,
         slots: &'a flight::raw::Slots<'d, ID>,
         queue: Queue<'a, 'd, B, K, M>,
     ) -> Result<write::raw::Claim<'a, 'd, ID, B, K, M, Q, G>, Admission>
     where
-        for<'mode> Q: TryFrom<&'mode listener::Reserve<M>>,
+        Q: reserve::Geometry + for<'mode> TryFrom<&'mode listener::Reserve<M>>,
     {
         let target = self.source.io().wake_target();
         let physical = pool::Physical::bind(self.source.key());
         let queued = queue.pending();
-        let direct = match self.writes.try_claim::<W, M>(
-            self.source,
+        let current = flow::current(&self.source.send_status(), self.send, queued);
+        let lane = credit::Lane::new(queue);
+        let direct = match self.writes.try_claim(
+            current,
             self.send,
-            queue,
-            queued,
+            lane,
             physical,
             target,
             self.driver.region_token(),
@@ -95,29 +96,29 @@ impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::P
                 },
                 memory::Deferred::Capacity => Some(Deferred::Capacity),
             };
-            credit::Lane::new(queue).cancel(self.driver.region_token());
+            lane.cancel(self.driver.region_token());
             let Some(cause) = cause else {
                 return Err(Admission::Rejected(Reject::Header));
             };
             self.schedule
-                .ensure_send(self.source.key(), self.driver.driver_ref().clock().now());
+                .ensure_send(self.source, self.driver.driver_ref().clock().now());
             return Err(Admission::Deferred(cause));
         };
         let _ = self.writes.cancel_body(physical, target);
         let Some(header) = header.claim(target) else {
-            credit::Lane::new(queue).cancel(self.driver.region_token());
+            lane.cancel(self.driver.region_token());
             self.schedule
-                .ensure_send(self.source.key(), self.driver.driver_ref().clock().now());
+                .ensure_send(self.source, self.driver.driver_ref().clock().now());
             return Err(Admission::Deferred(Deferred::Capacity));
         };
         if Q::CHECK_LANE
-            && !credit::Lane::new(queue)
+            && !lane
                 .account()
                 .fits(credit::Queued::new(Q::ENTRIES, bounds.resident()).amount())
         {
             // SAFETY: this unpublished header still borrows its issuing gate.
             unsafe { self.writes.headers.recycle(header) };
-            credit::Lane::new(queue).cancel(self.driver.region_token());
+            lane.cancel(self.driver.region_token());
             self.cancel_idle(queued);
             return Err(Admission::Rejected(Reject::Geometry(Full::Lane(
                 Credit::new(Q::ENTRIES.into_credit(), bounds.resident()),
@@ -135,7 +136,7 @@ impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::P
             }
             task::Poll::Pending => {
                 unsafe { self.writes.headers.recycle(header) };
-                self.schedule.ensure_send(self.source.key(), now);
+                self.schedule.ensure_send(self.source, now);
                 return Err(Admission::Deferred(Deferred::Capacity));
             }
         };
@@ -157,7 +158,7 @@ impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::P
             flow::current(&self.source.send_status(), self.send, pending),
             flow::Flow::Clear
         ) {
-            self.schedule.roots.cancel(self.source.key(), Kind::Send);
+            self.schedule.cancel(self.source, Kind::Send);
         }
     }
 
@@ -190,7 +191,7 @@ impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::P
             progress: Progress::new(total),
         });
         self.schedule
-            .ensure_send(self.source.key(), self.driver.driver_ref().clock().now());
+            .ensure_send(self.source, self.driver.driver_ref().clock().now());
         let progress = advance_send(self.source, self.send, slots, self.pending, self.driver);
         let _permit = work.commit();
         self.end(end);

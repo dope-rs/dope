@@ -7,6 +7,9 @@ use pool::Front;
 
 use crate::network::conn::event;
 
+pub type Vacancy<'a, 'd, R> =
+    linked::raw::Vacant<event::Completion<'d, R>, linked::raw::Bound<'a, event::Completion<'d, R>>>;
+
 pub trait Ops<'lane, 'd: 'lane, R: 'lane = ()> {
     fn events(&mut self) -> Option<&mut pool::raw::Lane<'lane, event::Completion<'d, R>>> {
         None
@@ -31,15 +34,7 @@ pub trait Ops<'lane, 'd: 'lane, R: 'lane = ()> {
         &'a mut self,
         paused: bool,
         ordered: bool,
-    ) -> ControlFlow<
-        Result<
-            linked::raw::Vacant<
-                event::Completion<'d, R>,
-                linked::raw::Bound<'a, event::Completion<'d, R>>,
-            >,
-            event::ParkError,
-        >,
-    >
+    ) -> ControlFlow<Result<Vacancy<'a, 'd, R>, event::ParkError>>
     where
         'lane: 'a,
     {

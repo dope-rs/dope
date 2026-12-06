@@ -36,14 +36,11 @@ impl<'d> handler::Handler<'d, 1, Vec<u8>, id::Driver<'d>> for Client<'d> {
     }
 }
 
-impl<'h, 'd> release::Sink<id::Handle<id::Driver<'d>, 1>> for Pin<&'h mut Client<'d>> {
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 1>> for Pin<&mut Client<'d>> {
     type Mode = evidence::Off;
 }
 
-impl<'h, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 1>, &'peer SocketAddr>
-    for Pin<&'h mut Client<'d>>
-{
-}
+impl<'d> events::Sink<id::Handle<id::Driver<'d>, 1>, &SocketAddr> for Pin<&mut Client<'d>> {}
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]

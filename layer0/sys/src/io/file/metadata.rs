@@ -26,11 +26,11 @@ pub struct Metadata {
 impl Metadata {
     pub(super) const fn new(raw: &libc::stat) -> Self {
         Self {
-            kind: Kind::from_mode(raw.st_mode as u32),
+            kind: Kind::from_mode(raw.st_mode),
             size: raw.st_size,
             identity: Identity {
-                device: raw.st_dev as u64,
-                inode: raw.st_ino as u64,
+                device: raw.st_dev as _,
+                inode: raw.st_ino as _,
             },
         }
     }

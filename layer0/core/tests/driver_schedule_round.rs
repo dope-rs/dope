@@ -49,9 +49,8 @@ fn ready_turn_contracts() {
             .with_ready(size + 1)
             .expect("application and root slots");
         let mut reports = Events(Vec::new());
-        Executor((), config).run(
-            &mut reports,
-            |core| {
+        Executor((), config)
+            .try_run(&mut reports, |core| {
                 let driver = core.driver().driver_ref();
                 let slots = (0..size)
                     .map(|index| {
@@ -107,9 +106,8 @@ fn ready_turn_contracts() {
                     );
                 }
                 assert!(!driver.ready().has_ready());
-            },
-            |native| native.expect("native retirement"),
-        );
+            })
+            .expect("native retirement");
         reports.assert_empty();
     }
 }

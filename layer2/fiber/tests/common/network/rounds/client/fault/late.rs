@@ -2,7 +2,6 @@ use std::{cell::Cell, option, rc::Rc, task::Poll};
 
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
-use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::route::Identity;
@@ -138,7 +137,6 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = Recv;
-    type Reclaim = reclaim::OnComplete;
 
     fn close_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,

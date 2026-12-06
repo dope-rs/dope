@@ -11,7 +11,7 @@ use dope_quic::{
     stream::{release, send::admit},
 };
 use o3::buffer::hold::{self, evidence};
-use std::{pin::Pin};
+use std::pin::Pin;
 
 #[derive(Default)]
 pub struct Events<'d, const ID: u8> {
@@ -45,11 +45,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         handle: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.get_mut().established.push(handle);
-            }
-            _ => {}
+        if let Change::Established(_) = change {
+            self.get_mut().established.push(handle);
         }
         Disposition::Accept
     }
@@ -91,11 +88,8 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
     for Pin<&mut &mut Events<'d, ID>>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.get_mut().failure.get_or_insert(Error::Receive(error));
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, error, _) = event {
+            self.get_mut().failure.get_or_insert(Error::Receive(error));
         }
     }
 }

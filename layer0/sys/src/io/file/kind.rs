@@ -1,7 +1,7 @@
 /// Native file kind observed from descriptor metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct Kind(u32);
+pub struct Kind(libc::mode_t);
 
 impl Kind {
     /// Uses the native entry's kind without a second metadata operation.
@@ -14,25 +14,25 @@ impl Kind {
             | libc::DT_FIFO
             | libc::DT_LNK
             | libc::DT_REG
-            | libc::DT_SOCK => Some(Self((value as u32) << 12)),
+            | libc::DT_SOCK => Some(Self((value as libc::mode_t) << 12)),
             _ => None,
         }
     }
 
-    pub const fn from_mode(mode: u32) -> Self {
-        Self(mode & libc::S_IFMT as u32)
+    pub const fn from_mode(mode: libc::mode_t) -> Self {
+        Self(mode & libc::S_IFMT)
     }
 
     /// Whether this kind is one regular file.
     pub const fn is_regular(self) -> bool {
-        self.0 == libc::S_IFREG as u32
+        self.0 == libc::S_IFREG
     }
 
     pub const fn is_dir(self) -> bool {
-        self.0 == libc::S_IFDIR as u32
+        self.0 == libc::S_IFDIR
     }
 
     pub const fn is_symlink(self) -> bool {
-        self.0 == libc::S_IFLNK as u32
+        self.0 == libc::S_IFLNK
     }
 }

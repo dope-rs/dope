@@ -1,4 +1,3 @@
-use crate::client::session::Observation as _;
 use crate::client::conn::engine::ops::close::gate;
 use crate::client::conn::engine::{
     RecvStore, State,
@@ -7,6 +6,7 @@ use crate::client::conn::engine::{
     ops::{close, fail},
     transfer::{receiver, send},
 };
+use crate::client::session::Observation as _;
 use crate::{
     app::{env, receive::Owned},
     client::{
@@ -116,12 +116,12 @@ where
     {
         let token = member.get().token();
         let flow = member.get().flow();
-        let pool = &mut *self.links.pool;
-        let entry = pool
-            .keys
+        let keys = *self.links.pool.keys;
+        let (slab, io) = self.links.pool.parts();
+        let entry = keys
             .parse(token)
             .ok()
-            .and_then(|parsed| pool.slab.try_entry(parsed.connection()).ok());
+            .and_then(|parsed| slab.try_entry(parsed.connection()).ok());
         let Some((mut resident, mut recv)) = entry else {
             driver.received(token, flow, T::result(member.get().data()));
             drop(member.into_slot());
@@ -130,20 +130,16 @@ where
         if let Some(next) = controls::control::<true, EOF, ID, E::Wire, Owned, _, T>(
             &mut resident.get_mut().control,
             &mut recv,
-            &pool.pending,
+            io.pending,
             member.into_slot(),
             driver,
         ) {
             let _ = finish(
                 &mut self.state,
                 target,
-                resident,
-                recv,
+                (resident, recv),
                 Err(next),
-                &pool.flights,
-                &mut pool.egress,
-                &mut pool.runtime,
-                &pool.pending,
+                io,
                 turn,
                 driver,
             );
@@ -167,13 +163,14 @@ where
         S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     {
         let (token, flow, bytes) = member.consume();
-        let pool = &mut *self.links.pool;
+        let keys = *self.links.pool.keys;
+        let (slab, io) = self.links.pool.parts();
         let state = &mut self.state;
-        let Ok(key) = pool.keys.parse(token) else {
+        let Ok(key) = keys.parse(token) else {
             drop(bytes);
             return;
         };
-        let Ok((mut resident, recv)) = pool.slab.try_entry(key.connection()) else {
+        let Ok((mut resident, recv)) = slab.try_entry(key.connection()) else {
             drop(bytes);
             return;
         };
@@ -183,19 +180,7 @@ where
             Err(cause) => {
                 drop(bytes);
                 let done = Err(cause);
-                let _ = finish(
-                    state,
-                    target,
-                    resident,
-                    recv,
-                    done,
-                    &pool.flights,
-                    &mut pool.egress,
-                    &mut pool.runtime,
-                    &pool.pending,
-                    turn,
-                    driver,
-                );
+                let _ = finish(state, target, (resident, recv), done, io, turn, driver);
                 return;
             }
         };
@@ -203,28 +188,24 @@ where
             <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Publication::OBSERVE,
             &resident.get().state.phase,
         ) {
-            (Some(observe), Some(active)) => observe.observe(<N::Continuation as Mode<
-                'w, 'd, E::Wire, N, ID,
-            >>::Observation::receipt(
-                &state.app,
-                conn::Id::from_key(recv.rearm.key()),
-                &active.conn.conn_state,
-                driver.context().region_token(),
-            )),
+            (Some(observe), Some(active)) => {
+                observe.observe(
+                    <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::Observation::receipt(
+                        &state.app,
+                        conn::Id::from_key(recv.rearm.key()),
+                        &active.conn.conn_state,
+                        driver.context().region_token(),
+                    ),
+                )
+            }
             _ => Default::default(),
         };
         receiver::read::<true, ID, N, S, E, X, F>(
             state,
             target,
-            resident,
-            recv,
-            bytes,
-            receipt,
-            arm,
-            &pool.flights,
-            &mut pool.egress,
-            &mut pool.runtime,
-            &pool.pending,
+            (resident, recv),
+            (bytes, receipt, arm),
+            io,
             turn,
             driver,
         );
@@ -247,9 +228,9 @@ where
         let key = pool::Key::from_target(target);
         let mut first = true;
         loop {
-            let pool = &mut *self.links.pool;
+            let (slab, io) = self.links.pool.parts();
             let state = &mut self.state;
-            let Ok((mut resident, mut recv)) = pool.slab.try_entry(key) else {
+            let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
                 break;
             };
             let control = &resident.get().control;
@@ -270,19 +251,8 @@ where
                             Err(cause) => {
                                 drop(data);
                                 let done = Err(cause);
-                                let _ = finish(
-                                    state,
-                                    wake,
-                                    resident,
-                                    recv,
-                                    done,
-                                    &pool.flights,
-                                    &mut pool.egress,
-                                    &mut pool.runtime,
-                                    &pool.pending,
-                                    turn,
-                                    driver,
-                                );
+                                let _ =
+                                    finish(state, wake, (resident, recv), done, io, turn, driver);
                                 continue;
                             }
                         };
@@ -292,15 +262,9 @@ where
                         receiver::read::<false, ID, N, S, E, X, F>(
                             state,
                             wake,
-                            resident,
-                            recv,
-                            bytes,
-                            receipt,
-                            arm,
-                            &pool.flights,
-                            &mut pool.egress,
-                            &mut pool.runtime,
-                            &pool.pending,
+                            (resident, recv),
+                            (bytes, receipt, arm),
+                            io,
                             turn,
                             driver,
                         );
@@ -310,7 +274,7 @@ where
                         controls::replay::<true, ID, E::Wire, Owned, _, _>(
                             &mut resident.get_mut().control,
                             &mut recv,
-                            &pool.pending,
+                            io.pending,
                             value,
                             driver,
                         )
@@ -319,7 +283,7 @@ where
                         controls::replay::<false, ID, E::Wire, Owned, _, _>(
                             &mut resident.get_mut().control,
                             &mut recv,
-                            &pool.pending,
+                            io.pending,
                             value,
                             driver,
                         )
@@ -328,7 +292,7 @@ where
                         controls::replay::<false, ID, E::Wire, Owned, _, _>(
                             &mut resident.get_mut().control,
                             &mut recv,
-                            &pool.pending,
+                            io.pending,
                             value,
                             driver,
                         )
@@ -337,7 +301,7 @@ where
                         controls::replay::<false, ID, E::Wire, Owned, _, _>(
                             &mut resident.get_mut().control,
                             &mut recv,
-                            &pool.pending,
+                            io.pending,
                             value,
                             driver,
                         )
@@ -346,44 +310,22 @@ where
                         controls::replay::<false, ID, E::Wire, Owned, _, _>(
                             &mut resident.get_mut().control,
                             &mut recv,
-                            &pool.pending,
+                            io.pending,
                             value,
                             driver,
                         )
                     }
                 };
                 if let Some(next) = next {
-                    let _ = finish(
-                        state,
-                        wake,
-                        resident,
-                        recv,
-                        Err(next),
-                        &pool.flights,
-                        &mut pool.egress,
-                        &mut pool.runtime,
-                        &pool.pending,
-                        turn,
-                        driver,
-                    );
+                    let _ = finish(state, wake, (resident, recv), Err(next), io, turn, driver);
                 }
                 continue;
             }
             if resident.get().control.terminal.is_pending() {
                 let done = Err(event::Disposition::Control(event::ControlRecv::NoChunk));
-                if let ControlFlow::Continue(()) = finish(
-                    state,
-                    wake,
-                    resident,
-                    recv,
-                    done,
-                    &pool.flights,
-                    &mut pool.egress,
-                    &mut pool.runtime,
-                    &pool.pending,
-                    turn,
-                    driver,
-                ) {
+                if let ControlFlow::Continue(()) =
+                    finish(state, wake, (resident, recv), done, io, turn, driver)
+                {
                     first = false;
                     continue;
                 }
@@ -405,24 +347,23 @@ where
         S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     {
         self.resume(wake, target, turn.reborrow(), driver);
-        let pool = &mut *self.links.pool;
+        let (slab, io) = self.links.pool.parts();
         let state = &mut self.state;
         let key = pool::Key::from_target(target);
-        let Ok((mut resident, recv)) = pool.slab.try_entry(key) else {
+        let Ok((mut resident, recv)) = slab.try_entry(key) else {
             return;
         };
         let slot = &mut **resident.get_mut();
         if let Some(active) = &mut slot.state.phase
-            && <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::wake(&mut active.conn)
-                .is_ready()
+            && <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::wake(&mut active.conn).is_ready()
             && !slot.state.closing.is_closing()
         {
             slot.state.work.request_next();
         }
-        let pending = pool.pending.bound(key);
+        let pending = io.pending.bound(key);
         pending.wake();
         let queued = recv.storage.has_queued();
-        let (lane, queue) = pool.egress.lanes.bind_mut(key);
+        let (lane, queue) = io.egress.lanes.bind_mut(key);
         state.drain(
             slot,
             pending,
@@ -434,11 +375,7 @@ where
         send::submit(
             state,
             slot,
-            pending,
-            lane,
-            queue,
-            &pool.egress.flights,
-            &pool.flights,
+            (pending, lane, queue, &io.egress.flights, io.flights),
             wake,
             queued,
             turn.reborrow(),
@@ -448,13 +385,9 @@ where
             drop(close::close_entry::<true, _, _, _, _, _, _>(
                 state,
                 wake,
-                resident,
-                recv,
+                (resident, recv),
                 reason,
-                &pool.flights,
-                &mut pool.egress,
-                &mut pool.runtime,
-                &pool.pending,
+                io,
                 turn,
                 driver,
             ));

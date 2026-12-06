@@ -134,14 +134,14 @@ fn split_credit_order() -> Result<(), runtime::Error> {
                 })
                 .expect("ordered held");
             }
-            let first = once(app, bound, WAIT, |Step(mut peers, step)| {
-                peers.server.connections(step.now()).run(server, |conn| {
-                    assert!(matches!(
-                        conn.expect("server access").1.sender().open_uni(),
-                        Err(Error::PeerLimit),
-                    ));
-                });
-                let first =
+            let first =
+                once(app, bound, WAIT, |Step(mut peers, step)| {
+                    peers.server.connections(step.now()).run(server, |conn| {
+                        assert!(matches!(
+                            conn.expect("server access").1.sender().open_uni(),
+                            Err(Error::PeerLimit),
+                        ));
+                    });
                     assert_live(peers.client.connections(step.now()), client, |mut conn| {
                         let mut held = held.into_iter();
                         let Ok(value) = held.next().expect("held prefix").rebind(&mut conn) else {
@@ -185,10 +185,9 @@ fn split_credit_order() -> Result<(), runtime::Error> {
                             conn.registry().resolve_recv(id).expect("receive direction")
                         ));
                         first.detach(&mut conn)
-                    });
-                first
-            })
-            .expect("split credit");
+                    })
+                })
+                .expect("split credit");
             once(app, bound, WAIT, |Step(mut peers, step)| {
                 peers.server.connections(step.now()).run(server, |conn| {
                     assert!(matches!(

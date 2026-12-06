@@ -1,10 +1,11 @@
-use std::{mem::MaybeUninit, ops::ControlFlow, ptr};
+use std::{mem::MaybeUninit, ops::ControlFlow};
 
 use dope_core::driver::{
     route::{Identity, KeyTag},
     schedule::app,
 };
-use dope_net::link::egress::{Charge, Config, Entries, Geometry, Rejection, Resident, data, lane};
+use dope_core::io::transfer;
+use dope_net::link::egress::{Charge, Config, Entries, Rejection, Resident, data, lane};
 use o3::{
     alloc,
     base::{Either, cell::region},
@@ -33,6 +34,11 @@ pub use plan::Plan;
 pub use sender::Sender;
 pub use slot::Slot;
 
+type Bound<'a, 'd, B, K, ID> = (
+    arena::Slot<'a, 'd, B, K, raw::Entry<'d, conn::Id<'d, ID>>>,
+    raw::Transaction<conn::Id<'d, ID>>,
+);
+
 /// A connector-side request port bound to one exact driver route.
 ///
 /// A connection from another route cannot enter this port.
@@ -56,13 +62,7 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
         )
     }
 
-    fn entry(
-        &self,
-        conn: conn::Id<'d, ID>,
-    ) -> Option<(
-        arena::Slot<'_, 'd, B, K, raw::Entry<'d, conn::Id<'d, ID>>>,
-        raw::Transaction<conn::Id<'d, ID>>,
-    )> {
+    fn entry(&self, conn: conn::Id<'d, ID>) -> Option<Bound<'_, 'd, B, K, ID>> {
         let slot = self.arena.get(lane::Lane::from_slot(conn.slot()))?;
         let proof = slot.state().transaction(conn)?;
         Some((slot, proof))
@@ -270,8 +270,7 @@ impl<'entry, 'view, 'token, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, 
         let node = source.pool.store.node(head);
         let geometry = {
             let cell = self.drain.region.borrow(&node.cell);
-            let stored = unsafe { cell.entry.assume_init_ref() };
-            Geometry::new(stored.total, stored.resident)
+            unsafe { cell.geometry() }
         };
         let index = match self.drain.reserve(permit, geometry) {
             Ok(index) => index,
@@ -284,13 +283,13 @@ impl<'entry, 'view, 'token, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, 
         };
         let value = {
             let cell = self.drain.region.borrow_mut(&node.cell);
-            cell.occupied = false;
+            cell.remaining = transfer::Len::ZERO;
             unsafe { depot::raw::EndsPop::advance(&source.state().links, cell.next) };
             unsafe { cell.value.assume_init_read().0 }
         };
         self.drain
             .queue
-            .commit(self.drain.region, index, value, geometry, Resident::ZERO);
+            .commit(self.drain.region, index, value, geometry);
         node.release(
             source,
             head,
@@ -344,25 +343,10 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Head<'_, '_, '_, '_, 
         }
         let queue = source.slot.queue();
         let node = queue.pool.store.node(index);
-        {
-            let cell = source.drain.region.borrow_mut(&node.cell);
-            cell.occupied = false;
-            unsafe { depot::raw::EndsPop::advance(&queue.state().links, cell.next) };
-        }
-        node.release(
-            queue,
-            index,
-            credit::Lane::new(queue).account(),
-            source.drain.region,
-        );
-        unsafe {
-            source
-                .drain
-                .region
-                .borrow_mut(&node.cell)
-                .value
-                .assume_init_drop()
-        };
+        let account = credit::Lane::new(queue).account();
+        // SAFETY: the suspended transaction still owns its selected head.
+        let (_, body) = unsafe { node.retire(queue, account, index, source.drain.region) };
+        drop(body);
         ControlFlow::Continue(())
     }
 }
@@ -389,29 +373,20 @@ pub struct Drain<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy = ()> {
 
 impl<B, ID: Identity, K: Copy> Drain<'_, '_, '_, '_, B, ID, K> {
     pub fn take(&mut self) -> quota::Admission<Occupied<'_, B>> {
-        use o3::mem::slot::raw::Vacant;
-
         let Some(work) = self.work.lease() else {
             return quota::Admission::Exhausted;
         };
         let queue = self.slot.queue();
-        let links = &queue.state().links;
-        let Some(index) = links.head() else {
+        let account = credit::Lane::new(queue).account();
+        let Some(index) = account.state().links.head() else {
             drop(work);
             return quota::Admission::Empty;
         };
         let _permit = work.commit();
         let node = queue.pool.store.node(index);
-        {
-            let cell = self.token.borrow_mut(&node.cell);
-            cell.occupied = false;
-            unsafe { depot::raw::EndsPop::advance(links, cell.next) };
-        }
-        node.release(queue, index, credit::Lane::new(queue).account(), self.token);
-        let cell = self.token.borrow_mut(&node.cell);
-        let value = unsafe { &mut cell.value.assume_init_mut().0 };
-        let backing = unsafe { &mut *ptr::from_mut(value).cast::<MaybeUninit<B>>() };
-        quota::Admission::Item(unsafe { Vacant::new(backing).assume_init() })
+        // SAFETY: this exclusive token retains the same front through retirement.
+        let (_, body) = unsafe { node.retire(queue, account, index, self.token) };
+        quota::Admission::Item(body.split().0)
     }
 
     pub fn finish(self) -> egress::Cleared {
@@ -465,7 +440,6 @@ impl<'d, L: data::raw::Payload<'d>, R: data::raw::Payload<'d>, ID: Identity>
             index,
             mem::raw::Convert::<_, BRANCH>::into(load.into_inner()),
             geometry,
-            Resident::ZERO,
         );
         entry.mark_ready(proof);
         Ok(())

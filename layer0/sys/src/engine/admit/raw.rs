@@ -3,7 +3,12 @@ use o3::{buffer::bytes, depot::capacity::Limit};
 use crate::{
     Errno,
     engine::admit::{Context, Native},
-    io::{self, file, reactor::Full, request, socket::{addr, option}},
+    io::{
+        self, file,
+        reactor::Full,
+        request,
+        socket::{addr, option},
+    },
 };
 
 type Slot<C> = <<C as Context>::Native as request::Source<<C as Context>::Inputs>>::Target;

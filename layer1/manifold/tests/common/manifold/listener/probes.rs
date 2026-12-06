@@ -12,7 +12,6 @@ use {
             wire::{
                 self, Identity, failure, open,
                 receive::{self, mode},
-                send::reclaim,
                 terminal,
             },
         },
@@ -62,7 +61,6 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = receive::Transparent<mode::Disabled>;
-    type Reclaim = reclaim::OnComplete;
 }
 
 pub struct Opening {
