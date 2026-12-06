@@ -6,10 +6,7 @@ use dope::{
     runtime::civil,
 };
 use o3::{base::cell::region, depot::array};
-use storage::queries::{
-    self,
-    state::{self, poll},
-};
+use storage::queries::state::{self, poll};
 
 use crate::{
     config,
@@ -27,80 +24,38 @@ mod source;
 
 pub use metadata::Metadata;
 pub use reason::Reason;
+pub(crate) use source::Source;
 
 pub struct Discovery<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B = ()> {
-    source: source::Source<'storage, 's, 'd, LANES, ADDRESSES>,
+    source: Source<'storage, 's, 'd, LANES, ADDRESSES>,
     port: num::NonZero<u16>,
     refresh: &'storage config::Refresh,
     revision: service::Revision,
     schedule: schedule::Schedule<'d>,
     clock: civil::Anchor<'d>,
     policy: marker::PhantomData<fn() -> P>,
-    bound: B,
+    _bound: B,
 }
 
-impl<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize>
-    Discovery<'storage, 's, 'd, P, LANES, ADDRESSES>
-where
-    P: refresh::Policy,
+impl<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B>
+    Discovery<'storage, 's, 'd, P, LANES, ADDRESSES, B>
 {
-    pub(crate) fn bind<B>(self, bound: B) -> Discovery<'storage, 's, 'd, P, LANES, ADDRESSES, B> {
-        let Self {
-            source,
-            port,
-            refresh,
-            revision,
-            schedule,
-            clock,
-            policy,
-            bound: (),
-        } = self;
-        Discovery {
-            source,
-            port,
-            refresh,
-            revision,
-            schedule,
-            clock,
-            policy,
-            bound,
-        }
-    }
-
-    pub(crate) fn literal(
-        address: net::SocketAddr,
+    pub(crate) fn new(
+        source: Source<'storage, 's, 'd, LANES, ADDRESSES>,
         port: num::NonZero<u16>,
-        cfg: &'storage config::Refresh,
+        refresh: &'storage config::Refresh,
         clock: civil::Anchor<'d>,
-    ) -> Self {
-        Self::new(source::Source::Literal(address), port, cfg, clock)
-    }
-
-    pub(crate) fn query(
-        name: Box<crate::host::Name>,
-        port: num::NonZero<u16>,
-        lane: queries::Lane<'storage, 's, 'd, LANES, ADDRESSES>,
-        cfg: &'storage config::Refresh,
-        clock: civil::Anchor<'d>,
-    ) -> Self {
-        Self::new(source::Source::Query { name, lane }, port, cfg, clock)
-    }
-
-    fn new(
-        src: source::Source<'storage, 's, 'd, LANES, ADDRESSES>,
-        port: num::NonZero<u16>,
-        cfg: &'storage config::Refresh,
-        clock: civil::Anchor<'d>,
+        bound: B,
     ) -> Self {
         Self {
-            source: src,
+            source,
             port,
-            refresh: cfg,
+            refresh,
             revision: service::Revision::INITIAL,
             schedule: schedule::Schedule::new(),
             clock,
             policy: marker::PhantomData,
-            bound: (),
+            _bound: bound,
         }
     }
 }
@@ -112,8 +67,8 @@ where
 {
     pub fn target(&self) -> crate::TargetRef<'_> {
         match &self.source {
-            source::Source::Literal(address) => crate::TargetRef::literal(*address, self.port),
-            source::Source::Query { name, .. } => crate::TargetRef::named(name, self.port),
+            Source::Literal(address) => crate::TargetRef::literal(*address, self.port),
+            Source::Query { name, .. } => crate::TargetRef::named(name, self.port),
         }
     }
 
@@ -125,7 +80,7 @@ where
     /// Reserves a withdrawal revision; expiry may advance it during a lookup.
     fn publication(&self) -> Result<service::Revision, service::Exhausted> {
         let next = self.revision.try_next()?;
-        if matches!(self.source, source::Source::Query { .. }) {
+        if matches!(self.source, Source::Query { .. }) {
             next.try_next()?;
         }
         Ok(next)
@@ -188,7 +143,7 @@ where
             completed_at: done,
             valid_until: until,
         } = answer;
-        let query = matches!(self.source, source::Source::Query { .. });
+        let query = matches!(self.source, Source::Query { .. });
         let start = now.moment_at(start);
         let done = now.moment_at(done);
         let until = now.deadline_at(until);
@@ -207,10 +162,10 @@ where
             }
         };
         let addrs = match &self.source {
-            source::Source::Literal(address) => {
+            Source::Literal(address) => {
                 array::Vec::from_one(service::Endpoint::new(*address, *address))
             }
-            source::Source::Query { .. } => addrs.bind(self.port.get()),
+            Source::Query { .. } => addrs.bind(self.port.get()),
         };
         let view = service::Snapshot::from_vec(rev, addrs);
         let timing = (|| -> Result<_, clock::Range> {
@@ -365,8 +320,8 @@ where
 {
     fn is_ready(&self, token: &region::Token<region::Identity<'d, 1>>) -> bool {
         match &self.source {
-            source::Source::Literal(_) => false,
-            source::Source::Query { lane, .. } => lane.is_ready(token),
+            Source::Literal(_) => false,
+            Source::Query { lane, .. } => lane.is_ready(token),
         }
     }
 
@@ -383,8 +338,8 @@ where
         ADDRESSES,
     > {
         let polled = match &self.source {
-            source::Source::Literal(_) => poll::State::Idle,
-            source::Source::Query { lane, .. } => lane.poll(token, now.into_raw()),
+            Source::Literal(_) => poll::State::Idle,
+            Source::Query { lane, .. } => lane.poll(token, now.into_raw()),
         };
         let (busy, due) = match polled {
             poll::State::Idle => (false, None),
@@ -462,11 +417,11 @@ where
             return self.failed(now, reason, error::Error::Revision { source });
         }
         let (start, stamp) = match &mut self.source {
-            source::Source::Literal(address) => {
+            Source::Literal(address) => {
                 let address = *address;
                 return self.resolve(now, reason, address);
             }
-            source::Source::Query { name, lane } => {
+            Source::Query { name, lane } => {
                 let stamp = match self.clock.observe(&now) {
                     Ok(stamp) => stamp,
                     Err(source) => return self.failed(now, reason, error::Error::Clock { source }),

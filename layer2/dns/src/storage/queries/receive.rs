@@ -1,5 +1,6 @@
 use std::{net, time};
 
+use dope::core::driver::schedule::clock;
 use o3::base::cell::region;
 
 use crate::{
@@ -49,20 +50,22 @@ pub(crate) fn udp<'d, const LANES: usize, const N: usize>(
     inner.complete(lane, now);
 }
 
-pub(in crate::storage) fn stream<'d, const LANES: usize, const N: usize>(
+pub(crate) fn try_stream<'d, const LANES: usize, const N: usize>(
     queries: &Queries<'_, 'd, LANES, N>,
     token: &mut region::Token<region::Identity<'d, 1>>,
     server: index::Server,
-    msg: response::Decoder<'_>,
-    now: time::Instant,
-) -> StreamStatus {
+    packet: &[u8],
+    now: clock::Moment<'d>,
+) -> Result<StreamStatus, error::Packet> {
+    let msg = response::Decoder::try_new(packet)?;
+    let now = now.into_raw();
     let id = msg.transaction();
     let retry = state::Retry::from_config(queries.config);
     let inner = queries.get_mut(token);
     if let Some(branch) = inner.reg.ids.stream_owner(id) {
         let lane = branch.lane();
         if queries.is_cancelled(lane) {
-            return StreamStatus::read(queries, token, server);
+            return Ok(StreamStatus::read(queries, token, server));
         }
         let family = branch.family();
         let applied = match inner.claim(lane, family, ledger::Filter::Live { id, now }) {
@@ -87,5 +90,5 @@ pub(in crate::storage) fn stream<'d, const LANES: usize, const N: usize>(
             inner.complete(lane, now);
         }
     }
-    StreamStatus::read(queries, token, server)
+    Ok(StreamStatus::read(queries, token, server))
 }

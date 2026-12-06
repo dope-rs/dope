@@ -16,6 +16,14 @@ pub(in crate::client::session) enum Bound {
 }
 
 impl Limit {
+    pub(in crate::client::session) fn check(self, left: usize) -> Result<(), Failure> {
+        match self.0 {
+            Bound::Buffered(limit) if left < limit.get() as usize => Ok(()),
+            Bound::Direct if left == 0 => Ok(()),
+            _ => Err(Failure::ParseCapacity),
+        }
+    }
+
     pub fn more<R, const MAX: u32>(
         self,
         input: buffer::raw::Input<&mut R, scope::Prefix<MAX>>,
@@ -23,14 +31,7 @@ impl Limit {
     where
         R: buffer::raw::Consume,
     {
-        let left = input.left();
-        match self.0 {
-            Bound::Buffered(limit) if left >= limit.get() as usize => {
-                return Err(Failure::ParseCapacity);
-            }
-            Bound::Direct if left != 0 => return Err(Failure::ParseCapacity),
-            Bound::Buffered(_) | Bound::Direct => {}
-        }
+        self.check(input.left())?;
         input.commit();
         Ok(())
     }

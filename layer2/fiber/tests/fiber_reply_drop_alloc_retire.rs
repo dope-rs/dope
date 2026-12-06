@@ -100,7 +100,7 @@ fn retry_after_cancel() -> Result<(), String> {
         };
         Ok(())
     })??;
-    reports.assert_only_shutdowns();
+    reports.assert_stops();
     assert_eq!(drops.count(), 2);
     Ok(())
 }

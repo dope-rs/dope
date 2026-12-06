@@ -105,13 +105,6 @@ pub struct Handle<'app, 's, 'd: 'app, R: ?Sized, const LANES: usize, const ADDRE
 impl<'app, 's, 'd, R: ?Sized, const LANES: usize, const ADDRESSES: usize>
     Handle<'app, 's, 'd, R, LANES, ADDRESSES>
 {
-    fn new(
-        state: &'app storage::State<'s, 'd, LANES, ADDRESSES>,
-        bound: client::Bound<'app, 'd, R>,
-    ) -> Self {
-        Self { state, bound }
-    }
-
     /// Borrows this resolver for a shorter application scope in the same driver.
     pub fn reborrow(&self) -> Handle<'_, 's, 'd, R, LANES, ADDRESSES> {
         Handle {
@@ -128,7 +121,7 @@ impl<'app, 's, 'd, R: ?Sized, const LANES: usize, const ADDRESSES: usize>
         lookup::Discovery<'app, 's, 'd, P, LANES, ADDRESSES, client::Bound<'app, 'd, R>>,
         create::Error,
     > {
-        Ok(self.state.discovery(token, target)?.bind(self.bound))
+        self.state.discovery(token, target, self.bound)
     }
 }
 
@@ -155,7 +148,10 @@ impl<
         'd: 'app,
     {
         let (provider, bound) = context.into_parts();
-        Handle::new(provider.get_ref().stream.session().root, bound)
+        Handle {
+            state: provider.get_ref().stream.session().storage(),
+            bound,
+        }
     }
 }
 
@@ -260,10 +256,6 @@ impl Target {
             host,
             port: self.port,
         }
-    }
-
-    pub(crate) fn into_parts(self) -> (Host, num::NonZero<u16>) {
-        (self.host, self.port)
     }
 }
 

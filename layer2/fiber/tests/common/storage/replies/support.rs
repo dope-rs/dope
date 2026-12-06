@@ -16,7 +16,6 @@ use dope_fiber::{
     reply::{
         Work, layout,
         layout::{Capacity, Data, Entries, Lanes, Layout, Limit},
-        raw::{Arena, Lane, Receiver, Storage},
         recv::{Accepted, attach},
         usage,
         usage::{Bytes, Usage},
@@ -90,15 +89,15 @@ impl<'a> Counted<'a> {
     pub fn try_arena<'d>(
         layout: Layout,
         proof: region::Identity<'d>,
-    ) -> Result<Arena<'d, Self, Usage>, alloc::Error> {
-        Storage::try_new(layout, proof)?.try_arena()
+    ) -> Result<reply::raw::Arena<'d, Self, Usage>, alloc::Error> {
+        reply::raw::Storage::try_new(layout, proof)?.try_arena()
     }
 
     pub fn try_receiver<'s, 'd>(
-        lane: Lane<'s, 'd, Self, Usage>,
+        lane: reply::raw::Lane<'s, 'd, Self, Usage>,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<Receiver<&'s Arena<'d, Self, Usage>>, attach::Error> {
-        Receiver::try_new(lane, token, [Accepted::Payload], ())
+    ) -> Result<reply::raw::Receiver<&'s reply::raw::Arena<'d, Self, Usage>>, attach::Error> {
+        reply::raw::Receiver::try_new(lane, token, [Accepted::Payload], ())
     }
 
     pub const fn data(drops: &'a Drops) -> Self {

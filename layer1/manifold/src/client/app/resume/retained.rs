@@ -21,7 +21,7 @@ use crate::{
         wire::{self, domain, receive::Chunk},
     },
 };
-use codec::{Codec as _, storage::Access as _};
+use codec::{Codec as _, staging::Buffer as _, storage::Access as _};
 use dope_core::driver::{
     self,
     route::{Identity, table::conn::Capacity},
@@ -219,24 +219,25 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Result<(), Failure> {
         let (app, _, conn) = &mut active;
-        let prefix = !conn.is_empty();
-        let received = &mut conn.input.0.edit().0.received;
-        match received {
+        let source = conn.input.0.edit().0;
+        let prefix = match &mut source.received {
             codec::Received::Vacant(_) => {
-                *received = codec::Received::Chunk {
+                source.received = codec::Received::Chunk {
                     chunk,
                     active: false,
                 };
+                false
             }
-            codec::Received::Staged { pending, .. } if pending.is_none() => {
+            codec::Received::Staged { proof, pending, .. } if pending.is_none() => {
                 *pending = Some(chunk);
+                !source.stage.staged(proof).is_empty()
             }
             codec::Received::Staged { .. } | codec::Received::Chunk { .. } => {
                 drop(chunk);
                 drop(receipt);
                 return Err(Failure::Contract);
             }
-        }
+        };
         let (_, close, ..) = &ingress;
         app.received(
             receipt,

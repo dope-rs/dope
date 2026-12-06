@@ -18,15 +18,16 @@ impl<'d> State<'d> {
         &self,
         target: Target,
     ) -> Result<lookup::Discovery<'_, '_, 'd, P, LANES, ADDRESSES>, create::Error> {
-        let (host, port) = target.into_parts();
+        let Target { host, port } = target;
         let crate::Host::Address(address) = host else {
             return Err(create::Error::LiteralName(Target { host, port }));
         };
-        Ok(lookup::Discovery::literal(
-            address,
+        Ok(lookup::Discovery::new(
+            lookup::Source::Literal(address),
             port,
             &self.inner.refresh,
             self.clock,
+            (),
         ))
     }
 }

@@ -167,6 +167,32 @@ impl<'arena, 'region> Active<'arena, 'region> {
         self.key.state()
     }
 
+    fn try_hold<A: amount::Amount>(
+        self,
+        amount: amounts::Failure<A>,
+    ) -> Result<retain::Held<'arena, 'region>, rc::Error> {
+        let (values, bytes) = amount.split();
+        let state = self.state();
+        let values = if let Some(units) = values {
+            state.values.try_hold()?;
+            Some((retain::Values::new(self), units))
+        } else {
+            None
+        };
+        let bytes = if let Some(units) = bytes {
+            state.bytes.try_hold()?;
+            state.bytes.add(units);
+            Some(retain::Bytes::new(self))
+        } else {
+            None
+        };
+        let values = values.map(|(owner, units)| {
+            state.values.add(units);
+            owner
+        });
+        Ok(retain::Held { values, bytes })
+    }
+
     pub(in crate::reply::retain) fn try_share(self) -> Result<Self, rc::Error> {
         self.state().bytes.try_retain()?;
         Ok(self)
@@ -242,34 +268,14 @@ impl<'arena, 'region> Key<'arena, 'region> {
         ))
     }
 
-    pub(in crate::reply) fn try_hold<A: amount::Amount>(
+    pub(in crate::reply) fn try_hold(
         self,
-        amount: amounts::Failure<A>,
+        amount: amounts::Failure,
     ) -> Result<retain::Held<'arena, 'region>, rc::Error> {
-        let (values, bytes) = amount.split();
-        if values.is_none() && bytes.is_none() {
+        if amount == amounts::Failure::empty() {
             return Ok(retain::Held::empty());
         }
-        let active = self.activate();
-        let state = active.state();
-        let values = if let Some(units) = values {
-            state.values.try_hold()?;
-            Some((retain::Values::new(active), units))
-        } else {
-            None
-        };
-        let bytes = if let Some(units) = bytes {
-            state.bytes.try_hold()?;
-            state.bytes.add(units);
-            Some(retain::Bytes::new(active))
-        } else {
-            None
-        };
-        let values = values.map(|(owner, units)| {
-            state.values.add(units);
-            owner
-        });
-        Ok(retain::Held { values, bytes })
+        self.activate().try_hold(amount)
     }
 }
 

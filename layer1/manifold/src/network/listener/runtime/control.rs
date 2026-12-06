@@ -40,7 +40,13 @@ pub(in crate::network::listener) fn sweep<'watch, 'w, 'd: 'w, const SEAL: bool, 
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
-    if !root.as_mut().project().schedule.sweep::<SEAL>().is_active() {
+    let schedule = root.as_ref().project_ref().schedule;
+    let active = if SEAL {
+        schedule.is_sealing()
+    } else {
+        schedule.is_closing()
+    };
+    if !active {
         return;
     }
     loop {
@@ -49,7 +55,12 @@ pub(in crate::network::listener) fn sweep<'watch, 'w, 'd: 'w, const SEAL: bool, 
         };
         let this = root.as_mut().project();
         let capacity = this.owner.pool.slab.capacity();
-        let Some(index) = this.schedule.sweep::<SEAL>().take(capacity) else {
+        let index = if SEAL {
+            this.schedule.take_seal(capacity)
+        } else {
+            this.schedule.take_close(capacity)
+        };
+        let Some(index) = index else {
             break;
         };
         let keys = *this.owner.pool.keys;

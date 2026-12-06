@@ -37,17 +37,18 @@ use crate::{
     storage::{
         self,
         queries::{
-            self, index,
+            self, StreamStatus, index,
+            receive::try_stream,
             stream::{Frame, Submission},
         },
     },
 };
 
 pub(crate) struct Logic<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize> {
-    pub(crate) root: &'life storage::State<'s, 'd, LANES, N>,
+    root: &'life storage::State<'s, 'd, LANES, N>,
     codec: codec::Prefix,
     random: entropy::Stream<'d>,
-    link: cell::Cell<Option<Link<'life, 's, 'd, ID, LANES, N>>>,
+    link: cell::Cell<Option<Link<'d, ID, LANES>>>,
 }
 
 impl<'life, 's, 'd, ID: Identity, const LANES: usize, const N: usize>
@@ -65,17 +66,21 @@ impl<'life, 's, 'd, ID: Identity, const LANES: usize, const N: usize>
         }
     }
 
-    fn bind(&self, token: conn::Id<'d, ID>) -> Option<Bind<'life, 's, 'd, ID, LANES, N>> {
+    pub(crate) const fn storage(&self) -> &'life storage::State<'s, 'd, LANES, N> {
+        self.root
+    }
+
+    fn bind(&self, token: conn::Id<'d, ID>) -> Option<Bind<'d, ID>> {
         let Some(Link::Open(bind)) = self.link.get() else {
             return None;
         };
         (bind.token == token).then_some(bind)
     }
 
-    fn retire(&self, bind: Bind<'life, 's, 'd, ID, LANES, N>, error: Option<error::Kind>) {
+    fn retire(&self, bind: Bind<'d, ID>, error: Option<error::Kind>) {
         self.link.set(Some(Link::Retiring(Retiring {
             token: bind.token,
-            peer: bind.peer,
+            server: bind.server,
             branches: index::Retirement::new(),
             error,
         })));
@@ -90,19 +95,6 @@ impl<'life, 's, 'd, ID: Identity, const LANES: usize, const N: usize>
             self.retire(bind, Some(error::Kind::Stream(cause)));
         }
         Self::reject(close);
-    }
-
-    fn close(
-        bind: Bind<'life, 's, 'd, ID, LANES, N>,
-        status: queries::StreamStatus,
-    ) -> Option<close::Reason> {
-        if status.live && !status.live_for_server {
-            return Some(close::Reason::EndpointRetired);
-        }
-        if bind.ids.next().is_none() && status.pending_for_server && !status.transactions {
-            return Some(close::Reason::Local(close::LocalOrigin::ScheduledRotation));
-        }
-        None
     }
 }
 
@@ -188,24 +180,24 @@ where
                         };
                         let now = driver.driver_ref().clock().now();
                         let frame = selected.view();
-                        let status =
-                            match bind
-                                .peer
-                                .try_recv(driver.state_token(), frame.as_slice(), now)
-                            {
-                                Ok(status) => status,
-                                Err(cause) => {
-                                    self.retire(
-                                        bind,
-                                        Some(error::Kind::Malformed(error::Malformed::Packet(
-                                            cause,
-                                        ))),
-                                    );
-                                    Self::reject(close);
-                                    break 'packet;
-                                }
-                            };
-                        if let Some(reason) = Self::close(bind, status) {
+                        let status = match try_stream(
+                            &self.root.queries,
+                            driver.state_token(),
+                            bind.server,
+                            frame.as_slice(),
+                            now,
+                        ) {
+                            Ok(status) => status,
+                            Err(cause) => {
+                                self.retire(
+                                    bind,
+                                    Some(error::Kind::Malformed(error::Malformed::Packet(cause))),
+                                );
+                                Self::reject(close);
+                                break 'packet;
+                            }
+                        };
+                        if let Some(reason) = bind.close(status) {
                             close.request(close::Directive::reconnect(reason));
                         }
                     }
@@ -239,8 +231,8 @@ where
     }
 }
 
-impl<'life, 'd: 'life, ID: Identity + 'd, const LANES: usize, const N: usize>
-    SendEvents<'d, Frame, ID> for &mut Logic<'life, '_, 'd, ID, LANES, N>
+impl<'d, ID: Identity + 'd, const LANES: usize, const N: usize> SendEvents<'d, Frame, ID>
+    for &mut Logic<'_, '_, 'd, ID, LANES, N>
 {
     fn sent(
         self,
@@ -250,7 +242,7 @@ impl<'life, 'd: 'life, ID: Identity + 'd, const LANES: usize, const N: usize>
     ) {
         if pending == egress::Pending::Absent
             && let Some(bind) = self.bind(conn)
-            && bind.peer.status(token).pending_for_server
+            && StreamStatus::has_pending(&self.root.queries, token, bind.server)
         {
             bind.wake.wake();
         }
@@ -274,9 +266,9 @@ impl<'d, ID: Identity, const LANES: usize, const N: usize> Maintain<'d>
         let Some(Link::Open(bind)) = self.link.get() else {
             return;
         };
-        let status = bind.peer.status(&mut regions.1);
+        let status = StreamStatus::read(&self.root.queries, &regions.1, bind.server);
         let pending = status.pending_for_server && !bind.blocked && bind.ids.next().is_some();
-        if (pending || Logic::close(bind, status).is_some()) && work.permit().is_some() {
+        if (pending || bind.close(status).is_some()) && work.permit().is_some() {
             bind.wake.wake();
         }
     }
@@ -297,8 +289,11 @@ impl<'d, ID: Identity + 'd, const LANES: usize, const N: usize> app::Prepare<'d,
 {
     fn prepare(self, out: app::Output<'_, 'd, (), Frame, ID>) {
         if let Some(bind) = self.bind(out.id)
-            && let Some(reason) =
-                Logic::<ID, LANES, N>::close(bind, bind.peer.status(out.driver.state_token()))
+            && let Some(reason) = bind.close(StreamStatus::read(
+                &self.root.queries,
+                out.driver.state_token(),
+                bind.server,
+            ))
         {
             out.close.request(close::Directive::reconnect(reason));
         }
@@ -356,8 +351,9 @@ where
             None => queries::Retirement::from_close(reason),
         };
         let now = driver.driver_ref().clock().now();
-        match retiring.peer.retire(
+        match self.root.queries.retire(
             driver.state_token(),
+            retiring.server,
             mode,
             now,
             work,
@@ -415,7 +411,10 @@ where
         let now = reqs.now();
         bind.blocked = false;
         while let Some((id, next)) = bind.ids.next() {
-            let sent = bind.peer.submit(token, now, id, reqs, &mut bind.blocked);
+            let sent =
+                self.root
+                    .queries
+                    .submit(token, now, bind.server, id, reqs, &mut bind.blocked);
             match sent {
                 Submission::Committed | Submission::Rejected => {
                     bind.ids = next;
@@ -424,7 +423,8 @@ where
             }
         }
         self.link.set(Some(Link::Open(bind)));
-        if let Some(reason) = Self::close(bind, bind.peer.status(token)) {
+        if let Some(reason) = bind.close(StreamStatus::read(&self.root.queries, token, bind.server))
+        {
             reqs.close(close::Directive::reconnect(reason));
         }
     }
@@ -443,12 +443,10 @@ where
         _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
-        let store = self.root;
-        let peer = store.peer(server);
         let start = self.random.start(&id);
         self.link.set(Some(Link::Open(Bind {
             token: id,
-            peer,
+            server,
             wake: ready,
             ids: Cursor::new(start),
             blocked: false,

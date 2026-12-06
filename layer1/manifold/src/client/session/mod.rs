@@ -270,9 +270,10 @@ where
     pub fn wait(&mut self, target: Option<usize>) -> Result<bool, Failure> {
         let source = self.input.0.edit().0;
         let left = source.as_ref().len();
+        let limit = source.stage.limit();
         let target = match target {
             Some(target) => {
-                let staging::Bound::Buffered(limit) = source.stage.limit().0 else {
+                let staging::Bound::Buffered(limit) = limit.0 else {
                     return Err(Failure::ParseCapacity);
                 };
                 if target <= left || target > limit.get() as usize {
@@ -281,15 +282,7 @@ where
                 Some(codec::Exact::from_valid(target))
             }
             None => {
-                match source.stage.limit().0 {
-                    staging::Bound::Buffered(limit) if left >= limit.get() as usize => {
-                        return Err(Failure::ParseCapacity);
-                    }
-                    staging::Bound::Direct if left != 0 => {
-                        return Err(Failure::ParseCapacity);
-                    }
-                    staging::Bound::Buffered(_) | staging::Bound::Direct => {}
-                }
+                limit.check(left)?;
                 None
             }
         };
@@ -298,15 +291,17 @@ where
 
     pub fn wait_eof(&mut self) -> Result<bool, Failure> {
         let source = self.input.0.edit().0;
-        if let staging::Bound::Buffered(retained) = source.stage.limit().0
-            && source.as_ref().len() == retained.get() as usize
+        let limit = source.stage.limit();
+        let left = source.as_ref().len();
+        if let staging::Bound::Buffered(retained) = limit.0
+            && left == retained.get() as usize
         {
-            return match source.preserve(Some(codec::Exact::from_valid(retained.get() as usize))) {
-                Ok(false) => Ok(false),
-                Ok(true) => Err(Failure::ParseCapacity),
-                Err(error) => Err(error),
-            };
+            if source.preserve(Some(codec::Exact::from_valid(left)))? {
+                return Err(Failure::ParseCapacity);
+            }
+            return Ok(false);
         }
-        self.wait(None)
+        limit.check(left)?;
+        source.preserve(None)
     }
 }

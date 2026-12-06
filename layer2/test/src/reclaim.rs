@@ -88,7 +88,7 @@ impl Events {
     }
 
     #[track_caller]
-    pub fn assert_only_shutdowns(&self) {
+    pub fn assert_stops(&self) {
         assert!(
             self.0
                 .iter()

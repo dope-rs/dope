@@ -128,7 +128,7 @@ unsafe impl<T: buffer::raw::Mutable> buffer::raw::Mutable for Packet<'_, '_, T> 
 
 // SAFETY: the view's Freeze contract preserves bytes and ownership; the turn is moved unchanged.
 unsafe impl<'a, 'd, T: provided::Mutable<'d>> buffer::raw::Freeze for Packet<'a, 'd, T> {
-    type Output = Packet<'a, 'd, T::Frozen>;
+    type Output = Packet<'a, 'd, T::Output>;
 
     fn freeze(self) -> Self::Output {
         let Packet { view, turn } = self;
@@ -255,7 +255,7 @@ unsafe impl<T: buffer::raw::Mutable> buffer::raw::Mutable for Head<'_, '_, '_, T
 unsafe impl<'a, 'turn, 'd, T: provided::Mutable<'d>> buffer::raw::Freeze
     for Head<'a, 'turn, 'd, T>
 {
-    type Output = Head<'a, 'turn, 'd, T::Frozen>;
+    type Output = Head<'a, 'turn, 'd, T::Output>;
 
     fn freeze(self) -> Self::Output {
         let Head { view, turn } = self;

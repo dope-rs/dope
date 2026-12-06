@@ -115,5 +115,5 @@ fn wakes_after_cancellation() {
             };
         })
         .expect("driver lifecycle");
-    reports.assert_only_shutdowns();
+    reports.assert_stops();
 }

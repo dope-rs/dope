@@ -1,6 +1,5 @@
 mod error;
 pub mod literal;
-pub(crate) mod peer;
 mod plan;
 pub(crate) mod queries;
 pub(crate) mod range;

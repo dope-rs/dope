@@ -137,14 +137,22 @@ pub(crate) struct StreamStatus {
 }
 
 impl StreamStatus {
-    pub(in crate::storage) fn read<'d, const LANES: usize, const N: usize>(
+    pub(crate) fn has_pending<'d, const LANES: usize, const N: usize>(
         queries: &Queries<'_, 'd, LANES, N>,
-        token: &mut region::Token<region::Identity<'d, 1>>,
+        token: &region::Token<region::Identity<'d, 1>>,
+        server: index::Server,
+    ) -> bool {
+        token.borrow(&queries.inner).reg.pending.has_server(server)
+    }
+
+    pub(crate) fn read<'d, const LANES: usize, const N: usize>(
+        queries: &Queries<'_, 'd, LANES, N>,
+        token: &region::Token<region::Identity<'d, 1>>,
         server: index::Server,
     ) -> Self {
-        let inner = queries.get_mut(token);
+        let inner = token.borrow(&queries.inner);
         Self {
-            pending_for_server: inner.reg.pending.has_server(server),
+            pending_for_server: Self::has_pending(queries, token, server),
             live: inner.reg.live.any(),
             live_for_server: inner.reg.live.contains(server),
             transactions: inner.reg.ids.has_stream(),
@@ -225,10 +233,10 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         quota::Admission::Item(finish.apply(inner, now))
     }
 
-    pub(in crate::storage) fn submit<ID: Identity>(
+    pub(crate) fn submit<ID: Identity>(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
-        now: time::Instant,
+        now: clock::Moment<'d>,
         server: index::Server,
         id: Id,
         requests: &mut request::Requests<'_, '_, 'd, stream::Frame, ID>,
@@ -237,6 +245,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         if !self.lanes.is_empty(set::Id::at::<0>()) {
             return stream::Submission::Deferred;
         }
+        let now = now.into_raw();
         let inner = self.get_mut(token);
         let Some(start) = inner.start_tcp(server, id, now) else {
             return stream::Submission::Deferred;
@@ -263,8 +272,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         token: &region::Token<region::Identity<'d, 1>>,
         server: index::Server,
     ) -> bool {
-        self.lanes.is_empty(set::Id::at::<0>())
-            && token.borrow(&self.inner).reg.pending.has_server(server)
+        self.lanes.is_empty(set::Id::at::<0>()) && StreamStatus::has_pending(self, token, server)
     }
 
     pub(crate) fn has_live(
@@ -327,15 +335,16 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         inner.rollback(branch.lane(), branch.family(), id);
     }
 
-    pub(in crate::storage) fn retire(
+    pub(crate) fn retire(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
         server: index::Server,
         end: Retirement,
-        now: time::Instant,
-        work: app::Work<'_, '_>,
+        now: clock::Moment<'d>,
+        work: app::Work<'_, 'd>,
         branches: &mut index::Retirement<LANES>,
     ) -> RetireStream {
+        let now = now.into_raw();
         let retry = state::Retry::from_config(self.config);
         let inner = self.get_mut(token);
         if !inner.reg.ids.has_stream() {
