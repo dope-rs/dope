@@ -6,6 +6,7 @@ use engine::core::{
     driver::{route, settings},
     executor,
 };
+use fibers::{dope, fiber_fn};
 
 #[pin_project::pin_project]
 #[derive(engine::Application)]
@@ -20,7 +21,7 @@ pub struct Dummy;
 
 pub struct Ranking;
 
-#[fibers::fiber_fn('d, crate = ::fibers)]
+#[fiber_fn('d)]
 pub(crate) async fn borrowed<'a, 'd>(value: &'a Rc<()>) -> &'a Rc<()> {
     Yield::new().await;
     value
@@ -31,9 +32,9 @@ pub struct Scoped<'app, 'd: 'app> {
     pub driver: PhantomData<fn(&'d ()) -> &'d ()>,
 }
 
-impl<'app, 'd: 'app> Scoped<'app, 'd> {
-    #[fibers::fiber_fn('d, crate = ::fibers)]
-    pub async fn ready<'a>(&'a self) -> &'a str {
+impl<'d> Scoped<'_, 'd> {
+    #[fiber_fn('d)]
+    pub async fn ready(&self) -> &str {
         Ready::new(self.value).await
     }
 }

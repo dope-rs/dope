@@ -1,2 +1,4 @@
-#[fibers::fiber_fn('d, crate = ::fibers)]
+use fibers::{dope, fiber_fn};
+
+#[fiber_fn('d)]
 pub(crate) async fn attributed<'d>() {}

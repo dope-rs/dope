@@ -1,5 +1,6 @@
 //! Explicit macro paths resolve the real renamed Cargo dependencies.
 
+use fibers::{dope, fiber};
 pub mod common;
 
 use common::{
@@ -11,7 +12,7 @@ use dope_test::harness::scenario::TIMEOUT;
 use engine::{
     core::{
         driver::settings::claim,
-        executor::{Build as _, session::Session},
+        executor::{Build as _, session::PROPAGATE},
     },
     manifold::timing,
 };
@@ -32,11 +33,18 @@ fn compile_alone() {
         |_, storage, session| {
             let domain = storage.pinned().get_ref();
             assert_eq!((domain.0.0, domain.1), ("renamed", 7));
-            Session::run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
-                app.drive(fibers::fiber!('_, crate = ::fibers => async move {}))?;
-                app.drive(renames::attributed())
-            })
-            .map_err(|cause| format!("{cause:?}"))
+            PROPAGATE
+                .run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
+                    let value = app.drive(fiber!('_ => async move {
+                        mod dope {
+                        pub(super) use engine::core::executor::task::Ready;
+                        }
+                        dope::Ready::new(7).await
+                    }))?;
+                    assert_eq!(value, 7);
+                    app.drive(renames::attributed())
+                })
+                .map_err(|cause| format!("{cause:?}"))
         },
         |result| {
             result

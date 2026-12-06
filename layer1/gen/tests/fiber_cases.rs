@@ -1,12 +1,13 @@
 use std::{cell::Cell, rc::Rc};
 
 use dope_test::{fibers::TEST, harness::scenario::TIMEOUT};
-use engine::core::executor::{Build as _, session::Session};
+use engine::core::executor::{Build as _, session::PROPAGATE};
 
 use crate::common::{
     native,
     owners::{self, Order},
 };
+use fibers::{dope, fiber};
 pub mod common;
 
 use engine::core::executor::task::Ready;
@@ -15,14 +16,14 @@ use crate::common::fibers::*;
 
 #[test]
 fn storage_reuses_maximum() {
-    let one = fibers::fiber!('_, crate = ::fibers => async move {
+    let one = fiber!('_ => async move {
         {
             let storage: [u8; 4096] = [1; 4096];
             Ready::new(()).await;
             storage[0] as usize
         }
     });
-    let series = fibers::fiber!('_, crate = ::fibers => async move {
+    let series = fiber!('_ => async move {
         let first = {
             let storage: [u8; 4096] = [1; 4096];
             Ready::new(()).await;
@@ -48,8 +49,9 @@ fn nested_await_completes() {
         |_, _, session| {
             let retained = Rc::new(());
             let captured = Rc::clone(&retained);
-            let fiber = fibers::fiber!('_, crate = ::fibers => async move {
-                let __dope_fiber = 7usize;
+            let fiber = fiber!('_ => async move {
+                let (r#__dope_brand___, __dope_brand_, r#__dope_brand) = (7usize, 2, 1);
+                let __dope_fiber = r#__dope_brand___.max(__dope_brand_.min(r#__dope_brand));
                 let mut count = 0;
                 let value = Ready::new({
                     count += 1;
@@ -62,7 +64,7 @@ fn nested_await_completes() {
                 assert_eq!(Rc::strong_count(&captured), 2);
                 (value, count, __dope_fiber)
             });
-            let result = Session::run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
+            let result = PROPAGATE.run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
                 let order = Cell::new(0);
                 let build =
                     || owners::patterns(1, (Order(&order, 1), Order(&order, 2)), Order(&order, 3));
@@ -97,7 +99,7 @@ fn std_macros_lower() {
         (),
         &mut native::Report,
         |_, _, session| {
-            let fiber = fibers::fiber!('_, crate = ::fibers => async move {
+            let fiber = fiber!('_ => async move {
                 let values = vec![
                     Ready::new(1usize).await,
                     Ready::new(2usize).await,
@@ -112,10 +114,11 @@ fn std_macros_lower() {
                 ));
                 (values, formatted, matched)
             });
-            Session::run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
-                app.drive(fiber)
-            })
-            .map_err(|cause| format!("{cause:?}"))
+            PROPAGATE
+                .run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
+                    app.drive(fiber)
+                })
+                .map_err(|cause| format!("{cause:?}"))
         },
         |result| {
             assert!(
@@ -136,7 +139,7 @@ fn clone_keeps_local_owned() {
         (),
         &mut native::Report,
         |_, _, session| {
-            let fiber = fibers::fiber!('_, crate = ::fibers => async move {
+            let fiber = fiber!('_ => async move {
                 let ranking = Ranking;
                 let user = String::from("alice").into_bytes();
                 match ranking.rank(user.clone()).await {
@@ -144,10 +147,11 @@ fn clone_keeps_local_owned() {
                     Ok(None) | Err(()) => (user, 0),
                 }
             });
-            Session::run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
-                app.drive(fiber)
-            })
-            .map_err(|cause| format!("{cause:?}"))
+            PROPAGATE
+                .run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
+                    app.drive(fiber)
+                })
+                .map_err(|cause| format!("{cause:?}"))
         },
         |result| {
             assert!(

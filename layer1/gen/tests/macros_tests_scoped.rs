@@ -1,7 +1,8 @@
 use dope_test::harness::scenario::TIMEOUT;
-use engine::core::executor::{Build as _, session::Session};
+use engine::core::executor::{Build as _, session::PROPAGATE};
 
 use crate::common::native;
+use fibers::{dope, fiber_fn};
 pub mod common;
 
 use std::marker::PhantomData;
@@ -18,7 +19,7 @@ fn repeated_awaits() {
         (),
         &mut native::Report,
         |_, _, sess| {
-            let result = Session::run_for(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
+            let result = PROPAGATE.run_for(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
                 let output = app.drive(sum_repeated()).expect("repeated fiber stalled");
                 assert_eq!(output, 10)
             });
@@ -38,7 +39,7 @@ fn impl_lifetime() {
         (),
         &mut native::Report,
         |_, _, sess| {
-            let result = Session::run_for(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
+            let result = PROPAGATE.run_for(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
                 let value = String::from("application-scope");
                 let scoped = Scoped {
                     value: &value,
@@ -58,7 +59,7 @@ fn impl_lifetime() {
     );
 }
 
-#[fibers::fiber_fn('d, crate = ::fibers)]
+#[fiber_fn('d)]
 async fn sum_repeated<'d>() -> usize {
     let mut sum = 0usize;
     for value in 1usize..=4 {

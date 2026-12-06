@@ -14,7 +14,7 @@ use crate::{
 
 pub(crate) struct Lower<'a> {
     pub(super) brand: &'a syn::Ident,
-    brand_ty: &'a TokenStream,
+    brand_ty: &'a syn::Ident,
     failure: Option<Failure>,
     synchronous: bool,
     repeat: bool,
@@ -23,7 +23,7 @@ pub(crate) struct Lower<'a> {
 impl<'a> Lower<'a> {
     pub(crate) fn try_lower(
         brand: &'a syn::Ident,
-        brand_ty: &'a TokenStream,
+        brand_ty: &'a syn::Ident,
         block: &mut syn::Block,
     ) -> Result<(), Failure> {
         let mut lower = Self {
@@ -272,14 +272,6 @@ impl visit_mut::VisitMut for Lower<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Root {
-    Core,
-    Std,
-    Alloc,
-}
-
-#[derive(Clone, Copy)]
 enum Kind {
     Matches,
     MatchAssert,
@@ -288,77 +280,46 @@ enum Kind {
     Literal,
 }
 
-const STD: &[Root] = &[Root::Std];
-const CORE: &[Root] = &[Root::Core, Root::Std];
-const ALLOC: &[Root] = &[Root::Alloc, Root::Std];
-const ALL: &[Root] = &[Root::Core, Root::Std, Root::Alloc];
-
-/// Only listed macros have syntax whose await boundaries the lowering can audit.
-const STANDARD: &[(&str, &[Root], Kind)] = &[
-    ("matches", CORE, Kind::Matches),
-    ("assert_matches", CORE, Kind::MatchAssert),
-    ("debug_assert_matches", CORE, Kind::MatchAssert),
-    ("vec", ALLOC, Kind::Vec),
-    ("format", ALLOC, Kind::Expressions),
-    ("print", STD, Kind::Expressions),
-    ("println", STD, Kind::Expressions),
-    ("eprint", STD, Kind::Expressions),
-    ("eprintln", STD, Kind::Expressions),
-    ("dbg", STD, Kind::Expressions),
-    ("assert", ALL, Kind::Expressions),
-    ("assert_eq", ALL, Kind::Expressions),
-    ("assert_ne", ALL, Kind::Expressions),
-    ("debug_assert", ALL, Kind::Expressions),
-    ("debug_assert_eq", ALL, Kind::Expressions),
-    ("debug_assert_ne", ALL, Kind::Expressions),
-    ("panic", ALL, Kind::Expressions),
-    ("unreachable", ALL, Kind::Expressions),
-    ("todo", ALL, Kind::Expressions),
-    ("unimplemented", ALL, Kind::Expressions),
-    ("format_args", ALL, Kind::Expressions),
-    ("write", ALL, Kind::Expressions),
-    ("writeln", ALL, Kind::Expressions),
-    ("cfg", ALL, Kind::Literal),
-    ("column", ALL, Kind::Literal),
-    ("concat", ALL, Kind::Literal),
-    ("env", ALL, Kind::Literal),
-    ("file", ALL, Kind::Literal),
-    ("line", ALL, Kind::Literal),
-    ("module_path", ALL, Kind::Literal),
-    ("option_env", ALL, Kind::Literal),
-    ("stringify", ALL, Kind::Literal),
-];
+const STD: &[&str] = &["std"];
+const CORE: &[&str] = &["core", "std"];
+const ALLOC: &[&str] = &["std", "alloc"];
+const ALL: &[&str] = &["core", "std", "alloc"];
 
 impl Lower<'_> {
     pub(super) fn try_macro(&mut self, node: &mut syn::Macro) -> Result<(), Failure> {
         let Some(segment) = node.path.segments.last() else {
             return Err(Failure::new(node, Fiber::MacroAwait));
         };
-        let name = segment.ident.clone();
-        if name == "pin" {
-            return Err(Failure::new(node, Fiber::Pin));
-        }
-        let Some((_, roots, kind)) = STANDARD.iter().find(|(entry, _, _)| name == *entry) else {
+        let name = &segment.ident;
+        let (roots, kind) = match name.to_string().as_str() {
+            "pin" => return Err(Failure::new(node, Fiber::Pin)),
+            "matches" => (CORE, Kind::Matches),
+            "assert_matches" | "debug_assert_matches" => (CORE, Kind::MatchAssert),
+            "vec" => (ALLOC, Kind::Vec),
+            "format" => (ALLOC, Kind::Expressions),
+            "print" | "println" | "eprint" | "eprintln" | "dbg" => (STD, Kind::Expressions),
+            "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq"
+            | "debug_assert_ne" | "panic" | "unreachable" | "todo" | "unimplemented"
+            | "format_args" | "write" | "writeln" => (ALL, Kind::Expressions),
+            "cfg" | "column" | "concat" | "env" | "file" | "line" | "module_path"
+            | "option_env" | "stringify" => (ALL, Kind::Literal),
+            _ => return Err(Failure::new(node, Fiber::MacroAwait)),
+        };
+        let Some(root) = Self::root(&node.path, roots) else {
             return Err(Failure::new(node, Fiber::MacroAwait));
         };
-        let Some(root) = Self::root(node, roots).filter(|root| roots.contains(root)) else {
-            return Err(Failure::new(node, Fiber::MacroAwait));
-        };
-        let tokens = match kind {
-            Kind::Literal => node.tokens.clone(),
+        let tokens = mem::take(&mut node.tokens);
+        node.tokens = match kind {
+            Kind::Literal => tokens,
             Kind::Expressions => {
-                Expressions::lower(Self::parse(node.tokens.clone(), Fiber::Expressions)?, self)?
+                Expressions::lower(Self::parse(tokens, Fiber::Expressions)?, self)?
             }
-            Kind::Matches => {
-                Matches::lower(Self::parse(node.tokens.clone(), Fiber::Matches)?, self)?
-            }
-            Kind::MatchAssert => {
-                MatchAssert::lower(Self::parse(node.tokens.clone(), Fiber::Matches)?, self)?
-            }
-            Kind::Vec => VecInput::lower(Self::parse(node.tokens.clone(), Fiber::Vec)?, self)?,
+            Kind::Matches => Matches::lower(Self::parse(tokens, Fiber::Matches)?, self)?,
+            Kind::MatchAssert => MatchAssert::lower(Self::parse(tokens, Fiber::Matches)?, self)?,
+            Kind::Vec => VecInput::lower(Self::parse(tokens, Fiber::Vec)?, self)?,
         };
-        node.tokens = tokens;
-        root.apply(&name, &mut node.path);
+        let root = syn::Ident::new(root, proc_macro2::Span::call_site());
+        node.path = parse_quote!(::#root::#name);
         Ok(())
     }
 
@@ -375,28 +336,20 @@ impl Lower<'_> {
         }
     }
 
-    /// Bare macros bind to core when available, otherwise to std.
-    fn root(node: &syn::Macro, roots: &[Root]) -> Option<Root> {
-        if node.path.leading_colon.is_none() && node.path.segments.len() == 1 {
-            return Some(if roots.contains(&Root::Core) {
-                Root::Core
-            } else {
-                Root::Std
-            });
+    /// An unqualified invocation expands under its first admitted root.
+    fn root<'a>(path: &syn::Path, roots: &[&'a str]) -> Option<&'a str> {
+        if path.leading_colon.is_none() && path.segments.len() == 1 {
+            return roots.first().copied();
         }
-        if node.path.segments.len() != 2 {
-            return None;
+        if path.segments.len() == 2 {
+            let prefix = path.segments.first()?.ident.to_string();
+            for &root in roots {
+                if root == prefix {
+                    return Some(root);
+                }
+            }
         }
-        let root = &node.path.segments.first()?.ident;
-        if root == "core" {
-            Some(Root::Core)
-        } else if root == "std" {
-            Some(Root::Std)
-        } else if root == "alloc" {
-            Some(Root::Alloc)
-        } else {
-            None
-        }
+        None
     }
 
     fn is_listed(name: &syn::Ident, names: &[&str]) -> bool {
@@ -410,16 +363,5 @@ impl Lower<'_> {
                 &node.path.segments[1].ident,
                 &["trace", "debug", "info", "warn", "error"],
             )
-    }
-}
-
-impl Root {
-    fn apply(self, name: &syn::Ident, path: &mut syn::Path) {
-        let root = match self {
-            Self::Core => quote::quote!(::core),
-            Self::Std => quote::quote!(::std),
-            Self::Alloc => quote::quote!(::alloc),
-        };
-        *path = parse_quote!(#root::#name);
     }
 }

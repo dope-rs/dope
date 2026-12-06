@@ -1,18 +1,17 @@
-use proc_macro2::TokenTree;
+use proc_macro2::{TokenStream, TokenTree};
 
 use crate::{
     Failure,
     failure::{App, Setting},
-    paths,
-    tokens::{self, Value},
+    paths, tokens,
 };
 
 pub(super) fn parse(
-    attrs: &[syn::Attribute],
+    attrs: &mut [syn::Attribute],
 ) -> Result<(proc_macro2::TokenStream, Option<syn::Ident>, bool, bool), Failure> {
     let coord = coordinate(attrs)?;
     let mut attrs = attrs
-        .iter()
+        .iter_mut()
         .filter(|attr| attr.path().is_ident("dispatcher"));
     let Some(attr) = attrs.next() else {
         return Ok((paths::core(None), None, coord, false));
@@ -20,7 +19,7 @@ pub(super) fn parse(
     if let Some(extra) = attrs.next() {
         return Err(Failure::new(extra, App::Dispatcher));
     }
-    let syn::Meta::List(list) = &attr.meta else {
+    let syn::Meta::List(list) = &mut attr.meta else {
         return Err(Failure::new(attr, App::DispatcherOptions));
     };
     if list.tokens.is_empty() {
@@ -31,20 +30,22 @@ pub(super) fn parse(
     let mut core = None;
     let mut driver = None;
     let mut lending = None;
-    for value in tokens::values(list, |span| Failure::at(span, App::DispatcherOptions))? {
-        if value.name == "crate" {
-            set(&mut facade, value.value, &value.name, Setting::Crate)?;
-        } else if value.name == "core" {
-            set(&mut core, value.value, &value.name, Setting::Core)?;
-        } else if value.name == "driver" {
-            let selected = lifetime(&value)?;
-            set(&mut driver, selected, &value.name, Setting::Driver)?;
-        } else if value.name == "lending" {
-            let selected = syn::parse2::<syn::LitBool>(value.value.tokens)
-                .map_err(|_| Failure::new(&value.name, App::DispatcherOptions))?;
-            set(&mut lending, selected.value, &value.name, Setting::Lending)?;
-        } else {
-            return Err(Failure::new(&value.name, App::UnknownDispatcher));
+    for value in tokens::values(list, App::DispatcherOptions.into())? {
+        let name = &value.name;
+        match name.to_string().as_str() {
+            "crate" => set(&mut facade, value.value, name, Setting::Crate)?,
+            "core" => set(&mut core, value.value, name, Setting::Core)?,
+            "driver" => {
+                let selected = lifetime(name, value.value.tokens)?;
+                set(&mut driver, selected, name, Setting::Driver)?;
+            }
+            "lending" => {
+                let Ok(selected) = syn::parse2::<syn::LitBool>(value.value.tokens) else {
+                    return Err(Failure::new(name, App::DispatcherOptions));
+                };
+                set(&mut lending, selected.value, name, Setting::Lending)?;
+            }
+            _ => return Err(Failure::new(name, App::UnknownDispatcher)),
         }
     }
 
@@ -78,15 +79,17 @@ fn coordinate(attrs: &[syn::Attribute]) -> Result<bool, Failure> {
     Ok(true)
 }
 
-fn lifetime(value: &Value) -> Result<syn::Ident, Failure> {
-    let tokens: Vec<_> = value.value.tokens.clone().into_iter().collect();
-    let [TokenTree::Punct(mark), TokenTree::Ident(name)] = tokens.as_slice() else {
-        return Err(Failure::new(&value.name, App::DispatcherOptions));
+fn lifetime(option: &syn::Ident, value: TokenStream) -> Result<syn::Ident, Failure> {
+    let mut tokens = value.into_iter();
+    let (Some(TokenTree::Punct(mark)), Some(TokenTree::Ident(name)), None) =
+        (tokens.next(), tokens.next(), tokens.next())
+    else {
+        return Err(Failure::new(option, App::DispatcherOptions));
     };
     if mark.as_char() != '\'' {
         return Err(Failure::at(mark.span(), App::DispatcherOptions));
     }
-    Ok(name.clone())
+    Ok(name)
 }
 
 fn set<T>(

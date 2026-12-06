@@ -11,38 +11,27 @@ mod work;
 pub(crate) use failure::Failure;
 
 use crate::{app::Spec, fiber::macros};
+use proc_macro::TokenStream;
 
 /// Lowers an `async fn` into a driver-scoped fiber.
 /// Arguments must bind names (`name @ pattern`); the fiber owns arguments before applying patterns.
 #[proc_macro_attribute]
-pub fn fiber_fn(
-    attr: proc_macro::TokenStream,
-    input: proc_macro::TokenStream,
-) -> proc_macro::TokenStream {
-    use syn::ItemFn;
-
-    let args = syn::parse_macro_input!(attr as macros::Args);
-    let item = syn::parse_macro_input!(input as ItemFn);
-    match macros::Attribute::new(args, item).try_expand() {
-        Ok(tokens) => tokens,
-        Err(failure) => failure.emit(),
-    }
+pub fn fiber_fn(attr: TokenStream, input: TokenStream) -> TokenStream {
+    let item = syn::parse_macro_input!(input as syn::ItemFn);
+    macros::attribute(attr, item).unwrap_or_else(Failure::emit)
 }
 
 /// Lowers an `async move` block into a driver-scoped fiber.
 /// Only fibers may be awaited; immediately awaited non-move `async` blocks
 /// share the enclosing fiber's brand and application budget.
 #[proc_macro]
-pub fn fiber(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input = syn::parse_macro_input!(input as macros::Macro);
-    match input.try_expand() {
-        Ok(tokens) => tokens,
-        Err(failure) => {
-            use proc_macro::{Delimiter, Group, TokenTree};
+pub fn fiber(input: TokenStream) -> TokenStream {
+    use proc_macro::{Delimiter, Group, TokenTree};
 
-            TokenTree::Group(Group::new(Delimiter::Brace, failure.emit())).into()
-        }
-    }
+    let result = syn::parse::<macros::Call>(input)
+        .map_err(|error| error.into_compile_error().into())
+        .and_then(|call| call.try_expand().map_err(Failure::emit));
+    result.unwrap_or_else(|error| TokenTree::Group(Group::new(Delimiter::Brace, error)).into())
 }
 
 /// Retained manifold owners must be structurally pinned.

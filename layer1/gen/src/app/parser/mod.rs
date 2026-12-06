@@ -18,7 +18,7 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
     let source = quote::ToTokens::to_token_stream(&input);
     Receiver::apply(&mut input);
     attr::check(&input.attrs)?;
-    let (core, driver, coord, lending) = options::parse(&input.attrs)?;
+    let (core, driver, coord, lending) = options::parse(&mut input.attrs)?;
     let data = match &input.data {
         Data::Struct(data) => data,
         Data::Enum(data) => {

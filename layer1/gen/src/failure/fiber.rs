@@ -1,8 +1,9 @@
+use syn::parse;
+
 use crate::failure;
 
 pub(crate) enum Fiber {
     Driver,
-    Facade,
     Arrow,
     Body,
     Modifier,
@@ -20,10 +21,17 @@ pub(crate) enum Fiber {
 }
 
 impl Fiber {
+    pub(crate) fn read<T: parse::Parse>(self, input: parse::ParseStream<'_>) -> syn::Result<T> {
+        input.parse().map_err(|source| {
+            let mut error = syn::Error::new(source.span(), self.code());
+            error.combine(source);
+            error
+        })
+    }
+
     pub(super) fn code(&self) -> &str {
         match self {
             Self::Driver => "DopeFiberDriver",
-            Self::Facade => "DopeFiberFacade",
             Self::Arrow => "DopeFiberArrow",
             Self::Body => "DopeFiberBody",
             Self::Modifier => "DopeFiberModifier",

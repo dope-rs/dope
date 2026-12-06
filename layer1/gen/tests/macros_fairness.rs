@@ -3,7 +3,7 @@ use std::{array, cell::Cell, rc::Rc};
 use dope_test::harness::scenario::TIMEOUT;
 use engine::core::executor::{
     Build as _, InstallError,
-    session::{self, Session},
+    session::{self, PROPAGATE},
 };
 
 pub mod common;
@@ -39,28 +39,30 @@ fn sparse_admitted_turns() {
                     second: Eager::new(&active, &counts[3]),
                 },
             };
-            Session::run_for(session, app, TIMEOUT, |app| {
-                let snapshot = app
-                    .drive_on(TIMEOUT, Rounds::new(&SPARSE_WINDOWS, &active, &counts))
-                    .expect("bounded sparse turns")
-                    .expect("remaining application credit");
-                assert_eq!(snapshot.len(), SPARSE_WINDOWS.len());
-                let mut previous = [0; 4];
-                let mut cycle = previous;
-                for (index, (current, left)) in snapshot.iter().zip(SPARSE_WINDOWS).enumerate() {
-                    let used: usize = current.iter().zip(previous).map(|(a, b)| a - b).sum();
-                    assert_eq!(used, left + 1);
-                    if (index + 1) % counts.len() == 0 {
-                        assert!(
-                            current.iter().zip(cycle).all(|(a, b)| *a > b),
-                            "{snapshot:?}"
-                        );
-                        cycle = *current;
+            PROPAGATE
+                .run_for(session, app, TIMEOUT, |app| {
+                    let snapshot = app
+                        .drive_on(TIMEOUT, Rounds::new(&SPARSE_WINDOWS, &active, &counts))
+                        .expect("bounded sparse turns")
+                        .expect("remaining application credit");
+                    assert_eq!(snapshot.len(), SPARSE_WINDOWS.len());
+                    let mut previous = [0; 4];
+                    let mut cycle = previous;
+                    for (index, (current, left)) in snapshot.iter().zip(SPARSE_WINDOWS).enumerate()
+                    {
+                        let used: usize = current.iter().zip(previous).map(|(a, b)| a - b).sum();
+                        assert_eq!(used, left + 1);
+                        if (index + 1) % counts.len() == 0 {
+                            assert!(
+                                current.iter().zip(cycle).all(|(a, b)| *a > b),
+                                "{snapshot:?}"
+                            );
+                            cycle = *current;
+                        }
+                        previous = *current;
                     }
-                    previous = *current;
-                }
-            })
-            .expect("application teardown");
+                })
+                .expect("application teardown");
         },
         |result| {
             assert!(result.is_ok(), "{result:?}");
@@ -86,19 +88,20 @@ fn coordinated_progress() {
                 active: Rc::clone(&active),
                 count: Rc::clone(&counts[0]),
             };
-            Session::run_for(session, app, TIMEOUT, |app| {
-                let snapshot = app
-                    .drive_on(TIMEOUT, Rounds::new(&COORD_WINDOWS, &active, &counts))
-                    .expect("bounded coordinator turns")
-                    .expect("remaining application credit");
-                assert!(
-                    snapshot
-                        .last()
-                        .is_some_and(|counts| counts.iter().all(|count| *count > 0)),
-                    "{snapshot:?}",
-                );
-            })
-            .expect("application teardown");
+            PROPAGATE
+                .run_for(session, app, TIMEOUT, |app| {
+                    let snapshot = app
+                        .drive_on(TIMEOUT, Rounds::new(&COORD_WINDOWS, &active, &counts))
+                        .expect("bounded coordinator turns")
+                        .expect("remaining application credit");
+                    assert!(
+                        snapshot
+                            .last()
+                            .is_some_and(|counts| counts.iter().all(|count| *count > 0)),
+                        "{snapshot:?}",
+                    );
+                })
+                .expect("application teardown");
         },
         |result| {
             assert!(result.is_ok(), "{result:?}");
@@ -122,13 +125,14 @@ fn refunded_coord_resumes() {
                 },
                 observed: Rc::clone(&observed),
             };
-            Session::run_for(session, app, TIMEOUT, |app| {
-                let calls = app
-                    .drive_on(TIMEOUT, AwaitWork { observed })
-                    .expect("exhausted coordinator resumes without a root wake");
-                assert_eq!(calls, COORD_TARGET);
-            })
-            .expect("application teardown");
+            PROPAGATE
+                .run_for(session, app, TIMEOUT, |app| {
+                    let calls = app
+                        .drive_on(TIMEOUT, AwaitWork { observed })
+                        .expect("exhausted coordinator resumes without a root wake");
+                    assert_eq!(calls, COORD_TARGET);
+                })
+                .expect("application teardown");
         },
         |result| {
             assert!(result.is_ok(), "{result:?}");
@@ -158,14 +162,15 @@ fn idle_tree() {
                     count: Rc::clone(&counts[129]),
                 },
             };
-            Session::run_for(session, app, TIMEOUT, |app| {
-                let snapshot = app
-                    .drive_on(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
-                    .expect("one idle coordinator pass")
-                    .expect("remaining application credit");
-                assert_eq!(snapshot, [[1; 130]]);
-            })
-            .expect("application teardown");
+            PROPAGATE
+                .run_for(session, app, TIMEOUT, |app| {
+                    let snapshot = app
+                        .drive_on(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
+                        .expect("one idle coordinator pass")
+                        .expect("remaining application credit");
+                    assert_eq!(snapshot, [[1; 130]]);
+                })
+                .expect("application teardown");
         },
         |result| {
             assert!(result.is_ok(), "{result:?}");
@@ -192,14 +197,15 @@ fn absent_tree() {
                 },
                 second: None,
             };
-            Session::run_for(session, app, TIMEOUT, |app| {
-                let snapshot = app
-                    .drive_on(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
-                    .expect("one pass with an absent subtree")
-                    .expect("remaining application credit");
-                assert_eq!(snapshot, [[1; 129]]);
-            })
-            .expect("application teardown");
+            PROPAGATE
+                .run_for(session, app, TIMEOUT, |app| {
+                    let snapshot = app
+                        .drive_on(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
+                        .expect("one pass with an absent subtree")
+                        .expect("remaining application credit");
+                    assert_eq!(snapshot, [[1; 129]]);
+                })
+                .expect("application teardown");
         },
         |result| {
             assert!(result.is_ok(), "{result:?}");
@@ -235,7 +241,7 @@ fn reject_live_limit() {
                 },
                 guard: Guard(&drops),
             };
-            let result = Session::run_for(session, app, TIMEOUT, |_| {
+            let result = PROPAGATE.run_for(session, app, TIMEOUT, |_| {
                 entered.set(true);
             });
             assert!(matches!(
@@ -277,16 +283,17 @@ fn unselected_tree() {
                 },
                 second: Unselected,
             };
-            Session::run_at(session, app, start, TIMEOUT, |app| {
-                let fixed = app
-                    .drive_on(
-                        (start, TIMEOUT),
-                        Rounds::new(&IDLE_WINDOW, &active, &counts),
-                    )
-                    .expect("idle selected coordinators reach a fixed point");
-                assert_eq!(fixed.expect("remaining application credit"), [[1; 256]]);
-            })
-            .expect("application teardown");
+            PROPAGATE
+                .run_at(session, app, start, TIMEOUT, |app| {
+                    let fixed = app
+                        .drive_on(
+                            (start, TIMEOUT),
+                            Rounds::new(&IDLE_WINDOW, &active, &counts),
+                        )
+                        .expect("idle selected coordinators reach a fixed point");
+                    assert_eq!(fixed.expect("remaining application credit"), [[1; 256]]);
+                })
+                .expect("application teardown");
         },
         |result| {
             assert!(result.is_ok(), "{result:?}");
@@ -311,7 +318,7 @@ fn native_coord_share() {
                     count: Rc::clone(&counts[1]),
                 },
             };
-            Session::run_for(session, app, TIMEOUT, |app| {
+            PROPAGATE.run_for(session, app, TIMEOUT, |app| {
                 let snapshot = app
                     .drive_on(TIMEOUT, Rounds::new(&COORD_WINDOWS[..2], &active, &counts))
                     .expect("mixed coordinator turns")

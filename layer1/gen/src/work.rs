@@ -2,17 +2,13 @@ use proc_macro2::TokenStream;
 
 use crate::{Failure, failure::Work, paths, tokens};
 
-fn core(input: &syn::DeriveInput) -> Result<TokenStream, Failure> {
+fn core(attrs: &mut [syn::Attribute]) -> Result<TokenStream, Failure> {
     let mut core = None;
-    for attr in input
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("work"))
-    {
-        let syn::Meta::List(list) = &attr.meta else {
+    for attr in attrs.iter_mut().filter(|attr| attr.path().is_ident("work")) {
+        let syn::Meta::List(list) = &mut attr.meta else {
             return Err(Failure::new(attr, Work::Setting));
         };
-        for value in tokens::values(list, |span| Failure::at(span, Work::Setting))? {
+        for value in tokens::values(list, Work::Setting.into())? {
             if value.name != "core" {
                 return Err(Failure::new(&value.name, Work::Setting));
             }
@@ -31,8 +27,8 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro::TokenStream {
     }
 }
 
-fn generate(input: syn::DeriveInput) -> Result<TokenStream, Failure> {
-    let core = core(&input)?;
+fn generate(mut input: syn::DeriveInput) -> Result<TokenStream, Failure> {
+    let core = core(&mut input.attrs)?;
     if !input.generics.params.is_empty() {
         return Err(Failure::new(&input.generics, Work::Generics));
     }
